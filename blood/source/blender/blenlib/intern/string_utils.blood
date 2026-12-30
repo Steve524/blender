@@ -1,0 +1,369 @@
+// SPDX-FileCopyrightText: 2017 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenlib/intern/string_utils.cc@5325ac0d1a91227296512e762e53fd6be299548b
+
+/// Replacing, splitting and joining strings, and finding unique names. C++ allocates the results
+/// and calls the user back.
+namespace blender.string_utils
+
+/// A `const char *` array.
+priv fn string_at(strings: std.ffi.Ptr<u64>, i: u64) -> std.ffi.Ptr<u8> needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw(strings.read_at(i))
+}
+
+priv fn c_len(s: std.ffi.Ptr<u8>) -> u64 needs { std.Unsafe } {
+    let n: u64 = 0
+    while s.read_at(n) != 0 {
+        n += 1
+    }
+    n
+}
+
+// ---------------------------------------------------------------------------
+// Replace.
+
+/// The size of `text` with every `old` replaced by `new`, or -1 when there is nothing to replace.
+@export("bld_string_utils_replaced_size")
+pub fn replaced_size(text: [u8], old: [u8], new: [u8]) -> i64 {
+    let size: u64 = 0
+    let i: u64 = 0
+    while old.len() > 0 {
+        let found = std.bytes.find(text, i, text.len(), old)
+        if found >= text.len() {
+            break
+        }
+        size += found - i + new.len()
+        i = found + old.len()
+    }
+    if i == 0 { -1 } else { (size + text.len() - i).to_i64() }
+}
+
+/// Writes `text` with every `old` replaced by `new`. `out` has the size from `replaced_size`.
+@export("bld_string_utils_replace")
+pub fn replace(text: [u8], old: [u8], new: [u8], mut out: [u8]) {
+    let at: u64 = 0
+    let i: u64 = 0
+    while old.len() > 0 {
+        let found = std.bytes.find(text, i, text.len(), old)
+        if found >= text.len() {
+            break
+        }
+        at += std.slice.copy_bytes(mut out[at..], text[i..found])
+        at += std.slice.copy_bytes(mut out[at..], new)
+        i = found + old.len()
+    }
+    let _ = std.slice.copy_bytes(mut out[at..], text[i..])
+}
+
+/// Puts a figure space before a number without a sign, so that it aligns with negative numbers.
+/// Returns the length of the text in `out`, which has space for 3 more bytes and a zero.
+@export("bld_string_utils_pad_number_sign")
+pub fn pad_number_sign(text: [u8], mut out: [u8]) -> u64 {
+    let at: u64 = 0
+    if text.len() == 0 || text[0] != '-' {
+        blender.text.append(mut out, mut at, b"\xe2\x80\x87")
+    }
+    blender.text.append(mut out, mut at, text)
+    at
+}
+
+@export("bld_string_utils_replace_char")
+pub fn replace_char(mut text: [u8], from: u8, to: u8) { blender.text.replace_byte(mut text, from, to) }
+
+/// If the text in the buffer is the first of a pair in `table`, replaces it with the second.
+/// The length of the text is `text_len`.
+@export("bld_string_utils_replace_table_exact")
+pub fn replace_table_exact(mut buffer: [u8], text_len: u64, table: std.ffi.Ptr<u64>, table_len: u64) -> bool {
+    provide { std.Unsafe } {
+        for i in 0..table_len {
+            let from = string_at(table, i * 2)
+            let k: u64 = 0
+            while k < text_len && from.read_at(k) == buffer[k] {
+                k += 1
+            }
+            if k < text_len || from.read_at(k) != 0 {
+                continue
+            }
+            let to = string_at(table, i * 2 + 1)
+            let at: u64 = 0
+            while at + 1 < buffer.len() && to.read_at(at) != 0 {
+                buffer[at] = to.read_at(at)
+                at += 1
+            }
+            buffer[at] = 0
+            return true
+        }
+        false
+    }
+}
+
+/// Replaces the text from `start` to `end`. What does not fit is cut off. Returns the new length.
+@export("bld_string_utils_replace_range")
+pub fn replace_range(mut buffer: [u8], text_len: u64, start: u64, end: u64, new: [u8]) -> u64 {
+    let len = text_len
+    let new_len = new.len()
+    if new_len > end - start {
+        if buffer.len() <= start + new_len {
+            // There is only room for the new text, and nothing of what comes after it.
+            new_len = buffer.len() - start - 1
+            len = end
+        }
+        // The last case can make this shorter than the old text.
+        if new_len >= end - start {
+            len = std.num.min(len, buffer.len() - (new_len - (end - start)) - 1)
+        }
+    }
+    std.slice.copy_within(mut buffer, start + new_len, end, len - end)
+    let _ = std.slice.copy_bytes(mut buffer[start..start + new_len], new[0..new_len])
+    len = len - end + start + new_len
+    buffer[len] = 0
+    len
+}
+
+// ---------------------------------------------------------------------------
+// Split.
+
+/// Splits `name.001` at the last `delim`. Returns the length of the name and sets the number.
+/// Without a number this is the length of all the text.
+@export("bld_string_utils_split_name_number")
+pub fn split_name_number(text: [u8], delim: u8, mut number: i32) -> u64 {
+    number = 0
+    let at = blender.text.find_last(text, delim)
+    if at + 1 >= text.len() {
+        return text.len()
+    }
+    let value: i64 = 0
+    for i in at + 1..text.len() {
+        if !blender.text.is_digit(text[i]) {
+            return text.len()
+        }
+        value = std.num.min(value * 10 + (text[i] - '0').to_i64(), 1 << 40)
+    }
+    // Too large for a number.
+    if value > std.i32.MAX.to_i64() {
+        return text.len()
+    }
+    number = value.to_i32()
+    at
+}
+
+@export("bld_string_utils_is_decimal")
+pub fn is_decimal(text: [u8]) -> bool {
+    for c in text {
+        if !blender.text.is_digit(c) {
+            return false
+        }
+    }
+    text.len() > 0
+}
+
+priv fn is_separator(c: u8) -> bool { c == '.' || c == ' ' || c == '-' || c == '_' }
+
+/// Splits `Foo.L` at its last separator into `Foo` and `.L`. `text` includes the byte that ends it.
+@export("bld_string_utils_split_suffix")
+pub fn split_suffix(text: [u8], mut body: [u8], mut suffix: [u8]) {
+    let len = text.len() - 1
+    let i = len
+    while i > 0 {
+        if is_separator(text[i]) {
+            let _ = blender.text.copy(mut body, text[0..i])
+            let _ = blender.text.copy(mut suffix, text[i..len])
+            return
+        }
+        i -= 1
+    }
+    suffix[0] = 0
+    let _ = std.slice.copy_bytes(mut body, text)
+}
+
+/// Splits `L.Foo` at its first separator into `L.` and `Foo`.
+@export("bld_string_utils_split_prefix")
+pub fn split_prefix(text: [u8], mut prefix: [u8], mut body: [u8]) {
+    for i in 1..text.len() {
+        if is_separator(text[i]) {
+            let _ = blender.text.copy(mut prefix, text[0..i + 1])
+            let _ = blender.text.copy(mut body, text[i + 1..])
+            return
+        }
+    }
+    prefix[0] = 0
+    // The C++ code loses the last character here, and files may depend on the result.
+    let _ = blender.text.copy(mut body, text[0..std.num.max(text.len(), 1) - 1])
+}
+
+// ---------------------------------------------------------------------------
+// Names of the left and right side.
+
+/// The other side for a single letter, or zero.
+priv fn flip_letter(c: u8) -> u8 {
+    match c {
+        'l' => 'r'
+        'r' => 'l'
+        'L' => 'R'
+        'R' => 'L'
+        _ => 0
+    }
+}
+
+/// The name with a part of it replaced by `side`.
+priv struct Flipped {
+    prefix_end: u64
+    side: Vec<u8>
+    suffix_start: u64
+}
+
+priv fn flip(name: [u8]) -> Flipped {
+    let len = name.len()
+    // Ends with a separator and `l`, `r`, `L` or `R`.
+    if len > 1 && is_separator(name[len - 2]) {
+        let other = flip_letter(name[len - 1])
+        if other != 0 {
+            return Flipped { prefix_end: len - 1, side: [other], suffix_start: len }
+        }
+    }
+    // Begins with one of these letters and a separator.
+    if len > 1 && is_separator(name[1]) {
+        let other = flip_letter(name[0])
+        if other != 0 {
+            return Flipped { prefix_end: 0, side: [other], suffix_start: 1 }
+        }
+    }
+    // Begins or ends with "left" or "right". Only the first one in the name counts.
+    if len > 5 {
+        let i = blender.text.find_ignore_case(name, b"right")
+        if i == 0 || i == len - 5 {
+            let side: Vec<u8> = if name[i] == 'r' { b"left" } else if name[i + 1] == 'I' { b"LEFT" } else { b"Left" }
+            return Flipped { prefix_end: i, side, suffix_start: i + 5 }
+        }
+        i = blender.text.find_ignore_case(name, b"left")
+        if i == 0 || i == len - 4 {
+            let side: Vec<u8> = if name[i] == 'l' { b"right" } else if name[i + 1] == 'E' { b"RIGHT" } else { b"Right" }
+            return Flipped { prefix_end: i, side, suffix_start: i + 4 }
+        }
+    }
+    Flipped { prefix_end: len, side: [], suffix_start: len }
+}
+
+/// Changes `Hand.L` to `Hand.R` and so on, also before a number such as `.001`. Returns the length.
+@export("bld_string_utils_flip_side_name")
+pub fn flip_side_name(text: [u8], strip_number: bool, mut out: [u8]) -> u64 {
+    let size = blender.text.fit_utf8(text, out.len() - 1)
+    let name = text[0..size]
+    if size < 3 {
+        // Names such as `.R` or `.L` are not supported.
+        return blender.text.copy(mut out, name)
+    }
+    let name_end = size
+    if blender.text.is_digit(name[size - 1]) {
+        let dot = blender.text.find_last(name, '.')
+        if dot < size && blender.text.is_digit(name[dot + 1]) {
+            name_end = dot
+        }
+    }
+    let number = if strip_number { name[size..] } else { name[name_end..] }
+    let base = name[0..name_end]
+    let flipped = flip(base)
+
+    let result: Vec<u8> = Vec.with_capacity(size + 8)
+    result.push_bytes(base[0..flipped.prefix_end])
+    result.push_bytes(flipped.side)
+    result.push_bytes(base[flipped.suffix_start..])
+    result.push_bytes(number)
+    if result.len() < out.len() {
+        return blender.text.copy(mut out, result)
+    }
+    blender.text.copy_utf8(mut out, result)
+}
+
+// ---------------------------------------------------------------------------
+// Unique names.
+
+/// Writes `base` and a number of at least 3 digits, such as `Cube.001`. The number is never cut
+/// off, unless the buffer only has space for that. Returns the length.
+@export("bld_string_utils_numbered_name")
+pub fn numbered_name(base: [u8], delim: u8, number: i32, mut out: [u8]) -> u64 {
+    let suffix: [u8; 16] = [0; 16]
+    let delim_text: [u8; 1] = [delim]
+    let suffix_len: u64 = 0
+    blender.text.append(mut suffix, mut suffix_len, delim_text)
+    if number < 0 {
+        // After the largest number, the count goes on from the lowest one.
+        blender.text.append(mut suffix, mut suffix_len, b"-")
+        blender.text.append_number(mut suffix, mut suffix_len, (-number.to_i64()).to_u32(), 2)
+    } else {
+        blender.text.append_number(mut suffix, mut suffix_len, number.to_u32(), 3)
+    }
+    let at: u64 = 0
+    if base.len() > 0 && suffix_len + 1 < out.len() {
+        let base_size = out.len() - suffix_len
+        at = blender.text.copy_utf8(mut out[0..base_size], base)
+    }
+    blender.text.append(mut out, mut at, suffix[0..suffix_len])
+    at
+}
+
+/// Copies `text` without cutting a character in half.
+@export("bld_string_utils_copy_utf8")
+pub fn copy_utf8(text: [u8], mut out: [u8]) { let _ = blender.text.copy_utf8(mut out, text) }
+
+// ---------------------------------------------------------------------------
+// Join.
+
+/// The size of all strings together.
+@export("bld_string_utils_total_len")
+pub fn total_len(strings: std.ffi.Ptr<u64>, strings_num: u32) -> u64 {
+    provide { std.Unsafe } {
+        let n: u64 = 0
+        for i in 0..strings_num.to_u64() {
+            n += c_len(string_at(strings, i))
+        }
+        n
+    }
+}
+
+/// Joins the strings, with `sep` between them if `use_sep` is set. What does not fit is cut off.
+/// `table` gets the address of each string in the result, which begins at `base`. It can be empty.
+/// Returns the length.
+@export("bld_string_utils_join")
+pub fn join(
+    strings: std.ffi.Ptr<u64>,
+    strings_num: u32,
+    use_sep: bool,
+    sep: u8,
+    mut out: [u8],
+    base: u64,
+    mut table: [u64]
+) -> u64 {
+    let last = out.len() - 1
+    let at: u64 = 0
+    provide { std.Unsafe } {
+        for i in 0..strings_num.to_u64() {
+            if use_sep && i > 0 {
+                if at >= last {
+                    break
+                }
+                out[at] = sep
+                at += 1
+            }
+            if i < table.len() {
+                table[i] = base + at
+            }
+            let s = string_at(strings, i)
+            let k: u64 = 0
+            let c = s.read_at(0)
+            while c != 0 && at < last {
+                out[at] = c
+                at += 1
+                k += 1
+                c = s.read_at(k)
+            }
+            if c != 0 {
+                break
+            }
+        }
+    }
+    out[at] = 0
+    at
+}
