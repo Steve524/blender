@@ -38,7 +38,7 @@ priv fn elastic_wave(
     amplitude: f32,
     period: f32,
     default_period: f32
-) -> Wave {
+) -> Wave needs { blender.libm.F32 } {
     let p = if period == 0.0 { duration * default_period } else { period }
     let a = amplitude
     let fade: f32 = 1.0
@@ -48,9 +48,9 @@ priv fn elastic_wave(
         fade = elastic_blend(time, change, duration, amplitude, s)
         a = change
     } else {
-        s = p / (2.0 * std.f32.PI) * std.f32.asin(change / amplitude)
+        s = p / (2.0 * std.f32.PI) * blender.libm.F32.asin(change / amplitude)
     }
-    let swing = a * std.f32.pow(2.0, 10.0 * time) * std.f32.sin((time * duration - s) * (2.0 * std.f32.PI) / p)
+    let swing = a * blender.libm.F32.pow(2.0, 10.0 * time) * blender.libm.F32.sin((time * duration - s) * (2.0 * std.f32.PI) / p)
     Wave { fade, swing }
 }
 
@@ -140,7 +140,7 @@ pub fn cubic_ease_in_out(time: f32, begin: f32, change: f32, duration: f32) -> f
     change / 2.0 * (t * t * t + 2.0) + begin
 }
 
-pub fn elastic_ease_in(time: f32, begin: f32, change: f32, duration: f32, amplitude: f32, period: f32) -> f32 {
+pub fn elastic_ease_in(time: f32, begin: f32, change: f32, duration: f32, amplitude: f32, period: f32) -> f32 needs { blender.libm.F32 } {
     if time == 0.0 {
         return begin
     }
@@ -153,7 +153,7 @@ pub fn elastic_ease_in(time: f32, begin: f32, change: f32, duration: f32, amplit
     -w.fade * w.swing + begin
 }
 
-pub fn elastic_ease_out(time: f32, begin: f32, change: f32, duration: f32, amplitude: f32, period: f32) -> f32 {
+pub fn elastic_ease_out(time: f32, begin: f32, change: f32, duration: f32, amplitude: f32, period: f32) -> f32 needs { blender.libm.F32 } {
     if time == 0.0 {
         return begin
     }
@@ -165,7 +165,7 @@ pub fn elastic_ease_out(time: f32, begin: f32, change: f32, duration: f32, ampli
     w.fade * w.swing + change + begin
 }
 
-pub fn elastic_ease_in_out(time: f32, begin: f32, change: f32, duration: f32, amplitude: f32, period: f32) -> f32 {
+pub fn elastic_ease_in_out(time: f32, begin: f32, change: f32, duration: f32, amplitude: f32, period: f32) -> f32 needs { blender.libm.F32 } {
     if time == 0.0 {
         return begin
     }
@@ -183,21 +183,21 @@ pub fn elastic_ease_in_out(time: f32, begin: f32, change: f32, duration: f32, am
     (w.fade * 0.5) * w.swing + change + begin
 }
 
-pub fn expo_ease_in(time: f32, begin: f32, change: f32, duration: f32) -> f32 {
+pub fn expo_ease_in(time: f32, begin: f32, change: f32, duration: f32) -> f32 needs { blender.libm.F32 } {
     if time == 0.0 {
         return begin
     }
-    change * (std.f32.pow(2.0, 10.0 * (time / duration - 1.0)) - POW_MIN) * POW_SCALE + begin
+    change * (blender.libm.F32.pow(2.0, 10.0 * (time / duration - 1.0)) - POW_MIN) * POW_SCALE + begin
 }
 
-pub fn expo_ease_out(time: f32, begin: f32, change: f32, duration: f32) -> f32 {
+pub fn expo_ease_out(time: f32, begin: f32, change: f32, duration: f32) -> f32 needs { blender.libm.F32 } {
     if time == 0.0 {
         return begin
     }
-    change * (1.0 - (std.f32.pow(2.0, -10.0 * time / duration) - POW_MIN) * POW_SCALE) + begin
+    change * (1.0 - (blender.libm.F32.pow(2.0, -10.0 * time / duration) - POW_MIN) * POW_SCALE) + begin
 }
 
-pub fn expo_ease_in_out(time: f32, begin: f32, change: f32, duration: f32) -> f32 {
+pub fn expo_ease_in_out(time: f32, begin: f32, change: f32, duration: f32) -> f32 needs { blender.libm.F32 } {
     let duration_half = duration / 2.0
     let change_half = change / 2.0
     if time <= duration_half {
@@ -267,16 +267,16 @@ pub fn quint_ease_in_out(time: f32, begin: f32, change: f32, duration: f32) -> f
     change / 2.0 * (t * t * t * t * t + 2.0) + begin
 }
 
-pub fn sine_ease_in(time: f32, begin: f32, change: f32, duration: f32) -> f32 {
-    -change * std.f32.cos(time / duration * std.f32.HALF_PI) + change + begin
+pub fn sine_ease_in(time: f32, begin: f32, change: f32, duration: f32) -> f32 needs { blender.libm.F32 } {
+    -change * blender.libm.F32.cos(time / duration * std.f32.HALF_PI) + change + begin
 }
 
-pub fn sine_ease_out(time: f32, begin: f32, change: f32, duration: f32) -> f32 {
-    change * std.f32.sin(time / duration * std.f32.HALF_PI) + begin
+pub fn sine_ease_out(time: f32, begin: f32, change: f32, duration: f32) -> f32 needs { blender.libm.F32 } {
+    change * blender.libm.F32.sin(time / duration * std.f32.HALF_PI) + begin
 }
 
-pub fn sine_ease_in_out(time: f32, begin: f32, change: f32, duration: f32) -> f32 {
-    -change / 2.0 * (std.f32.cos(std.f32.PI * time / duration) - 1.0) + begin
+pub fn sine_ease_in_out(time: f32, begin: f32, change: f32, duration: f32) -> f32 needs { blender.libm.F32 } {
+    -change / 2.0 * (blender.libm.F32.cos(std.f32.PI * time / duration) - 1.0) + begin
 }
 
 // C entry points, called from easing.shim.cc.
@@ -343,32 +343,44 @@ pub fn c_cubic_ease_in_out(time: f32, begin: f32, change: f32, duration: f32) ->
 
 @export("bld_easing_elastic_ease_in")
 pub fn c_elastic_ease_in(time: f32, begin: f32, change: f32, duration: f32, amplitude: f32, period: f32) -> f32 {
-    elastic_ease_in(time, begin, change, duration, amplitude, period)
+    provide { blender.libm.F32 } {
+        elastic_ease_in(time, begin, change, duration, amplitude, period)
+    }
 }
 
 @export("bld_easing_elastic_ease_out")
 pub fn c_elastic_ease_out(time: f32, begin: f32, change: f32, duration: f32, amplitude: f32, period: f32) -> f32 {
-    elastic_ease_out(time, begin, change, duration, amplitude, period)
+    provide { blender.libm.F32 } {
+        elastic_ease_out(time, begin, change, duration, amplitude, period)
+    }
 }
 
 @export("bld_easing_elastic_ease_in_out")
 pub fn c_elastic_ease_in_out(time: f32, begin: f32, change: f32, duration: f32, amplitude: f32, period: f32) -> f32 {
-    elastic_ease_in_out(time, begin, change, duration, amplitude, period)
+    provide { blender.libm.F32 } {
+        elastic_ease_in_out(time, begin, change, duration, amplitude, period)
+    }
 }
 
 @export("bld_easing_expo_ease_in")
 pub fn c_expo_ease_in(time: f32, begin: f32, change: f32, duration: f32) -> f32 {
-    expo_ease_in(time, begin, change, duration)
+    provide { blender.libm.F32 } {
+        expo_ease_in(time, begin, change, duration)
+    }
 }
 
 @export("bld_easing_expo_ease_out")
 pub fn c_expo_ease_out(time: f32, begin: f32, change: f32, duration: f32) -> f32 {
-    expo_ease_out(time, begin, change, duration)
+    provide { blender.libm.F32 } {
+        expo_ease_out(time, begin, change, duration)
+    }
 }
 
 @export("bld_easing_expo_ease_in_out")
 pub fn c_expo_ease_in_out(time: f32, begin: f32, change: f32, duration: f32) -> f32 {
-    expo_ease_in_out(time, begin, change, duration)
+    provide { blender.libm.F32 } {
+        expo_ease_in_out(time, begin, change, duration)
+    }
 }
 
 @export("bld_easing_linear_ease")
@@ -423,15 +435,21 @@ pub fn c_quint_ease_in_out(time: f32, begin: f32, change: f32, duration: f32) ->
 
 @export("bld_easing_sine_ease_in")
 pub fn c_sine_ease_in(time: f32, begin: f32, change: f32, duration: f32) -> f32 {
-    sine_ease_in(time, begin, change, duration)
+    provide { blender.libm.F32 } {
+        sine_ease_in(time, begin, change, duration)
+    }
 }
 
 @export("bld_easing_sine_ease_out")
 pub fn c_sine_ease_out(time: f32, begin: f32, change: f32, duration: f32) -> f32 {
-    sine_ease_out(time, begin, change, duration)
+    provide { blender.libm.F32 } {
+        sine_ease_out(time, begin, change, duration)
+    }
 }
 
 @export("bld_easing_sine_ease_in_out")
 pub fn c_sine_ease_in_out(time: f32, begin: f32, change: f32, duration: f32) -> f32 {
-    sine_ease_in_out(time, begin, change, duration)
+    provide { blender.libm.F32 } {
+        sine_ease_in_out(time, begin, change, duration)
+    }
 }

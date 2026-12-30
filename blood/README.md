@@ -60,6 +60,8 @@ Rules that bite:
   functions together with the code that calls them, or they get slower.
 - Set `BLOOD_CPU=x86-64-v2` when you time a port by hand. The build uses it, because Blender
   still supports CPUs without AVX2.
+- For `sin`, `pow`, `exp` and similar, use `blender.libm`. It calls the C library, like C++ does. The
+  versions in `std` are slower and round differently.
 - Blood has no mutable globals. State stays with the C++ caller, or in `std.hot`.
 
 ## Needs
