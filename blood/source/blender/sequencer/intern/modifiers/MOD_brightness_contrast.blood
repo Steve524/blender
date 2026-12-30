@@ -1,0 +1,58 @@
+// SPDX-FileCopyrightText: 2024-2025 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/sequencer/intern/modifiers/MOD_brightness_contrast.cc@9baeba7e4118d4bb159d789f78fb50ba1c60bd5e
+
+namespace blender.seq.brightness_contrast
+
+/// Scales and moves the colors. The algorithm is by Werner D. Streidt
+/// (http://visca.com/ffactory/archives/5-99/msg00021.html), extracted from OpenCV `demhist.cpp`.
+pub fn apply(
+    brightness: f32,
+    contrast: f32,
+    v: blender.seq.modifier.View,
+    mask_bytes: [blender.seq.B4],
+    mask_floats: [blender.seq.F4],
+    mut bytes: [blender.seq.B4],
+    mut floats: [blender.seq.F4]
+) {
+    let bright = brightness / 100.0
+    let delta = contrast / 200.0
+    let mul: f32 = 0.0
+    let add: f32 = 0.0
+    if contrast > 0.0 {
+        mul = 1.0 - delta * 2.0
+        mul = 1.0 / (if mul > 1.1920929e-7 { mul } else { 1.1920929e-7 })
+        add = mul * (bright - delta)
+    } else {
+        delta = -delta
+        mul = 1.0 - delta * 2.0
+        mul = if mul > 0.0 { mul } else { 0.0 }
+        add = mul * bright + delta
+    }
+
+    for y in 0..blender.seq.modifier.rows(v, bytes, floats) {
+        for x in 0..v.width {
+            let i = y * v.width + x
+            // Colors should not be premultiplied here, but float ones are. Kept for compatibility.
+            let old = blender.seq.modifier.load_raw(bytes, floats, i)
+            let new = blender.seq.F4 { r: old.r * mul + add, g: old.g * mul + add, b: old.b * mul + add, a: old.a }
+            let result = v.blend(mask_bytes, mask_floats, x, y, old, new)
+            blender.seq.modifier.store_raw(mut bytes, mut floats, i, result)
+        }
+    }
+}
+
+@export("bld_seq_brightness_contrast_apply")
+pub fn export_apply(
+    brightness: f32,
+    contrast: f32,
+    v: blender.seq.modifier.View,
+    mask_bytes: [blender.seq.B4],
+    mask_floats: [blender.seq.F4],
+    mut bytes: [blender.seq.B4],
+    mut floats: [blender.seq.F4]
+) {
+    apply(brightness, contrast, v, mask_bytes, mask_floats, mut bytes, mut floats)
+}
