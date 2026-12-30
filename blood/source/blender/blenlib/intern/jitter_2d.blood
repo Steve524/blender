@@ -1,0 +1,165 @@
+// SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenlib/intern/jitter_2d.cc@185d5b0c45728480d871a8bd6523d7f46cb77b23
+
+namespace blender.jitter_2d
+
+/// Same sequence as `RandomNumberGenerator` in `BLI_rand.hh`.
+@overflow(wrap)
+priv fn rng_step(state: u64) -> u64 { (0x5DEECE66D * state + 0xB) & 0x0000FFFFFFFFFFFF }
+
+priv fn rng_double(state: u64) -> f64 { (state >> 17).to_f64() / 2147483648.0 }
+
+/// Pushes by distance. The caller already checked `y`.
+@inline(always)
+priv fn push_round(mut dx: f32, mut dy: f32, x: f32, y: f32, radius: f32) {
+    if x.abs() < radius {
+        let len = (x * x + y * y).sqrt()
+        if len > 0.0 && len < radius {
+            let l = len / radius
+            dx += x / l
+            dy += y / l
+        }
+    }
+}
+
+@inline(always)
+priv fn push_axis(mut d: f32, first: f32, radius: f32) {
+    let v0 = first
+    let v1 = v0 + 1.0
+    let v2 = v1 + 1.0
+    // Hardly any point is this close, so test all three before touching `d`.
+    if v0.abs() < radius || v1.abs() < radius || v2.abs() < radius {
+        if v0.abs() < radius {
+            d += v0 * radius
+        }
+        if v1.abs() < radius {
+            d += v1 * radius
+        }
+        if v2.abs() < radius {
+            d += v2 * radius
+        }
+    }
+}
+
+priv fn copy_all(mut to: [f32], from: [f32]) {
+    for i in 0..from.len() {
+        to[i] = from[i]
+    }
+}
+
+/// Pushes each point away from the others and their 8 wrapped copies, by distance.
+@overflow(wrap)
+pub fn iterate1(mut jit1: [f32], mut jit2: [f32], radius: f32) {
+    let num = jit1.len() / 2
+    let i = num
+    while i > 0 {
+        i -= 1
+        let x = jit1[i * 2]
+        let y = jit1[i * 2 + 1]
+        let dx: f32 = 0.0
+        let dy: f32 = 0.0
+        let j = num
+        while j > 0 {
+            j -= 1
+            if i != j {
+                let vx = jit1[j * 2] - x - 1.0
+                let vy = jit1[j * 2 + 1] - y - 1.0
+                for _ in 0..3 {
+                    let v1 = vx + 1.0
+                    let v2 = v1 + 1.0
+                    // The whole row is too far away for most points.
+                    if vy.abs() < radius {
+                        push_round(mut dx, mut dy, vx, vy, radius)
+                        push_round(mut dx, mut dy, v1, vy, radius)
+                        push_round(mut dx, mut dy, v2, vy, radius)
+                    }
+                    vx = v2 - 2.0
+                    vy += 1.0
+                }
+            }
+        }
+        let nx = x - dx / 18.0
+        let ny = y - dy / 18.0
+        jit2[i * 2] = nx - nx.floor()
+        jit2[i * 2 + 1] = ny - ny.floor()
+    }
+    copy_all(mut jit1, jit2)
+}
+
+/// Pushes each point away from the others, one axis at a time.
+@overflow(wrap)
+pub fn iterate2(mut jit1: [f32], mut jit2: [f32], radius: f32) {
+    let num = jit1.len() / 2
+    let i = num
+    while i > 0 {
+        i -= 1
+        let x = jit1[i * 2]
+        let y = jit1[i * 2 + 1]
+        let dx: f32 = 0.0
+        let dy: f32 = 0.0
+        let j = num
+        while j > 0 {
+            j -= 1
+            if i != j {
+                let vx = jit1[j * 2] - x - 1.0
+                let vy = jit1[j * 2 + 1] - y - 1.0
+                push_axis(mut dx, vx, radius)
+                push_axis(mut dy, vy, radius)
+            }
+        }
+        let nx = x - dx / 2.0
+        let ny = y - dy / 2.0
+        jit2[i * 2] = nx - nx.floor()
+        jit2[i * 2 + 1] = ny - ny.floor()
+    }
+    copy_all(mut jit1, jit2)
+}
+
+/// Fills `jit` with evenly spread points around (0, 0), two floats per point.
+@overflow(wrap)
+pub fn init(mut jit: [f32]) {
+    let num = jit.len() / 2
+    if num == 0 {
+        return
+    }
+    let count = num.to_f32()
+    let root = count.sqrt()
+    let rad1 = 1.0 / root
+    let rad2 = 1.0 / count
+    let rad3 = root / count
+
+    let rng = ((31415926 + num.to_u32()).to_u64() << 16) | 0x330E
+    let x: f32 = 0.0
+    for i in 0..num {
+        rng = rng_step(rng)
+        jit[i * 2] = x + rad1 * (0.5 - rng_double(rng)).to_f32()
+        rng = rng_step(rng)
+        jit[i * 2 + 1] = i.to_f32() / count + rad1 * (0.5 - rng_double(rng)).to_f32()
+        x += rad3
+        x -= x.floor()
+    }
+
+    let scratch = Vec.filled<f32>(num * 2, 0.0)
+    for _ in 0..24 {
+        iterate1(mut jit, mut scratch.view_of_mut(), rad1)
+        iterate1(mut jit, mut scratch.view_of_mut(), rad1)
+        iterate2(mut jit, mut scratch.view_of_mut(), rad2)
+    }
+
+    // Move the points so they are centered around (0, 0).
+    for i in 0..num * 2 {
+        jit[i] -= 0.5
+    }
+}
+
+@export("bld_jitter_2d_iterate1")
+pub fn export_iterate1(mut jit1: [f32], mut jit2: [f32], radius: f32) { iterate1(mut jit1, mut jit2, radius) }
+
+@export("bld_jitter_2d_iterate2")
+pub fn export_iterate2(mut jit1: [f32], mut jit2: [f32], radius: f32) { iterate2(mut jit1, mut jit2, radius) }
+
+@export("bld_jitter_2d_init")
+pub fn export_init(mut jit: [f32]) { init(mut jit) }
