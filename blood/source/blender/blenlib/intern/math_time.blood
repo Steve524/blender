@@ -1,0 +1,73 @@
+// SPDX-FileCopyrightText: 2021 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenlib/intern/math_time.cc@ce9cb48f9c72f480f589d9a40a20469259b2b6d7
+
+namespace blender.math_time
+
+const DAY: f64 = 86400.0
+const HOUR: f64 = 3600.0
+const MINUTE: f64 = 60.0
+const MILLISECOND: f64 = 0.001
+
+@derive(Copy)
+priv struct Split {
+    whole: f64
+    rest: f64
+}
+
+/// C's `modf`: both parts keep the sign of `x`, and infinity has a zero fraction.
+priv fn modf(x: f64) -> Split {
+    let whole = x.trunc()
+    let rest: f64 = if whole == x { 0.0 } else { x - whole }
+    Split { whole, rest: if x.is_nan() { x } else { rest.copysign(x) } }
+}
+
+/// Stores the whole units in `out` when it is wanted. Returns the seconds that are left.
+priv fn take(out: Option<std.ffi.MutPtr<f64>>, seconds: f64, unit: f64) -> f64 needs { std.Unsafe } {
+    let .Some(p) = out else { return seconds }
+    let s = modf(seconds / unit)
+    p.write(s.whole)
+    s.rest * unit
+}
+
+/// Splits `seconds` over the units that are wanted. The smallest one also gets the fraction.
+pub fn decompose(
+    seconds: f64,
+    days: Option<std.ffi.MutPtr<f64>>,
+    hours: Option<std.ffi.MutPtr<f64>>,
+    minutes: Option<std.ffi.MutPtr<f64>>,
+    secs: Option<std.ffi.MutPtr<f64>>,
+    millis: Option<std.ffi.MutPtr<f64>>
+) needs { std.Unsafe } {
+    let left = take(days, seconds, DAY)
+    left = take(hours, left, HOUR)
+    left = take(minutes, left, MINUTE)
+    left = take(secs, left, 1.0)
+    if millis is .Some(p) {
+        p.write(left / MILLISECOND)
+    } else if secs is .Some(p) {
+        p.write(p.read() + left)
+    } else if minutes is .Some(p) {
+        p.write(p.read() + left / MINUTE)
+    } else if hours is .Some(p) {
+        p.write(p.read() + left / HOUR)
+    } else if days is .Some(p) {
+        p.write(left / DAY)
+    }
+}
+
+@export("bld_math_time_seconds_decompose")
+pub fn export_seconds_decompose(
+    seconds: f64,
+    r_days: Option<std.ffi.MutPtr<f64>>,
+    r_hours: Option<std.ffi.MutPtr<f64>>,
+    r_minutes: Option<std.ffi.MutPtr<f64>>,
+    r_seconds: Option<std.ffi.MutPtr<f64>>,
+    r_milliseconds: Option<std.ffi.MutPtr<f64>>
+) {
+    provide { std.Unsafe } {
+        decompose(seconds, r_days, r_hours, r_minutes, r_seconds, r_milliseconds)
+    }
+}
