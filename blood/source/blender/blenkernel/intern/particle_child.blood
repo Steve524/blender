@@ -1,0 +1,526 @@
+// SPDX-FileCopyrightText: Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenkernel/intern/particle_child.cc@41f98e18bc7d04e1fbcd87a7a4d137be58114aff
+// port-uses: source/blender/blenkernel/BKE_particle.h@4314bd3396399e6f0cd8499f85692daa0705b320
+// port-uses: source/blender/makesdna/DNA_particle_types.h@f1334cc9fcf7a14806ef1e05649052a401d856d9
+
+// Shapes the paths of child particles: clumping, kinks, twist and roughness.
+
+namespace blender.particle_child
+
+const PI: f32 = 3.14159265358979323846
+const HALF_PI: f32 = 1.57079632679489661923
+
+// `ParticleSettings.kink`
+const KINK_NO: i32 = 0
+const KINK_CURL: i32 = 1
+const KINK_RADIAL: i32 = 2
+const KINK_WAVE: i32 = 3
+const KINK_BRAID: i32 = 4
+const KINK_SPIRAL: i32 = 5
+
+/// `ParticleCacheKey`
+@repr(C)
+@derive(Copy)
+pub struct Key {
+    co: blender.vec3.V3
+    vel: blender.vec3.V3
+    rot: blender.rotation.Quat
+    col: blender.vec3.V3
+    time: f32
+    segments: i32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Kink {
+    kind: i32
+    axis: i32
+    freq: f32
+    shape: f32
+    amplitude: f32
+    flat: f32
+    smooth_start: bool
+    use_mat: bool
+    mat: blender.vec3.M4
+}
+
+/// Curves are pointers to a `CurveMapping`, or null.
+@repr(C)
+@derive(Copy)
+pub struct Clump {
+    fac: f32
+    pow: f32
+    particle: f32
+    /// Zero for no noise.
+    noise_size: f32
+    curve: u64
+}
+
+/// Settings of a child, already multiplied by its textures.
+@repr(C)
+@derive(Copy)
+pub struct Child {
+    kink: Kink
+    clump: Clump
+    /// How much clumping reduces kinks.
+    kink_amp_clump: f32
+    use_twist: bool
+    twist: f32
+    twist_curve: u64
+    twist_segments: i32
+    rough1: f32
+    rough1_size: f32
+    rough_curve: u64
+    rough2: f32
+    rough2_size: f32
+    rough2_threshold: f32
+    rough_end: f32
+    rough_end_shape: f32
+    /// Random location for `rough2` and `rough_end`.
+    random: blender.vec3.V3
+    orco: blender.vec3.V3
+    parent_orco: blender.vec3.V3
+    /// Space of the hair, for roughness.
+    mat: blender.vec3.M4
+}
+
+/// More settings for spirals. The amplitude and frequency are in `Kink`.
+@repr(C)
+@derive(Copy)
+pub struct Spiral {
+    /// Points on the path before the spiral, and points on the spiral.
+    segments: i32
+    extra: i32
+    length: f32
+    /// Rotates the axis by this angle.
+    axis_angle: f32
+}
+
+/// Functions of C++.
+@repr(C)
+@derive(Copy)
+pub struct Callbacks {
+    noise: u64
+    voronoi: u64
+    curve: u64
+    /// Null without guides.
+    guide: u64
+    userdata: u64
+}
+
+extern service ParticleCallbacks {
+    /// `BLI_noise_generic_turbulence`
+    @indirect fn noise(fp: u64, size: f32, x: f32, y: f32, z: f32) -> f32;
+    /// The closest point of `BLI_noise_voronoi`.
+    @indirect fn voronoi(fp: u64, x: f32, y: f32, z: f32) -> blender.vec3.V3;
+    /// `BKE_curvemapping_evaluateF`
+    @indirect fn curve(fp: u64, curve: u64, x: f32) -> f32;
+    /// Returns true if the point follows a guide.
+    @indirect fn guide(fp: u64, userdata: u64, mut co: blender.vec3.V3, mut vel: blender.vec3.V3, time: f32) -> bool;
+}
+
+@inline
+priv fn clamp01(v: f32) -> f32 {
+    if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+// -----------------------------------------------------------------------------
+// Kinks.
+
+priv fn do_kink(k: Kink, co: blender.vec3.V3, par_co: blender.vec3.V3, par_vel: blender.vec3.V3, par_rot: blender.rotation.Quat, path_time: f32) -> blender.vec3.V3 needs { blender.libm.F32 } {
+    if k.kind == KINK_NO || k.kind == KINK_SPIRAL {
+        return co
+    }
+    let time = clamp01(path_time)
+    if k.shape != 0.0 && k.kind != KINK_BRAID {
+        time = blender.libm.F32.pow(time, if k.shape < 0.0 { 1.0 + k.shape } else { 1.0 / (1.0 - k.shape) })
+    }
+    let t = time * k.freq * PI
+
+    let dt: f32 = 1.0
+    if k.smooth_start {
+        // Smooth the beginning.
+        let a = t.abs()
+        dt = blender.libm.F32.sin((if a > PI { PI } else { a }) / 2.0)
+    }
+
+    let kink = blender.vec3.V3 { x: 1.0, y: 0.0, z: 0.0 }
+    if k.kind != KINK_RADIAL {
+        // The first axis is always there too.
+        if k.axis == 1 {
+            kink.y = 1.0
+        } else if k.axis == 2 {
+            kink.z = 1.0
+        }
+        if k.use_mat {
+            kink = blender.rotation.direction(k.mat, kink)
+        }
+        kink = par_rot.rotate(kink)
+        // Make sure it is normal to the strand.
+        kink = kink.sub(kink.project(par_vel)).normalized()
+    }
+
+    let result = co
+    let par_vec = par_co.sub(co)
+    if k.kind == KINK_CURL {
+        // Rotate around the tangent of the strand.
+        let offset = blender.rotation.quat_from_axis(par_vel, t).rotate(kink.scale(k.amplitude))
+        result = co.interp(par_co, k.flat).add(offset)
+    } else if k.kind == KINK_RADIAL {
+        if k.flat > 0.0 {
+            // Flatten along the strand.
+            result = result.madd(par_vec.project(par_vel), k.flat)
+        }
+        result = result.madd(par_vec, -k.amplitude * blender.libm.F32.sin(t))
+    } else if k.kind == KINK_WAVE {
+        result = result.madd(kink, k.amplitude * blender.libm.F32.sin(t))
+        if k.flat > 0.0 {
+            // Flatten along the wave, then along the strand.
+            result = result.madd(par_vec.project(kink), k.flat)
+            result = result.madd(par_vec.project(par_vel), k.flat)
+        }
+    } else if k.kind == KINK_BRAID {
+        result = braid(k, co, par_co, par_rot, par_vec.neg().normalized(), t)
+    }
+
+    // Blend the start of the kink.
+    if dt < 1.0 { co.interp(result, dt) } else { result }
+}
+
+/// Three strands, `dir` from the parent decides which one the child is on.
+priv fn braid(k: Kink, co: blender.vec3.V3, par_co: blender.vec3.V3, par_rot: blender.rotation.Quat, dir: blender.vec3.V3, t: f32) -> blender.vec3.V3 needs { blender.libm.F32 } {
+    let y = par_rot.rotate(blender.vec3.V3 { x: 0.0, y: 1.0, z: 0.0 })
+    let z = par_rot.rotate(blender.vec3.V3 { x: 0.0, y: 0.0, z: 1.0 })
+    let amplitude = k.amplitude
+    let center = y
+    if y.dot(dir) > 0.5 {
+        y = y.scale(amplitude * blender.libm.F32.cos(t))
+        z = z.scale(amplitude / 2.0 * blender.libm.F32.sin(2.0 * t))
+    } else if z.dot(dir) > 0.0 {
+        center = z.scale(blender.libm.F32.sin(PI / 3.0)).madd(y, -0.5)
+        y = y.scale(-amplitude * blender.libm.F32.cos(t + PI / 3.0))
+        z = z.scale(amplitude / 2.0 * blender.libm.F32.cos(2.0 * t + PI / 6.0))
+    } else {
+        center = z.scale(-blender.libm.F32.sin(PI / 3.0)).madd(y, -0.5)
+        y = y.scale(amplitude * -blender.libm.F32.sin(t + PI / 6.0))
+        z = z.scale(amplitude / 2.0 * -blender.libm.F32.sin(2.0 * t + PI / 3.0))
+    }
+
+    let from_center = co.sub(center.scale(amplitude).add(par_co)).normalize()
+    let radius = amplitude / 2.0
+    let inside = from_center.v.scale(if radius < from_center.length { radius } else { from_center.length })
+    let result = par_co.add(y).add(z).add(inside)
+
+    let shape = 2.0 * PI * (1.0 + k.shape)
+    if t < shape { co.interp(result, (t / shape).to_f64().sqrt().to_f32()) } else { result }
+}
+
+/// Puts a point on a logarithmic spiral:
+///   `r(theta) = a * exp(b * theta)`
+///
+/// The "density" parameter `b` is defined by the shape parameter
+/// and goes up to the Golden Spiral for 1.0
+/// https://en.wikipedia.org/wiki/Golden_spiral
+priv fn on_spiral(k: Kink, start: blender.vec3.V3, dir: blender.vec3.V3, kink: blender.vec3.V3, spiral_time: f32) -> blender.vec3.V3 needs { blender.libm.F32 } {
+    let five: f32 = 5.0
+    let b = k.shape * (1.0 + five.sqrt()) / PI * 0.25
+    // Angle of the spiral against the curve, rotated the other way to make a smooth transition.
+    let start_angle = (if b != 0.0 { blender.libm.F32.atan(1.0 / b) } else { -HALF_PI }) + (if b > 0.0 { -HALF_PI } else { HALF_PI })
+
+    let theta = k.freq * clamp01(spiral_time) * 2.0 * PI
+    let radius = k.amplitude * blender.libm.F32.exp(b * theta)
+    // A bit more intuitive than using negative frequency for this.
+    if k.amplitude < 0.0 {
+        theta = -theta
+    }
+    let axis = dir.cross(kink).normalized()
+    let vec = blender.rotation.mat3_from_axis(axis, theta).apply(kink.scale(-radius)).madd(kink, k.amplitude)
+    start.add(blender.rotation.mat3_from_axis(axis, -start_angle).apply(vec))
+}
+
+// -----------------------------------------------------------------------------
+// Clumps.
+
+@derive(Copy)
+priv struct Clumped {
+    co: blender.vec3.V3
+    clump: f32
+}
+
+priv fn clump_level(c: Clump, co: blender.vec3.V3, par_co: blender.vec3.V3, time: f32, curve_fn: u64) -> Clumped needs { ParticleCallbacks, blender.libm.F64, std.Unsafe } {
+    let clump: f32 = 0.0
+    if c.curve != 0 {
+        clump = c.particle * (1.0 - clamp01(ParticleCallbacks.curve(curve_fn, c.curve, time)))
+    } else if c.fac != 0.0 {
+        let power = (if c.pow < 0.0 { 1.0 + c.pow } else { 1.0 + 9.0 * c.pow }).to_f64()
+        if c.fac < 0.0 {
+            // Clump roots instead of tips.
+            clump = -c.fac * c.particle * blender.libm.F64.pow(1.0 - time.to_f64(), power).to_f32()
+        } else {
+            clump = c.fac * c.particle * blender.libm.F64.pow(time.to_f64(), power).to_f32()
+        }
+    } else {
+        return Clumped { co, clump }
+    }
+    Clumped { co: co.interp(par_co, clump), clump }
+}
+
+priv fn do_clump(c: Clump, start: blender.vec3.V3, par_co: blender.vec3.V3, time: f32, orco_offset: blender.vec3.V3, cb: Callbacks) -> Clumped needs { ParticleCallbacks, blender.libm.F64, std.Unsafe } {
+    let co = start
+    if c.noise_size != 0.0 {
+        let p = orco_offset.scale(1.0 / c.noise_size)
+        let center = par_co.add(ParticleCallbacks.voronoi(cb.voronoi, p.x, p.y, p.z).scale(c.noise_size))
+        co = clump_level(c, co, center, time, cb.curve).co
+    }
+    clump_level(c, co, par_co, time, cb.curve)
+}
+
+// -----------------------------------------------------------------------------
+// Roughness.
+
+priv fn rough(co: blender.vec3.V3, loc: blender.vec3.V3, mat: blender.vec3.M4, time: f32, fac: f32, size: f32, noise_fn: u64) -> blender.vec3.V3 needs { ParticleCallbacks, std.Unsafe } {
+    let p = loc.scale(time)
+    let x = -1.0 + 2.0 * ParticleCallbacks.noise(noise_fn, size, p.x, p.y, p.z)
+    let y = -1.0 + 2.0 * ParticleCallbacks.noise(noise_fn, size, p.y, p.z, p.x)
+    let z = -1.0 + 2.0 * ParticleCallbacks.noise(noise_fn, size, p.z, p.x, p.y)
+    co.madd(mat.x, fac * x).madd(mat.y, fac * y).madd(mat.z, fac * z)
+}
+
+priv fn rough_end(co: blender.vec3.V3, loc: blender.vec3.V3, mat: blender.vec3.M4, time: f32, fac: f32, shape: f32) -> blender.vec3.V3 needs { blender.libm.F64 } {
+    let f = fac * blender.libm.F64.pow(time.to_f64(), shape.to_f64()).to_f32()
+    co.madd(mat.x, (-1.0 + 2.0 * loc.x) * f).madd(mat.y, (-1.0 + 2.0 * loc.y) * f)
+}
+
+// -----------------------------------------------------------------------------
+// Whole paths.
+
+/// The point of the parent path next to the point of a child.
+@derive(Copy)
+priv struct Parent {
+    co: blender.vec3.V3
+    vel: blender.vec3.V3
+    rot: blender.rotation.Quat
+}
+
+/// Rotates around the path of the parent.
+priv fn twist(c: Child, parents: [Key], co: blender.vec3.V3, par_co: blender.vec3.V3, time: f32, curve_fn: u64) -> blender.vec3.V3 needs { ParticleCallbacks, blender.libm.F32, std.Unsafe } {
+    let num = c.twist_segments
+    let at = time * num.to_f32()
+    let index = if at >= num.to_f32() { num } else if at >= 1.0 { at.to_i32() } else { 1 }
+    let i = (if index < 1 { 1 } else { index }).to_u64()
+    let axis = parents[i].co.sub(parents[i - 1].co)
+    let angle = c.twist
+    if c.twist_curve != 0 {
+        // TODO: Clamp last step to end.
+        let step = 1.0 / num.to_f32()
+        let integral: f32 = 0.0
+        let x: f32 = 0.0
+        while x < time {
+            integral = integral + clamp01(ParticleCallbacks.curve(curve_fn, c.twist_curve, x)) * step
+            x = x + step
+        }
+        angle = angle * integral
+    } else {
+        angle = angle * time
+    }
+    let turn = ((angle * 2.0).to_f64() * 3.14159265358979323846).to_f32()
+    blender.rotation.rotate_around(co.sub(par_co), axis, turn).add(par_co)
+}
+
+/// All changes to one point.
+priv fn modify(c: Child, cb: Callbacks, parents: [Key], par: Parent, mut key_co: blender.vec3.V3, mut key_vel: blender.vec3.V3, time: f32) needs { ParticleCallbacks, blender.libm.F32, blender.libm.F64, std.Unsafe } {
+    let co = key_co
+    if c.use_twist && parents.len() != 0 {
+        co = twist(c, parents, co, par.co, time, cb.curve)
+    }
+    let guided = false
+    if cb.guide != 0 {
+        guided = ParticleCallbacks.guide(cb.guide, cb.userdata, mut co, mut key_vel, time)
+    }
+    if !guided {
+        let clumped = do_clump(c.clump, co, par.co, time, c.orco.sub(c.parent_orco), cb)
+        co = clumped.co
+        if c.kink.freq != 0.0 {
+            let kink = c.kink
+            kink.amplitude = kink.amplitude * (1.0 - c.kink_amp_clump * clumped.clump)
+            co = do_kink(kink, co, par.co, par.vel, par.rot, time)
+        }
+    }
+
+    if c.rough_curve != 0 {
+        let fac = c.rough1 * clamp01(ParticleCallbacks.curve(cb.curve, c.rough_curve, time))
+        co = rough(co, c.orco, c.mat, time, fac, c.rough1_size, cb.noise)
+    } else {
+        if c.rough1 > 0.0 {
+            co = rough(co, c.orco, c.mat, time, c.rough1, c.rough1_size, cb.noise)
+        }
+        if c.rough2 > 0.0 {
+            let r = c.random
+            let threshold = c.rough2_threshold
+            if threshold == 0.0 || !((-1.5 + r.x + r.y + r.z).abs() < 1.5 * threshold) {
+                co = rough(co, r, c.mat, time, c.rough2, c.rough2_size, cb.noise)
+            }
+        }
+        if c.rough_end > 0.0 {
+            co = rough_end(co, c.random, c.mat, time, c.rough_end, c.rough_end_shape)
+        }
+    }
+    key_co = co
+}
+
+/// Turns the end of the path into a spiral. Returns how many points it has.
+priv fn spiral_path(c: Child, s: Spiral, cb: Callbacks, mut keys: [Key], parents: [Key]) -> u64 needs { ParticleCallbacks, blender.libm.F32, blender.libm.F64, std.Unsafe } {
+    let segments = s.segments
+    let cut = segments.to_f32() * s.length
+    let start: i32 = 0
+    while start < segments && !((start + 1).to_f32() >= cut) {
+        start += 1
+    }
+    if start >= segments {
+        return 0
+    }
+    let at = start.to_u64()
+    let fac = cut - start.to_f32()
+    let start_time = (start.to_f32() + fac) / segments.to_f32()
+    let start_co = keys[at].co.interp(keys[at + 1].co, fac)
+    let start_par = parents[at].co.interp(parents[at + 1].co, fac)
+
+    let base = blender.vec3.V3 { x: if c.kink.axis == 0 { 1.0 } else { 0.0 }, y: if c.kink.axis == 1 { 1.0 } else { 0.0 }, z: if c.kink.axis == 2 { 1.0 } else { 0.0 } }
+    base = blender.rotation.direction(c.kink.mat, base)
+
+    let dir = blender.vec3.ZERO
+    let end = at + 1 + s.extra.to_u64()
+    for k in 0..end {
+        let par = Parent { co: start_par, vel: blender.vec3.ZERO, rot: blender.rotation.IDENTITY }
+        let time = start_time
+        if k <= at {
+            dir = keys[k + 1].co.sub(keys[k].co).normalized()
+            time = k.to_f32() / segments.to_f32()
+            par.co = parents[k].co
+        } else {
+            // The same time for all points on the spiral.
+            let kink = base.sub(base.project(dir)).normalized()
+            if s.axis_angle != 0.0 {
+                kink = blender.rotation.mat3_from_axis(dir, s.axis_angle).apply(kink)
+            }
+            let spiral_time = (k - at - 1).to_f32() / (s.extra - 1).to_f32()
+            keys[k].co = on_spiral(c.kink, start_co, dir, kink, spiral_time)
+        }
+        modify(c, cb, parents, par, mut keys[k].co, mut keys[k].vel, time)
+    }
+    end
+}
+
+/// Shapes a path. `segments` is without the extra points of spirals. Copies `col` to the points if it is there.
+priv fn shape_path(c: Child, s: Spiral, cb: Callbacks, mut keys: [Key], parents: [Key], col: Option<blender.vec3.V3>) needs { ParticleCallbacks, blender.libm.F32, blender.libm.F64, std.Unsafe } {
+    let num = s.segments.to_u64() + 1
+    let max_length = s.length
+    let is_spiral = c.kink.kind == KINK_SPIRAL
+    if is_spiral {
+        num = spiral_path(c, s, cb, mut keys, parents)
+        max_length = 0.0
+        for k in 1..num {
+            max_length = max_length + keys[k].co.distance(keys[k - 1].co)
+        }
+        keys[0].segments = num.to_i32() - 1
+    } else {
+        for k in 0..num {
+            let rot = parents[0].rot
+            let par = Parent {
+                co: parents[k].co,
+                vel: parents[k].vel,
+                rot: if k > 0 { parents[k].rot.mul(rot) } else { rot },
+            }
+            modify(c, cb, parents, par, mut keys[k].co, mut keys[k].vel, k.to_f32() / s.segments.to_f32())
+        }
+    }
+
+    if max_length <= 0.0 {
+        keys[0].segments = -1
+        return
+    }
+    // Correct the velocity because of kink and clump.
+    let step = 1.0 / (num.to_i32() - 1).to_f32()
+    let length: f32 = 0.0
+    for k in 0..num {
+        if k >= 2 {
+            keys[k - 1].vel = keys[k].co.sub(keys[k - 2].co).scale(0.5)
+        }
+        let last = k + 1 == num
+        if !is_spiral && k > 0 {
+            // Does the path end before this point?
+            if length + step > max_length {
+                let before = keys[k - 1].co
+                keys[k].co = before.add(keys[k].co.sub(before).scale((max_length - length) / step))
+                keys[0].segments = k.to_i32()
+                last = true
+                num = k + 1
+            } else {
+                length = length + step
+            }
+        }
+        if last && k > 0 {
+            keys[k].vel = keys[k].co.sub(keys[k - 1].co)
+        }
+        if col is .Some(v) {
+            keys[k].col = v
+        }
+        if last {
+            break
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// C++ interface.
+
+@export("bld_particle_child_kink")
+pub fn c_kink(kink: Kink, co: blender.vec3.V3, par_co: blender.vec3.V3, par_vel: blender.vec3.V3, par_rot: blender.rotation.Quat, time: f32) -> blender.vec3.V3 {
+    provide { blender.libm.F32 } {
+        do_kink(kink, co, par_co, par_vel, par_rot, time)
+    }
+}
+
+/// Returns how much the point was clumped.
+@export("bld_particle_child_clump")
+pub fn c_clump(clump: Clump, callbacks: Callbacks, mut co: blender.vec3.V3, par_co: blender.vec3.V3, time: f32, orco_offset: blender.vec3.V3) -> f32 {
+    provide { std.Unsafe } {
+        provide { ParticleCallbacks, blender.libm.F64 } {
+            let result = do_clump(clump, co, par_co, time, orco_offset, callbacks)
+            co = result.co
+            result.clump
+        }
+    }
+}
+
+/// `parents` is empty when there is no path of the parent.
+@export("bld_particle_child_modify")
+pub fn c_modify(
+    child: Child,
+    callbacks: Callbacks,
+    parents: [Key],
+    par_co: blender.vec3.V3,
+    par_vel: blender.vec3.V3,
+    par_rot: blender.rotation.Quat,
+    mut co: blender.vec3.V3,
+    mut vel: blender.vec3.V3,
+    time: f32
+) {
+    provide { std.Unsafe } {
+        provide { ParticleCallbacks, blender.libm.F32, blender.libm.F64 } {
+            modify(child, callbacks, parents, Parent { co: par_co, vel: par_vel, rot: par_rot }, mut co, mut vel, time)
+        }
+    }
+}
+
+@export("bld_particle_child_path")
+pub fn c_path(child: Child, spiral: Spiral, callbacks: Callbacks, mut keys: [Key], parents: [Key], use_col: bool, col: blender.vec3.V3) {
+    provide { std.Unsafe } {
+        provide { ParticleCallbacks, blender.libm.F32, blender.libm.F64 } {
+            shape_path(child, spiral, callbacks, mut keys, parents, if use_col { .Some(col) } else { .None })
+        }
+    }
+}
