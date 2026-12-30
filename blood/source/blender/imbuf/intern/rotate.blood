@@ -1,0 +1,165 @@
+// SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+// SPDX-FileCopyrightText: 2025 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/imbuf/intern/rotate.cc@eab1150b9b00381bad70c36bf13f8e372732bd0a
+
+// Pixels are moved as whole 32 bit words: one per byte pixel (RGBA), one per float channel.
+
+namespace blender.imbuf.rotate
+
+/// Copies the pixel at word `from` to word `to`.
+@inline(always)
+priv fn copy_pixel(mut dst: [u32], to: u64, src: [u32], from: u64, words: u64) {
+    if words == 4 {
+        std.simd.u32x4.store_slice(std.simd.u32x4.load_slice(src, from), mut dst, to)
+    } else {
+        for i in 0..words {
+            dst[to + i] = src[from + i]
+        }
+    }
+}
+
+/// Fills one destination row with the source pixels `first`, `first + step`, ...
+@inline(always)
+priv fn gather_row(mut row: [u32], src: [u32], width: u64, first: i64, step: i64, words: u64) {
+    let from = first * words.to_i64()
+    let stride = step * words.to_i64()
+    for i in 0..width {
+        copy_pixel(mut row, i * words, src, from.to_u64(), words)
+        from += stride
+    }
+}
+
+@inline(always)
+priv fn rotate_rows_words(
+    degrees: i32,
+    size_x: i64,
+    size_y: i64,
+    src: [u32],
+    mut dst: [u32],
+    first_row: i64,
+    words: u64
+) {
+    let width = (if degrees == 180 { size_x } else { size_y }).to_u64()
+    let row_len = width * words
+    if row_len == 0 {
+        return
+    }
+    let rows = dst.len() / row_len
+    for i in 0..rows {
+        let row = first_row + i.to_i64()
+        // Source pixel for the start of this row, and the distance to the next one.
+        let first: i64 = 0
+        let step: i64 = 0
+        if degrees == 90 {
+            first = size_x - row - 1
+            step = size_x
+        } else if degrees == 180 {
+            first = (size_y - row) * size_x - 1
+            step = -1
+        } else {
+            first = (size_y - 1) * size_x + row
+            step = -size_x
+        }
+        gather_row(mut dst[i * row_len..(i + 1) * row_len], src, width, first, step, words)
+    }
+}
+
+/// Writes the destination rows in `dst`, starting at `first_row`, of the image `src` rotated by
+/// 90, 180 or 270 degrees. `size_x` and `size_y` are the size of `src`.
+pub fn rotate_rows(
+    degrees: i32,
+    size_x: i64,
+    size_y: i64,
+    src: [u32],
+    mut dst: [u32],
+    first_row: i64,
+    words: u64
+) {
+    // Constant pixel sizes let the common cases become plain loads and stores.
+    if words == 1 {
+        rotate_rows_words(degrees, size_x, size_y, src, mut dst, first_row, 1)
+    } else if words == 4 {
+        rotate_rows_words(degrees, size_x, size_y, src, mut dst, first_row, 4)
+    } else {
+        rotate_rows_words(degrees, size_x, size_y, src, mut dst, first_row, words)
+    }
+}
+
+/// Mirrors the rows of an image top to bottom.
+pub fn flip_y(mut pixels: [u32], row_len: u64) {
+    if row_len == 0 {
+        return
+    }
+    let rows = pixels.len() / row_len
+    for y in 0..rows / 2 {
+        let a = y * row_len
+        let b = (rows - y - 1) * row_len
+        for i in 0..row_len {
+            let top = pixels[a + i]
+            pixels[a + i] = pixels[b + i]
+            pixels[b + i] = top
+        }
+    }
+}
+
+@inline(always)
+priv fn reversed(v: simd<u32, 4>) -> simd<u32, 4> {
+    let a = std.simd.u32x4.to_array(v)
+    std.simd.u32x4.from_array([a[3], a[2], a[1], a[0]])
+}
+
+/// Mirrors every row of an image left to right. A pixel is one word or four.
+pub fn flip_x(mut pixels: [u32], width: u64, words: u64) {
+    let row_len = width * words
+    if row_len == 0 {
+        return
+    }
+    for y in 0..pixels.len() / row_len {
+        // The words in `left..right` are still to be mirrored.
+        let left = y * row_len
+        let right = left + row_len
+        while left + 8 <= right {
+            let a = std.simd.u32x4.load_slice(pixels, left)
+            let b = std.simd.u32x4.load_slice(pixels, right - 4)
+            if words == 1 {
+                a = reversed(a)
+                b = reversed(b)
+            }
+            std.simd.u32x4.store_slice(b, mut pixels, left)
+            std.simd.u32x4.store_slice(a, mut pixels, right - 4)
+            left += 4
+            right -= 4
+        }
+        while words == 1 && left + 2 <= right {
+            std.slice.swap(mut pixels, left, right - 1)
+            left += 1
+            right -= 1
+        }
+    }
+}
+
+@export("bld_rotate_rows")
+pub fn export_rotate_rows(
+    degrees: i32,
+    size_x: i64,
+    size_y: i64,
+    src: [u32],
+    mut dst: [u32],
+    first_row: i64,
+    words: u64
+) {
+    rotate_rows(degrees, size_x, size_y, src, mut dst, first_row, words)
+}
+
+@export("bld_rotate_flip_y")
+pub fn export_flip_y(mut pixels: [u32], row_len: u64) {
+    flip_y(mut pixels, row_len)
+}
+
+@export("bld_rotate_flip_x")
+pub fn export_flip_x(mut pixels: [u32], width: u64, words: u64) {
+    flip_x(mut pixels, width, words)
+}
