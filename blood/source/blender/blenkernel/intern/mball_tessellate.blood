@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-of: source/blender/blenkernel/intern/mball_tessellate.cc@78cb6ceab69fc31c3962afba816f2f8023d24b60
+// port-uses: source/blender/makesdna/DNA_meta_types.h@7e3c4a860bfaf830c8891844fb37520f5ecba1ee
 
 // BASED AT CODE (but mostly rewritten):
 // C code from the article

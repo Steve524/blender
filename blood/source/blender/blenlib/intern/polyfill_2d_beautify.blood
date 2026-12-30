@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-of: source/blender/blenlib/intern/polyfill_2d_beautify.cc@acae0924658e7d6553f78a4f0dd4cf18102e5aef
+// port-uses: source/blender/blenlib/intern/BLI_heap.cc@2430ea6d33d1b5b950a92a4a5a1e6f09aebf613c
 
 // Improves the tessellation resulting from `polyfill_2d`, creating optimal topology.
 //

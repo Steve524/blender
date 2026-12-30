@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+// port-uses: source/blender/sequencer/intern/effects/effects.hh@0f8fb4594dd6d18f7cdb76bce459e53df59578b0
+
 // Pixels for the effects in this folder. Byte pixels have straight alpha, float pixels have
 // premultiplied alpha. Same math as `load_premul_pixel` and `store_premul_pixel` in `effects.hh`.
 

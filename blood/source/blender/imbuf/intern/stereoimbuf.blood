@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-of: source/blender/imbuf/intern/stereoimbuf.cc@df749eec6ed013ab60fde7b69331cf8ba7596c4f
+// port-uses: source/blender/makesdna/DNA_scene_enums.h@1bf84d00a49bc63b6bdb947b0f978a2349a43a0e
 
 // Upstream writes out every mix of layout, pixel type and channel count. Here a layout only
 // decides which rows and pixels belong to which eye, and the copying is shared.

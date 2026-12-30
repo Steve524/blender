@@ -32,6 +32,23 @@ static uint8_t *text_data(char *str)
   return reinterpret_cast<uint8_t *>(str);
 }
 
+/** Input text for a function that writes to `out`. Blood does not allow them to overlap, so in
+ * that case this is a copy. */
+class Input {
+  std::string copy_;
+
+ public:
+  const uint8_t *data;
+
+  Input(const char *str, const size_t size, const MutableCStr out) : data(text_data(str))
+  {
+    if (str < out.data() + out.size() && out.data() < str + size) {
+      copy_.assign(str, size);
+      data = text_data(copy_.data());
+    }
+  }
+};
+
 static const uint64_t *array_data(const char *const *strings)
 {
   static_assert(sizeof(const char *) == sizeof(uint64_t));
@@ -72,14 +89,8 @@ void BLI_string_replace(std::string &haystack, const StringRef needle, const Str
     return;
   }
   std::string result(size_t(size), '\0');
-  bld_string_utils_replace(text,
-                           haystack.size(),
-                           old,
-                           len_old,
-                           neu,
-                           len_new,
-                           text_data(result.data()),
-                           result.size());
+  bld_string_utils_replace(
+      text, haystack.size(), old, len_old, neu, len_new, text_data(result.data()), result.size());
   haystack = std::move(result);
 }
 
@@ -116,13 +127,14 @@ size_t BLI_string_replace_range(MutableCStr string, int src_beg, int src_end, co
   const size_t string_len = strlen(string.data());
   BLI_assert(src_beg <= src_end);
   BLI_assert(size_t(src_end) <= string_len);
+  const size_t dst_len = strlen(dst);
   return bld_string_utils_replace_range(text_data(string.data()),
                                         size_t(string.size()),
                                         string_len,
                                         uint64_t(src_beg),
                                         uint64_t(src_end),
-                                        text_data(dst),
-                                        strlen(dst));
+                                        Input(dst, dst_len, string).data,
+                                        dst_len);
 }
 
 /** \} */
@@ -183,11 +195,10 @@ size_t BLI_string_flip_side_name(MutableCStr name_dst,
                                  const bool strip_number)
 {
   BLI_string_debug_size(name_dst);
-  return bld_string_utils_flip_side_name(text_data(name_src),
-                                         strlen(name_src),
-                                         strip_number,
-                                         text_data(name_dst.data()),
-                                         size_t(name_dst.size()));
+  const size_t src_len = strlen(name_src);
+  const Input input(name_src, src_len, name_dst);
+  return bld_string_utils_flip_side_name(
+      input.data, src_len, strip_number, text_data(name_dst.data()), size_t(name_dst.size()));
 }
 
 /* Unique name utils. */
@@ -280,6 +291,9 @@ void BLI_uniquename(const ListBase *list,
 
 size_t BLI_string_len_array(const char *strings[], uint strings_num)
 {
+  if (strings_num == 0) {
+    return 0;
+  }
   return bld_string_utils_total_len(array_data(strings), strings_num);
 }
 

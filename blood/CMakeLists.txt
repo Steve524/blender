@@ -28,6 +28,12 @@ else()
   set(_link_library ${_library})
 endif()
 
+# Tests and build-time tools need the library beside them. Visual Studio adds a folder per configuration.
+set(_tools_dir ${EXECUTABLE_OUTPUT_PATH})
+if(GENERATOR_IS_MULTI_CONFIG)
+  set(_tools_dir ${EXECUTABLE_OUTPUT_PATH}/$<CONFIG>)
+endif()
+
 # Blood targets AVX2 by default. Blender itself only needs SSE4.2.
 set(_blood_env BLOOD_CC=${BLOOD_CLANG})
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
@@ -39,10 +45,9 @@ add_custom_command(
   COMMAND ${CMAKE_COMMAND} -E env ${_blood_env}
     ${BLOOD_EXECUTABLE} --db ${CMAKE_CURRENT_BINARY_DIR}/store
     build blender --release --emit cdylib --emit-header ${_header} -o ${_library}
-  # Tests run from `bin/tests`, the other build-time tools from `bin`.
-  COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/bin/tests
-  COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_library} ${CMAKE_BINARY_DIR}/bin
-  COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_library} ${CMAKE_BINARY_DIR}/bin/tests
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${_tools_dir} ${TESTS_OUTPUT_DIR}
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_library} ${_tools_dir}
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_library} ${TESTS_OUTPUT_DIR}
   DEPENDS ${_blood_sources}
   WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
   COMMENT "Building Blood sources"

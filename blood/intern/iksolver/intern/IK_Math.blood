@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+// port-uses: intern/iksolver/intern/IK_Math.h@ff8b2d614bee519db57855670728c84a90294870
+
 namespace blender.ik
 
 // Vectors, matrices and rotations for the IK solver. Same as `IK_Math.h`.

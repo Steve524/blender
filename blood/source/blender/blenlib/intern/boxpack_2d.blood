@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-of: source/blender/blenlib/intern/boxpack_2d.cc@48885cae555a911c9be81cecbe46cfa2c09581ae
+// port-uses: source/blender/blenlib/BLI_boxpack_2d.hh@519bec26ba12c7dad133f8024b499e89951c7f72
 
 // Packs 2D rectangles into a square.
 

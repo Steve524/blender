@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+// port-uses: source/blender/blenlib/BLI_math_interp.hh@50e9c54befcffa9b847fc62e281d8222c41567b9
+// port-uses: source/blender/blenlib/intern/math_interp.cc@e1843c9b27da6946a3ea5b1604604c5a76de9a48
+
 // Image sampling shared by the image buffer ports. It follows `BLI_math_interp.hh` and
 // `math_interp.cc`, which stay in C++ for their other users. Results match their SSE code.
 
