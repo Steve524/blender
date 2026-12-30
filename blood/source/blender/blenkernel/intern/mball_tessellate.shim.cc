@@ -4,6 +4,7 @@
 
 /* C++ side of `mball_tessellate.blood`. */
 
+#include <atomic>
 #include <cstring>
 
 #include "DNA_layer_types.h"
@@ -43,12 +44,12 @@ static_assert(sizeof(BloodElement::mat) == sizeof(float[4][4]));
 /* In C++ the cube table is built once and never again after it was freed, so from then on metaballs
  * have no mesh. Blender only frees it on exit, but the tests free it after each test, and the
  * expected results of the OBJ exporter tests rely on this. */
-static bool cube_table_used = false;
-static bool cube_table_lost = false;
+static std::atomic<bool> cube_table_used = false;
+static std::atomic<bool> cube_table_lost = false;
 
 void BKE_mball_cubeTable_free()
 {
-  cube_table_lost = cube_table_used;
+  cube_table_lost = cube_table_used.load();
 }
 
 static bool object_has_zero_axis_matrix(const Object *bob)

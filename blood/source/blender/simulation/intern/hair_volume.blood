@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-of: source/blender/simulation/intern/hair_volume.cc@ca8f2635a8642e0a4389a2bddefa9864e3f481fd
+// port-uses: source/blender/simulation/intern/implicit.h@bd4f03fa9d6bec5b8557192a4d5915d2df7f96bf
 
 // Volumetric Hair Interaction, adapted from
 //
