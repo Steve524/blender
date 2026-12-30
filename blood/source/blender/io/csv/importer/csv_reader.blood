@@ -1,0 +1,73 @@
+// SPDX-FileCopyrightText: 2025 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/io/csv/importer/csv_reader.cc@34205bfe0db919a81b9077520e4dc7b6cf678925
+
+/// Reads the numbers in the columns of CSV files. C++ makes the point cloud, and runs the chunks of
+/// the file in parallel.
+namespace blender.io.csv_reader
+
+const OK: i32 = 0
+const INVALID: i32 = 1
+/// The column has whole numbers so far, but this one is not.
+const FOUND_FLOAT: i32 = 2
+
+/// The text of one field, without the spaces and plus signs at its start. `base` is the address
+/// where `text` begins.
+@inline(always)
+priv fn field_text(text: [u8], base: u64, field: blender.csv_parse.Field) -> [u8] from { text } {
+    if field.size <= 0 {
+        return text[0..0]
+    }
+    let start = field.data - base
+    let end = start + field.size.to_u64()
+    while start < end && (text[start] == ' ' || text[start] == '+') {
+        start += 1
+    }
+    text[start..end]
+}
+
+/// Whether there are only spaces from `start` on.
+@inline(always)
+priv fn is_blank(text: [u8], start: u64) -> bool {
+    for i in start..text.len() {
+        if text[i] != ' ' {
+            return false
+        }
+    }
+    true
+}
+
+/// Reads one number from each field.
+@export("bld_csv_reader_floats")
+pub fn read_floats(text: [u8], base: u64, fields: [blender.csv_parse.Field], mut values: [f32]) -> i32 {
+    for i in 0..fields.len() {
+        let field = field_text(text, base, fields[i])
+        let r = blender.io.numbers.read_f32(field, 0, false, false)
+        if !r.ok || !is_blank(field, r.next) {
+            return INVALID
+        }
+        values[i] = r.value
+    }
+    OK
+}
+
+@export("bld_csv_reader_ints")
+pub fn read_ints(text: [u8], base: u64, fields: [blender.csv_parse.Field], mut values: [i32]) -> i32 {
+    for i in 0..fields.len() {
+        let field = field_text(text, base, fields[i])
+        let r = blender.io.numbers.read_i32(field, 0, false, false)
+        if !r.ok {
+            return INVALID
+        }
+        if r.next < field.len() && field[r.next] == '.' {
+            return FOUND_FLOAT
+        }
+        if !is_blank(field, r.next) {
+            return INVALID
+        }
+        values[i] = r.value
+    }
+    OK
+}
