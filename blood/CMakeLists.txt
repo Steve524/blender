@@ -28,9 +28,15 @@ else()
   set(_link_library ${_library})
 endif()
 
+# Blood targets AVX2 by default. Blender itself only needs SSE4.2.
+set(_blood_env BLOOD_CC=${BLOOD_CLANG})
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+  list(APPEND _blood_env BLOOD_CPU=x86-64-v2)
+endif()
+
 add_custom_command(
   OUTPUT ${_outputs}
-  COMMAND ${CMAKE_COMMAND} -E env BLOOD_CC=${BLOOD_CLANG}
+  COMMAND ${CMAKE_COMMAND} -E env ${_blood_env}
     ${BLOOD_EXECUTABLE} --db ${CMAKE_CURRENT_BINARY_DIR}/store
     build blender --release --emit cdylib --emit-header ${_header} -o ${_library}
   # Tests run from `bin/tests`, the other build-time tools from `bin`.
