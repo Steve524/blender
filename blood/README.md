@@ -55,6 +55,8 @@ Rules that bite:
 - `mut` slices and structs must not overlap any other argument. Blood traps if they do.
   Many Blender functions allow `r_out == in`, so copy the input in the shim.
 - A slice must not claim bytes past the end of its string, or it can overlap another argument.
+- Zero every struct before you pass it, even one that Blood only fills in: `Task task = {};`. Blood checks
+  its `bool` and enum fields on entry, and traps on leftover memory.
 - A trap returns zero to C++ instead of crashing. Don't let bad input reach Blood unnoticed.
 - Each call from C++ costs about 8 ns. Keep loops on the Blood side, not in the shim. Port tiny
   functions together with the code that calls them, or they get slower.
