@@ -47,3 +47,13 @@ pub fn unit_floats_to_bytes(color: simd<f32, 4>) -> u32 {
     let rounded = std.simd.f32x4.to_i32(std.simd.f32x4.add(scaled, std.simd.f32x4.splat(0.5)))
     pack_bytes(std.simd.i32x4.clamp(rounded, 0, 255))
 }
+
+@inline(always)
+pub fn premultiplied_to_straight(color: simd<f32, 4>) -> simd<f32, 4> {
+    let alpha = std.simd.f32x4.lane(color, 3)
+    if alpha == 0.0 || alpha == 1.0 {
+        return color
+    }
+    let scale = 1.0 / alpha
+    std.simd.f32x4.mul(color, std.simd.f32x4.from_array([scale, scale, scale, 1.0]))
+}
