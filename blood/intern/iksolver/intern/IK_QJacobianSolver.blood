@@ -82,7 +82,7 @@ priv fn look_at(dir: V3, up: V3) -> M3 {
 
 /// This is called before and after solving. Before, it rotates towards the solution, which gives
 /// predictable results. After, it makes sure that the solution is exact.
-priv fn constrain_pole(mut s: Solver, mut segments: [Segment], tasks: [Task]) {
+priv fn constrain_pole(mut s: Solver, mut segments: [Segment], tasks: [Task]) needs { blender.libm.F32, blender.libm.F64 } {
     if !s.has_pole {
         return
     }
@@ -126,18 +126,18 @@ priv fn constrain_pole(mut s: Solver, mut segments: [Segment], tasks: [Task]) {
     let p = look_at(s.goal.sub(from).normalized(), pole_up)
 
     // The transposed matrix is the inverse here, and doesn't give `nan` for a singular one.
-    let rotate = Transform { linear: p.transposed().mul(m), location: v3(0.0, 0.0, 0.0) }
+    let rotate = Transform { linear: p.transposed_mul(m), location: v3(0.0, 0.0, 0.0) }
     s.root = rotate.mul(s.root)
 }
 
 /// Rounded to single precision.
-priv fn cos_f(a: f32) -> f64 { std.f64.cos(a.to_f64()).to_f32().to_f64() }
+priv fn cos_f(a: f32) -> f64 needs { blender.libm.F32 } { blender.libm.F32.cos(a).to_f64() }
 
-priv fn sin_f(a: f32) -> f64 { std.f64.sin(a.to_f64()).to_f32().to_f64() }
+priv fn sin_f(a: f32) -> f64 needs { blender.libm.F32 } { blender.libm.F32.sin(a).to_f64() }
 
 /// Applies the angles, unless they hit a limit. Then this locks some joints at their limits, and
 /// returns true: the other joints have to be solved again.
-priv fn update_angles(mut segments: [Segment], mut j: Jacobian, mut norm: f64) -> bool {
+priv fn update_angles(mut segments: [Segment], mut j: Jacobian, mut norm: f64) -> bool needs { blender.libm.F64 } {
     let locked = false
     let worst: Option<u64> = .None
     let worst_dof: i32 = 0
@@ -189,7 +189,7 @@ pub fn solve(
     mut segments: [Segment],
     mut tasks: [Task],
     max_iterations: i32
-) -> bool needs { Eigen } {
+) -> bool needs { blender.libm.F32, blender.libm.F64, Eigen } {
     for i in 0..tasks.len() {
         tasks[i].init_clamp_length(segments)
     }
