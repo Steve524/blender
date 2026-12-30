@@ -1,0 +1,456 @@
+// SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenkernel/intern/mesh_evaluate.cc@fda264fbdefa030e9e524f980e269b6cdab9f431
+// port-uses: source/blender/blenkernel/intern/mesh_normals.cc@8d0b1a9670e6df57235c8acbaab49f3d977b8f49
+// port-uses: source/blender/blenlib/intern/math_geom.cc@18e763eadcaa9fb8e9cdccab7c145f61647707d0
+// port-uses: source/blender/blenlib/intern/math_matrix_c.cc@3fc9daf0844fdfb52e5f853a1768f5558259bb02
+// port-uses: source/blender/blenlib/BLI_math_vector.hh@efae354f17f64ace2a1e02b7425aec06a12cfc17
+
+// This has what works on a whole mesh. The C++ side keeps the attributes and the functions for a
+// single face. Those are so small that calling into Blood for each face would make them slower.
+//
+// The corners of face `i` go from `face_offsets[i]` to `face_offsets[i + 1]`.
+
+namespace blender.mesh_evaluate
+
+/// The vertices of a face.
+@inline(always)
+priv fn face_at(face_offsets: [i32], corner_verts: [i32], i: u64) -> [i32] {
+    corner_verts[face_offsets[i].to_u64()..face_offsets[i + 1].to_u64()]
+}
+
+@inline(always)
+priv fn vert(positions: [blender.geom.V3], face: [i32], i: u64) -> blender.geom.V3 { positions[face[i].to_u64()] }
+
+priv fn face_area(positions: [blender.geom.V3], face: [i32]) -> f32 {
+    if face.len() == 3 {
+        return blender.geom.area_tri(vert(positions, face, 0), vert(positions, face, 1), vert(positions, face, 2))
+    }
+    newell(positions, face).length() * 0.5
+}
+
+/// Newell's method.
+@inline(always)
+priv fn newell(positions: [blender.geom.V3], face: [i32]) -> blender.geom.V3 {
+    let n = blender.geom.ZERO
+    if face.is_empty() {
+        return n
+    }
+    let prev = vert(positions, face, face.len() - 1)
+    for i in 0..face.len() {
+        let curr = vert(positions, face, i)
+        n = n.add_newell_cross(prev, curr)
+        prev = curr
+    }
+    n
+}
+
+pub fn area(positions: [blender.geom.V3], face_offsets: [i32], corner_verts: [i32]) -> f32 {
+    let total: f32 = 0.0
+    for i in 1..face_offsets.len() {
+        total += face_area(positions, face_at(face_offsets, corner_verts, i - 1))
+    }
+    total
+}
+
+priv fn face_normal(positions: [blender.geom.V3], face: [i32]) -> blender.geom.V3 {
+    let n = blender.geom.ZERO
+    if face.len() == 4 {
+        let a = vert(positions, face, 0).sub(vert(positions, face, 2))
+        let b = vert(positions, face, 1).sub(vert(positions, face, 3))
+        n = a.cross(b).normalized()
+    } else if face.len() == 3 {
+        let c = blender.geom.cross_tri(vert(positions, face, 0), vert(positions, face, 1), vert(positions, face, 2))
+        // Upstream divides here, which rounds differently than the others.
+        let d = c.dot(c)
+        if d > 1.0e-35 {
+            let l = d.sqrt()
+            n = blender.geom.v3(c.x / l, c.y / l, c.z / l)
+        }
+    } else {
+        n = newell(positions, face).normalized()
+    }
+    if n.x == 0.0 && n.y == 0.0 && n.z == 0.0 {
+        n.z = 1.0
+    }
+    n
+}
+
+// Centers. These functions return false when there is no center.
+
+/// The average of all face corners.
+pub fn center_median_from_faces(
+    positions: [blender.geom.V3],
+    face_offsets: [i32],
+    corner_verts: [i32],
+    mut center: blender.geom.V3
+) -> bool {
+    let sum = blender.geom.ZERO
+    for v in corner_verts {
+        sum = sum.add(positions[v.to_u64()])
+    }
+    let has_faces = face_offsets.len() > 1
+    // Otherwise we get `nan`.
+    center = if has_faces { sum.scale(1.0 / corner_verts.len().to_f32()) } else { sum }
+    has_faces
+}
+
+/// The center of a face weighted by area, and the area. The result is not right if the face is not
+/// planar.
+priv fn face_area_centroid(positions: [blender.geom.V3], face: [i32], mut center: blender.geom.V3) -> f32 {
+    let normal = face_normal(positions, face)
+    let total: f32 = 0.0
+    let sum = blender.geom.ZERO
+    let a = vert(positions, face, 0)
+    let b = vert(positions, face, 1)
+    for i in 2..face.len() {
+        let c = vert(positions, face, i)
+        let n = blender.geom.cross_tri(a, b, c)
+        let area = n.length() * 0.5
+        // Negative for flipped triangles.
+        if n.dot(normal) < 0.0 {
+            area = -area
+        }
+        total += area
+        let middle = blender.geom.v3((a.x + b.x + c.x) / 3.0, (a.y + b.y + c.y) / 3.0, (a.z + b.z + c.z) / 3.0)
+        sum = sum.add(middle.scale(area))
+        b = c
+    }
+    center = sum.scale(1.0 / total)
+    total
+}
+
+/// The average of the face centers, weighted by area. This can be infinite or `nan` when the faces
+/// have no area.
+pub fn center_of_surface(
+    positions: [blender.geom.V3],
+    face_offsets: [i32],
+    corner_verts: [i32],
+    mut center: blender.geom.V3
+) -> bool {
+    let total: f32 = 0.0
+    let sum = blender.geom.ZERO
+    for i in 1..face_offsets.len() {
+        let middle = blender.geom.ZERO
+        let area = face_area_centroid(positions, face_at(face_offsets, corner_verts, i - 1), mut middle)
+        sum = sum.add(middle.scale(area))
+        total += area
+    }
+    let has_faces = face_offsets.len() > 1
+    center = if has_faces { sum.scale(1.0 / total) } else { sum }
+    has_faces
+}
+
+pub fn center_of_volume(
+    positions: [blender.geom.V3],
+    face_offsets: [i32],
+    corner_verts: [i32],
+    mut center: blender.geom.V3
+) -> bool {
+    // Everything is relative to an initial center, because far away from it there is not enough
+    // precision, see: #65986.
+    let from = blender.geom.ZERO
+    let has_faces = center_median_from_faces(positions, face_offsets, corner_verts, mut from)
+    let total: f32 = 0.0
+    let sum = blender.geom.ZERO
+    for i in 1..face_offsets.len() {
+        let face = face_at(face_offsets, corner_verts, i - 1)
+        let a = vert(positions, face, 0).sub(from)
+        let b = vert(positions, face, 1).sub(from)
+        let face_sum = blender.geom.ZERO
+        let face_volume: f32 = 0.0
+        for k in 2..face.len() {
+            let c = vert(positions, face, k).sub(from)
+            // 6 times the volume of the tetrahedron between the triangle and the initial center,
+            // and 4 times its center. The factors cancel out in the end.
+            let volume = a.cross(b).dot(c)
+            face_volume += volume
+            face_sum = face_sum.add(a.add(b).add(c).scale(volume))
+            b = c
+        }
+        sum = sum.add(face_sum)
+        total += face_volume
+    }
+    // Otherwise we get `nan`.
+    if total != 0.0 {
+        sum = sum.scale(0.25 / total)
+    }
+    if !sum.is_finite() {
+        // This can happen for non-manifold objects.
+        center = from
+        return has_faces
+    }
+    center = sum.add(from)
+    has_faces
+}
+
+// Volume.
+
+@repr(C)
+@derive(Copy)
+pub struct Tri {
+    a: i32
+    b: i32
+    c: i32
+}
+
+@inline(always)
+priv fn corner(positions: [blender.geom.V3], corner_verts: [i32], i: i32) -> blender.geom.V3 {
+    positions[corner_verts[i.to_u64()].to_u64()]
+}
+
+/// The volume of a closed mesh, and its center.
+///
+/// Without `scale_center` the center is still multiplied by three times the volume. That is what C++
+/// callers get who do not ask for the volume. It looks like a mistake, but it is how it always was.
+pub fn volume(
+    positions: [blender.geom.V3],
+    tris: [Tri],
+    corner_verts: [i32],
+    scale_center: bool,
+    mut center: blender.geom.V3
+) -> f32 {
+    center = blender.geom.ZERO
+
+    // Any point works for the tetrahedrons. This is the center of the surface.
+    let from = blender.geom.ZERO
+    let weight: f32 = 0.0
+    for t in tris {
+        let a = corner(positions, corner_verts, t.a)
+        let b = corner(positions, corner_verts, t.b)
+        let c = corner(positions, corner_verts, t.c)
+        let area = blender.geom.area_tri(a, b, c)
+        from = from.add(a.scale(area)).add(b.scale(area)).add(c.scale(area))
+        weight += area
+    }
+    if tris.is_empty() || weight == 0.0 {
+        return 0.0
+    }
+    from = from.scale(1.0 / (3.0 * weight))
+
+    let total: f32 = 0.0
+    let sum = blender.geom.ZERO
+    for t in tris {
+        let a = corner(positions, corner_verts, t.a)
+        let b = corner(positions, corner_verts, t.b)
+        let c = corner(positions, corner_verts, t.c)
+        let m0 = from.sub(a)
+        let m1 = a.sub(b)
+        let m2 = b.sub(c)
+        let determinant = m0.x * (m1.y * m2.z - m1.z * m2.y) - m1.x * (m0.y * m2.z - m0.z * m2.y)
+            + m2.x * (m0.y * m1.z - m0.z * m1.y)
+        let v = determinant / 6.0
+        total += v
+        sum = sum.add(a.scale(v)).add(b.scale(v)).add(c.scale(v))
+    }
+    // The volume can be negative even for a valid mesh. This also negates the center then.
+    if scale_center && total != 0.0 {
+        sum = sum.scale((1.0 / 3.0) / total)
+    }
+    center = sum
+    total.abs()
+}
+
+/// Mirrors a grid of `sides` by `sides` multires displacements.
+pub fn flip_displacements(mut co: [blender.geom.V3], sides: u64, flip_z: bool) {
+    for x in 0..sides {
+        for y in 0..x + 1 {
+            let i = y * sides + x
+            let k = x * sides + y
+            let a = co[i]
+            let b = co[k]
+            co[i] = blender.geom.v3(b.y, b.x, if flip_z { b.z * -1.0 } else { b.z })
+            co[k] = blender.geom.v3(a.y, a.x, if flip_z { a.z * -1.0 } else { a.z })
+        }
+    }
+}
+
+// Visibility. These are `bool` arrays, but read as bytes, because an attribute can hold any byte.
+
+@repr(C)
+@derive(Copy)
+pub struct Edge {
+    a: i32
+    b: i32
+}
+
+/// An edge is hidden when one of its vertices is.
+pub fn hide_edges(edges: [Edge], hide_vert: [u8], mut hide_edge: [u8]) {
+    for i in 0..edges.len() {
+        let e = edges[i]
+        hide_edge[i] = if (hide_vert[e.a.to_u64()] | hide_vert[e.b.to_u64()]) != 0 { 1 } else { 0 }
+    }
+}
+
+/// A face is hidden when one of its vertices is.
+pub fn hide_faces(face_offsets: [i32], corner_verts: [i32], hide_vert: [u8], mut hide_face: [u8]) {
+    for i in 0..hide_face.len() {
+        let hidden = false
+        for v in face_at(face_offsets, corner_verts, i) {
+            if hide_vert[v.to_u64()] != 0 {
+                hidden = true
+                break
+            }
+        }
+        hide_face[i] = if hidden { 1 } else { 0 }
+    }
+}
+
+// Relative deform.
+
+/// Moves `p` along with the triangle `s0`, `s1`, `s2` to `t0`, `t1`, `t2`.
+///
+/// This works by moving the source triangle so its normal is pointing on the Z axis where its
+/// barycentric weights can be calculated in 2D and its Z offset can be re-applied. The weights are
+/// applied directly to the targets 3D points and the z-depth is used to scale the targets normal as
+/// an offset. This saves transforming the target into its Z-Up orientation and back.
+priv fn transform_by_tri(
+    p: blender.geom.V3,
+    t0: blender.geom.V3,
+    t1: blender.geom.V3,
+    t2: blender.geom.V3,
+    s0: blender.geom.V3,
+    s1: blender.geom.V3,
+    s2: blender.geom.V3
+) -> blender.geom.V3 {
+    let target_normal = blender.geom.cross_tri(t0, t1, t2).normalized()
+    let n = blender.geom.cross_tri(s0, s1, s2).normalized()
+
+    // Two axes on the source triangle.
+    let ax = blender.geom.ZERO
+    let ay = blender.geom.ZERO
+    let f = n.x * n.x + n.y * n.y
+    if f > std.f32.EPSILON {
+        let d = 1.0 / f.sqrt()
+        ax = blender.geom.v3(n.y * d, -n.x * d, 0.0)
+        ay = blender.geom.v3(-n.z * ax.y, n.z * ax.x, n.x * ax.y - n.y * ax.x)
+    } else {
+        ax.x = if n.z < 0.0 { -1.0 } else { 1.0 }
+        ay.y = 1.0
+    }
+    let q = blender.geom.v2(ax.dot(p), ay.dot(p))
+    let a = blender.geom.v2(ax.dot(s0), ay.dot(s0))
+    let b = blender.geom.v2(ax.dot(s1), ay.dot(s1))
+    let c = blender.geom.v2(ax.dot(s2), ay.dot(s2))
+
+    let w = blender.geom.v3(
+        blender.geom.cross_tri_2d(b, c, q),
+        blender.geom.cross_tri_2d(c, a, q),
+        blender.geom.cross_tri_2d(a, b, q)
+    )
+    w = w.scale(1.0 / (w.x + w.y + w.z))
+    if !w.is_finite() {
+        // A triangle without area.
+        w = blender.geom.v3(1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
+    }
+    let r = t0.scale(w.x).add(t1.scale(w.y)).add(t2.scale(w.z))
+
+    let target_size = blender.geom.area_tri(t0, t1, t2).sqrt()
+    let source_size = (0.5 * ((a.x - b.x) * (b.y - c.y) + (a.y - b.y) * (c.x - b.x))).abs().sqrt()
+    let offset = n.dot(p) - n.dot(s0)
+    r.add(target_normal.scale((offset / source_size) * target_size))
+}
+
+/// Moves vertices from `org` like `src` moved to `dst`.
+pub fn relative_deform(
+    face_offsets: [i32],
+    corner_verts: [i32],
+    src: [blender.geom.V3],
+    dst: [blender.geom.V3],
+    org: [blender.geom.V3],
+    mut new: [blender.geom.V3]
+) {
+    let counts = Vec.filled<i32>(new.len(), 0)
+    for i in 0..new.len() {
+        new[i] = blender.geom.ZERO
+    }
+    for i in 1..face_offsets.len() {
+        let face = face_at(face_offsets, corner_verts, i - 1)
+        for k in 0..face.len() {
+            let prev = face[if k == 0 { face.len() - 1 } else { k - 1 }].to_u64()
+            let curr = face[k].to_u64()
+            let next = face[if k + 1 == face.len() { 0 } else { k + 1 }].to_u64()
+            let moved = transform_by_tri(dst[curr], org[prev], org[curr], org[next], src[prev], src[curr], src[next])
+            new[curr] = new[curr].add(moved)
+            counts[curr] += 1
+        }
+    }
+    for i in 0..new.len() {
+        new[i] = if counts[i] != 0 { new[i].scale(1.0 / counts[i].to_f32()) } else { org[i] }
+    }
+}
+
+@export("bld_mesh_evaluate_area")
+pub fn export_area(positions: [blender.geom.V3], face_offsets: [i32], corner_verts: [i32]) -> f32 {
+    area(positions, face_offsets, corner_verts)
+}
+
+@export("bld_mesh_evaluate_center_median_from_faces")
+pub fn export_center_median_from_faces(
+    positions: [blender.geom.V3],
+    face_offsets: [i32],
+    corner_verts: [i32],
+    mut center: blender.geom.V3
+) -> bool {
+    center_median_from_faces(positions, face_offsets, corner_verts, mut center)
+}
+
+@export("bld_mesh_evaluate_center_of_surface")
+pub fn export_center_of_surface(
+    positions: [blender.geom.V3],
+    face_offsets: [i32],
+    corner_verts: [i32],
+    mut center: blender.geom.V3
+) -> bool {
+    center_of_surface(positions, face_offsets, corner_verts, mut center)
+}
+
+@export("bld_mesh_evaluate_center_of_volume")
+pub fn export_center_of_volume(
+    positions: [blender.geom.V3],
+    face_offsets: [i32],
+    corner_verts: [i32],
+    mut center: blender.geom.V3
+) -> bool {
+    center_of_volume(positions, face_offsets, corner_verts, mut center)
+}
+
+@export("bld_mesh_evaluate_volume")
+pub fn export_volume(
+    positions: [blender.geom.V3],
+    tris: [Tri],
+    corner_verts: [i32],
+    scale_center: bool,
+    mut center: blender.geom.V3
+) -> f32 {
+    volume(positions, tris, corner_verts, scale_center, mut center)
+}
+
+@export("bld_mesh_evaluate_flip_displacements")
+pub fn export_flip_displacements(mut co: [blender.geom.V3], sides: u64, flip_z: bool) {
+    flip_displacements(mut co, sides, flip_z)
+}
+
+@export("bld_mesh_evaluate_hide_edges")
+pub fn export_hide_edges(edges: [Edge], hide_vert: [u8], mut hide_edge: [u8]) {
+    hide_edges(edges, hide_vert, mut hide_edge)
+}
+
+@export("bld_mesh_evaluate_hide_faces")
+pub fn export_hide_faces(face_offsets: [i32], corner_verts: [i32], hide_vert: [u8], mut hide_face: [u8]) {
+    hide_faces(face_offsets, corner_verts, hide_vert, mut hide_face)
+}
+
+@export("bld_mesh_evaluate_relative_deform")
+pub fn export_relative_deform(
+    face_offsets: [i32],
+    corner_verts: [i32],
+    src: [blender.geom.V3],
+    dst: [blender.geom.V3],
+    org: [blender.geom.V3],
+    mut new: [blender.geom.V3]
+) {
+    relative_deform(face_offsets, corner_verts, src, dst, org, mut new)
+}
