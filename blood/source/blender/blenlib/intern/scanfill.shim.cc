@@ -129,9 +129,7 @@ static void finish(const uint64_t user_data,
   }
 }
 
-unsigned int BLI_scanfill_calc_ex(ScanFillContext *sf_ctx,
-                                  const int flag,
-                                  const float nor_proj[3])
+unsigned int BLI_scanfill_calc_ex(ScanFillContext *sf_ctx, const int flag, const float nor_proj[3])
 {
   Arrays arrays(*sf_ctx);
   FinishData data{*sf_ctx, arrays};

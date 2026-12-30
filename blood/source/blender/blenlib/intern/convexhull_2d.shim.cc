@@ -37,17 +37,18 @@ int BLI_convexhull_2d(Span<float2> points, int r_points[])
   for (int i = 0; i < points_num; i++) {
     points_map[i] = i;
   }
-  std::sort(points_map.begin(), points_map.end(), [points](const int &a_index, const int &b_index) {
-    const float2 &a = points[a_index];
-    const float2 &b = points[b_index];
-    if (a.y > b.y) {
-      return false;
-    }
-    if (a.y < b.y) {
-      return true;
-    }
-    return a.x < b.x;
-  });
+  std::sort(
+      points_map.begin(), points_map.end(), [points](const int &a_index, const int &b_index) {
+        const float2 &a = points[a_index];
+        const float2 &b = points[b_index];
+        if (a.y > b.y) {
+          return false;
+        }
+        if (a.y < b.y) {
+          return true;
+        }
+        return a.x < b.x;
+      });
   Array<float2, 32> points_sort(points_num, NoInitialization());
   for (int i = 0; i < points_num; i++) {
     points_sort[i] = points[points_map[i]];
