@@ -218,7 +218,7 @@ static const char *load_vertex_element(PlyReadBuffer &file,
                                        PlyData *data)
 {
   /* Figure out vertex component indices. */
-  BloodLayout layout;
+  BloodLayout layout = {};
   const auto find = [&](int *r_indices, const Span<const char *> names) {
     bool found_all = true;
     for (const int i : names.index_range()) {

@@ -312,7 +312,7 @@ class MOMessages {
     const auto part = [&](const blender_messages_Part &p) {
       return std::string(data->data() + p.start, size_t(p.end - p.start));
     };
-    blender_messages_Message messages[256];
+    blender_messages_Message messages[256] = {};
     for (size_t i = 0; i < mo.size;) {
       const size_t num = std::min(size_t(mo.size) - i, std::size(messages));
       bld_messages_read(data_ptr, data_size, &mo, uint32_t(i), messages, num);
