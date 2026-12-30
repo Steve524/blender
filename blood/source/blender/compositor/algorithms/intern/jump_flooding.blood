@@ -1,0 +1,66 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/compositor/algorithms/intern/jump_flooding.cc@cd4fed34523636773a3df3bc6ab14a9645dde99a
+
+namespace blender.compositor.jump_flooding
+
+/// The position of a seed pixel.
+@repr(C)
+@derive(Copy)
+pub struct Seed {
+    x: i32
+    y: i32
+}
+
+/// The value of pixels that are not flooded yet, `JUMP_FLOODING_NON_FLOODED_VALUE`.
+const NOT_FLOODED: Seed = Seed { x: -1, y: -1 }
+
+/// Row `y` of a single pass of the Jump Flooding algorithm described in sections 3.1 and 3.2 of
+/// the paper:
+///
+///   Rong, Guodong, and Tiow-Seng Tan. "Jump flooding in GPU with applications to Voronoi diagram
+///   and distance transform." Proceedings of the 2006 symposium on Interactive 3D graphics and
+///   games. 2006.
+///
+/// For each of the previously flooded pixels in the 3x3 window of the given step size around the
+/// center pixel, finds the position of the seed pixel that is closest to the center pixel.
+pub fn flood_row(input: [Seed], height: i32, step: i32, y: i32, mut out: [Seed]) {
+    let width = out.len().to_i64()
+    let fy = y.to_f32()
+    for x in 0..width {
+        let fx = x.to_i32().to_f32()
+        let closest = NOT_FLOODED
+        let closest_distance = std.f32.MAX
+        for j in -1i64..2 {
+            let row = y.to_i64() + j * step.to_i64()
+            if row < 0 || row >= height.to_i64() {
+                continue
+            }
+            for i in -1i64..2 {
+                let column = x + i * step.to_i64()
+                if column < 0 || column >= width {
+                    continue
+                }
+                let seed = input[(row * width + column).to_u64()]
+                if seed.x == NOT_FLOODED.x && seed.y == NOT_FLOODED.y {
+                    continue
+                }
+                let dx = seed.x.to_f32() - fx
+                let dy = seed.y.to_f32() - fy
+                let distance = dx * dx + dy * dy
+                if distance < closest_distance {
+                    closest_distance = distance
+                    closest = seed
+                }
+            }
+        }
+        out[x.to_u64()] = closest
+    }
+}
+
+@export("bld_jump_flooding_flood_row")
+pub fn export_flood_row(input: [Seed], height: i32, step: i32, y: i32, mut out: [Seed]) {
+    flood_row(input, height, step, y, mut out)
+}

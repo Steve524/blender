@@ -1,0 +1,381 @@
+// SPDX-FileCopyrightText: 2022 Fernando García Liñán
+// SPDX-FileCopyrightText: 2011-2025 Blender Authors
+//
+// SPDX-License-Identifier: MIT
+
+// port-of: intern/sky/source/sky_multiple_scattering.cpp@2a39880baeafc9fbc9ae3f9d2589ebf4ed914ec0
+
+// This code is a converted version of the ShaderToy written by Fernando García Liñán.
+//
+// This shader is the final result of my Master's Thesis.
+// The main contributions are:
+//
+// 1. A spectral rendering technique that only requires 4 wavelength samples to
+//    get accurate results.
+// 2. A multiple scattering approximation.
+//
+// Both of these approximations rely on an analytical fit, so they only work for
+// Earth's atmosphere. We make up for it by using a very flexible atmosphere
+// model that is able to represent a wide variety of atmospheric conditions.
+//
+// A brief description of this spectral rendering technique can be found in the
+// following article:
+// https://fgarlin.com/posts/2024-12-06-spectral_sky/
+//
+// The path tracer that has been used as a ground truth can be found at:
+// https://github.com/fgarlin/skytracer
+
+// The C++ side owns the transmittance table, and splits the work over threads.
+
+namespace blender.sky.multiple
+
+// Earth's atmosphere parameters.
+/// Ground reflectance.
+const GROUND_ALBEDO: f32 = 0.3
+const PHASE_ISOTROPIC: f32 = blender.sky.M_1_4PI
+const RAYLEIGH_PHASE_SCALE: f32 = (3.0 / 16.0) * blender.sky.M_1_PI
+/// Aerosols anisotropy.
+const G: f32 = 0.8
+/// Earth radius (km).
+const EARTH_RADIUS: f32 = 6371.0
+/// Atmosphere thickness (km).
+const ATMOSPHERE_THICKNESS: f32 = 100.0
+const ATMOSPHERE_RADIUS: f32 = EARTH_RADIUS + ATMOSPHERE_THICKNESS
+/// Ray marching steps. Higher steps means increased accuracy but worse performance.
+const TRANSMITTANCE_STEPS: i32 = 64
+const IN_SCATTERING_STEPS: i32 = 64
+
+/// Size of the transmittance table. Four values per entry.
+const TABLE_X: i32 = 256
+const TABLE_Y: i32 = 64
+
+// Spectral data sampled at 630, 560, 490, 430 nm for urban area.
+const SUN_IRRADIANCE: [f32; 4] = [1.679, 1.828, 1.986, 1.307]
+const MOLECULAR_SCATTERING_BASE: [f32; 4] = [6.605e-3, 1.067e-2, 1.842e-2, 3.156e-2]
+const OZONE_ABSORPTION: [f32; 4] = [3.472e-25, 3.914e-25, 1.349e-25, 11.03e-27]
+/// Average ozone dobson of monthly mean values.
+const OZONE_MEAN_DOBSON: f32 = 334.5
+const AEROSOL_ABSORPTION: [f32; 4] = [2.8722e-24, 4.6168e-24, 7.9706e-24, 1.3578e-23]
+const AEROSOL_SCATTERING: [f32; 4] = [1.5908e-22, 1.7711e-22, 2.0942e-22, 2.4033e-22]
+const AEROSOL_BASE_DENSITY: f32 = 1.3681e20
+const AEROSOL_BACKGROUND_DENSITY: f32 = 2e6
+const AEROSOL_HEIGHT_SCALE: f32 = 0.73
+/// Fit of Earth's multiple scattering.
+const MULTIPLE_SCATTERING: [f32; 4] = [0.217, 0.347, 0.594, 1.0]
+/// Spectral to XYZ space conversion matrix.
+const SPECTRAL_XYZ: [[f32; 3]; 4] = [
+    [53.386917738564668023, 22.981337506691024754, 0.0],
+    [43.904844466369358263, 71.347795700053393866, 0.102506867965741307],
+    [1.6137278251608962005, 18.422960591455485011, 31.742921188390805758],
+    [20.762668673810577145, 2.3614213523314368527, 110.48009643252140334],
+]
+
+@repr(C)
+@derive(Copy)
+pub struct Density {
+    air: f32
+    aerosol: f32
+    ozone: f32
+}
+
+@inline(always)
+priv fn vec(a: [f32; 4]) -> simd<f32, 4> { std.simd.f32x4.from_array(a) }
+
+@inline(always)
+priv fn add(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.add(a, b) }
+
+@inline(always)
+priv fn mul(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.mul(a, b) }
+
+@inline(always)
+priv fn scale(a: simd<f32, 4>, f: f32) -> simd<f32, 4> { std.simd.f32x4.mul(a, std.simd.f32x4.splat(f)) }
+
+@inline(always)
+priv fn exp(a: simd<f32, 4>) -> simd<f32, 4> needs { blender.libm.F32 } {
+    let v = std.simd.f32x4.to_array(a)
+    vec([
+        blender.libm.F32.exp(v[0]),
+        blender.libm.F32.exp(v[1]),
+        blender.libm.F32.exp(v[2]),
+        blender.libm.F32.exp(v[3]),
+    ])
+}
+
+@inline(always)
+priv fn mix(a: simd<f32, 4>, b: simd<f32, 4>, f: f32) -> simd<f32, 4> {
+    add(a, scale(std.simd.f32x4.sub(b, a), f))
+}
+
+/// What a kilometer of air does to light.
+@derive(Copy)
+priv struct Air {
+    aerosol_scattering: simd<f32, 4>
+    molecular_scattering: simd<f32, 4>
+    extinction: simd<f32, 4>
+}
+
+@inline(always)
+priv fn air_at(h: f32, amount: Density) -> Air needs { blender.libm.F32 } {
+    let background = AEROSOL_BACKGROUND_DENSITY / AEROSOL_BASE_DENSITY
+    let aerosol = AEROSOL_BASE_DENSITY * (blender.libm.F32.exp(-h / AEROSOL_HEIGHT_SCALE) + background)
+        * amount.aerosol
+    let log_h = blender.libm.F32.log(if h > 1e-4 { h } else { 1e-4 })
+    let ozone = 3.78547397e20 * blender.libm.F32.exp(-blender.sky.sqr(log_h - 3.22261) * 5.55555555 - log_h)
+    let molecular = blender.libm.F32.exp(-0.07771971 * blender.libm.F32.pow(h, 1.16364243))
+    let aerosol_scattering = scale(vec(AEROSOL_SCATTERING), aerosol)
+    let molecular_scattering = scale(scale(vec(MOLECULAR_SCATTERING_BASE), molecular), amount.air)
+    let ozone_absorption = scale(scale(scale(vec(OZONE_ABSORPTION), OZONE_MEAN_DOBSON), ozone), amount.ozone)
+    let aerosol_absorption = scale(vec(AEROSOL_ABSORPTION), aerosol)
+    Air {
+        aerosol_scattering,
+        molecular_scattering,
+        extinction: add(add(add(aerosol_absorption, aerosol_scattering), ozone_absorption), molecular_scattering),
+    }
+}
+
+priv fn to_xyz(l: simd<f32, 4>) -> blender.sky.V3 {
+    let v = std.simd.f32x4.to_array(l)
+    let c = blender.sky.v3(0.0, 0.0, 0.0)
+    for i in 0..SPECTRAL_XYZ.len() {
+        let m = SPECTRAL_XYZ[i]
+        c = c.add(blender.sky.v3(m[0], m[1], m[2]).scale(v[i]))
+    }
+    c
+}
+
+priv fn sun_direction(cos_theta: f32) -> blender.sky.V3 {
+    blender.sky.v3(-(1.0 - cos_theta * cos_theta).sqrt(), 0.0, cos_theta)
+}
+
+/// Distance to a sphere around the origin, or -1.
+priv fn ray_sphere(pos: blender.sky.V3, dir: blender.sky.V3, radius: f32) -> f32 {
+    let b = pos.dot(dir)
+    let c = pos.dot(pos) - radius * radius
+    if c > 0.0 && b > 0.0 {
+        return -1.0
+    }
+    let d = b * b - c
+    if d < 0.0 {
+        return -1.0
+    }
+    if d >= b * b { -b + d.sqrt() } else { -b - d.sqrt() }
+}
+
+/// The atmosphere's transmittance from the given altitude to the sun.
+priv fn transmittance(
+    cos_theta: f32,
+    normalized_altitude: f32,
+    amount: Density
+) -> simd<f32, 4> needs { blender.libm.F32 } {
+    let dir = sun_direction(cos_theta)
+    let start = EARTH_RADIUS + normalized_altitude * (ATMOSPHERE_RADIUS - EARTH_RADIUS)
+    let origin = blender.sky.v3(0.0, 0.0, start)
+    let t_step = ray_sphere(origin, dir, ATMOSPHERE_RADIUS) / TRANSMITTANCE_STEPS.to_f32()
+    let sum = std.simd.f32x4.splat(0.0)
+    for i in 0..TRANSMITTANCE_STEPS {
+        let t = (i.to_f32() + 0.5) * t_step
+        let h = origin.add(dir.scale(t)).length() - EARTH_RADIUS
+        let air = air_at(if h > 0.0 { h } else { 0.0 }, amount)
+        sum = add(sum, scale(air.extinction, t_step))
+    }
+    exp(std.simd.f32x4.neg(sum))
+}
+
+/// Row `y` of the transmittance table.
+pub fn table_row(mut row: [f32], y: i32, amount: Density) needs { blender.libm.F32 } {
+    let v = y.to_f32() / (TABLE_Y - 1).to_f32()
+    for x in 0..row.len() / 4 {
+        let u = x.to_i32().to_f32() / (TABLE_X - 1).to_f32()
+        std.simd.f32x4.store_slice(transmittance(u * 2.0 - 1.0, v, amount), mut row, x * 4)
+    }
+}
+
+/// A place between two rows or columns of the table.
+@derive(Copy)
+priv struct Between {
+    a: u64
+    b: u64
+    f: f32
+}
+
+@inline(always)
+priv fn between(v: f32, last: i32) -> Between {
+    let x = last.to_f32() * blender.sky.clamp(v, 0.0, 1.0)
+    let i = x.to_i32()
+    let next = if i + 1 < last { i + 1 } else { last }
+    Between { a: i.to_u64(), b: next.to_u64(), f: x - i.to_f32() }
+}
+
+@inline(always)
+priv fn entry(table: [f32], x: u64, y: u64) -> simd<f32, 4> {
+    std.simd.f32x4.load_slice(table, (y * 256 + x) * 4)
+}
+
+@inline(always)
+priv fn lookup(table: [f32], x: Between, y: Between) -> simd<f32, 4> {
+    let bottom = mix(entry(table, x.a, y.a), entry(table, x.b, y.a), x.f)
+    let top = mix(entry(table, x.a, y.b), entry(table, x.b, y.b), x.f)
+    mix(bottom, top, y.f)
+}
+
+/// To a sun straight above.
+@inline(always)
+priv fn lookup_to_sun(table: [f32], y: Between) -> simd<f32, 4> {
+    mix(entry(table, 255, y.a), entry(table, 255, y.b), y.f)
+}
+
+/// Light that comes in along a ray.
+priv fn inscattering(
+    table: [f32],
+    sun_dir: blender.sky.V3,
+    origin: blender.sky.V3,
+    dir: blender.sky.V3,
+    distance: f32,
+    amount: Density
+) -> simd<f32, 4> needs { blender.libm.F32 } {
+    let cos_theta = blender.sky.v3(-dir.x, -dir.y, -dir.z).dot(sun_dir)
+    let g2 = G * G
+    let molecular_phase = RAYLEIGH_PHASE_SCALE * (1.0 + cos_theta * cos_theta)
+    let den = 1.0 + g2 + 2.0 * G * cos_theta
+    let aerosol_phase = blender.sky.M_1_4PI * (1.0 - g2) / (den * den.sqrt())
+    let dt = distance / IN_SCATTERING_STEPS.to_f32()
+    let from_ground = lookup_to_sun(table, between(0.0, TABLE_Y - 1))
+    let sum = std.simd.f32x4.splat(0.0)
+    let left = std.simd.f32x4.splat(1.0)
+    for i in 0..IN_SCATTERING_STEPS {
+        let t = (i.to_f32() + 0.5) * dt
+        let p = origin.add(dir.scale(t))
+        let d = p.length()
+        let sun_cos = blender.sky.v3(p.x / d, p.y / d, p.z / d).dot(sun_dir)
+        let above = d - EARTH_RADIUS
+        let altitude: f32 = if above > 0.0 { above } else { 0.0 }
+        let air = air_at(altitude, amount)
+        let x = between(sun_cos * 0.5 + 0.5, TABLE_X - 1)
+        let y = between(altitude / ATMOSPHERE_THICKNESS, TABLE_Y - 1)
+        let to_sun = lookup(table, x, y)
+
+        // Solid angle subtended by the planet from a point at `d` from its center.
+        let r = EARTH_RADIUS / d
+        let rest = 1.0 - r * r
+        let omega = blender.sky.M_2PI * (1.0 - (if rest > 0.0 { rest } else { 0.0 }).sqrt())
+        let ground_to_sun = mix(entry(table, x.a, 0), entry(table, x.b, 0), x.f)
+        // We can split the path into Ground <-> Sample <-> Sun.
+        // The LUT gives us both T(Sample,Sun) and T(Ground,Sun) = T(Ground,Sample)*T(Sample,Sun),
+        // so we can easily compute T(Ground,Sample) from those two.
+        let ground_to_sample = std.simd.f32x4.div(from_ground, lookup_to_sun(table, y))
+        // 2nd order scattering from the ground.
+        let bounce = PHASE_ISOTROPIC * omega * (GROUND_ALBEDO * blender.sky.M_1_PI)
+        let ground = scale(mul(scale(ground_to_sun, bounce), ground_to_sample), sun_cos)
+        // Fit of Earth's multiple scattering coming from other points in the atmosphere.
+        let fit = 1.0 / (1.0 + 5.0 * blender.libm.F32.exp(-17.92 * sun_cos))
+        let more = add(scale(scale(vec(MULTIPLE_SCATTERING), 0.02), fit), ground)
+
+        let molecular = mul(air.molecular_scattering, add(scale(to_sun, molecular_phase), more))
+        let aerosol = mul(air.aerosol_scattering, add(scale(to_sun, aerosol_phase), more))
+        let light = mul(vec(SUN_IRRADIANCE), add(molecular, aerosol))
+        let step = exp(scale(air.extinction, -dt))
+        // Energy-conserving analytical integration "Physically Based Sky, Atmosphere and Cloud
+        // Rendering in Frostbite" by Sébastien Hillaire.
+        let extinction = std.simd.f32x4.max(air.extinction, std.simd.f32x4.splat(1e-7))
+        let segment = std.simd.f32x4.div(std.simd.f32x4.sub(light, mul(light, step)), extinction)
+        sum = add(sum, mul(left, segment))
+        left = mul(left, step)
+    }
+    sum
+}
+
+/// Clamped to avoid numerical issues. In kilometers.
+priv fn altitude_km(altitude: f32) -> f32 {
+    blender.sky.clamp(altitude, 1.0, 99999.0) / 1000.0
+}
+
+pub fn sky_row(
+    mut row: [f32],
+    table: [f32],
+    stride: i32,
+    width: i32,
+    height: i32,
+    y: i32,
+    sun_elevation: f32,
+    altitude: f32,
+    amount: Density
+) needs { blender.libm.F32 } {
+    let sun_dir = sun_direction(blender.libm.F32.cos(blender.sky.M_PI_2 - sun_elevation))
+    let origin = blender.sky.v3(0.0, 0.0, EARTH_RADIUS + altitude_km(altitude))
+    // Apply a non-linear transformation to the elevation to dedicate more texels to the
+    // horizon, where having more detail matters.
+    let l = (y.to_f32() + 0.5) / height.to_f32() * 2.0 - 1.0
+    let elevation = (if l < 0.0 { -(l * l) } else { l * l }) * blender.sky.M_PI_2
+    let c = blender.libm.F32.cos(elevation)
+    let s = blender.libm.F32.sin(elevation)
+    for x in 0..width / 2 {
+        let azimuth = blender.sky.M_2PI * ((x.to_f32() + 0.5) / width.to_f32())
+        let dir = blender.sky.v3(c * blender.libm.F32.cos(azimuth), c * blender.libm.F32.sin(azimuth), s)
+        // Up to the ground, or to the outer atmosphere if the ground is not in the way.
+        let ground = ray_sphere(origin, dir, EARTH_RADIUS)
+        let distance = if ground < 0.0 { ray_sphere(origin, dir, ATMOSPHERE_RADIUS) } else { ground }
+        let color = to_xyz(inscattering(table, sun_dir, origin, dir, distance, amount))
+        blender.sky.put_mirrored(mut row, stride.to_u64(), width.to_u64(), x.to_u64(), color)
+    }
+}
+
+/// Color of one end of the sun disc.
+pub fn sun(
+    elevation: f32,
+    angular_diameter: f32,
+    altitude: f32,
+    amount: Density,
+    mut pixel: [f32]
+) needs { blender.libm.F32 } {
+    let solid_angle = blender.sky.M_2PI * (1.0 - blender.libm.F32.cos(angular_diameter / 2.0))
+    let cos_theta = blender.libm.F32.cos(blender.sky.M_PI_2 - elevation)
+    let light = transmittance(cos_theta, altitude_km(altitude) / ATMOSPHERE_THICKNESS, amount)
+    let spectrum = std.simd.f32x4.div(mul(vec(SUN_IRRADIANCE), light), std.simd.f32x4.splat(solid_angle))
+    let color = to_xyz(spectrum)
+    pixel[0] = color.x
+    pixel[1] = color.y
+    pixel[2] = color.z
+}
+
+/// The angle between the line from the viewpoint that touches the Earth, and the horizontal.
+pub fn earth_intersection_angle(altitude: f32) -> f32 needs { blender.libm.F32 } {
+    blender.sky.M_PI_2 - blender.libm.F32.asin(EARTH_RADIUS / (EARTH_RADIUS + altitude / 1000.0))
+}
+
+@export("bld_sky_multiple_scattering_table_row")
+pub fn export_table_row(mut row: [f32], y: i32, amount: Density) {
+    provide { blender.libm.F32 } { table_row(mut row, y, amount) }
+}
+
+@export("bld_sky_multiple_scattering_sky_row")
+pub fn export_sky_row(
+    mut row: [f32],
+    table: [f32],
+    stride: i32,
+    width: i32,
+    height: i32,
+    y: i32,
+    sun_elevation: f32,
+    altitude: f32,
+    amount: Density
+) {
+    provide { blender.libm.F32 } {
+        sky_row(mut row, table, stride, width, height, y, sun_elevation, altitude, amount)
+    }
+}
+
+@export("bld_sky_multiple_scattering_sun")
+pub fn export_sun(
+    elevation: f32,
+    angular_diameter: f32,
+    altitude: f32,
+    amount: Density,
+    mut pixel: [f32]
+) {
+    provide { blender.libm.F32 } { sun(elevation, angular_diameter, altitude, amount, mut pixel) }
+}
+
+@export("bld_sky_multiple_scattering_earth_intersection_angle")
+pub fn export_earth_intersection_angle(altitude: f32) -> f32 {
+    provide { blender.libm.F32 } { earth_intersection_angle(altitude) }
+}

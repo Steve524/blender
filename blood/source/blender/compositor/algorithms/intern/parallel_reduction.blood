@@ -1,0 +1,199 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/compositor/algorithms/intern/parallel_reduction.cc@fbdc5c59939ef778201227d9316420e7def900bb
+
+// Each function goes on with the result of the pixels before, so that the C++ side can split the
+// image over threads.
+
+namespace blender.compositor.parallel_reduction
+
+@inline(always)
+priv fn min(a: f32, b: f32) -> f32 { if b < a { b } else { a } }
+
+@inline(always)
+priv fn max(a: f32, b: f32) -> f32 { if a < b { b } else { a } }
+
+@repr(C)
+@derive(Copy)
+pub struct Coefficients {
+    r: f32
+    g: f32
+    b: f32
+}
+
+@inline(always)
+priv fn luminance(pixels: [f32], i: u64, c: Coefficients) -> f32 {
+    let p = pixels[i * 4..i * 4 + 4]
+    p[0] * c.r + p[1] * c.g + p[2] * c.b
+}
+
+/// Adds the squared differences to `subtrahend`, or the colors themselves.
+@inline(always)
+priv fn sum_loop(pixels: [f32], squares: bool, subtrahend: [f32; 4], mut sum: [f64]) {
+    let r = sum[0]
+    let g = sum[1]
+    let b = sum[2]
+    let a = sum[3]
+    for i in 0..pixels.len() / 4 {
+        let p = pixels[i * 4..i * 4 + 4]
+        if squares {
+            let d = [p[0] - subtrahend[0], p[1] - subtrahend[1], p[2] - subtrahend[2], p[3] - subtrahend[3]]
+            r += (d[0] * d[0]).to_f64()
+            g += (d[1] * d[1]).to_f64()
+            b += (d[2] * d[2]).to_f64()
+            a += (d[3] * d[3]).to_f64()
+        } else {
+            r += p[0].to_f64()
+            g += p[1].to_f64()
+            b += p[2].to_f64()
+            a += p[3].to_f64()
+        }
+    }
+    sum[0] = r
+    sum[1] = g
+    sum[2] = b
+    sum[3] = a
+}
+
+pub fn sum_color(pixels: [f32], mut sum: [f64]) {
+    sum_loop(pixels, false, [0.0, 0.0, 0.0, 0.0], mut sum)
+}
+
+pub fn sum_squared_difference_color(pixels: [f32], subtrahend: [f32], mut sum: [f64]) {
+    let s = [subtrahend[0], subtrahend[1], subtrahend[2], subtrahend[3]]
+    sum_loop(pixels, true, s, mut sum)
+}
+
+pub fn sum_log_luminance(pixels: [f32], c: Coefficients, before: f64) -> f64 needs { blender.libm.F32 } {
+    let sum = before
+    for i in 0..pixels.len() / 4 {
+        sum += blender.libm.F32.log(max(luminance(pixels, i, c), 1e-5)).to_f64()
+    }
+    sum
+}
+
+pub fn limit_float(pixels: [f32], maximum: bool, before: f32) -> f32 {
+    let r = before
+    if maximum {
+        for v in pixels {
+            r = max(r, v)
+        }
+    } else {
+        for v in pixels {
+            r = min(r, v)
+        }
+    }
+    r
+}
+
+/// Only looks at values from `lower` to `upper`.
+pub fn limit_float_in_range(pixels: [f32], maximum: bool, lower: f32, upper: f32, before: f32) -> f32 {
+    let r = before
+    if maximum {
+        for v in pixels {
+            r = if v <= upper && v >= lower { max(r, v) } else { r }
+        }
+    } else {
+        for v in pixels {
+            r = if v <= upper && v >= lower { min(r, v) } else { r }
+        }
+    }
+    r
+}
+
+pub fn maximum_float2(pixels: [f32], mut result: [f32]) {
+    let x = result[0]
+    let y = result[1]
+    for i in 0..pixels.len() / 2 {
+        x = max(x, pixels[i * 2])
+        y = max(y, pixels[i * 2 + 1])
+    }
+    result[0] = x
+    result[1] = y
+}
+
+pub fn limit_color(pixels: [f32], maximum: bool, mut result: [f32]) {
+    let r = result[0]
+    let g = result[1]
+    let b = result[2]
+    let a = result[3]
+    if maximum {
+        for i in 0..pixels.len() / 4 {
+            let p = pixels[i * 4..i * 4 + 4]
+            r = max(r, p[0])
+            g = max(g, p[1])
+            b = max(b, p[2])
+            a = max(a, p[3])
+        }
+    } else {
+        for i in 0..pixels.len() / 4 {
+            let p = pixels[i * 4..i * 4 + 4]
+            r = min(r, p[0])
+            g = min(g, p[1])
+            b = min(b, p[2])
+            a = min(a, p[3])
+        }
+    }
+    result[0] = r
+    result[1] = g
+    result[2] = b
+    result[3] = a
+}
+
+pub fn limit_luminance(pixels: [f32], maximum: bool, c: Coefficients, before: f32) -> f32 {
+    let r = before
+    if maximum {
+        for i in 0..pixels.len() / 4 {
+            r = max(r, luminance(pixels, i, c))
+        }
+    } else {
+        for i in 0..pixels.len() / 4 {
+            r = min(r, luminance(pixels, i, c))
+        }
+    }
+    r
+}
+
+@export("bld_parallel_reduction_sum_color")
+pub fn export_sum_color(pixels: [f32], mut sum: [f64]) { sum_color(pixels, mut sum) }
+
+@export("bld_parallel_reduction_sum_squared_difference_color")
+pub fn export_sum_squared_difference_color(pixels: [f32], subtrahend: [f32], mut sum: [f64]) {
+    sum_squared_difference_color(pixels, subtrahend, mut sum)
+}
+
+@export("bld_parallel_reduction_sum_log_luminance")
+pub fn export_sum_log_luminance(pixels: [f32], c: Coefficients, before: f64) -> f64 {
+    provide { blender.libm.F32 } { sum_log_luminance(pixels, c, before) }
+}
+
+@export("bld_parallel_reduction_limit_float")
+pub fn export_limit_float(pixels: [f32], maximum: bool, before: f32) -> f32 {
+    limit_float(pixels, maximum, before)
+}
+
+@export("bld_parallel_reduction_limit_float_in_range")
+pub fn export_limit_float_in_range(
+    pixels: [f32],
+    maximum: bool,
+    lower: f32,
+    upper: f32,
+    before: f32
+) -> f32 {
+    limit_float_in_range(pixels, maximum, lower, upper, before)
+}
+
+@export("bld_parallel_reduction_maximum_float2")
+pub fn export_maximum_float2(pixels: [f32], mut result: [f32]) { maximum_float2(pixels, mut result) }
+
+@export("bld_parallel_reduction_limit_color")
+pub fn export_limit_color(pixels: [f32], maximum: bool, mut result: [f32]) {
+    limit_color(pixels, maximum, mut result)
+}
+
+@export("bld_parallel_reduction_limit_luminance")
+pub fn export_limit_luminance(pixels: [f32], maximum: bool, c: Coefficients, before: f32) -> f32 {
+    limit_luminance(pixels, maximum, c, before)
+}
