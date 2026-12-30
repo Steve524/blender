@@ -1,0 +1,409 @@
+// SPDX-FileCopyrightText: Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenkernel/intern/mesh_mapping.cc@c1a030ceb6de4f36fa14682bfcc734db4bd14563
+// port-uses: source/blender/blenkernel/BKE_mesh_mapping.hh@404dbad19c56e4616c13bca6df021c20e8faed25
+// port-uses: source/blender/blenlib/intern/math_geom.cc@18e763eadcaa9fb8e9cdccab7c145f61647707d0
+
+// Maps between the elements of a mesh, and islands of connected faces.
+//
+// Faces are given by `offsets`, which has the first corner of each face and one more item for the end.
+// Maps to faces have the same kind of offsets.
+
+namespace blender.mesh_mapping
+
+/// `STD_UV_CONNECT_LIMIT`
+const UV_CONNECT_LIMIT: f32 = 0.0001
+
+/// `MeshElemMap`: a pointer to indices, and how many there are.
+@repr(C)
+@derive(Copy)
+pub struct Group {
+    indices: u64
+    count: i32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Vec2 {
+    x: f32
+    y: f32
+}
+
+// -----------------------------------------------------------------------------
+// Groups of indices.
+
+/// Points each group to its part of the memory at `memory`, by the counts of the groups.
+/// The counts become zero.
+priv fn start_groups(mut groups: [Group], memory: u64) {
+    let next = memory
+    for i in 0..groups.len() {
+        let count = groups[i].count
+        groups[i] = Group { indices: next, count: 0 }
+        next += count.to_u64() * 4
+    }
+}
+
+@inline
+priv fn Group.add(mut group: Group, index: i32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<i32>(group.indices + group.count.to_u64() * 4).write(index)
+    group.count += 1
+}
+
+/// Triangles around each vertex. `groups` starts as zeros, `memory` has room for all corners.
+@export("bld_mesh_mapping_vert_tris")
+pub fn c_vert_tris(tri_corners: [i32], corner_verts: [i32], mut groups: [Group], memory: u64) {
+    for i in 0..tri_corners.len() {
+        groups[corner_verts[tri_corners[i].to_u64()].to_u64()].count += 1
+    }
+    start_groups(mut groups, memory)
+    provide { std.Unsafe } {
+        for i in 0..tri_corners.len() {
+            groups[corner_verts[tri_corners[i].to_u64()].to_u64()].add((i / 3).to_i32())
+        }
+    }
+}
+
+/// Items that come from each source. Sources can be -1.
+@export("bld_mesh_mapping_origindex")
+pub fn c_origindex(sources: [i32], mut groups: [Group], memory: u64) {
+    for i in 0..sources.len() {
+        if sources[i] != -1 {
+            groups[sources[i].to_u64()].count += 1
+        }
+    }
+    start_groups(mut groups, memory)
+    provide { std.Unsafe } {
+        for i in 0..sources.len() {
+            if sources[i] != -1 {
+                groups[sources[i].to_u64()].add(i.to_i32())
+            }
+        }
+    }
+}
+
+/// Triangles of each face.
+@export("bld_mesh_mapping_face_tris")
+pub fn c_face_tris(offsets: [i32], tri_faces: [i32], mut groups: [Group], memory: u64) {
+    for i in 0..groups.len() {
+        groups[i].count = offsets[i + 1] - offsets[i] - 2
+    }
+    start_groups(mut groups, memory)
+    provide { std.Unsafe } {
+        for i in 0..tri_faces.len() {
+            groups[tri_faces[i].to_u64()].add(i.to_i32())
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// UV vertices.
+
+/// If the UVs of each corner's face wind clockwise, for the faces from `first` until `last`.
+@export("bld_mesh_mapping_uv_winding")
+pub fn c_uv_winding(offsets: [i32], uvs: [Vec2], first: u64, last: u64, r_winding: std.ffi.MutPtr<bool>) {
+    provide { std.Unsafe } {
+        for face in first..last {
+            let start = offsets[face].to_u64()
+            let end = offsets[face + 1].to_u64()
+            // The Trapezium Area Rule.
+            let cross: f32 = 0.0
+            if start != end {
+                let prev = uvs[end - 1]
+                for corner in start..end {
+                    let co = uvs[corner]
+                    cross = cross + (prev.x - co.x) * (co.y + prev.y)
+                    prev = co
+                }
+            }
+            for corner in start..end {
+                r_winding.write_at(corner, cross < 0.0)
+            }
+        }
+    }
+}
+
+@inline
+priv fn connected(a: Vec2, b: Vec2) -> bool {
+    (a.x - b.x).abs() < UV_CONNECT_LIMIT && (a.y - b.y).abs() < UV_CONNECT_LIMIT
+}
+
+/// Groups the corners of the vertices from `first` into UV vertices. The indices are local to each vertex.
+/// `winding` is empty if it doesn't matter. `r_uv_verts` has an item per corner, `r_counts` one per vertex.
+@export("bld_mesh_mapping_uv_verts")
+pub fn c_uv_verts(
+    map_offsets: [i32],
+    map_corners: [i32],
+    uvs: [Vec2],
+    winding: [bool],
+    first: u64,
+    r_uv_verts: std.ffi.MutPtr<i32>,
+    mut r_counts: [i32]
+) {
+    provide { std.Unsafe } {
+        for i in 0..r_counts.len() {
+            let start = map_offsets[first + i].to_u64()
+            let end = map_offsets[first + i + 1].to_u64()
+            for a in start..end {
+                r_uv_verts.write_at(map_corners[a].to_u64(), -1)
+            }
+            let num: i32 = 0
+            for a in start..end {
+                let corner = map_corners[a].to_u64()
+                if r_uv_verts.read_at(corner) != -1 {
+                    continue
+                }
+                r_uv_verts.write_at(corner, num)
+                for b in a + 1..end {
+                    let other = map_corners[b].to_u64()
+                    if r_uv_verts.read_at(other) == -1 && connected(uvs[corner], uvs[other]) && (winding.len() == 0 || winding[corner] == winding[other]) {
+                        r_uv_verts.write_at(other, num)
+                    }
+                }
+                num += 1
+            }
+            r_counts[i] = num
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Islands.
+
+/// Marks a group while its faces are collected. A bit is picked for it later.
+const TEMPORARY_GROUP: u32 = 3
+/// Marks faces of groups that didn't get a bit.
+const OVERFLOWED_GROUP: u32 = 5
+
+@repr(C)
+@derive(Copy)
+pub struct IslandOptions {
+    /// Only seams are boundaries. Otherwise they are where the faces don't look smooth.
+    use_seams: bool
+    /// Gives each group a single bit, which no group around it has.
+    use_bits: bool
+    /// Groups can't share bits if they have a vertex in common either.
+    use_verts: bool
+}
+
+@repr(C)
+@derive(Copy)
+pub struct IslandResult {
+    groups_num: i32
+    boundaries_num: i32
+    /// How many groups didn't get a bit.
+    overflow_num: i32
+}
+
+/// The bits of a face group, if it's not a special one.
+@inline
+priv fn used_bits(group: u32) -> u32 {
+    if group == TEMPORARY_GROUP || group == OVERFLOWED_GROUP { 0 } else { group }
+}
+
+/// Finds groups of faces that are connected, without going across boundaries.
+///
+/// `sharp_edges` has the seams if those are used. That and `sharp_faces` can be empty.
+/// The map of vertices is only used for `use_verts`. `groups` starts as zeros.
+/// `boundaries` also starts as zeros and gets the edges at the boundary, it can be empty.
+///
+/// NOTE: The reason for `use_verts` is not very clear. Bit-flags groups are only handled here for I/O
+/// purposes, Blender itself does not have this feature. Main external apps heavily relying on these
+/// bit-flags groups for their smooth shading computation seem to generate invalid results when two
+/// different groups share the same bits, and are connected by a vertex only (i.e. have no edge in common).
+/// See #104434.
+///
+/// The downside is that it becomes much more likely to run out of bits, e.g. in a case of a fan with many
+/// faces/edges around a same vertex, each in their own face group.
+@export("bld_mesh_mapping_islands")
+pub fn c_islands(
+    options: IslandOptions,
+    offsets: [i32],
+    corner_verts: [i32],
+    corner_edges: [i32],
+    edge_offsets: [i32],
+    edge_faces: [i32],
+    vert_offsets: [i32],
+    vert_faces: [i32],
+    sharp_edges: [u8],
+    sharp_faces: [u8],
+    mut groups: [u32],
+    mut boundaries: [u8]
+) -> IslandResult {
+    let result = IslandResult { groups_num: 0, boundaries_num: 0, overflow_num: 0 }
+    let stack: Vec<i32> = Vec.with_capacity(groups.len())
+    let start: u64 = 0
+    while true {
+        while start < groups.len() && groups[start] != 0 {
+            start += 1
+        }
+        if start == groups.len() {
+            break
+        }
+        if !options.use_bits {
+            result.groups_num += 1
+        }
+        let group = if options.use_bits { TEMPORARY_GROUP } else { result.groups_num.to_u32() }
+        let mask: u32 = 0
+        groups[start] = group
+        stack.clear()
+        stack.push(start.to_i32())
+        let current: u64 = 0
+        while current < stack.len() {
+            let face = stack[current]
+            current += 1
+            for corner in offsets[face.to_u64()].to_u64()..offsets[face.to_u64() + 1].to_u64() {
+                let edge = corner_edges[corner].to_u64()
+                let users = edge_offsets[edge].to_u64()
+                let users_end = edge_offsets[edge + 1].to_u64()
+
+                let is_boundary = sharp_edges.len() != 0 && sharp_edges[edge] != 0
+                if !options.use_seams && !is_boundary {
+                    // Also when it's not used by exactly two faces, or one of its faces is flat.
+                    is_boundary = users_end - users != 2 || sharp_faces.len() != 0 && (sharp_faces[edge_faces[users].to_u64()] != 0 || sharp_faces[edge_faces[users + 1].to_u64()] != 0)
+                }
+                if !is_boundary {
+                    for i in users..users_end {
+                        let other = edge_faces[i].to_u64()
+                        if groups[other] == 0 {
+                            groups[other] = group
+                            stack.push(other.to_i32())
+                        }
+                    }
+                    continue
+                }
+
+                if boundaries.len() != 0 && boundaries[edge] == 0 {
+                    boundaries[edge] = 1
+                    result.boundaries_num += 1
+                }
+                if options.use_bits {
+                    // Exclude the bits of groups that share the edge.
+                    for i in users..users_end {
+                        mask = mask | used_bits(groups[edge_faces[i].to_u64()])
+                    }
+                    if options.use_verts {
+                        // One vertex for each edge is enough:
+                        // - Thanks to winding, a vertex with at least two boundary edges in this group
+                        //   is found by one of the corners, if not in this face then in another one.
+                        // - Boundary edges with the same group on both sides can't be represented by
+                        //   bits, at least not with the current algorithm.
+                        // - Flipped faces always have a boundary between them.
+                        let vert = corner_verts[corner].to_u64()
+                        for i in vert_offsets[vert].to_u64()..vert_offsets[vert + 1].to_u64() {
+                            mask = mask | used_bits(groups[vert_faces[i].to_u64()])
+                        }
+                    }
+                }
+            }
+        }
+
+        if options.use_bits {
+            // The first bit that is still free.
+            let bit: i32 = 0
+            while bit < 32 && (mask >> bit.to_u32() & 1) != 0 {
+                bit += 1
+            }
+            let id = OVERFLOWED_GROUP
+            if bit == 32 {
+                // If only considering boundary edges, this is *very* unlikely to happen.
+                // Theoretically, four groups are enough, this is probably not achievable with such a
+                // simple algorithm, but 32 groups should always be more than enough.
+                result.overflow_num += 1
+            } else {
+                id = 1 << bit.to_u32()
+            }
+            if bit > result.groups_num {
+                result.groups_num = bit
+            }
+            for i in 0..stack.len() {
+                groups[stack[i].to_u64()] = id
+            }
+        }
+    }
+
+    if options.use_bits {
+        // Used bits are zero-based.
+        result.groups_num += 1
+    }
+    if result.overflow_num != 0 {
+        for i in 0..groups.len() {
+            if groups[i] == OVERFLOWED_GROUP {
+                groups[i] = 0
+            }
+        }
+        // Using 0 as group id adds one more group!
+        result.groups_num += 1
+    }
+    result
+}
+
+/// Where the parts of each island end, in the lists of all islands.
+@repr(C)
+@derive(Copy)
+pub struct IslandEnd {
+    faces: i32
+    corners: i32
+    cuts: i32
+}
+
+/// Lists the faces and corners of all islands, and their inner cuts. Those are boundary edges with two or
+/// more faces of the same island, such as the seam of a cylinder.
+/// `groups` are from `bld_mesh_mapping_islands`, so they start at one.
+@export("bld_mesh_mapping_list_islands")
+pub fn c_list_islands(
+    offsets: [i32],
+    corner_edges: [i32],
+    groups: [u32],
+    boundaries: [u8],
+    mut r_faces: [i32],
+    mut r_corners: [i32],
+    mut r_cuts: [i32],
+    mut r_ends: [IslandEnd]
+) {
+    // Sort the faces by group.
+    let next: Vec<i32> = Vec.filled(r_ends.len() + 1, 0)
+    for face in 0..groups.len() {
+        next[groups[face].to_u64()] = next[groups[face].to_u64()] + 1
+    }
+    for i in 0..r_ends.len() {
+        next[i + 1] = next[i + 1] + next[i]
+        r_ends[i].faces = next[i + 1]
+    }
+    for face in 0..groups.len() {
+        let group = groups[face].to_u64() - 1
+        r_faces[next[group].to_u64()] = face.to_i32()
+        next[group] = next[group] + 1
+    }
+
+    // The last island that uses each edge, negative after the second time.
+    let edge_users: Vec<i32> = Vec.filled(boundaries.len(), 0)
+    let corners_num: u64 = 0
+    let cuts_num: u64 = 0
+    let start: u64 = 0
+    for i in 0..r_ends.len() {
+        let island = i.to_i32() + 1
+        for f in start..r_ends[i].faces.to_u64() {
+            let face = r_faces[f].to_u64()
+            for corner in offsets[face].to_u64()..offsets[face + 1].to_u64() {
+                r_corners[corners_num] = corner.to_i32()
+                corners_num += 1
+                let edge = corner_edges[corner].to_u64()
+                if boundaries[edge] == 0 {
+                    continue
+                }
+                if edge_users[edge] == island {
+                    r_cuts[cuts_num] = edge.to_i32()
+                    cuts_num += 1
+                    edge_users[edge] = -island
+                } else if edge_users[edge] != -island {
+                    edge_users[edge] = island
+                }
+            }
+        }
+        start = r_ends[i].faces.to_u64()
+        r_ends[i].corners = corners_num.to_i32()
+        r_ends[i].cuts = cuts_num.to_i32()
+    }
+}
