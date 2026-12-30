@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-of: source/blender/blenlib/intern/uuid.cc@5294c43fb7e6066120cb835d04ccbec1c1f941d4
+// port-uses: source/blender/makesdna/DNA_uuid_types.h@a3e05f3420266dc2d44377ccbef1e57aad92e71a
 
 namespace blender.uuid
 

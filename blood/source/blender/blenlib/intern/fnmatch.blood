@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-of: source/blender/blenlib/intern/fnmatch.cc@72a38357c7a1b06ccf9966e6e63e0c4caff2b5d3
+// port-uses: source/blender/blenlib/BLI_fnmatch.hh@803610b643d45eab9822760678d5f305f545fd34
 
 namespace blender.fnmatch
 

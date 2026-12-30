@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-of: source/blender/blenlib/intern/path_utils.cc@7815c73a68fe0d7544840f5e82c5a76c52b3ccd2
+// port-uses: source/blender/blenlib/BLI_path_utils.hh@c87af36efe0e79d25d328878daca76a22f358e17
 
 /// File paths. C++ talks to the system: the environment, the file system and UTF-16 conversion.
 ///

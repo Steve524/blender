@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-of: source/blender/blenlib/intern/string_cursor_utf8.cc@eab78b8af68c808dcea463e9a559e7a345dd1d56
+// port-uses: source/blender/blenlib/BLI_string_cursor_utf8.hh@8f8523f22c9a549702d03ccbfd9a3ba33261ce3d
 
 /// Moves a text cursor by characters or words, in UTF-8 and UTF-32 text.
 namespace blender.string_cursor
