@@ -851,14 +851,15 @@ priv fn nearest_dfs(t: Tree, q: PointQuery, node: u64, mut nearest: BvhNearest) 
     }
 }
 
+/// An item of a heap that has the lowest value first. Also used by `astar.blood`.
 @derive(Copy)
-priv struct HeapItem {
-    value: f32
-    node: u32
+pub struct HeapItem {
+    pub value: f32
+    pub node: u32
 }
 
 /// The steps match `BLI_heap_simple.cc`: nodes at the same distance come out in an order that depends on them.
-priv fn heap_insert(mut heap: Vec<HeapItem>, item: HeapItem) {
+pub fn heap_insert(mut heap: Vec<HeapItem>, item: HeapItem) {
     let i = heap.len()
     heap.push(item)
     while i > 0 {
@@ -873,7 +874,7 @@ priv fn heap_insert(mut heap: Vec<HeapItem>, item: HeapItem) {
 }
 
 /// Removes the first item.
-priv fn heap_pop(mut heap: Vec<HeapItem>) {
+pub fn heap_pop(mut heap: Vec<HeapItem>) {
     let size = heap.len() - 1
     let item = heap[size]
     heap.truncate(size)
