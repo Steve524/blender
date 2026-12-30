@@ -1,0 +1,644 @@
+// SPDX-FileCopyrightText: 2012 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenkernel/intern/mask_evaluate.cc@98ed41808ae1ed52e8c07fb93bbd08b672cd33d6
+// port-uses: source/blender/blenkernel/intern/mask.cc@fdc580794b07faf56686797338e26b60b80f9dd4
+// port-uses: source/blender/blenkernel/intern/curve.cc@7a4a04c0fcf2f680101634e389157b65d1f1bb3b
+// port-uses: source/blender/blenlib/intern/math_geom.cc@18e763eadcaa9fb8e9cdccab7c145f61647707d0
+// port-uses: source/blender/blenlib/intern/math_vector.cc@e9e556092168708ac542509aa097be61785fc2a5
+// port-uses: source/blender/makesdna/DNA_mask_types.h@5bb739ea62650fcc70f2b58034c54fd6e3eeb39f
+// port-uses: source/blender/makesdna/DNA_curve_types.h@fff0d15f3eb61d88e4babcaa25a54b40d267dfae
+
+// Evaluates the mask beziers into points for the outline and feather. The C++ side keeps what
+// changes the mask itself: animation, parents and handles.
+
+namespace blender.mask_evaluate
+
+/// `MaskSplinePointUW`: a feather weight between two points.
+@repr(C)
+@derive(Copy)
+pub struct PointUW {
+    u: f32
+    w: f32
+    flag: i32
+}
+
+/// `MaskSplinePoint`. Only the first fields matter here.
+@repr(C)
+@derive(Copy)
+pub struct Point {
+    /// Left handle, the point itself, and right handle.
+    left: blender.geom.V3
+    co: blender.geom.V3
+    right: blender.geom.V3
+    tilt: f32
+    weight: f32
+    radius: f32
+    rest_of_bezt: [u32; 7]
+    tot_uw: i32
+    /// Address of the first `PointUW`.
+    uw: u64
+    parent: [u64; 23]
+}
+
+/// How the points of a spline are connected.
+@repr(C)
+@derive(Copy)
+pub struct Spline {
+    is_cyclic: bool
+    /// Ease the weights between points, else they are linear.
+    is_eased: bool
+}
+
+const RESOL_MAX: i32 = 128
+
+@inline(always)
+priv fn flat(v: blender.geom.V3) -> blender.geom.V2 { blender.geom.v2(v.x, v.y) }
+
+@inline(always)
+priv fn max(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+/// Like a C++ cast on x86, for what does not fit.
+priv fn to_int(v: f32) -> i32 {
+    if v >= -2147483648.0 && v < 2147483648.0 { v.to_i32() } else { std.i32.MIN }
+}
+
+priv fn next_index(points: [Point], s: Spline, i: u64) -> Option<u64> {
+    if i + 1 < points.len() {
+        .Some(i + 1)
+    } else if s.is_cyclic {
+        .Some(0)
+    } else {
+        .None
+    }
+}
+
+priv fn prev_index(points: [Point], s: Spline, i: u64) -> Option<u64> {
+    if i > 0 {
+        .Some(i - 1)
+    } else if s.is_cyclic {
+        .Some(points.len() - 1)
+    } else {
+        .None
+    }
+}
+
+// Resolution.
+
+/// How many steps the longest segment needs, so that they are about a pixel long.
+pub fn resolution(points: [Point], s: Spline, width: i32, height: i32) -> i32 {
+    let max_segment: f32 = 0.01
+    if width != 0 && height != 0 {
+        max_segment = 1.0 / std.num.max(width, height).to_f32()
+    }
+    let resol: i32 = 1
+    for i in 0..points.len() {
+        let .Some(n) = next_index(points, s, i) else { break }
+        let a = points[i]
+        let b = points[n]
+        let length = a.right.sub(a.co).length() + b.left.sub(a.right).length() + b.co.sub(b.left).length()
+        resol = std.num.max(resol, to_int(length / max_segment))
+        if resol >= RESOL_MAX {
+            break
+        }
+    }
+    std.num.clamp(resol, 1, RESOL_MAX)
+}
+
+/// The same for the feather. It needs more steps where its weight changes fast.
+pub fn feather_resolution(points: [Point], s: Spline, width: i32, height: i32) -> i32 needs { std.Unsafe } {
+    let resol = resolution(points, s, width, height)
+    if resol >= RESOL_MAX {
+        return RESOL_MAX
+    }
+    let max_jump: f32 = 0.0
+    for i in 0..points.len() {
+        let prev_u: f32 = 0.0
+        let prev_w = points[i].weight
+        for k in 0..points[i].tot_uw {
+            let uw = uw_at(points[i], k)
+            let u_diff = uw.u - prev_u
+            // Avoid divide by zero and very high values, though these get clamped eventually.
+            if u_diff > std.f32.EPSILON {
+                max_jump = max(max_jump, ((uw.w - prev_w) / u_diff).abs())
+            }
+            prev_u = uw.u
+            prev_w = uw.w
+        }
+    }
+    std.num.clamp(to_int(resol.to_f32() + max_jump / 0.005), 1, RESOL_MAX)
+}
+
+@inline(always)
+priv fn uw_at(p: Point, i: i32) -> PointUW needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<PointUW>(p.uw).read_at(i.to_u64())
+}
+
+// Curves. These are the same as in `mask.cc` and `curve.cc`.
+
+/// Fills `out` with the points of a bezier curve, that is one more than `steps`.
+priv fn forward_diff_bezier(
+    a: blender.geom.V2,
+    b: blender.geom.V2,
+    c: blender.geom.V2,
+    d: blender.geom.V2,
+    steps: i32,
+    mut out: [blender.geom.V2]
+) {
+    let x = differences(a.x, b.x, c.x, d.x, steps)
+    let y = differences(a.y, b.y, c.y, d.y, steps)
+    let p = blender.geom.v2(x[0], y[0])
+    let d1 = blender.geom.v2(x[1], y[1])
+    let d2 = blender.geom.v2(x[2], y[2])
+    let d3 = blender.geom.v2(x[3], y[3])
+    for i in 0..out.len() {
+        out[i] = p
+        p = p.add(d1)
+        d1 = d1.add(d2)
+        d2 = d2.add(d3)
+    }
+}
+
+@inline(always)
+priv fn differences(q0: f32, q1: f32, q2: f32, q3: f32, steps: i32) -> [f32; 4] {
+    let n = steps.to_f32()
+    let f = n
+    let r1 = 3.0 * (q1 - q0) / f
+    f *= f
+    let r2 = 3.0 * (q0 - 2.0 * q1 + q2) / f
+    f *= n
+    let r3 = (q3 - q0 + 3.0 * (q1 - q2)) / f
+    [q0, r1 + r2 + r3, 2.0 * r2 + 6.0 * r3, 6.0 * r3]
+}
+
+/// The place on the segment that starts at point `i`.
+priv fn segment_co(points: [Point], s: Spline, i: u64, u: f32) -> blender.geom.V2 {
+    let p = points[i]
+    let .Some(n) = next_index(points, s, i) else { return flat(p.co) }
+    let next = points[n]
+    let q0 = flat(p.co).lerp(flat(p.right), u)
+    let q1 = flat(p.right).lerp(flat(next.left), u)
+    let q2 = flat(next.left).lerp(flat(next.co), u)
+    q0.lerp(q1, u).lerp(q1.lerp(q2, u), u)
+}
+
+priv fn orthogonal(v: blender.geom.V2) -> blender.geom.V2 { blender.geom.v2(-v.y, v.x).normalized() }
+
+priv fn normal_at(points: [Point], s: Spline, i: u64, u: f32) -> blender.geom.V2 {
+    // This actually depends on a resolution.
+    let du: f32 = 0.05
+    let prev = prev_index(points, s, i)
+    let next = next_index(points, s, i)
+    if u - du < 0.0 && prev is .None {
+        return orthogonal(segment_co(points, s, i, u + du).sub(flat(points[i].co)))
+    }
+    if u + du > 1.0 && next is .None {
+        return orthogonal(flat(points[i].co).sub(segment_co(points, s, i, u - du)))
+    }
+    let before = if u - du < 0.0 {
+        segment_co(points, s, prev ?? i, 1.0 + (u - du))
+    } else {
+        segment_co(points, s, i, u - du)
+    }
+    let co = segment_co(points, s, i, u)
+    let after = if u + du > 1.0 {
+        segment_co(points, s, next ?? i, u + du - 1.0)
+    } else {
+        segment_co(points, s, i, u + du)
+    }
+    orthogonal(co.sub(before).normalized().add(after.sub(co).normalized()))
+}
+
+/// The weight without those between the points.
+priv fn weight_scalar(points: [Point], s: Spline, i: u64, u: f32) -> f32 {
+    let a = points[i].weight
+    let .Some(n) = next_index(points, s, i) else { return a }
+    let b = points[n].weight
+    if u <= 0.0 {
+        a
+    } else if u >= 1.0 {
+        b
+    } else {
+        a * (1.0 - u) + b * u
+    }
+}
+
+priv fn weight_at(points: [Point], s: Spline, i: u64, u: f32) -> f32 needs { std.Unsafe } {
+    let p = points[i]
+    let .Some(n) = next_index(points, s, i) else { return p.weight }
+    let next_weight = points[n].weight
+    if u <= 0.0 {
+        return p.weight
+    }
+    if u >= 1.0 {
+        return next_weight
+    }
+    // Find the two weights around `u`.
+    let a = PointUW { u: 0.0, w: 0.0, flag: 0 }
+    let b = a
+    for k in 0..p.tot_uw + 1 {
+        a = if k == 0 { PointUW { u: 0.0, w: 1.0, flag: 0 } } else { uw_at(p, k - 1) }
+        b = if k == p.tot_uw { PointUW { u: 1.0, w: 1.0, flag: 0 } } else { uw_at(p, k) }
+        if u >= a.u && u <= b.u {
+            break
+        }
+    }
+    let f = (u - a.u) / (b.u - a.u)
+    let wa = a.w * (p.weight * (1.0 - a.u) + next_weight * a.u)
+    let wb = b.w * (p.weight * (1.0 - b.u) + next_weight * b.u)
+    if s.is_eased {
+        wa + (wb - wa) * (3.0 * f * f - 2.0 * f * f * f)
+    } else {
+        (1.0 - f) * wa + f * wb
+    }
+}
+
+/// The feather at a place of the outline.
+priv fn feather_co(points: [Point], s: Spline, i: u64, u: f32) -> blender.geom.V2 needs { std.Unsafe } {
+    let co = segment_co(points, s, i, u)
+    let normal = normal_at(points, s, i, u)
+    co.add(normal.scale(weight_at(points, s, i, u)))
+}
+
+// Differentiate.
+
+priv fn segment_count(points: [Point], s: Spline) -> u64 {
+    if s.is_cyclic { points.len() } else { points.len() - 1 }
+}
+
+/// Fills in the outline. `out` needs one more point than there are, because every segment also
+/// writes its end.
+pub fn differentiate(points: [Point], s: Spline, resol: i32, mut out: [blender.geom.V2]) {
+    let count = segment_count(points, s)
+    let steps = resol.to_u64()
+    for i in 0..count {
+        let a = points[i]
+        let b = points[if i + 1 < points.len() { i + 1 } else { 0 }]
+        let at = i * steps
+        forward_diff_bezier(flat(a.co), flat(a.right), flat(b.left), flat(b.co), resol, mut out[at..at + steps + 1])
+        if !s.is_cyclic && i + 1 == count {
+            out[at + steps] = flat(b.co)
+        }
+    }
+}
+
+/// The feather always has the distance of its weight.
+pub fn feather_even(
+    points: [Point],
+    s: Spline,
+    resol: i32,
+    mut out: [blender.geom.V2]
+) needs { std.Unsafe } {
+    let count = segment_count(points, s)
+    let steps = resol.to_u64()
+    for i in 0..count {
+        for k in 0..steps {
+            out[i * steps + k] = feather_co(points, s, i, k.to_f32() / resol.to_f32())
+        }
+    }
+    if !s.is_cyclic && count > 0 {
+        out[count * steps] = feather_co(points, s, count - 1, 1.0)
+    }
+}
+
+/// Moves `p` so that it is `distance` away from `from`.
+priv fn ensure_distance(p: blender.geom.V2, from: blender.geom.V2, distance: f32) -> blender.geom.V2 {
+    if from.equals(p) { p } else { from.add(p.sub(from).normalized().scale(distance)) }
+}
+
+/// The feather is a smooth curve too.
+pub fn feather_smooth(
+    points: [Point],
+    s: Spline,
+    resol: i32,
+    mut out: [blender.geom.V2]
+) needs { std.Unsafe } {
+    let count = segment_count(points, s)
+    let steps = resol.to_u64()
+    for i in 0..count {
+        let p = points[i]
+        let q = points[if i + 1 < points.len() { i + 1 } else { 0 }]
+        let a = flat(p.co)
+        let a_handle = flat(p.right)
+        let b_handle = flat(q.left)
+        let b = flat(q.co)
+
+        let a_dir = a.sub(flat(p.left)).normalized()
+        let b_dir = b.sub(b_handle).normalized()
+        let a_offset = blender.geom.v2(-a_dir.y, a_dir.x).scale(p.weight)
+        let b_offset = blender.geom.v2(-b_dir.y, b_dir.x).scale(q.weight)
+
+        // Move the points, and scale the handles by the change in length.
+        let length_before = a.sub(b).length()
+        a = a.add(a_offset)
+        a_handle = a_handle.add(a_offset)
+        b_handle = b_handle.add(b_offset)
+        b = b.add(b_offset)
+        let scale = a.sub(b).length() / length_before
+        a_handle = ensure_distance(a_handle, a, scale * a_handle.sub(a).length())
+        b_handle = ensure_distance(b_handle, b, scale * b_handle.sub(b).length())
+
+        let at = i * steps
+        forward_diff_bezier(a, a_handle, b_handle, b, resol, mut out[at..at + steps + 1])
+        // Scale by the weights between the points.
+        if p.tot_uw != 0 {
+            for k in 0..steps {
+                let u = k.to_f32() / resol.to_f32()
+                let co = segment_co(points, s, i, u)
+                let weight = weight_at(points, s, i, u)
+                let scalar = weight_scalar(points, s, i, u)
+                let feather = out[at + k]
+                out[at + k] = ensure_distance(feather, co, feather.sub(co).length() * (weight / scalar))
+            }
+        }
+        if !s.is_cyclic && i + 1 == count {
+            out[at + steps] = b
+        }
+    }
+}
+
+/// The feather at every point and every weight.
+pub fn feather_points(points: [Point], s: Spline, mut out: [blender.geom.V2]) needs { std.Unsafe } {
+    let at: u64 = 0
+    for i in 0..points.len() {
+        out[at] = flat(points[i].co).add(normal_at(points, s, i, 0.0).scale(weight_at(points, s, i, 0.0)))
+        at += 1
+        for k in 0..points[i].tot_uw {
+            out[at] = feather_co(points, s, i, uw_at(points[i], k).u)
+            at += 1
+        }
+    }
+}
+
+/// The feather of the segment that starts at point `i`.
+pub fn segment_feather(points: [Point], s: Spline, i: u64, mut out: [blender.geom.V2]) needs { std.Unsafe } {
+    for k in 0..out.len() {
+        out[k] = feather_co(points, s, i, k.to_f32() / out.len().to_f32())
+    }
+}
+
+/// The outline from point `a` to point `b`.
+pub fn segment(a: Point, b: Point, mut out: [blender.geom.V2]) {
+    let steps = out.len() - 1
+    forward_diff_bezier(flat(a.co), flat(a.right), flat(b.left), flat(b.co), steps.to_i32(), mut out)
+    out[steps] = flat(b.co)
+}
+
+// Collapse the inner loops of a feather that intersects itself.
+
+/// An edge in a bucket. All edges in the same bucket are a list, the oldest is first.
+@derive(Copy)
+priv struct Edge {
+    from: i32
+    to: i32
+    next: i32
+}
+
+const END: i32 = -1
+
+@derive(Copy)
+priv struct Bucket {
+    first: i32
+    last: i32
+}
+
+priv struct Buckets {
+    /// Along one axis.
+    count: i32
+    min: blender.geom.V2
+    scale: blender.geom.V2
+    heads: Vec<Bucket>
+    edges: Vec<Edge>
+}
+
+priv fn Buckets.index(b: Buckets, co: blender.geom.V2) -> i32 {
+    let x = std.num.clamp(to_int((co.x - b.min.x) * b.scale.x), 0, b.count - 1)
+    let y = std.num.clamp(to_int((co.y - b.min.y) * b.scale.y), 0, b.count - 1)
+    y * b.count + x
+}
+
+/// All buckets of an edge: those of its ends, and the two at the other corners of the rectangle
+/// between them. Only the first one counts when both ends are in the same bucket.
+priv fn Buckets.around(b: Buckets, from: blender.geom.V2, to: blender.geom.V2) -> [i32; 4] {
+    let start = b.index(from)
+    let end = b.index(to)
+    [start, end, start / b.count * b.count + end % b.count, end / b.count * b.count + start % b.count]
+}
+
+priv fn Buckets.add(mut b: Buckets, bucket: i32, from: i32, to: i32) {
+    let i = b.edges.len().to_i32()
+    b.edges.push(Edge { from, to, next: END })
+    let head = b.heads[bucket.to_u64()]
+    if head.first == END {
+        head.first = i
+    } else {
+        b.edges[head.last.to_u64()].next = i
+    }
+    head.last = i
+    b.heads[bucket.to_u64()] = head
+}
+
+@inline(always)
+priv fn counterclockwise(a: blender.geom.V2, b: blender.geom.V2, c: blender.geom.V2) -> bool {
+    (c.y - a.y) * (b.x - a.x) > (b.y - a.y) * (c.x - a.x)
+}
+
+@inline(always)
+priv fn crosses(a: blender.geom.V2, b: blender.geom.V2, c: blender.geom.V2, d: blender.geom.V2) -> bool {
+    counterclockwise(a, c, d) != counterclockwise(b, c, d) && counterclockwise(a, b, c) != counterclockwise(a, b, d)
+}
+
+/// Where two segments that cross each other do that.
+priv fn crossing(
+    a: blender.geom.V2,
+    b: blender.geom.V2,
+    c: blender.geom.V2,
+    d: blender.geom.V2
+) -> blender.geom.V2 {
+    let ab = b.sub(a)
+    let cd = d.sub(c)
+    let ad = d.sub(a)
+    let det = ab.cross(cd)
+    // Can't be 0, parallel segments don't cross.
+    if det == 0.0 {
+        return a
+    }
+    a.add(ab.scale(ad.cross(cd) / det))
+}
+
+@derive(Copy)
+priv struct Bounds {
+    min: blender.geom.V2
+    max: blender.geom.V2
+}
+
+const NO_BOUNDS: Bounds = Bounds {
+    min: blender.geom.V2 { x: 1.0e30, y: 1.0e30 },
+    max: blender.geom.V2 { x: -1.0e30, y: -1.0e30 },
+}
+
+@inline(always)
+priv fn Bounds.add(b: Bounds, p: blender.geom.V2) -> Bounds {
+    Bounds {
+        min: blender.geom.v2(if p.x < b.min.x { p.x } else { b.min.x }, if p.y < b.min.y { p.y } else { b.min.y }),
+        max: blender.geom.v2(if b.max.x < p.x { p.x } else { b.max.x }, if b.max.y < p.y { p.y } else { b.max.y }),
+    }
+}
+
+/// Checks the edge from `a` to `b` against those in a bucket. Moves all points of the smaller loop
+/// to the crossing.
+priv fn check_bucket(mut points: [blender.geom.V2], b: Buckets, bucket: i32, from: i32, to: i32) {
+    let i = b.heads[bucket.to_u64()].first
+    while i != END {
+        let edge = b.edges[i.to_u64()]
+        i = edge.next
+        if edge.from >= from - 1 || to == edge.from {
+            continue
+        }
+        let p0 = points[from.to_u64()]
+        let p1 = points[to.to_u64()]
+        let p2 = points[edge.from.to_u64()]
+        let p3 = points[edge.to.to_u64()]
+        if !crosses(p0, p1, p2, p3) {
+            continue
+        }
+        let p = crossing(p0, p1, p2, p3)
+        // Collapse the loop with the smaller bounds.
+        let inner = NO_BOUNDS
+        let outer = NO_BOUNDS
+        for k in 0..points.len() {
+            if k.to_i32() >= edge.to && k.to_i32() <= from {
+                inner = inner.add(points[k])
+            } else {
+                outer = outer.add(points[k])
+            }
+        }
+        if inner.max.x - inner.min.x < outer.max.x - outer.min.x || inner.max.y - inner.min.y < outer.max.y - outer.min.y {
+            for k in edge.to..from + 1 {
+                points[k.to_u64()] = p
+            }
+        } else {
+            for k in 0..edge.from + 1 {
+                points[k.to_u64()] = p
+            }
+            if to != 0 {
+                for k in to.to_u64()..points.len() {
+                    points[k] = p
+                }
+            }
+        }
+    }
+}
+
+pub fn collapse_inner_loops(mut points: [blender.geom.V2], is_cyclic: bool) {
+    let count = points.len()
+    // Fewer points can't cross themselves.
+    if count < 4 {
+        return
+    }
+    let bounds = NO_BOUNDS
+    let delta_x: f32 = -1.0
+    let delta_y: f32 = -1.0
+    // An open spline has no edge from the last to the first point.
+    let edge_count = if is_cyclic { count } else { count - 1 }
+    for i in 0..count {
+        bounds = bounds.add(points[i])
+        if i < edge_count {
+            let next = points[if i + 1 < count { i + 1 } else { 0 }]
+            let dx = (points[i].x - next.x).abs()
+            let dy = (points[i].y - next.y).abs()
+            delta_x = if dx < delta_x { delta_x } else { dx }
+            delta_y = if dy < delta_y { delta_y } else { dy }
+        }
+    }
+    // Prevent divisions by zero by ensuring bounding box is not collapsed.
+    if bounds.max.x - bounds.min.x < std.f32.EPSILON {
+        bounds.max.x += 0.01
+        bounds.min.x -= 0.01
+    }
+    if bounds.max.y - bounds.min.y < std.f32.EPSILON {
+        bounds.max.y += 0.01
+        bounds.min.y -= 0.01
+    }
+
+    // Use enough buckets, but no edge may be longer than one. Otherwise it would be a pain to
+    // collect candidates for an intersection.
+    delta_x /= bounds.max.x - bounds.min.x
+    delta_y /= bounds.max.y - bounds.min.y
+    let delta = if delta_x < delta_y { delta_y } else { delta_x }
+    let per_side = std.num.clamp((0.9 / delta).to_i32(), 1, 512)
+    let size = 1.0 / per_side.to_f32()
+    let b = Buckets {
+        count: per_side,
+        min: bounds.min,
+        scale: blender.geom.v2(
+            1.0 / ((bounds.max.x - bounds.min.x) * size),
+            1.0 / ((bounds.max.y - bounds.min.y) * size)
+        ),
+        heads: Vec.filled<Bucket>((per_side * per_side).to_u64(), Bucket { first: END, last: END }),
+        edges: Vec.with_capacity<Edge>(count * 2),
+    }
+    for i in 0..edge_count {
+        let next = if i + 1 < count { i + 1 } else { 0 }
+        let around = b.around(points[i], points[next])
+        let used: u64 = if around[0] == around[1] { 1 } else { 4 }
+        for k in 0..used {
+            b.add(around[k], i.to_i32(), next.to_i32())
+        }
+    }
+
+    // Check all edges for intersection with edges from their buckets. This has always included the
+    // one that closes an open spline.
+    for i in 0..count {
+        let next = if i + 1 < count { i + 1 } else { 0 }
+        let around = b.around(points[i], points[next])
+        let used: u64 = if around[0] == around[1] { 1 } else { 4 }
+        for k in 0..used {
+            check_bucket(mut points, b, around[k], i.to_i32(), next.to_i32())
+        }
+    }
+}
+
+@export("bld_mask_evaluate_resolution")
+pub fn export_resolution(points: [Point], s: Spline, width: i32, height: i32) -> i32 {
+    resolution(points, s, width, height)
+}
+
+@export("bld_mask_evaluate_feather_resolution")
+pub fn export_feather_resolution(points: [Point], s: Spline, width: i32, height: i32) -> i32 {
+    provide { std.Unsafe } { feather_resolution(points, s, width, height) }
+}
+
+@export("bld_mask_evaluate_differentiate")
+pub fn export_differentiate(points: [Point], s: Spline, resol: i32, mut out: [blender.geom.V2]) {
+    differentiate(points, s, resol, mut out)
+}
+
+@export("bld_mask_evaluate_feather_even")
+pub fn export_feather_even(points: [Point], s: Spline, resol: i32, mut out: [blender.geom.V2]) {
+    provide { std.Unsafe } { feather_even(points, s, resol, mut out) }
+}
+
+@export("bld_mask_evaluate_feather_smooth")
+pub fn export_feather_smooth(points: [Point], s: Spline, resol: i32, mut out: [blender.geom.V2]) {
+    provide { std.Unsafe } { feather_smooth(points, s, resol, mut out) }
+}
+
+@export("bld_mask_evaluate_feather_points")
+pub fn export_feather_points(points: [Point], s: Spline, mut out: [blender.geom.V2]) {
+    provide { std.Unsafe } { feather_points(points, s, mut out) }
+}
+
+@export("bld_mask_evaluate_segment_feather")
+pub fn export_segment_feather(points: [Point], s: Spline, i: u64, mut out: [blender.geom.V2]) {
+    provide { std.Unsafe } { segment_feather(points, s, i, mut out) }
+}
+
+@export("bld_mask_evaluate_segment")
+pub fn export_segment(a: Point, b: Point, mut out: [blender.geom.V2]) { segment(a, b, mut out) }
+
+@export("bld_mask_evaluate_collapse_inner_loops")
+pub fn export_collapse_inner_loops(mut points: [blender.geom.V2], is_cyclic: bool) {
+    collapse_inner_loops(mut points, is_cyclic)
+}
