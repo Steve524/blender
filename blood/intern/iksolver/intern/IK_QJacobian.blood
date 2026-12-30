@@ -1,0 +1,222 @@
+// SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: intern/iksolver/intern/IK_QJacobian.cpp@33feaa2929139328b115a8729cfa84f12442b7db
+// port-uses: intern/iksolver/intern/IK_QJacobian.h@c55c51ff4e27a1c69b647ed67397acb85d1dbb00
+
+namespace blender.ik
+
+/// Eigen, by address: the singular value decomposition of `a`, as `u * w * transposed(v)`.
+/// Matrices are stored by column. `a` and `u` are `rows` by `columns`, `v` is square.
+/// Returns false when it failed.
+pub extern service Eigen {
+    @indirect
+    fn svd(fp: u64, rows: i32, columns: i32, a: [f64], mut u: [f64], mut w: [f64], mut v: [f64]) -> bool
+}
+
+/// The derivatives of all tasks to all degrees of freedom, and the angle changes from them.
+pub struct Jacobian {
+    svd: u64
+    dof: u64
+    task_size: u64
+    /// `task_size` rows, `dof` columns.
+    matrix: Vec<f64>
+    /// What the tasks want.
+    beta: Vec<f64>
+    angles: Vec<f64>
+    angles_part: Vec<f64>
+    norm_weight: Vec<f64>
+    norm: Vec<f64>
+    weight: Vec<f64>
+    weight_sqrt: Vec<f64>
+    /// The smallest of both sizes, and the decomposition.
+    rank: u64
+    swapped: Vec<f64>
+    u: Vec<f64>
+    w: Vec<f64>
+    v: Vec<f64>
+}
+
+pub fn Jacobian.new(svd: u64, dof: u64, task_size: u64) -> Jacobian {
+    let rank = std.num.min(dof, task_size)
+    Jacobian {
+        svd,
+        dof,
+        task_size,
+        matrix: Vec.filled<f64>(task_size * dof, 0.0),
+        beta: Vec.filled<f64>(task_size, 0.0),
+        angles: Vec.filled<f64>(dof, 0.0),
+        angles_part: Vec.filled<f64>(dof, 0.0),
+        norm_weight: Vec.filled<f64>(dof, 0.0),
+        norm: Vec.filled<f64>(dof, 0.0),
+        weight: Vec.filled<f64>(dof, 1.0),
+        weight_sqrt: Vec.filled<f64>(dof, 1.0),
+        rank,
+        swapped: Vec.filled<f64>(task_size * dof, 0.0),
+        u: Vec.filled<f64>(task_size * rank, 0.0),
+        w: Vec.filled<f64>(rank, 0.0),
+        v: Vec.filled<f64>(dof * rank, 0.0),
+    }
+}
+
+pub fn Jacobian.set_dof_weight(mut j: Jacobian, dof: u64, weight: f64) {
+    j.weight[dof] = weight
+    j.weight_sqrt[dof] = weight.sqrt()
+}
+
+pub fn Jacobian.set_beta(mut j: Jacobian, id: u64, v: V3) {
+    j.beta[id] = v.x
+    j.beta[id + 1] = v.y
+    j.beta[id + 2] = v.z
+}
+
+pub fn Jacobian.set_derivative(mut j: Jacobian, id: u64, dof: u64, v: V3, norm_weight: f64) {
+    let at = dof * j.task_size + id
+    let f = j.weight_sqrt[dof]
+    j.matrix[at] = v.x * f
+    j.matrix[at + 1] = v.y * f
+    j.matrix[at + 2] = v.z * f
+    j.norm_weight[dof] = norm_weight
+}
+
+/// Computes `angles`. Returns false when Eigen failed.
+pub fn Jacobian.invert(mut j: Jacobian) -> bool needs { Eigen } {
+    let rows = j.task_size
+    if rows >= j.dof {
+        if !Eigen.svd(j.svd, rows.to_i32(), j.dof.to_i32(), j.matrix, mut j.u, mut j.w, mut j.v) {
+            return false
+        }
+    } else {
+        // The transposed matrix works just as well, and is often smaller. Then `u` and `v` swap.
+        for c in 0..j.dof {
+            for r in 0..rows {
+                j.swapped[r * j.dof + c] = j.matrix[c * rows + r]
+            }
+        }
+        if !Eigen.svd(j.svd, j.dof.to_i32(), rows.to_i32(), j.swapped, mut j.v, mut j.w, mut j.u) {
+            return false
+        }
+    }
+    j.invert_damped()
+    true
+}
+
+/// The length of three values from `at` on.
+@inline(always)
+priv fn length3(xs: [f64], at: u64) -> f64 {
+    let v = xs[at..at + 3]
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+const MAX_ANGLE_CHANGE: f64 = 0.7853981633974483
+
+/// Selectively damped least squares.
+///
+/// The Jacobian is usually not invertible, most of the time it's not even square. A least squares
+/// inverse makes the error small, but near singular positions the angles then change erratically.
+/// Damping also keeps the angle changes small. This damps each singular value on its own.
+priv fn Jacobian.invert_damped(mut j: Jacobian) {
+    let epsilon: f64 = 1e-10
+    let rows = j.task_size
+    for i in 0..j.dof {
+        j.angles[i] = 0.0
+        let sum: f64 = 0.0
+        let r: u64 = 0
+        while r < rows {
+            sum += length3(j.matrix, i * rows + r)
+            r += 3
+        }
+        j.norm[i] = sum
+    }
+
+    for i in 0..j.rank {
+        let w = j.w[i]
+        if w <= epsilon {
+            continue
+        }
+        let w_inv = 1.0 / w
+        let alpha: f64 = 0.0
+        let n: f64 = 0.0
+        let u = j.u.view_of()[i * rows..(i + 1) * rows]
+        for r in 0..rows {
+            alpha += u[r] * j.beta[r]
+        }
+        // Always 1 for one end effector, because `u` is orthogonal.
+        let r: u64 = 0
+        while r < rows {
+            n += length3(u, r)
+            r += 3
+        }
+        alpha *= w_inv
+
+        let m: f64 = 0.0
+        let largest: f64 = 0.0
+        for d in 0..j.dof {
+            let v = j.v[i * j.dof + d]
+            m += v.abs() * j.norm[d]
+            let part = v * alpha
+            j.angles_part[d] = part
+            // The weight prevents unnecessary damping.
+            let size = part.abs() * j.weight_sqrt[d]
+            if size > largest {
+                largest = size
+            }
+        }
+        m *= w_inv
+
+        let gamma = MAX_ANGLE_CHANGE
+        if n < m {
+            gamma *= n / m
+        }
+        let damp: f64 = if gamma < largest { gamma / largest } else { 1.0 }
+        for d in 0..j.dof {
+            // Slight hack: with 0.8 the system still converges when it oscillates, because of
+            // joint limits. It's also better to go a little too slow than too far.
+            let dof_damp = damp / j.weight[d]
+            if dof_damp > 1.0 {
+                dof_damp = 1.0
+            }
+            j.angles[d] += 0.80 * dof_damp * j.angles_part[d]
+        }
+    }
+
+    // Apply the weights, and prevent too large changes.
+    let largest: f64 = 0.0
+    for d in 0..j.dof {
+        j.angles[d] *= j.weight[d]
+        let size = j.angles[d].abs()
+        if size > largest {
+            largest = size
+        }
+    }
+    if largest > MAX_ANGLE_CHANGE {
+        let damp = MAX_ANGLE_CHANGE / (MAX_ANGLE_CHANGE + largest)
+        for d in 0..j.dof {
+            j.angles[d] *= damp
+        }
+    }
+}
+
+/// Fixes the change of one degree of freedom, for joint limits.
+pub fn Jacobian.lock(mut j: Jacobian, dof: u64, delta: f64) {
+    for r in 0..j.task_size {
+        let at = dof * j.task_size + r
+        j.beta[r] -= j.matrix[at] * delta
+        j.matrix[at] = 0.0
+    }
+    j.norm[dof] = 0.0
+    j.angles[dof] = 0.0
+}
+
+/// The largest change.
+pub fn Jacobian.angles_norm(j: Jacobian) -> f64 {
+    let largest: f64 = 0.0
+    for d in 0..j.dof {
+        let size = (j.angles[d] * j.norm_weight[d]).abs()
+        if size > largest {
+            largest = size
+        }
+    }
+    largest
+}

@@ -1,0 +1,187 @@
+// SPDX-FileCopyrightText: 2009 Google Inc. All rights reserved. (BSD-3-Clause)
+// SPDX-FileCopyrightText: 2023-2024 Blender Authors (GPL-2.0-or-later).
+//
+// SPDX-License-Identifier: GPL-2.0-or-later AND BSD-3-Clause
+
+// port-of: source/blender/imbuf/intern/format_dds.cc@dac8659eb26ca161c6cd7b651f16e15dde1a174f
+
+// Some portions of this file are from the Chromium project and have been adapted
+// for Blender use when flipping DDS images to the OpenGL convention.
+//
+// OpenImageIO decodes the images, so that part stays in the shim. The flipping is here.
+
+namespace blender.imbuf.dds
+
+const FOURCC_DXT1: u32 = 0x31545844
+const FOURCC_DXT3: u32 = 0x33545844
+const FOURCC_DXT5: u32 = 0x35545844
+
+const HEADER_SIZE: u64 = 128
+const FLAG_MIPMAP_COUNT: u32 = 0x00020000
+
+/// What the flipping needs from the file header.
+@repr(C)
+@derive(Copy)
+pub struct DdsHeader {
+    pub fourcc: u32
+    /// Stored as unsigned, but upstream reads it as signed.
+    pub mip_count: i32
+}
+
+/// Flips the colors of a DXT1 block, or those at the end of a DXT3 or DXT5 block:
+///   [0-1] color0.
+///   [2-3] color1.
+///   [4-7] color bitmap, 2 bits per pixel.
+/// So each of the bytes 4 to 7 is one line. `half` flips only the first two lines.
+priv fn flip_colors(mut data: [u8], at: u64, half: bool) {
+    if half {
+        std.slice.swap(mut data, at + 4, at + 5)
+    } else {
+        let lines = std.bytes.load_u32_le(data, at + 4)
+        std.bytes.store_u32_le_slice(mut data, at + 4, lines.swap_bytes())
+    }
+}
+
+/// Flips the first 8 bytes of a DXT3 block: an alpha bitmap with 4 bits per pixel, so two bytes
+/// per line.
+priv fn flip_alpha_dxt3(mut data: [u8], at: u64, half: bool) {
+    let lines_0_1 = std.bytes.load_u32_le(data, at)
+    if half {
+        std.bytes.store_u32_le_slice(mut data, at, lines_0_1.rotate_left(16))
+    } else {
+        let lines_2_3 = std.bytes.load_u32_le(data, at + 4)
+        std.bytes.store_u32_le_slice(mut data, at, lines_2_3.rotate_left(16))
+        std.bytes.store_u32_le_slice(mut data, at + 4, lines_0_1.rotate_left(16))
+    }
+}
+
+/// Reads two lines of a DXT5 alpha bitmap, and swaps them. A line has 4 codes of 3 bits.
+priv fn load_swapped_lines(data: [u8], at: u64) -> u32 {
+    let lines = std.bytes.load_u24_le(data, at)
+    ((lines & 0x000fff) << 12) | ((lines & 0xfff000) >> 12)
+}
+
+priv fn store_lines(mut data: [u8], at: u64, lines: u32) {
+    data[at] = lines.to_u8()
+    data[at + 1] = (lines >> 8).to_u8()
+    data[at + 2] = (lines >> 16).to_u8()
+}
+
+/// Flips the first 8 bytes of a DXT5 block:
+///   [0]   alpha0.
+///   [1]   alpha1.
+///   [2-7] alpha bitmap, 3 bits per pixel.
+/// The bitmap is a little endian number, from which the code of a pixel at (x,y) is
+/// `bits[3*(4*y+x)+2 .. 3*(4*y+x)+0]`. Two lines fit in three bytes. See
+/// http://www.opengl.org/registry/specs/EXT/texture_compression_s3tc.txt
+priv fn flip_alpha_dxt5(mut data: [u8], at: u64, half: bool) {
+    let line_1_0 = load_swapped_lines(data, at + 2)
+    if half {
+        store_lines(mut data, at + 2, line_1_0)
+    } else {
+        let line_3_2 = load_swapped_lines(data, at + 5)
+        store_lines(mut data, at + 2, line_3_2)
+        store_lines(mut data, at + 5, line_1_0)
+    }
+}
+
+priv fn flip_block(mut data: [u8], at: u64, fourcc: u32, half: bool) {
+    if fourcc == FOURCC_DXT1 {
+        flip_colors(mut data, at, half)
+        return
+    }
+    if fourcc == FOURCC_DXT3 {
+        flip_alpha_dxt3(mut data, at, half)
+    } else {
+        flip_alpha_dxt5(mut data, at, half)
+    }
+    flip_colors(mut data, at + 8, half)
+}
+
+/// Swaps the rows of blocks in the first half of a mip level with those in the second half.
+priv fn swap_rows(mut data: [u8], start: u64, row_len: u64, rows: u64) {
+    for y in 0..rows / 2 {
+        let a = start + y * row_len
+        let b = start + (rows - y - 1) * row_len
+        // Blocks are 8 or 16 bytes.
+        for i in 0..row_len / 8 {
+            let word = std.bytes.load_u64_le(data, a + i * 8)
+            std.bytes.store_u64_le_slice(mut data, a + i * 8, std.bytes.load_u64_le(data, b + i * 8))
+            std.bytes.store_u64_le_slice(mut data, b + i * 8, word)
+        }
+    }
+}
+
+priv fn is_power_of_2(n: i32) -> bool {
+    n & n.wrapping_sub(1) == 0
+}
+
+priv fn halved(size: i32) -> i32 {
+    if size > 1 { size >> 1 } else { 1 }
+}
+
+/// Flips a DXTC image vertically to fit the OpenGL convention, by flipping and swapping its
+/// blocks. Returns the number of valid mip levels.
+pub fn flip_image(mut data: [u8], width: i32, height: i32, levels: i32, fourcc: u32) -> i32 {
+    if width <= 0 || height <= 0 {
+        return 0
+    }
+    // Swapping rows of blocks only flips the smaller mip levels too when the height is a power
+    // of two. DXTC itself doesn't need that.
+    if !is_power_of_2(height) {
+        return 0
+    }
+    if fourcc != FOURCC_DXT1 && fourcc != FOURCC_DXT3 && fourcc != FOURCC_DXT5 {
+        return 0
+    }
+    let block_len: u64 = if fourcc == FOURCC_DXT1 { 8 } else { 16 }
+    let mip_width = width
+    let mip_height = height
+    let start: u64 = 0
+    for level in 0..levels {
+        let row_blocks = (mip_width.to_u64() + 3) / 4
+        let rows = (mip_height.to_u64() + 3) / 4
+        let blocks = row_blocks * rows
+        if blocks * block_len > data.len() - start {
+            // A malformed file has less data than its header says.
+            return level
+        }
+        if mip_height == 1 {
+            // Nothing to flip, here or in the levels after it.
+            break
+        }
+        for i in 0..blocks {
+            flip_block(mut data, start + i * block_len, fourcc, mip_height == 2)
+        }
+        swap_rows(mut data, start, row_blocks * block_len, rows)
+        start += blocks * block_len
+        mip_width = halved(mip_width)
+        mip_height = halved(mip_height)
+    }
+    levels
+}
+
+/// Reads the header of a DDS file. Returns false if the format can't be flipped: newer formats like
+/// BC7 have partition shapes that are not symmetrical.
+pub fn read_header(file: [u8], mut header: DdsHeader) -> bool {
+    if file.len() < HEADER_SIZE {
+        return false
+    }
+    let flags = std.bytes.load_u32_le(file, 8)
+    header.fourcc = std.bytes.load_u32_le(file, 84)
+    header.mip_count = 1
+    if flags & FLAG_MIPMAP_COUNT != 0 {
+        header.mip_count = std.bytes.load_u32_le(file, 28).to_i32()
+    }
+    header.fourcc == FOURCC_DXT1 || header.fourcc == FOURCC_DXT3 || header.fourcc == FOURCC_DXT5
+}
+
+@export("bld_format_dds_flip_image")
+pub fn export_flip_image(mut data: [u8], width: i32, height: i32, levels: i32, fourcc: u32) -> i32 {
+    flip_image(mut data, width, height, levels, fourcc)
+}
+
+@export("bld_format_dds_read_header")
+pub fn export_read_header(file: [u8], mut header: DdsHeader) -> bool {
+    read_header(file, mut header)
+}

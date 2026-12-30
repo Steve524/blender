@@ -1,0 +1,102 @@
+// SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-uses: source/blender/blenlib/BLI_math_base_c.hh@5d6297aaf04364773109743ff7b49e1d4cb7c2c6
+// port-uses: source/blender/blenlib/BLI_math_color_c.hh@20a70572dd36d003cf5936c688b0cb669b0c5b9a
+
+// Pixel conversions shared by the image buffer ports. They follow the inline functions in
+// `BLI_math_base_c.hh` and `BLI_math_color_c.hh`, which stay in C++ for their other users.
+
+namespace blender.imbuf.pixel
+
+@inline(always)
+pub fn unit_float_to_byte(value: f32) -> u8 {
+    if value <= 0.0 {
+        0
+    } else if value > 1.0 - 0.5 / 255.0 {
+        255
+    } else {
+        (255.0 * value + 0.5).to_u8()
+    }
+}
+
+@inline(always)
+pub fn byte_to_unit_float(value: u8) -> f32 {
+    value.to_f32() * (1.0 / 255.0)
+}
+
+/// Packs the low bytes of four values into a word.
+@inline(always)
+pub fn pack_bytes(v: simd<i32, 4>) -> u32 {
+    let a = std.simd.i32x4.to_array(v)
+    let low = a[0].to_u8().to_u32() | (a[1].to_u8().to_u32() << 8)
+    low | (a[2].to_u8().to_u32() << 16) | (a[3].to_u8().to_u32() << 24)
+}
+
+@inline(always)
+pub fn unpack_bytes(word: u32) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([
+        word.to_u8().to_f32(),
+        (word >> 8).to_u8().to_f32(),
+        (word >> 16).to_u8().to_f32(),
+        (word >> 24).to_u8().to_f32()
+    ])
+}
+
+/// `unit_float_to_byte` for a whole pixel. The clamp gives the same bytes as its comparisons.
+@inline(always)
+pub fn unit_floats_to_bytes(color: simd<f32, 4>) -> u32 {
+    let scaled = std.simd.f32x4.mul(color, std.simd.f32x4.splat(255.0))
+    let rounded = std.simd.f32x4.to_i32(std.simd.f32x4.add(scaled, std.simd.f32x4.splat(0.5)))
+    pack_bytes(std.simd.i32x4.clamp(rounded, 0, 255))
+}
+
+@inline(always)
+pub fn premultiplied_to_straight(color: simd<f32, 4>) -> simd<f32, 4> {
+    let alpha = std.simd.f32x4.lane(color, 3)
+    if alpha == 0.0 || alpha == 1.0 {
+        return color
+    }
+    let scale = 1.0 / alpha
+    std.simd.f32x4.mul(color, std.simd.f32x4.from_array([scale, scale, scale, 1.0]))
+}
+
+/// Truncates like `int(value)` does on x86, where NaN and values that are too large become the
+/// lowest integer.
+@inline(always)
+pub fn to_int(value: f32) -> i32 {
+    if value < 2147483648.0 { value.to_i32() } else { std.i32.MIN }
+}
+
+/// Loads the pixel with index `pixel` from an image with 1 to 4 float channels.
+/// Missing channels become 0, and a missing alpha becomes 1.
+@inline(always)
+pub fn load_floats(src: [f32], pixel: u64, channels: u64) -> simd<f32, 4> {
+    if channels == 4 {
+        std.simd.f32x4.load_slice(src, pixel * 4)
+    } else if channels == 3 {
+        let at = pixel * 3
+        if at + 4 <= src.len() {
+            // One load, except for the last pixel.
+            let wide = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(src, at))
+            return std.simd.f32x4.from_array([wide[0], wide[1], wide[2], 1.0])
+        }
+        std.simd.f32x4.from_array([src[at], src[at + 1], src[at + 2], 1.0])
+    } else if channels == 2 {
+        std.simd.f32x4.from_array([src[pixel * 2], src[pixel * 2 + 1], 0.0, 1.0])
+    } else {
+        std.simd.f32x4.from_array([src[pixel], 0.0, 0.0, 1.0])
+    }
+}
+
+@inline(always)
+pub fn store_floats(mut dst: [f32], pixel: u64, channels: u64, color: simd<f32, 4>) {
+    if channels == 4 {
+        std.simd.f32x4.store_slice(color, mut dst, pixel * 4)
+    } else {
+        for c in 0..channels {
+            dst[pixel * channels + c] = std.simd.f32x4.lane(color, c)
+        }
+    }
+}

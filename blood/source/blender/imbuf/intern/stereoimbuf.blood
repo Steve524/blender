@@ -1,0 +1,314 @@
+// SPDX-FileCopyrightText: 2015 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/imbuf/intern/stereoimbuf.cc@df749eec6ed013ab60fde7b69331cf8ba7596c4f
+// port-uses: source/blender/makesdna/DNA_scene_enums.h@1bf84d00a49bc63b6bdb947b0f978a2349a43a0e
+
+// Upstream writes out every mix of layout, pixel type and channel count. Here a layout only
+// decides which rows and pixels belong to which eye, and the copying is shared.
+// Rows count from the bottom of the image.
+
+namespace blender.imbuf.stereo
+
+// `eStereoDisplayMode` in `DNA_scene_enums.h`.
+const DISPLAY_ANAGLYPH: i32 = 0
+const DISPLAY_INTERLACE: i32 = 1
+const DISPLAY_SIDEBYSIDE: i32 = 3
+const DISPLAY_TOPBOTTOM: i32 = 4
+
+// `eStereo3dInterlaceType`. The third type is the checkerboard.
+const INTERLACE_ROW: i32 = 0
+const INTERLACE_COLUMN: i32 = 1
+const INTERLACE_CHECKERBOARD: i32 = 2
+
+/// How two views share one image. `width` and `height` are the size of one view.
+@repr(C)
+@derive(Copy)
+pub struct StereoLayout {
+    pub width: u64
+    pub height: u64
+    pub channels: u64
+    pub display: i32
+    pub interlace: i32
+    pub anaglyph: i32
+    /// Interlaced images start with the right view.
+    pub swap: bool
+    /// Side by side images have the right view on the left.
+    pub cross_eyed: bool
+}
+
+priv trait Channel {
+    /// `std::max`.
+    fn larger(a: Self, b: Self) -> Self;
+}
+
+impl Channel for u8 {
+    fn larger(a: u8, b: u8) -> u8 { if a < b { b } else { a } }
+}
+
+impl Channel for f32 {
+    fn larger(a: f32, b: f32) -> f32 { if a < b { b } else { a } }
+}
+
+@inline
+priv fn copy_run<T: std.Copy>(mut to: [T], to_start: u64, from: [T], from_start: u64, count: u64) {
+    for i in 0..count {
+        to[to_start + i] = from[from_start + i]
+    }
+}
+
+/// Copies every other pixel of a row that starts at `start`.
+@inline(always)
+priv fn copy_alternate_pixels<T: std.Copy>(
+    mut to: [T],
+    from: [T],
+    start: u64,
+    first: u64,
+    width: u64,
+    channels: u64
+) {
+    let x = first
+    while x < width {
+        for c in 0..channels {
+            to[start + x * channels + c] = from[start + x * channels + c]
+        }
+        x += 2
+    }
+}
+
+/// Copies what one view has in row `y`, between an interlaced image and an image with only that
+/// view.
+@inline
+priv fn copy_interlaced_row<T: std.Copy>(mut to: [T], from: [T], l: StereoLayout, is_right: bool, y: u64) {
+    let start = y * l.width * l.channels
+    let phase: u64 = if is_right != l.swap { 1 } else { 0 }
+    if l.interlace == INTERLACE_ROW {
+        if y % 2 == phase {
+            copy_run(mut to, start, from, start, l.width * l.channels)
+        }
+        return
+    }
+    if l.interlace != INTERLACE_COLUMN && l.interlace != INTERLACE_CHECKERBOARD {
+        return
+    }
+    let first = if l.interlace == INTERLACE_CHECKERBOARD { (phase + y) % 2 } else { phase }
+    // Other channel counts are left alone, as upstream does.
+    if l.channels == 1 {
+        copy_alternate_pixels(mut to, from, start, first, l.width, 1)
+    } else if l.channels == 3 {
+        copy_alternate_pixels(mut to, from, start, first, l.width, 3)
+    } else if l.channels == 4 {
+        copy_alternate_pixels(mut to, from, start, first, l.width, 4)
+    }
+}
+
+/// Where a row of one view starts in an image that has the views next to each other.
+@inline
+priv fn packed_row(l: StereoLayout, is_right: bool, y: u64) -> u64 {
+    let row_len = l.width * l.channels
+    if l.display == DISPLAY_SIDEBYSIDE {
+        y * row_len * 2 + (if is_right != l.cross_eyed { row_len } else { 0 })
+    } else {
+        // The left view is on top.
+        (if is_right { y } else { l.height + y }) * row_len
+    }
+}
+
+/// `r`, `g` and `b` are true for the color channels that come from the right view.
+@inline(always)
+priv fn write_anaglyph<T: Channel + std.Copy>(
+    mut stereo: [T],
+    left: [T],
+    right: [T],
+    channels: u64,
+    r: bool,
+    g: bool,
+    b: bool
+) {
+    for i in 0..left.len() / channels {
+        let at = i * channels
+        stereo[at] = if r { right[at] } else { left[at] }
+        stereo[at + 1] = if g { right[at + 1] } else { left[at + 1] }
+        stereo[at + 2] = if b { right[at + 2] } else { left[at + 2] }
+        if channels == 4 {
+            stereo[at + 3] = Channel.larger(left[at + 3], right[at + 3])
+        }
+    }
+}
+
+@inline(always)
+priv fn read_anaglyph<T: std.Copy>(
+    mut left: [T],
+    mut right: [T],
+    stereo: [T],
+    channels: u64,
+    r: bool,
+    g: bool,
+    b: bool
+) {
+    for i in 0..stereo.len() / channels {
+        let at = i * channels
+        if r { right[at] = stereo[at] } else { left[at] = stereo[at] }
+        if g { right[at + 1] = stereo[at + 1] } else { left[at + 1] = stereo[at + 1] }
+        if b { right[at + 2] = stereo[at + 2] } else { left[at + 2] = stereo[at + 2] }
+        if channels == 4 {
+            left[at + 3] = stereo[at + 3]
+            right[at + 3] = stereo[at + 3]
+        }
+    }
+}
+
+/// Red-cyan, green-magenta or yellow-blue glasses.
+@inline(always)
+priv fn write_anaglyph_channels<T: Channel + std.Copy>(
+    mut stereo: [T],
+    left: [T],
+    right: [T],
+    anaglyph: i32,
+    channels: u64
+) {
+    if anaglyph == 0 {
+        write_anaglyph(mut stereo, left, right, channels, false, true, true)
+    } else if anaglyph == 1 {
+        write_anaglyph(mut stereo, left, right, channels, true, false, true)
+    } else {
+        write_anaglyph(mut stereo, left, right, channels, false, false, true)
+    }
+}
+
+@inline(always)
+priv fn read_anaglyph_channels<T: std.Copy>(
+    mut left: [T],
+    mut right: [T],
+    stereo: [T],
+    anaglyph: i32,
+    channels: u64
+) {
+    if anaglyph == 0 {
+        read_anaglyph(mut left, mut right, stereo, channels, false, true, true)
+    } else if anaglyph == 1 {
+        read_anaglyph(mut left, mut right, stereo, channels, true, false, true)
+    } else {
+        read_anaglyph(mut left, mut right, stereo, channels, false, false, true)
+    }
+}
+
+/// Combines two views in `stereo`.
+priv fn write<T: Channel + std.Copy>(mut stereo: [T], left: [T], right: [T], l: StereoLayout) {
+    let row_len = l.width * l.channels
+    if l.display == DISPLAY_ANAGLYPH {
+        if l.channels == 3 {
+            write_anaglyph_channels(mut stereo, left, right, l.anaglyph, 3)
+        } else if l.channels == 4 {
+            write_anaglyph_channels(mut stereo, left, right, l.anaglyph, 4)
+        }
+    } else if l.display == DISPLAY_INTERLACE {
+        for y in 0..l.height {
+            copy_interlaced_row(mut stereo, left, l, false, y)
+            copy_interlaced_row(mut stereo, right, l, true, y)
+        }
+    } else if l.display == DISPLAY_SIDEBYSIDE || l.display == DISPLAY_TOPBOTTOM {
+        for y in 0..l.height {
+            copy_run(mut stereo, packed_row(l, false, y), left, y * row_len, row_len)
+            copy_run(mut stereo, packed_row(l, true, y), right, y * row_len, row_len)
+        }
+    }
+}
+
+/// Splits `stereo` into its views. Pixels that a view does not have are left as they are.
+priv fn read<T: std.Copy>(mut left: [T], mut right: [T], stereo: [T], l: StereoLayout) {
+    let row_len = l.width * l.channels
+    if l.display == DISPLAY_ANAGLYPH {
+        if l.channels == 3 {
+            read_anaglyph_channels(mut left, mut right, stereo, l.anaglyph, 3)
+        } else if l.channels == 4 {
+            read_anaglyph_channels(mut left, mut right, stereo, l.anaglyph, 4)
+        }
+    } else if l.display == DISPLAY_INTERLACE {
+        for y in 0..l.height {
+            copy_interlaced_row(mut left, stereo, l, false, y)
+            copy_interlaced_row(mut right, stereo, l, true, y)
+        }
+    } else if l.display == DISPLAY_SIDEBYSIDE || l.display == DISPLAY_TOPBOTTOM {
+        for y in 0..l.height {
+            copy_run(mut left, y * row_len, stereo, packed_row(l, false, y), row_len)
+            copy_run(mut right, y * row_len, stereo, packed_row(l, true, y), row_len)
+        }
+    }
+}
+
+pub fn write_bytes(mut stereo: [u8], left: [u8], right: [u8], l: StereoLayout) {
+    write(mut stereo, left, right, l)
+}
+
+pub fn write_floats(mut stereo: [f32], left: [f32], right: [f32], l: StereoLayout) {
+    write(mut stereo, left, right, l)
+}
+
+/// Upstream swaps the views when it reads interlaced bytes, but not floats. Kept as it is.
+pub fn read_bytes(mut left: [u8], mut right: [u8], stereo: [u8], l: StereoLayout) {
+    if l.display == DISPLAY_INTERLACE {
+        read(mut right, mut left, stereo, l)
+    } else {
+        read(mut left, mut right, stereo, l)
+    }
+}
+
+pub fn read_floats(mut left: [f32], mut right: [f32], stereo: [f32], l: StereoLayout) {
+    read(mut left, mut right, stereo, l)
+}
+
+/// Size of the image that holds two views of the given size.
+pub fn write_size(display: i32, squeezed: bool, mut width: u64, mut height: u64) {
+    if squeezed {
+        return
+    }
+    if display == DISPLAY_SIDEBYSIDE {
+        width = width.wrapping_mul(2)
+    } else if display == DISPLAY_TOPBOTTOM {
+        height = height.wrapping_mul(2)
+    }
+}
+
+/// Size of one view in an image of the given size.
+pub fn read_size(display: i32, squeezed: bool, mut width: u64, mut height: u64) {
+    if !squeezed {
+        return
+    }
+    if display == DISPLAY_SIDEBYSIDE {
+        width = width / 2
+    } else if display == DISPLAY_TOPBOTTOM {
+        height = height / 2
+    }
+}
+
+@export("bld_stereoimbuf_write_size")
+pub fn export_write_size(display: i32, squeezed: bool, mut width: u64, mut height: u64) {
+    write_size(display, squeezed, mut width, mut height)
+}
+
+@export("bld_stereoimbuf_read_size")
+pub fn export_read_size(display: i32, squeezed: bool, mut width: u64, mut height: u64) {
+    read_size(display, squeezed, mut width, mut height)
+}
+
+@export("bld_stereoimbuf_write_bytes")
+pub fn export_write_bytes(mut stereo: [u8], left: [u8], right: [u8], l: StereoLayout) {
+    write_bytes(mut stereo, left, right, l)
+}
+
+@export("bld_stereoimbuf_write_floats")
+pub fn export_write_floats(mut stereo: [f32], left: [f32], right: [f32], l: StereoLayout) {
+    write_floats(mut stereo, left, right, l)
+}
+
+@export("bld_stereoimbuf_read_bytes")
+pub fn export_read_bytes(mut left: [u8], mut right: [u8], stereo: [u8], l: StereoLayout) {
+    read_bytes(mut left, mut right, stereo, l)
+}
+
+@export("bld_stereoimbuf_read_floats")
+pub fn export_read_floats(mut left: [f32], mut right: [f32], stereo: [f32], l: StereoLayout) {
+    read_floats(mut left, mut right, stereo, l)
+}

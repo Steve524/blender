@@ -1,0 +1,358 @@
+// SPDX-FileCopyrightText: 2008 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenlib/intern/timecode.cc@f0fd0733911d22145f8e395b38d7540c93d0c7de
+
+/// Time-code string formatting.
+namespace blender.timecode
+
+// `eTimecodeStyles`. Any other value means the full SMPTE format.
+const STYLE_MINIMAL: i16 = 0
+const STYLE_SMPTE_MSF: i16 = 1
+const STYLE_MILLISECONDS: i16 = 3
+const STYLE_SECONDS_ONLY: i16 = 4
+const STYLE_SUBRIP: i16 = 100
+
+/// Appends one byte. The last byte of `out` is kept for the terminating zero, the rest is cut off.
+priv fn put(mut out: [u8], mut at: u64, c: u8) {
+    if at + 1 < out.len() {
+        out[at] = c
+        at += 1
+    }
+}
+
+priv fn finish(mut out: [u8], at: u64) -> u64 {
+    if at < out.len() {
+        out[at] = 0
+    }
+    at
+}
+
+/// Appends at least `digits` digits, padded with zeros.
+priv fn put_digits(mut out: [u8], mut at: u64, value: u64, digits: u64) {
+    let text: [u8; 20] = [0; 20]
+    let count: u64 = 0
+    let rest = value
+    while rest > 0 {
+        text[count] = (rest % 10).to_u8() + '0'
+        rest = rest / 10
+        count += 1
+    }
+    let pad = count
+    while pad < digits && at + 1 < out.len() {
+        put(mut out, mut at, '0')
+        pad += 1
+    }
+    while count > 0 {
+        count -= 1
+        put(mut out, mut at, text[count])
+    }
+}
+
+/// Same as `%0<width>d`: the sign counts towards the width.
+priv fn put_int(mut out: [u8], mut at: u64, value: i32, width: u64) {
+    if value < 0 {
+        put(mut out, mut at, '-')
+        put_digits(mut out, mut at, (-value.to_i64()).to_u64(), if width > 1 { width - 1 } else { 1 })
+    } else {
+        put_digits(mut out, mut at, value.to_u64(), if width > 1 { width } else { 1 })
+    }
+}
+
+/// Same as `%.2d`: the sign does not count.
+priv fn put_two_digits(mut out: [u8], mut at: u64, value: i32) {
+    if value < 0 {
+        put(mut out, mut at, '-')
+    }
+    put_digits(mut out, mut at, value.to_i64().abs().to_u64(), 2)
+}
+
+/// `:` and two digits.
+priv fn put_part(mut out: [u8], mut at: u64, value: i32) {
+    put(mut out, mut at, ':')
+    put_int(mut out, mut at, value, 2)
+}
+
+/// The digits before the decimal point of `mantissa * 2^shift`, for values of 2^24 and up.
+priv fn put_large(mut out: [u8], mut at: u64, mantissa: u32, shift: u64) {
+    let limbs: [u32; 5] = [0; 5]
+    let wide = mantissa.to_u64() << (shift % 32)
+    limbs[shift / 32] = wide.to_u32()
+    limbs[shift / 32 + 1] = (wide >> 32).to_u32()
+    let text: [u8; 40] = [0; 40]
+    let count: u64 = 0
+    while true {
+        let carry: u64 = 0
+        let any: u32 = 0
+        for i in 0..5 {
+            let x = (carry << 32) | limbs[4 - i].to_u64()
+            limbs[4 - i] = (x / 10).to_u32()
+            carry = x % 10
+            any = any | limbs[4 - i]
+        }
+        text[count] = carry.to_u8() + '0'
+        count += 1
+        if any == 0 {
+            break
+        }
+    }
+    while count > 0 {
+        count -= 1
+        put(mut out, mut at, text[count])
+    }
+}
+
+/// Same as `%0<width>.<precision>f`: exact digits, with ties rounded to even.
+priv fn put_fixed(mut out: [u8], mut at: u64, value: f32, full_width: u64, precision: u64) {
+    let width = full_width
+    let bits = value.to_bits()
+    let negative = (bits >> 31) != 0
+    let exponent = (bits >> 23) & 0xff
+    let mantissa = bits & 0x7fffff
+    if exponent == 0xff {
+        let name: [u8] = if mantissa == 0 { b"inf" } else if bits == 0xffc00000 { b"nan(ind)" } else { b"nan" }
+        // These are padded with spaces.
+        let pad = name.len() + (if negative { 1 } else { 0 })
+        while pad < width && at + 1 < out.len() {
+            put(mut out, mut at, ' ')
+            pad += 1
+        }
+        if negative {
+            put(mut out, mut at, '-')
+        }
+        for c in name {
+            put(mut out, mut at, c)
+        }
+        return
+    }
+    if negative {
+        put(mut out, mut at, '-')
+        // The sign counts towards the width.
+        width = if width > 0 { width - 1 } else { 0 }
+    }
+    if exponent != 0 {
+        mantissa = mantissa | 0x800000
+    } else {
+        exponent = 1
+    }
+
+    // The digits after the point, from the fraction as `scale` binary places in 32-bit limbs.
+    let digits: [u8; 152] = [0; 152]
+    let kept: u64 = if precision < 150 { precision } else { 150 }
+    let whole: u64 = 0
+    let is_large = exponent >= 150
+    if !is_large {
+        let scale = (150 - exponent).to_u64()
+        whole = if scale < 64 { mantissa.to_u64() >> scale } else { 0 }
+        let one: u32 = 1
+        let fraction = if scale < 32 { mantissa & ((one << scale.to_u32()) - 1) } else { mantissa }
+        let limbs: [u32; 5] = [0; 5]
+        limbs[0] = fraction
+        let top = scale / 32
+        let top_bits = (scale % 32).to_u32()
+        for i in 0..kept {
+            let carry: u64 = 0
+            for j in 0..5 {
+                let x = limbs[j].to_u64() * 10 + carry
+                limbs[j] = x.to_u32()
+                carry = x >> 32
+            }
+            // What went past the binary point is the next digit.
+            let digit = limbs[top] >> top_bits
+            limbs[top] = limbs[top] - (digit << top_bits)
+            if top + 1 < 5 {
+                digit = digit | (limbs[top + 1] << (31 - top_bits) << 1)
+                limbs[top + 1] = 0
+            }
+            digits[i] = digit.to_u8()
+        }
+        // Compare what is left with a half.
+        let half_limb = (scale - 1) / 32
+        let half = one << ((scale - 1) % 32).to_u32()
+        let is_half = (limbs[half_limb] & half) != 0
+        limbs[half_limb] = limbs[half_limb] & ~half
+        let below = limbs[0] | limbs[1] | limbs[2] | limbs[3] | limbs[4]
+        let last_is_odd = if kept > 0 { digits[kept - 1] % 2 == 1 } else { whole % 2 == 1 }
+        if is_half && (below != 0 || last_is_odd) {
+            let i = kept
+            let carry = true
+            while carry && i > 0 {
+                i -= 1
+                if digits[i] == 9 {
+                    digits[i] = 0
+                } else {
+                    digits[i] = digits[i] + 1
+                    carry = false
+                }
+            }
+            if carry {
+                whole += 1
+            }
+        }
+    }
+
+    if is_large {
+        put_large(mut out, mut at, mantissa, (exponent - 150).to_u64())
+    } else {
+        let tail = if precision > 0 { precision + 1 } else { 0 }
+        put_digits(mut out, mut at, whole, if width > tail + 1 { width - tail } else { 1 })
+    }
+    if precision > 0 {
+        put(mut out, mut at, '.')
+        for i in 0..kept {
+            put(mut out, mut at, digits[i] + '0')
+        }
+        let i = kept
+        while i < precision && at + 1 < out.len() {
+            put(mut out, mut at, '0')
+            i += 1
+        }
+    }
+}
+
+/// Truncates like the x86 conversion C++ uses: out of range and NaN give the lowest `i32`.
+priv fn trunc_f32(x: f32) -> i32 {
+    if x >= -2147483648.0 && x < 2147483648.0 { x.to_i32() } else { std.i32.MIN }
+}
+
+priv fn trunc_f64(x: f64) -> i32 {
+    if x > -2147483649.0 && x < 2147483648.0 { x.to_i32() } else { std.i32.MIN }
+}
+
+priv fn round_f32(x: f32) -> i32 { trunc_f32((x + 0.5).floor()) }
+
+/// Decimal places for a brevity level.
+@overflow(wrap)
+priv fn decimal_places(brevity_level: i32) -> u64 {
+    if brevity_level > 0 {
+        return 1
+    }
+    let places = 1 - brevity_level
+    // `printf` uses 6 when the precision is negative.
+    if places < 0 { 6 } else { places.to_u64() }
+}
+
+/// Returns the length written. `out` always ends with a zero, longer text is cut off.
+@export("bld_timecode_from_time")
+@overflow(wrap)
+pub fn from_time(mut out: [u8], brevity_level: i32, time_seconds: f32, fps: f64, style: i16) -> u64 {
+    let at: u64 = 0
+    if style == STYLE_SECONDS_ONLY {
+        return from_time_seconds(mut out, brevity_level, time_seconds)
+    }
+    let time = time_seconds
+    if time < 0.0 {
+        put(mut out, mut at, '-')
+        time = -time
+    }
+    let hours: i32 = 0
+    let minutes: i32 = 0
+    if time >= 3600.0 {
+        hours = trunc_f32(time) / 3600
+        time = time % 3600.0
+    }
+    if time >= 60.0 {
+        minutes = trunc_f32(time) / 60
+        time = time % 60.0
+    }
+    let seconds: i32 = 0
+    let frames: i32 = 0
+    if brevity_level <= 0 {
+        seconds = trunc_f32(time)
+        frames = round_f32(((time.to_f64() - seconds.to_f64()) * fps).to_f32())
+    } else {
+        seconds = round_f32(time)
+    }
+    if hours != 0 {
+        put_int(mut out, mut at, hours, 2)
+        put(mut out, mut at, ':')
+    }
+
+    match style {
+        STYLE_MINIMAL => {
+            put_int(mut out, mut at, minutes, 2)
+            put_part(mut out, mut at, seconds)
+            if brevity_level <= 0 {
+                put(mut out, mut at, '+')
+                put_int(mut out, mut at, frames, 2)
+            }
+        }
+        STYLE_SMPTE_MSF => {
+            put_int(mut out, mut at, minutes, 2)
+            put_part(mut out, mut at, seconds)
+            put_part(mut out, mut at, frames)
+        }
+        STYLE_MILLISECONDS => {
+            let places = decimal_places(brevity_level)
+            put_int(mut out, mut at, minutes, 2)
+            put(mut out, mut at, ':')
+            put_fixed(mut out, mut at, time, places + 3, places)
+        }
+        STYLE_SUBRIP => {
+            if hours == 0 {
+                put_int(mut out, mut at, 0, 2)
+                put(mut out, mut at, ':')
+            }
+            put_int(mut out, mut at, minutes, 2)
+            put_part(mut out, mut at, seconds)
+            put(mut out, mut at, ',')
+            let ms = round_f32((time - seconds.to_f32()) * 1000.0)
+            put_int(mut out, mut at, ms, decimal_places(brevity_level))
+        }
+        _ => {
+            if hours == 0 {
+                put_int(mut out, mut at, 0, 2)
+                put(mut out, mut at, ':')
+            }
+            put_int(mut out, mut at, minutes, 2)
+            put_part(mut out, mut at, seconds)
+            put_part(mut out, mut at, frames)
+        }
+    }
+    finish(mut out, at)
+}
+
+/// Formats as `hr:min:sec.hundredths`, without the hours when they are zero.
+@export("bld_timecode_from_time_simple")
+pub fn from_time_simple(mut out: [u8], time_seconds: f64) -> u64 {
+    let at: u64 = 0
+    let total = trunc_f64(time_seconds)
+    let hours = total / 3600
+    if hours != 0 {
+        put_two_digits(mut out, mut at, hours)
+        put(mut out, mut at, ':')
+    }
+    put_two_digits(mut out, mut at, (total / 60) % 60)
+    put(mut out, mut at, ':')
+    put_two_digits(mut out, mut at, total % 60)
+    put(mut out, mut at, '.')
+    put_two_digits(mut out, mut at, trunc_f64((time_seconds % 1.0) * 100.0))
+    finish(mut out, at)
+}
+
+/// Formats as seconds, with whole numbers when `brevity_level` is 1 or more.
+@export("bld_timecode_from_time_seconds")
+pub fn from_time_seconds(mut out: [u8], brevity_level: i32, time_seconds: f32) -> u64 {
+    let at: u64 = 0
+    if brevity_level <= 0 {
+        put_fixed(mut out, mut at, time_seconds, 0, decimal_places(brevity_level))
+    } else {
+        put_int(mut out, mut at, round_f32(time_seconds), 0)
+    }
+    finish(mut out, at)
+}
+
+test "formats" {
+    let out: [u8; 32] = [0; 32]
+    let n = from_time(mut out, 0, 3725.5, 24.0, STYLE_MINIMAL)
+    assert std.bytes.eq(out[0..n], b"01:02:05+12")
+    n = from_time(mut out, -1, -65.25, 24.0, STYLE_MILLISECONDS)
+    assert std.bytes.eq(out[0..n], b"-01:05.25")
+    n = from_time_seconds(mut out, 0, 0.25)
+    assert std.bytes.eq(out[0..n], b"0.2")
+    n = from_time_seconds(mut out, 0, 16777216.0)
+    assert std.bytes.eq(out[0..n], b"16777216.0")
+    n = from_time_simple(mut out, 61.5)
+    assert std.bytes.eq(out[0..n], b"01:01.50")
+}

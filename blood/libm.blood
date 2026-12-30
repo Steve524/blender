@@ -1,0 +1,43 @@
+// SPDX-FileCopyrightText: 2026 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// The math functions of the C library, the same ones C++ calls.
+/// Blood has its own, but those are slower and round differently.
+namespace blender.libm
+
+pub extern service F32 {
+    fn sin(x: f32) -> f32 = "sinf"
+    fn cos(x: f32) -> f32 = "cosf"
+    fn tan(x: f32) -> f32 = "tanf"
+    fn asin(x: f32) -> f32 = "asinf"
+    fn acos(x: f32) -> f32 = "acosf"
+    fn atan(x: f32) -> f32 = "atanf"
+    fn sinh(x: f32) -> f32 = "sinhf"
+    fn cosh(x: f32) -> f32 = "coshf"
+    fn tanh(x: f32) -> f32 = "tanhf"
+    fn exp(x: f32) -> f32 = "expf"
+    fn log(x: f32) -> f32 = "logf"
+    fn log10(x: f32) -> f32 = "log10f"
+    fn log2(x: f32) -> f32 = "log2f"
+    fn pow(x: f32, y: f32) -> f32 = "powf"
+    fn atan2(x: f32, y: f32) -> f32 = "atan2f"
+}
+
+pub extern service F64 {
+    fn sin(x: f64) -> f64 = "sin"
+    fn cos(x: f64) -> f64 = "cos"
+    fn tan(x: f64) -> f64 = "tan"
+    fn asin(x: f64) -> f64 = "asin"
+    fn acos(x: f64) -> f64 = "acos"
+    fn atan(x: f64) -> f64 = "atan"
+    fn sinh(x: f64) -> f64 = "sinh"
+    fn cosh(x: f64) -> f64 = "cosh"
+    fn tanh(x: f64) -> f64 = "tanh"
+    fn exp(x: f64) -> f64 = "exp"
+    fn log(x: f64) -> f64 = "log"
+    fn log10(x: f64) -> f64 = "log10"
+    fn log2(x: f64) -> f64 = "log2"
+    fn pow(x: f64, y: f64) -> f64 = "pow"
+    fn atan2(x: f64, y: f64) -> f64 = "atan2"
+}

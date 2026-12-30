@@ -1,0 +1,1337 @@
+// SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenlib/intern/path_utils.cc@7815c73a68fe0d7544840f5e82c5a76c52b3ccd2
+// port-uses: source/blender/blenlib/BLI_path_utils.hh@c87af36efe0e79d25d328878daca76a22f358e17
+
+/// File paths. C++ talks to the system: the environment, the file system and UTF-16 conversion.
+///
+/// A `path: [u8]` is text without its terminating zero. A `mut buffer: [u8]` is all the space there
+/// is, with the text and its terminating zero at the start.
+namespace blender.path_utils
+
+/// Size of the buffers for whole paths.
+const FILE_MAX: u64 = 1024
+
+priv fn on_windows() -> bool { std.os.target() is .Windows }
+
+/// The slash of this system.
+@inline(always)
+priv fn sep() -> u8 { if on_windows() { '\\' } else { '/' } }
+
+/// The slash of other systems.
+@inline(always)
+priv fn alt_sep() -> u8 { if on_windows() { '/' } else { '\\' } }
+
+/// A slash on any system.
+@inline(always)
+priv fn is_slash(c: u8) -> bool { c == '/' || c == '\\' }
+
+/// A slash on this system. Only Windows accepts both.
+@inline(always)
+priv fn is_native_slash(c: u8) -> bool { c == sep() || (on_windows() && c == '/') }
+
+@inline(always)
+priv fn at(path: [u8], i: u64) -> u8 { if i < path.len() { path[i] } else { 0 } }
+
+priv fn is_alpha(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+/// The text in a buffer.
+priv fn text_of(buffer: [u8]) -> [u8] from { buffer } { buffer[0..blender.text.len(buffer)] }
+
+// ---------------------------------------------------------------------------
+// Kinds of paths.
+
+/// Relative to the blend file.
+priv fn is_blend_relative(path: [u8]) -> bool { at(path, 0) == '/' && at(path, 1) == '/' }
+
+priv fn is_unc(path: [u8]) -> bool { at(path, 0) == '\\' && at(path, 1) == '\\' }
+
+/// Begins with a drive, such as `C:`.
+priv fn has_drive(path: [u8]) -> bool { is_alpha(at(path, 0)) && at(path, 1) == ':' }
+
+/// Absolute on Windows. A drive is enough, since `C:` is valid on its own.
+priv fn is_abs_windows(path: [u8]) -> bool { has_drive(path) || is_unc(path) }
+
+/// Length of the `\\` or `\\?\` that marks a UNC path, or zero.
+priv fn unc_prefix_len(path: [u8]) -> u64 {
+    if !is_unc(path) {
+        0
+    } else if at(path, 2) == '?' && at(path, 3) == '\\' {
+        4
+    } else {
+        2
+    }
+}
+
+const KIND_BLEND_RELATIVE: u32 = 1
+const KIND_UNC: u32 = 2
+const KIND_DRIVE: u32 = 4
+const KIND_DRIVE_ONLY: u32 = 8
+const KIND_DRIVE_WITH_SLASH: u32 = 16
+
+/// All kinds a path is, from its first bytes. Bytes after the end are zero.
+@export("bld_path_utils_kind")
+pub fn kind(c0: u8, c1: u8, c2: u8) -> u32 {
+    let path: [u8; 3] = [c0, c1, c2]
+    let r: u32 = 0
+    if is_blend_relative(path) { r = r | KIND_BLEND_RELATIVE }
+    if is_unc(path) { r = r | KIND_UNC }
+    if has_drive(path) {
+        r = r | KIND_DRIVE
+        if c2 == 0 { r = r | KIND_DRIVE_ONLY }
+        if is_slash(c2) { r = r | KIND_DRIVE_WITH_SLASH }
+    }
+    r
+}
+
+// ---------------------------------------------------------------------------
+// Slashes.
+
+/// Index of the first slash, or the length.
+priv fn first_slash(path: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < path.len() && !is_slash(path[i]) {
+        i += 1
+    }
+    i
+}
+
+/// Start of the part after the last slash.
+priv fn basename_start(path: [u8]) -> u64 {
+    let i = path.len()
+    while i > 0 && !is_slash(path[i - 1]) {
+        i -= 1
+    }
+    i
+}
+
+@export("bld_path_utils_slash_find")
+pub fn slash_find(path: [u8]) -> u64 { first_slash(path) }
+
+@export("bld_path_utils_basename")
+pub fn basename(path: [u8]) -> u64 { basename_start(path) }
+
+/// Adds a slash at the end if there is none and it fits. Returns the new length.
+priv fn ensure_slash(mut buffer: [u8], path_len: u64) -> u64 {
+    if (path_len == 0 || !is_native_slash(buffer[path_len - 1])) && path_len + 1 < buffer.len() {
+        buffer[path_len] = sep()
+        buffer[path_len + 1] = 0
+        return path_len + 1
+    }
+    path_len
+}
+
+@export("bld_path_utils_slash_ensure")
+pub fn slash_ensure(mut buffer: [u8], path_len: u64) -> u64 { ensure_slash(mut buffer, path_len) }
+
+/// Length without the slashes at the end.
+priv fn len_without_slashes(path: [u8]) -> u64 {
+    let n = path.len()
+    while n > 0 && is_native_slash(path[n - 1]) {
+        n -= 1
+    }
+    n
+}
+
+@export("bld_path_utils_slash_rstrip")
+pub fn slash_rstrip(mut path: [u8]) {
+    for i in len_without_slashes(path)..path.len() {
+        path[i] = 0
+    }
+}
+
+/// Number of slashes at the start.
+priv fn leading_slashes(path: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < path.len() && is_native_slash(path[i]) {
+        i += 1
+    }
+    i
+}
+
+@export("bld_path_utils_slash_skip")
+pub fn slash_skip(path: [u8]) -> u64 { leading_slashes(path) }
+
+/// Makes the slashes native, but keeps the start, which may be a UNC or blend file prefix.
+priv fn make_slashes_native(mut path: [u8]) {
+    let start = if on_windows() { std.num.min(path.len(), 2) } else { unc_prefix_len(path) }
+    blender.text.replace_byte(mut path[start..], alt_sep(), sep())
+}
+
+@export("bld_path_utils_slash_native")
+pub fn slash_native(mut path: [u8]) { make_slashes_native(mut path) }
+
+/// Makes all native slashes into `/`.
+priv fn make_slashes_forward(mut path: [u8]) {
+    if sep() != '/' {
+        blender.text.replace_byte(mut path, sep(), '/')
+    }
+}
+
+@export("bld_path_utils_slash_forward_from_native")
+pub fn slash_forward_from_native(mut path: [u8]) { make_slashes_forward(mut path) }
+
+// ---------------------------------------------------------------------------
+// Normalize.
+
+/// Whether `..` is a whole component at `i`.
+priv fn is_parent_dir(path: [u8], i: u64) -> bool {
+    at(path, i) == '.' && at(path, i + 1) == '.' && (at(path, i + 2) == sep() || at(path, i + 2) == 0)
+}
+
+/// Index of the first `/../` at or after `from`, or a `/..` at the end. The length if not found.
+priv fn find_parent_dir(path: [u8], from: u64) -> u64 {
+    let i = from
+    while i + 3 <= path.len() {
+        if path[i] == sep() && is_parent_dir(path, i + 1) {
+            return i
+        }
+        i += 1
+    }
+    path.len()
+}
+
+/// Removes `count` bytes at `i` from the text of length `path_len`, and moves the rest back.
+priv fn remove(mut buffer: [u8], mut path_len: u64, i: u64, count: u64) {
+    blender.text.move_bytes(mut buffer, i, i + count, path_len - i - count + 1)
+    path_len -= count
+}
+
+/// Removes `//`, `/./` and a `./` at the start.
+priv fn remove_redundant(mut path: [u8], mut path_len: u64, is_relative: bool) {
+    let i = path_len
+    while i > 1 {
+        i -= 1
+        if path[i] != sep() {
+            continue
+        }
+        let end = i
+        while i > 0 {
+            if path[i - 1] == sep() {
+                i -= 1
+            } else if i >= 2 && path[i - 1] == '.' && path[i - 2] == sep() {
+                i -= 2
+            } else {
+                break
+            }
+        }
+        if i < end {
+            remove(mut path, mut path_len, i, end - i)
+        }
+    }
+    if is_relative && path_len > 2 && path[0] == '.' && path[1] == sep() {
+        remove(mut path, mut path_len, 0, 2)
+    }
+}
+
+/// Collapses `<parent>/<child>/../` to `<parent>/`. Any `..` at the start are kept, since there is
+/// nothing to collapse them with. Returns where the path continues after those.
+priv fn collapse_parents(mut path: [u8], mut path_len: u64, first: u64) -> u64 {
+    // The end of the `..` components at the start. It is one past the zero when the last one has no
+    // slash after it.
+    let base = first
+    while base < path_len && is_parent_dir(path[0..path_len], base) {
+        base += 3
+    }
+    if base >= path_len {
+        return base
+    }
+    let start = base
+    while true {
+        let found = find_parent_dir(path[0..path_len], start)
+        if found >= path_len {
+            break
+        }
+        start = found + 1
+
+        // Step over all `..` in a row.
+        let end_all = start
+        while true {
+            end_all += 3
+            if end_all >= path_len || !is_parent_dir(path[0..path_len], end_all) {
+                break
+            }
+        }
+        // Step back one directory for each of them, but not past `base`.
+        let end = start
+        while true {
+            while true {
+                start -= 1
+                if start <= base || path[start - 1] == sep() {
+                    break
+                }
+            }
+            end += 3
+            if start == base || end >= end_all {
+                break
+            }
+        }
+        if end > path_len {
+            end -= 1
+            end_all -= 1
+        }
+        remove(mut path, mut path_len, start, end - start)
+        // Other `..` may have been moved to the front, they can't be collapsed.
+        if start == base && end != end_all {
+            base += end_all - end
+            start = if base < path_len { base } else { base - 1 }
+        }
+    }
+    base
+}
+
+/// Removes redundant parts of the path. It never gets longer. Returns the new length.
+priv fn normalize_path(mut buffer: [u8], check_blend_relative: bool) -> u64 {
+    let total = blender.text.len(buffer)
+    // Where the part to normalize starts.
+    let offset: u64 = 0
+    if check_blend_relative && is_blend_relative(buffer) {
+        offset = 2
+        let extra: u64 = 0
+        while at(buffer, offset + extra) == sep() {
+            extra += 1
+        }
+        if extra > 0 {
+            remove(mut buffer, mut total, offset, extra)
+        }
+    } else if on_windows() {
+        // Keep the slash after the prefix, so that more slashes are seen as doubles.
+        let unc_len = unc_prefix_len(buffer)
+        if unc_len > 0 {
+            offset = unc_len - 1
+        } else if has_drive(buffer) {
+            offset = 2
+        }
+    }
+    offset + normalize_part(mut buffer[offset..], total - offset, offset == 0)
+}
+
+priv fn normalize_part(mut path: [u8], full_len: u64, is_whole: bool) -> u64 {
+    let path_len = full_len
+    let is_relative = path_len > 0 && path[0] != sep()
+    remove_redundant(mut path, mut path_len, is_relative)
+
+    let first: u64 = 0
+    while first < path_len && path[first] == sep() {
+        first += 1
+    }
+    let base = collapse_parents(mut path, mut path_len, first)
+
+    if is_relative {
+        if path_len == 0 && is_whole {
+            path[0] = '.'
+            path[1] = 0
+            path_len = 1
+        }
+    } else if base != first {
+        // Support for odd paths: `/../home/me` is the same as `/home/me`, as in Python.
+        let start = if base > path_len { base - 1 } else { base }
+        remove(mut path, mut path_len, first, start - first)
+    }
+    path_len
+}
+
+@export("bld_path_utils_normalize")
+pub fn normalize(mut buffer: [u8], check_blend_relative: bool) -> u64 {
+    normalize_path(mut buffer, check_blend_relative)
+}
+
+@export("bld_path_utils_normalize_dir")
+pub fn normalize_dir(mut buffer: [u8]) -> u64 {
+    // An empty path would become `/`.
+    if buffer[0] == 0 {
+        return 0
+    }
+    let path_len = normalize_path(mut buffer, true)
+    ensure_slash(mut buffer, path_len)
+}
+
+/// Normalizes an absolute path for the system, without a slash at the end.
+@export("bld_path_utils_canonicalize")
+pub fn canonicalize(mut buffer: [u8]) -> u64 {
+    if on_windows() {
+        let n = blender.text.len(buffer)
+        make_slashes_native(mut buffer[0..n])
+    }
+    let path_len = normalize_path(mut buffer, false)
+    if path_len > 1 && buffer[path_len - 1] == sep() {
+        // Don't make `C:\` into `C:`, which is not a directory.
+        let prefix_len = if has_drive(buffer) { 2 } else { unc_prefix_len(buffer) }
+        if !on_windows() || prefix_len + 1 < path_len {
+            path_len -= 1
+            buffer[path_len] = 0
+        }
+    }
+    path_len
+}
+
+// ---------------------------------------------------------------------------
+// UTF-16 paths from Windows.
+
+priv fn is_wide_slash(c: u16) -> bool { c == '\\' || c == '/' }
+
+/// Index of the next backslash, or of the zero.
+priv fn wide_backslash(path: [u16], from: u64) -> u64 {
+    let i = from
+    while path[i] != 0 && path[i] != '\\' {
+        i += 1
+    }
+    i
+}
+
+/// Makes `\\?\UNC\server\share` and `\\?\C:\` shorter, and ends a path to a share with a slash.
+/// The buffer has space for the text of length `path_len`, a slash and a zero.
+@export("bld_path_utils_normalize_unc_16")
+pub fn normalize_unc_16(mut path: [u16], path_len: u64) {
+    if path_len > 3 && path[0] == '\\' && path[1] == '\\' && path[2] == '?' && is_wide_slash(path[3]) {
+        if path_len > 5 && path[5] == ':' {
+            std.slice.copy_within(mut path, 0, 4, path_len - 3)
+        } else if path_len > 7 && path[4] == 'U' && path[5] == 'N' && path[6] == 'C' && is_wide_slash(path[7]) {
+            std.slice.copy_within(mut path, 2, 8, path_len - 7)
+        }
+    }
+    // Shorter than a prefix.
+    if path[0] == 0 || path[1] == 0 {
+        return
+    }
+    let server_end = wide_backslash(path, 2)
+    if path[server_end] != 0 {
+        let share_end = wide_backslash(path, server_end + 1)
+        if path[share_end] == 0 {
+            path[share_end] = '\\'
+            path[share_end + 1] = 0
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Relative and absolute paths.
+
+/// Whether both are on the same drive or the same share.
+priv fn is_same_root(path: [u8], base: [u8]) -> bool {
+    if path.len() <= 2 {
+        return true
+    }
+    if is_unc(base) != is_unc(path) {
+        return false
+    }
+    if !is_unc(path) {
+        return at(base, 1) != ':' || at(path, 1) != ':' ||
+            blender.text.to_lower(at(base, 0)) == blender.text.to_lower(at(path, 0))
+    }
+    // Names of servers and shares ignore case, and either slash may be used.
+    let slashes: u64 = 0
+    for i in 0..base.len() {
+        if slashes >= 4 {
+            break
+        }
+        let c = at(path, i)
+        if is_slash(base[i]) {
+            slashes += 1
+            // The path is the share itself.
+            if c == 0 && slashes == 4 {
+                break
+            }
+            if !is_slash(c) {
+                return false
+            }
+        } else if blender.text.to_lower(base[i]) != blender.text.to_lower(c) {
+            return false
+        }
+    }
+    true
+}
+
+/// Makes the path in the buffer relative to the directory part of `base_path`. The buffer is also
+/// normalized when that fails after the first checks.
+priv fn make_relative(mut buffer: [u8], base_path: [u8], walk_up: bool, blend_relative: bool) -> bool {
+    if is_blend_relative(buffer) || base_path.len() == 0 {
+        return false
+    }
+    let base: [u8; 1024] = [0; 1024]
+    let base_len = blender.text.copy(mut base, base_path)
+    let path_len = blender.text.len(buffer)
+    if on_windows() && !is_same_root(buffer[0..path_len], base[0..base_len]) {
+        return false
+    }
+
+    // Normalizing needs native slashes.
+    let base_start = unc_prefix_len(base)
+    blender.text.replace_byte(mut base[base_start..base_len], alt_sep(), sep())
+    let path_start = unc_prefix_len(buffer)
+    blender.text.replace_byte(mut buffer[path_start..path_len], alt_sep(), sep())
+    path_len = normalize_path(mut buffer, true)
+    base_len = normalize_path(mut base, true)
+    make_slashes_forward(mut base[0..base_len])
+    make_slashes_forward(mut buffer[0..path_len])
+
+    // Only the directory of the base counts, with its slash.
+    base_len = basename_start(base[0..base_len])
+    if base_len == 0 {
+        return false
+    }
+
+    // Find the components at the start that are the same.
+    let base_offset: u64 = 0
+    let path_offset: u64 = 0
+    let i: u64 = 0
+    while i < base_len && is_same_char(base[i], at(buffer[0..path_len], i)) {
+        i += 1
+        if base[i - 1] == '/' {
+            base_offset = i
+            path_offset = i
+        }
+    }
+    if i >= path_len && i < base_len && base[i] == '/' {
+        // The path is the base directory itself, or one of its parents.
+        base_offset = i + 1
+        path_offset = i
+    }
+    if base_offset == 0 {
+        return false
+    }
+
+    let result: [u8; 1024] = [0; 1024]
+    let n: u64 = 0
+    if blend_relative {
+        blender.text.append(mut result, mut n, b"//")
+    }
+    let result_start = n
+    // Walk up for each component that is left in the base directory.
+    for k in base_offset..base_len {
+        if base[k] == '/' {
+            if !walk_up {
+                return false
+            }
+            blender.text.append(mut result, mut n, b"../")
+        }
+    }
+    blender.text.append(mut result, mut n, buffer[path_offset..path_len])
+    if on_windows() {
+        blender.text.replace_byte(mut result[result_start..n], '/', '\\')
+    }
+    let _ = blender.text.copy(mut buffer, result[0..n])
+    true
+}
+
+@inline(always)
+priv fn is_same_char(a: u8, b: u8) -> bool {
+    if on_windows() { blender.text.to_lower(a) == blender.text.to_lower(b) } else { a == b }
+}
+
+/// Makes the path relative to a blend file. `root` is the default drive, such as `C:\`, for a base
+/// without one. It is empty when it is not needed.
+@export("bld_path_utils_rel")
+pub fn rel(mut buffer: [u8], base_path: [u8], root: [u8]) {
+    if root.len() == 0 {
+        let _ = make_relative(mut buffer, base_path, true, true)
+        return
+    }
+    let base: [u8; 1024] = [0; 1024]
+    let n: u64 = 0
+    blender.text.append(mut base, mut n, if is_slash(base_path[0]) { root[0..2] } else { root })
+    blender.text.append(mut base, mut n, base_path)
+    let _ = make_relative(mut buffer, base[0..n], true, true)
+}
+
+/// Writes the path relative to `base_dir`. `out` may be empty.
+@export("bld_path_utils_relative_to")
+pub fn relative_to(path: [u8], base_dir: [u8], walk_up: bool, mut out: [u8]) -> bool {
+    if out.len() > 0 {
+        out[0] = 0
+    }
+    if base_dir.len() == 0 {
+        return false
+    }
+    // Without a slash at the end it would be a file.
+    let base: [u8; 1024] = [0; 1024]
+    let base_len = blender.text.copy(mut base, base_dir)
+    base_len = ensure_slash(mut base, base_len)
+    let result: [u8; 1024] = [0; 1024]
+    let _ = blender.text.copy(mut result, path)
+    if !make_relative(mut result, base[0..base_len], walk_up, false) {
+        return false
+    }
+    let _ = blender.text.copy(mut out, text_of(result))
+    true
+}
+
+/// Makes a path absolute, using the directory of `base_path` for one that begins with `//`. `root`
+/// is the default drive, for a path without one, and empty when it is not needed. Returns whether
+/// the path was relative to the base.
+@export("bld_path_utils_abs")
+pub fn abs(mut buffer: [u8], base_path: [u8], root: [u8]) -> bool {
+    let was_relative = is_blend_relative(buffer)
+    let path_len = blender.text.len(buffer)
+    if on_windows() && path_len == 0 {
+        // Otherwise this would become `C:\`.
+        return was_relative
+    }
+    let tmp: [u8; 1024] = [0; 1024]
+    let n: u64 = 0
+    if root.len() > 0 {
+        blender.text.append(mut tmp, mut n, root)
+        let skip = leading_slashes(buffer[0..path_len])
+        blender.text.append(mut tmp, mut n, buffer[skip..path_len])
+    } else {
+        blender.text.append(mut tmp, mut n, buffer[0..path_len])
+    }
+    if !on_windows() && has_drive(tmp) && is_slash(tmp[2]) {
+        // `C:\foo.jpg` can't exist here, so make it `/c/foo.jpg`.
+        tmp[1] = blender.text.to_lower(tmp[0])
+        tmp[0] = '/'
+    }
+
+    // Use `/` for now, and native slashes at the end. The start of a UNC path is kept, to tell it
+    // from a path that is relative to the blend file.
+    let tmp_start = unc_prefix_len(tmp)
+    blender.text.replace_byte(mut tmp[tmp_start..n], '\\', '/')
+
+    if was_relative {
+        let base: [u8; 1024] = [0; 1024]
+        let _ = blender.text.copy(mut base, base_path)
+        let base_len = normalize_path(mut base, true)
+        let dir_len = basename_start(base[0..base_len])
+        let base_start = unc_prefix_len(base)
+        blender.text.replace_byte(mut base[base_start..base_len], '\\', '/')
+        // Without a directory, only strip the slashes. More than two would make the path absolute.
+        let skip = if dir_len > 0 { 2 } else { 2 + leading_slashes(tmp[2..n]) }
+        let at_out: u64 = 0
+        blender.text.append(mut buffer, mut at_out, base[0..dir_len])
+        blender.text.append(mut buffer, mut at_out, tmp[skip..n])
+        path_len = at_out
+    } else {
+        path_len = blender.text.copy(mut buffer, tmp[0..n])
+    }
+    if on_windows() && path_len > 2 {
+        blender.text.replace_byte(mut buffer[2..path_len], '/', '\\')
+    }
+    let _ = normalize_path(mut buffer, true)
+    was_relative
+}
+
+// ---------------------------------------------------------------------------
+// Safe file names.
+
+priv fn is_reserved_name(name: [u8]) -> bool {
+    let end = std.bytes.find_byte(name, 0, name.len(), '.')
+    let stem = name[0..end]
+    if stem.len() == 3 {
+        return blender.text.eq_ignore_case(stem, b"con") || blender.text.eq_ignore_case(stem, b"prn") ||
+            blender.text.eq_ignore_case(stem, b"aux")
+    }
+    if stem.len() != 4 {
+        return false
+    }
+    if blender.text.eq_ignore_case(stem, b"null") {
+        return true
+    }
+    let is_port = blender.text.eq_ignore_case(stem[0..3], b"com") || blender.text.eq_ignore_case(stem[0..3], b"lpt")
+    is_port && stem[3] >= '1' && stem[3] <= '9'
+}
+
+/// Replaces what is not allowed in a file name with `_`. Returns whether there was any.
+priv fn make_name_safe(mut name: [u8], allow_tokens: bool) -> bool {
+    if name.len() == 0 {
+        return false
+    }
+    let changed = false
+    let only_dots = true
+    for i in 0..name.len() {
+        let c = name[i]
+        let is_token = c == '<' || c == '>'
+        if c < ' ' || is_slash(c) || c == '?' || c == '*' || c == ':' || c == '|' || c == '"' || (is_token && !allow_tokens) {
+            name[i] = '_'
+            changed = true
+        }
+        only_dots = only_dots && name[i] == '.'
+    }
+    if only_dots {
+        name[0] = '_'
+        changed = true
+    }
+    if on_windows() {
+        let is_reserved = is_reserved_name(name)
+        let last = name.len() - 1
+        if name[last] == '.' {
+            name[last] = '_'
+            changed = true
+        }
+        if is_reserved {
+            name[0] = '_'
+            changed = true
+        }
+    }
+    changed
+}
+
+@export("bld_path_utils_make_safe_filename")
+pub fn make_safe_filename(mut name: [u8], allow_tokens: bool) -> bool { make_name_safe(mut name, allow_tokens) }
+
+/// Makes each component of the path safe.
+@export("bld_path_utils_make_safe")
+pub fn make_safe(mut path: [u8]) -> bool {
+    let changed = false
+    // Keep the `C:` in `C:\foo`.
+    let skip_first = on_windows() && is_abs_windows(path)
+    let start: u64 = 0
+    while true {
+        let end = start + first_slash(path[start..])
+        let is_last = end >= path.len()
+        if (!skip_first || is_last) && make_name_safe(mut path[start..end], false) {
+            changed = true
+        }
+        if is_last {
+            break
+        }
+        skip_first = false
+        start = end + 1
+    }
+    changed
+}
+
+// ---------------------------------------------------------------------------
+// Extensions.
+
+/// Index of the `.` of the extension, or the length. Dots at the start of a name don't count.
+priv fn extension_start(path: [u8]) -> u64 {
+    let i = path.len()
+    let dot = path.len()
+    let found = false
+    while i > 0 && !is_slash(path[i - 1]) {
+        i -= 1
+        if path[i] != '.' {
+            if found {
+                return dot
+            }
+        } else if !found {
+            dot = i
+            found = true
+        }
+    }
+    path.len()
+}
+
+@export("bld_path_utils_extension")
+pub fn extension(path: [u8]) -> u64 { extension_start(path) }
+
+priv fn ends_with_extension(path: [u8], ext: [u8]) -> bool {
+    ext.len() > 0 && ext.len() < path.len() && blender.text.eq_ignore_case(path[path.len() - ext.len()..], ext)
+}
+
+@export("bld_path_utils_extension_check")
+pub fn extension_check(path: [u8], ext: [u8]) -> bool { ends_with_extension(path, ext) }
+
+/// Whether the path ends with one of the extensions. `exts` is a `const char *` array that ends
+/// with a null pointer.
+@export("bld_path_utils_extension_check_array")
+pub fn extension_check_array(path: [u8], exts: std.ffi.Ptr<u64>) -> bool {
+    provide { std.Unsafe } {
+        let i: u64 = 0
+        while exts.read_at(i) != 0 {
+            let ext: std.ffi.Ptr<u8> = std.ffi.Ptr.from_raw(exts.read_at(i))
+            let n: u64 = 0
+            while ext.read_at(n) != 0 {
+                n += 1
+            }
+            if n > 0 && n < path.len() {
+                let start = path.len() - n
+                let k: u64 = 0
+                while k < n && blender.text.to_lower(path[start + k]) == blender.text.to_lower(ext.read_at(k)) {
+                    k += 1
+                }
+                if k == n {
+                    return true
+                }
+            }
+            i += 1
+        }
+        false
+    }
+}
+
+/// Longest pattern in a list of patterns.
+const PATTERN_MAX: u64 = 15
+
+/// Whether the path matches one of the patterns, which have a `;` between them.
+@export("bld_path_utils_extension_check_glob")
+pub fn extension_check_glob(path: [u8], patterns: [u8]) -> bool {
+    let i: u64 = 0
+    while i < patterns.len() {
+        let end = std.bytes.find_byte(patterns, i, patterns.len(), ';')
+        let cut = std.num.min(end, i + PATTERN_MAX)
+        if blender.fnmatch.is_match_ignore_case(patterns[i..cut], path) {
+            return true
+        }
+        // The last pattern goes on where it was cut off.
+        i = if end < patterns.len() { end + 1 } else { cut }
+    }
+    false
+}
+
+/// Removes the last pattern if it only has wildcards, unless it is the only one.
+/// Returns whether it did.
+@export("bld_path_utils_extension_glob_validate")
+pub fn extension_glob_validate(mut patterns: [u8]) -> bool {
+    let i = patterns.len()
+    while i > 0 {
+        i -= 1
+        if patterns[i] == ';' {
+            if i + 1 == patterns.len() {
+                return false
+            }
+            patterns[i] = 0
+            return true
+        }
+        if patterns[i] != '?' && patterns[i] != '*' {
+            return false
+        }
+    }
+    false
+}
+
+/// Puts `new` at `start`, in place of the rest of the path. False when it does not fit.
+priv fn replace_end(mut buffer: [u8], start: u64, new: [u8]) -> bool {
+    if start + new.len() >= buffer.len() {
+        return false
+    }
+    let _ = blender.text.copy(mut buffer[start..], new)
+    true
+}
+
+@export("bld_path_utils_extension_replace")
+pub fn extension_replace(mut buffer: [u8], ext: [u8]) -> bool {
+    let start = extension_start(text_of(buffer))
+    replace_end(mut buffer, start, ext)
+}
+
+/// Adds the extension, unless the path has it. Dots at the end of the path are removed.
+@export("bld_path_utils_extension_ensure")
+pub fn extension_ensure(mut buffer: [u8], ext: [u8]) -> bool {
+    let end = blender.text.len(buffer)
+    let start = extension_start(buffer[0..end])
+    if buffer[start..end].eq(ext) {
+        return true
+    }
+    while end > 0 && buffer[end - 1] == '.' {
+        end -= 1
+        buffer[end] = 0
+    }
+    replace_end(mut buffer, end, ext)
+}
+
+/// Replaces the last component of the path.
+@export("bld_path_utils_filename_ensure")
+pub fn filename_ensure(mut buffer: [u8], name: [u8]) -> bool {
+    let start = basename_start(text_of(buffer))
+    replace_end(mut buffer, start, name)
+}
+
+/// Puts `separator` and `suffix` before the extension.
+@export("bld_path_utils_suffix")
+pub fn suffix(mut buffer: [u8], suffix_text: [u8], separator: [u8]) -> bool {
+    let path_len = blender.text.len(buffer)
+    let start = extension_start(buffer[0..path_len])
+    let added = separator.len() + suffix_text.len()
+    if path_len + added >= buffer.len() {
+        return false
+    }
+    blender.text.move_bytes(mut buffer, start + added, start, path_len - start + 1)
+    let _ = std.slice.copy_bytes(mut buffer[start..], separator)
+    let _ = std.slice.copy_bytes(mut buffer[start + separator.len()..], suffix_text)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Components.
+
+/// Where the parent directory ends, at its slash, or the length when there is no parent.
+@export("bld_path_utils_parent_dir_end")
+pub fn parent_dir_end(path: [u8]) -> u64 {
+    let p = path.len()
+    while p > 0 && !is_native_slash(path[p - 1]) {
+        p -= 1
+    }
+    if p == 0 {
+        return path.len()
+    }
+    p -= 1
+    let is_last = p + 1 == path.len()
+    let last = p
+    while p > 0 {
+        if is_native_slash(path[p - 1]) {
+            p -= 1
+        } else if p > 1 && path[p - 1] == '.' && is_native_slash(path[p - 2]) {
+            p -= 2
+        } else {
+            break
+        }
+    }
+    if p > 0 && !(is_last && p == last) { p } else { path.len() }
+}
+
+@derive(Copy)
+priv struct Name {
+    found: bool
+    start: u64
+    len: u64
+}
+
+/// The component at `index`, which counts from the end when it is negative. Every `/./` is skipped.
+priv fn name_at(path: [u8], index: i32) -> Name {
+    let skip: i32 = if index >= 0 { index } else { -1 - index }
+    if index >= 0 {
+        let start: u64 = 0
+        while start <= path.len() {
+            let end = start
+            while end < path.len() && !is_native_slash(path[end]) {
+                end += 1
+            }
+            if end > start && !(end - start == 1 && start != 0 && path[start] == '.') {
+                if skip == 0 {
+                    return Name { found: true, start, len: end - start }
+                }
+                skip -= 1
+            }
+            start = end + 1
+        }
+    } else {
+        let end = path.len()
+        while true {
+            let start = end
+            while start > 0 && !is_native_slash(path[start - 1]) {
+                start -= 1
+            }
+            if end > start && !(end - start == 1 && start != 0 && path[start] == '.') {
+                if skip == 0 {
+                    return Name { found: true, start, len: end - start }
+                }
+                skip -= 1
+            }
+            if start == 0 {
+                break
+            }
+            end = start - 1
+        }
+    }
+    Name { found: false, start: 0, len: 0 }
+}
+
+@export("bld_path_utils_name_at_index")
+pub fn name_at_index(path: [u8], index: i32, mut start: i32, mut len: i32) -> bool {
+    let name = name_at(path, index)
+    if name.found {
+        start = name.start.to_i32()
+        len = name.len.to_i32()
+    }
+    name.found
+}
+
+/// Removes the last directory. False when there is none.
+@export("bld_path_utils_parent_dir")
+pub fn parent_dir(mut path: [u8]) -> bool {
+    let name = name_at(path, -1)
+    // Normalizing removes a `.`, so there is no parent to find here.
+    if !name.found || (name.len == 1 && path[name.start] == '.') {
+        return false
+    }
+    path[name.start] = 0
+    true
+}
+
+/// Appends `name` to the path, with a slash between them. Returns the length.
+@export("bld_path_utils_append")
+pub fn append(mut buffer: [u8], name: [u8], end_with_slash: bool) -> u64 {
+    let n = blender.text.len(buffer)
+    n = ensure_slash(mut buffer, n)
+    blender.text.append(mut buffer, mut n, name)
+    if end_with_slash { ensure_slash(mut buffer, n) } else { n }
+}
+
+/// Joins paths with one slash between them. `paths` is a `const char *` array with their lengths in
+/// `lens`. Returns the length.
+@export("bld_path_utils_join")
+pub fn join(mut out: [u8], paths: [u64], lens: [u64]) -> u64 {
+    if out.len() == 0 {
+        return 0
+    }
+    out[0] = 0
+    provide { std.Unsafe } { join_from(mut out, 0, paths, lens) }
+}
+
+priv fn byte_of(address: u64, i: u64) -> u8 needs { std.Unsafe } {
+    let p: std.ffi.Ptr<u8> = std.ffi.Ptr.from_raw(address)
+    p.read_at(i)
+}
+
+/// Copies what fits before `last`, and returns the new length.
+priv fn join_copy(mut out: [u8], at_out: u64, address: u64, from: u64, to: u64) -> u64 needs { std.Unsafe } {
+    let n = std.num.min(to - from, out.len() - 1 - at_out)
+    for i in 0..n {
+        out[at_out + i] = byte_of(address, from + i)
+    }
+    at_out + n
+}
+
+priv fn join_from(mut out: [u8], start: u64, paths: [u64], lens: [u64]) -> u64 needs { std.Unsafe } {
+    let last = out.len() - 1
+    // Where the path that the slashes at the end are removed from begins.
+    let begin = start
+    let index: u64 = 0
+    let n = join_copy(mut out, begin, paths[0], 0, lens[0])
+    // On Windows, a first path of only `/` is kept as it is, since `//` has a special meaning.
+    while on_windows() && n > begin && n < last && is_all_forward(out[begin..n]) {
+        if index + 1 >= paths.len() {
+            out[n] = 0
+            return n
+        }
+        index += 1
+        begin = n
+        n = join_copy(mut out, begin, paths[index], 0, lens[index])
+    }
+    if n >= last {
+        out[n] = 0
+        return n
+    }
+
+    // Remove slashes at the end, unless there is nothing else.
+    let trailing = false
+    let kept = begin + len_without_slashes(out[begin..n])
+    if kept > begin {
+        trailing = kept < n
+        n = kept
+    } else {
+        trailing = n > begin
+    }
+
+    for i in index + 1..paths.len() {
+        let from: u64 = 0
+        while from < lens[i] && is_native_slash(byte_of(paths[i], from)) {
+            from += 1
+        }
+        let to = lens[i]
+        while to > from && is_native_slash(byte_of(paths[i], to - 1)) {
+            to -= 1
+        }
+        trailing = from > 0
+        if to > from {
+            if n > begin && !is_native_slash(out[n - 1]) {
+                out[n] = sep()
+                n += 1
+                if n == last {
+                    trailing = false
+                    break
+                }
+            }
+            trailing = to < lens[i]
+            n = join_copy(mut out, n, paths[i], from, to)
+            if n == last {
+                break
+            }
+        }
+    }
+    if trailing && n < last && n > begin && !is_native_slash(out[n - 1]) {
+        out[n] = sep()
+        n += 1
+    }
+    out[n] = 0
+    n
+}
+
+priv fn is_all_forward(path: [u8]) -> bool {
+    for c in path {
+        if c != '/' {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether a component begins with a `.` or ends with a `~`.
+@export("bld_path_utils_has_hidden_component")
+pub fn has_hidden_component(path: [u8]) -> bool {
+    let is_start = true
+    let previous: u8 = 0
+    for i in 0..path.len() {
+        let c = path[i]
+        if is_start && c == '.' {
+            let next = at(path, i + 1)
+            if next != '.' && next != 0 && !is_slash(next) {
+                return true
+            }
+        }
+        is_start = is_slash(c)
+        if is_start && previous == '~' {
+            return true
+        }
+        previous = c
+    }
+    previous == '~'
+}
+
+/// Compares two absolute paths after normalizing them. Slashes at the end don't count.
+@export("bld_path_utils_cmp_normalized")
+pub fn cmp_normalized(a: [u8], b: [u8]) -> i32 {
+    let x = normalized_copy(a)
+    let y = normalized_copy(b)
+    let i: u64 = 0
+    while true {
+        let c = at(x, i)
+        let d = at(y, i)
+        if on_windows() {
+            c = blender.text.to_lower(c)
+            d = blender.text.to_lower(d)
+        }
+        if c != d {
+            return if c < d { -1 } else { 1 }
+        }
+        if c == 0 {
+            return 0
+        }
+        i += 1
+    }
+    0
+}
+
+priv fn normalized_copy(path: [u8]) -> Vec<u8> {
+    let r: Vec<u8> = Vec.with_capacity(path.len() + 2)
+    r.push_bytes(path)
+    make_slashes_native(mut r.view_of_mut())
+    let n = len_without_slashes(r)
+    r.truncate(n)
+    r.push(0)
+    r.push(0)
+    n = normalize_path(mut r.view_of_mut(), true)
+    r.truncate(n)
+    r
+}
+
+// ---------------------------------------------------------------------------
+// Frame numbers.
+
+/// The digits of a number in a path, and where the extension begins.
+@repr(C)
+@derive(Copy)
+pub struct Sequence {
+    digits_start: u64
+    digits_end: u64
+    name_end: u64
+    number: i32
+}
+
+/// The value of some digits, or -1 when it does not fit in an `i32`.
+priv fn parse_digits(digits: [u8]) -> i32 {
+    let value: i64 = 0
+    for c in digits {
+        value = value * 10 + (c - '0').to_i64()
+        if value > std.i32.MAX.to_i64() {
+            return -1
+        }
+    }
+    value.to_i32()
+}
+
+/// Finds the last number in the name of the file, before the extension. Without one, `digits_start`
+/// is the same as `digits_end`.
+@export("bld_path_utils_sequence_decode")
+pub fn sequence_decode(path: [u8], mut r: Sequence) {
+    let name = basename_start(path)
+    let name_end = extension_start(path)
+    r = Sequence { digits_start: name_end, digits_end: name_end, name_end, number: 0 }
+    let end = name_end
+    while end > name && !blender.text.is_digit(path[end - 1]) {
+        end -= 1
+    }
+    let start = end
+    while start > name && blender.text.is_digit(path[start - 1]) {
+        start -= 1
+    }
+    let number = parse_digits(path[start..end])
+    if start < end && number >= 0 {
+        r = Sequence { digits_start: start, digits_end: end, name_end, number }
+    }
+}
+
+@export("bld_path_utils_sequence_encode")
+pub fn sequence_encode(mut out: [u8], head: [u8], tail: [u8], digits: u64, number: i32) {
+    let n: u64 = 0
+    blender.text.append(mut out, mut n, head)
+    blender.text.append_number(mut out, mut n, std.num.max(number, 0).to_u32(), digits)
+    blender.text.append(mut out, mut n, tail)
+}
+
+@derive(Copy)
+priv struct Range {
+    start: u64
+    end: u64
+}
+
+/// The last run of `#` in the name of the file. Empty when there is none.
+priv fn frame_chars(path: [u8]) -> Range {
+    let name = basename_start(path)
+    let end = path.len()
+    while end > name && path[end - 1] != '#' {
+        end -= 1
+    }
+    let start = end
+    while start > name && path[start - 1] == '#' {
+        start -= 1
+    }
+    Range { start, end }
+}
+
+@export("bld_path_utils_frame_check_chars")
+pub fn frame_check_chars(path: [u8]) -> bool {
+    let r = frame_chars(path)
+    r.start < r.end
+}
+
+/// Same as `%.<digits>d`.
+priv fn append_frame(mut out: [u8], mut at_out: u64, frame: i32, digits: u64) {
+    if frame < 0 {
+        blender.text.append(mut out, mut at_out, b"-")
+    }
+    blender.text.append_number(mut out, mut at_out, frame.to_i64().abs().to_u32(), digits)
+}
+
+/// Replaces the `#` in the name with the frame, or with `frame-frame_end` for a range. Without any
+/// `#`, first adds `digits` of them to the end.
+@export("bld_path_utils_frame")
+pub fn frame(mut buffer: [u8], frame: i32, frame_end: i32, is_range: bool, digits: i32) -> bool {
+    let path_len = blender.text.len(buffer)
+    let r = frame_chars(buffer[0..path_len])
+    if digits != 0 && r.start == r.end {
+        let added = digits.to_i64()
+        if path_len.to_i64() + added >= buffer.len().to_i64() || added < 0 {
+            return false
+        }
+        r = Range { start: path_len, end: path_len + added.to_u64() }
+        for i in r.start..r.end {
+            buffer[i] = '#'
+        }
+        path_len = r.end
+        buffer[path_len] = 0
+    }
+    if r.start == r.end {
+        return false
+    }
+    let span = std.num.min(r.end - r.start, FILE_MAX)
+    let text: Vec<u8> = Vec.filled<u8>(span * 2 + 32, 0)
+    // The C++ buffers are this large, which cuts off a frame with a sign when there are 1024 `#`.
+    let size = if is_range { FILE_MAX * 2 + 2 } else { FILE_MAX + 1 }
+    size = std.num.min(size, text.len())
+    let n: u64 = 0
+    append_frame(mut text.slice_mut(0, size), mut n, frame, span)
+    if is_range {
+        blender.text.append(mut text.slice_mut(0, size), mut n, b"-")
+        append_frame(mut text.slice_mut(0, size), mut n, frame_end, span)
+    }
+    let _ = blender.string_utils.replace_text_range(mut buffer, path_len, r.start, r.end, text.view_of()[0..n])
+    true
+}
+
+/// The digits right before the extension.
+priv fn frame_digits(path: [u8]) -> Range {
+    let name = basename_start(path)
+    let end = extension_start(path)
+    let start = end
+    while start > name && blender.text.is_digit(path[start - 1]) {
+        start -= 1
+    }
+    Range { start, end }
+}
+
+/// Gets the frame number of a file. `digits_len` is also set when the number is too large.
+@export("bld_path_utils_frame_get")
+pub fn frame_get(path: [u8], mut frame: i32, mut digits_len: i32) -> bool {
+    if path.len() == 0 {
+        return false
+    }
+    digits_len = 0
+    let r = frame_digits(path)
+    if r.start == r.end {
+        return false
+    }
+    digits_len = (r.end - r.start).to_i32()
+    let number = parse_digits(path[r.start..r.end])
+    if number < 0 {
+        return false
+    }
+    frame = number
+    true
+}
+
+/// Replaces the frame number with `#` and moves the extension to `ext`.
+@export("bld_path_utils_frame_strip")
+pub fn frame_strip(mut path: [u8], mut ext: [u8]) {
+    ext[0] = 0
+    if path.len() == 0 {
+        return
+    }
+    let r = frame_digits(path)
+    let _ = blender.text.copy(mut ext, path[r.end..])
+    if parse_digits(path[r.start..r.end]) >= 0 {
+        for i in r.start..r.end {
+            path[i] = '#'
+        }
+    }
+    if r.end < path.len() {
+        path[r.end] = 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Names for the interface.
+
+/// Makes a file name nice to read: no extension, spaces for underscores, and title case if it is
+/// all lower case.
+@export("bld_path_utils_to_display_name")
+pub fn to_display_name(mut out: [u8], name: [u8]) {
+    let skip: u64 = 0
+    while skip < name.len() && (name[skip] == '_' || name[skip] == ' ') {
+        skip += 1
+    }
+    let n = blender.text.copy(mut out, name[skip..])
+    blender.text.replace_byte(mut out[0..n], '_', ' ')
+    // Show something for text that is not valid UTF-8.
+    let i: u64 = 0
+    while i < n {
+        if blender.utf8.decode(out, i, n - i) == blender.utf8.ERR {
+            out[i] = '_'
+        }
+        i += blender.utf8.size_safe(out, i)
+    }
+    n = extension_start(out[0..n])
+    if n < out.len() {
+        out[n] = 0
+    }
+
+    for k in 0..n {
+        if blender.text.is_upper(out[k]) {
+            return
+        }
+    }
+    let after_space = true
+    for k in 0..n {
+        let c = out[k]
+        if after_space && c >= 'a' && c <= 'z' {
+            out[k] = c - 32
+        }
+        after_space = c == ' ' || (c >= 9 && c <= 13)
+    }
+}
+
+test "normalize and join" {
+    let path: [u8; 32] = [0; 32]
+    let _ = blender.text.copy(mut path, b"//foo")
+    assert is_blend_relative(path)
+    assert extension_start(b"a/.b.c") == 4 && extension_start(b"a/.b") == 4
+    assert basename_start(b"a\\b/c") == 4
+    if on_windows() {
+        let _ = blender.text.copy(mut path, b"C:\\a\\.\\b\\..\\c")
+        let n = normalize_path(mut path, false)
+        assert path[0..n].eq(b"C:\\a\\c")
+    }
+}

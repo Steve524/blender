@@ -1,0 +1,99 @@
+// SPDX-FileCopyrightText: 2024 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/sequencer/intern/effects/effect_cross.cc@ec2a79d09927de3f434f05e7492a15386d60c380
+
+namespace blender.effect_cross
+
+@inline(always)
+@overflow(wrap)
+priv fn cross_channel(ifac: i32, a: u8, b: u8) -> u8 { (((256 - ifac) * a.to_i32() + ifac * b.to_i32()) >> 8).to_u8() }
+
+pub fn cross_byte(fac: f32, src1: [blender.seq.B4], src2: [blender.seq.B4], mut dst: [blender.seq.B4]) {
+    let ifac = (256.0 * fac).to_i32()
+    let n = dst.len()
+    let s1 = src1[..n]
+    let s2 = src2[..n]
+    for i in 0..n {
+        let a = s1[i]
+        let b = s2[i]
+        dst[i] = blender.seq.B4 {
+            r: cross_channel(ifac, a.r, b.r),
+            g: cross_channel(ifac, a.g, b.g),
+            b: cross_channel(ifac, a.b, b.b),
+            a: cross_channel(ifac, a.a, b.a),
+        }
+    }
+}
+
+pub fn cross_float(fac: f32, src1: [blender.seq.F4], src2: [blender.seq.F4], mut dst: [blender.seq.F4]) {
+    let n = dst.len()
+    let s1 = src1[..n]
+    let s2 = src2[..n]
+    for i in 0..n {
+        dst[i] = s1[i].mix(1.0 - fac, s2[i], fac)
+    }
+}
+
+/// A gamma of 2.0 that keeps the sign.
+@inline(always)
+priv fn gamma(c: f32) -> f32 {
+    if c < 0.0 { -(c * c) } else { c * c }
+}
+
+@inline(always)
+priv fn inverse_gamma(c: f32) -> f32 {
+    if c >= 0.0 { c.sqrt() } else { -(-c).sqrt() }
+}
+
+@inline(always)
+priv fn gamma_mix(fac: f32, a: blender.seq.F4, b: blender.seq.F4) -> blender.seq.F4 {
+    let mfac = 1.0 - fac
+    blender.seq.F4 {
+        r: gamma(mfac * inverse_gamma(a.r) + fac * inverse_gamma(b.r)),
+        g: gamma(mfac * inverse_gamma(a.g) + fac * inverse_gamma(b.g)),
+        b: gamma(mfac * inverse_gamma(a.b) + fac * inverse_gamma(b.b)),
+        a: gamma(mfac * inverse_gamma(a.a) + fac * inverse_gamma(b.a)),
+    }
+}
+
+/// One could argue that this should not be fixed to a gamma of 2.0, and convert to linear or
+/// some perceptual color space instead.
+pub fn gamma_cross_byte(fac: f32, src1: [blender.seq.B4], src2: [blender.seq.B4], mut dst: [blender.seq.B4]) {
+    let n = dst.len()
+    let s1 = src1[..n]
+    let s2 = src2[..n]
+    for i in 0..n {
+        dst[i] = gamma_mix(fac, s1[i].to_premul(), s2[i].to_premul()).to_straight()
+    }
+}
+
+pub fn gamma_cross_float(fac: f32, src1: [blender.seq.F4], src2: [blender.seq.F4], mut dst: [blender.seq.F4]) {
+    let n = dst.len()
+    let s1 = src1[..n]
+    let s2 = src2[..n]
+    for i in 0..n {
+        dst[i] = gamma_mix(fac, s1[i], s2[i])
+    }
+}
+
+@export("bld_effect_cross_linear_byte")
+pub fn export_cross_byte(fac: f32, src1: [blender.seq.B4], src2: [blender.seq.B4], mut dst: [blender.seq.B4]) {
+    cross_byte(fac, src1, src2, mut dst)
+}
+
+@export("bld_effect_cross_linear_float")
+pub fn export_cross_float(fac: f32, src1: [blender.seq.F4], src2: [blender.seq.F4], mut dst: [blender.seq.F4]) {
+    cross_float(fac, src1, src2, mut dst)
+}
+
+@export("bld_effect_cross_gamma_byte")
+pub fn export_gamma_cross_byte(fac: f32, src1: [blender.seq.B4], src2: [blender.seq.B4], mut dst: [blender.seq.B4]) {
+    gamma_cross_byte(fac, src1, src2, mut dst)
+}
+
+@export("bld_effect_cross_gamma_float")
+pub fn export_gamma_cross_float(fac: f32, src1: [blender.seq.F4], src2: [blender.seq.F4], mut dst: [blender.seq.F4]) {
+    gamma_cross_float(fac, src1, src2, mut dst)
+}

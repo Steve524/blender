@@ -1,0 +1,505 @@
+// SPDX-FileCopyrightText: 2024 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/sequencer/intern/effects/effect_blend.cc@408cb6a3bfe663eb6e58971b1757073e211e66e1
+// port-uses: source/blender/makesdna/DNA_sequence_types.h@abf252283350c2d776d7c4f64dab770c04ffe1d1
+// port-uses: source/blender/blenlib/intern/math_color_blend_inline.cc@bf29e750c5220548894691dd1bb196592599ff2c
+// port-uses: source/blender/blenlib/intern/math_color.cc@116e869f64a4ea73f64d4f9585b7040ad3ff2da4
+
+namespace blender.effect_blend
+
+// Alpha over and under.
+
+/// `src1` over `src2`.
+pub fn over_byte(fac: f32, src1: [blender.seq.B4], src2: [blender.seq.B4], mut dst: [blender.seq.B4]) {
+    let n = dst.len()
+    let s1 = src1[..n]
+    let s2 = src2[..n]
+    if fac <= 0.0 {
+        for i in 0..n {
+            dst[i] = s2[i]
+        }
+        return
+    }
+    for i in 0..n {
+        let a = s1[i]
+        if a.a == 0 {
+            // Only for bytes: a float pixel without alpha can still give light.
+            dst[i] = s2[i]
+        } else if fac == 1.0 && a.a == 255 {
+            dst[i] = a
+        } else {
+            let c = a.to_premul()
+            dst[i] = c.mix(fac, s2[i].to_premul(), 1.0 - fac * c.a).to_straight()
+        }
+    }
+}
+
+pub fn over_float(fac: f32, src1: [blender.seq.F4], src2: [blender.seq.F4], mut dst: [blender.seq.F4]) {
+    let n = dst.len()
+    let s1 = src1[..n]
+    let s2 = src2[..n]
+    if fac <= 0.0 {
+        for i in 0..n {
+            dst[i] = s2[i]
+        }
+        return
+    }
+    for i in 0..n {
+        let a = s1[i]
+        if fac == 1.0 && a.a >= 1.0 {
+            dst[i] = a
+        } else {
+            dst[i] = a.mix(fac, s2[i], 1.0 - fac * a.a)
+        }
+    }
+}
+
+/// `src1` under `src2`.
+pub fn under_byte(fac: f32, src1: [blender.seq.B4], src2: [blender.seq.B4], mut dst: [blender.seq.B4]) {
+    let n = dst.len()
+    let s1 = src1[..n]
+    let s2 = src2[..n]
+    if fac <= 0.0 {
+        for i in 0..n {
+            dst[i] = s2[i]
+        }
+        return
+    }
+    for i in 0..n {
+        let b = s2[i]
+        if b.a == 0 && fac >= 1.0 {
+            dst[i] = s1[i]
+        } else if b.a == 255 {
+            dst[i] = b
+        } else {
+            let c = b.to_premul()
+            dst[i] = s1[i].to_premul().mix(fac * (1.0 - c.a), c, 1.0).to_straight()
+        }
+    }
+}
+
+pub fn under_float(fac: f32, src1: [blender.seq.F4], src2: [blender.seq.F4], mut dst: [blender.seq.F4]) {
+    let n = dst.len()
+    let s1 = src1[..n]
+    let s2 = src2[..n]
+    if fac <= 0.0 {
+        for i in 0..n {
+            dst[i] = s2[i]
+        }
+        return
+    }
+    for i in 0..n {
+        let b = s2[i]
+        if b.a >= 1.0 {
+            dst[i] = b
+        } else {
+            dst[i] = s1[i].mix(fac * (1.0 - b.a), b, 1.0)
+        }
+    }
+}
+
+// Blend modes. The numbers are `StripBlendMode` in `DNA_sequence_types.h`.
+
+const ADD: i32 = 9
+const SUB: i32 = 10
+const MUL: i32 = 14
+const SCREEN: i32 = 43
+const LIGHTEN: i32 = 44
+const DODGE: i32 = 45
+const DARKEN: i32 = 46
+const COLOR_BURN: i32 = 47
+const LINEAR_BURN: i32 = 48
+const OVERLAY: i32 = 49
+const HARD_LIGHT: i32 = 50
+const SOFT_LIGHT: i32 = 51
+const PIN_LIGHT: i32 = 52
+const LIN_LIGHT: i32 = 53
+const VIVID_LIGHT: i32 = 54
+const HUE: i32 = 55
+const SATURATION: i32 = 56
+const VALUE: i32 = 57
+const BLEND_COLOR: i32 = 58
+const DIFFERENCE: i32 = 59
+const EXCLUSION: i32 = 60
+
+/// Don't add any saturation to a completely black and white image.
+const EPS_SATURATION: f32 = 0.0005
+
+@inline(always)
+priv fn min_f(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+@inline(always)
+priv fn max_f(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+@inline(always)
+priv fn min_i(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+@inline(always)
+priv fn max_i(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+
+/// `a / b`, rounded.
+@inline(always)
+@overflow(wrap)
+priv fn div_round(a: i32, b: i32) -> i32 { (2 * a + b) / (2 * b) }
+
+@derive(Copy)
+priv struct Hsv {
+    h: f32
+    s: f32
+    v: f32
+}
+
+@inline(always)
+priv fn Hsv.of(cr: f32, cg: f32, cb: f32) -> Hsv {
+    let r = cr
+    let g = cg
+    let b = cb
+    let k: f32 = 0.0
+    if g < b {
+        g = cb
+        b = cg
+        k = -1.0
+    }
+    let min_gb = b
+    if r < g {
+        let t = r
+        r = g
+        g = t
+        k = -2.0 / 6.0 - k
+        min_gb = min_f(g, b)
+    }
+    let chroma = r - min_gb
+    Hsv { h: (k + (g - b) / (6.0 * chroma + 1e-20)).abs(), s: chroma / (r + 1e-20), v: r }
+}
+
+@inline(always)
+priv fn unit(v: f32) -> f32 {
+    if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+/// Alpha is not used.
+@inline(always)
+priv fn Hsv.to_rgb(c: Hsv) -> blender.seq.F4 {
+    let r = unit((c.h * 6.0 - 3.0).abs() - 1.0)
+    let g = unit(2.0 - (c.h * 6.0 - 2.0).abs())
+    let b = unit(2.0 - (c.h * 6.0 - 4.0).abs())
+    blender.seq.F4 {
+        r: ((r - 1.0) * c.s + 1.0) * c.v,
+        g: ((g - 1.0) * c.s + 1.0) * c.v,
+        b: ((b - 1.0) * c.s + 1.0) * c.v,
+        a: 0.0,
+    }
+}
+
+/// `a` with the parts from `b` that `mode` asks for.
+@inline(always)
+priv fn hsv_mode(mode: i32, a: Hsv, b: Hsv) -> Hsv {
+    match mode {
+        HUE => Hsv { h: b.h, s: a.s, v: a.v },
+        SATURATION => Hsv { h: a.h, s: if a.s > EPS_SATURATION { b.s } else { a.s }, v: a.v },
+        VALUE => Hsv { h: a.h, s: a.s, v: b.v },
+        _ => Hsv { h: b.h, s: b.s, v: a.v },
+    }
+}
+
+/// `a / b`, at most 255, for `a` up to 255 * 255 and `b` from 1 to 510. Float division is much
+/// faster than integer division, and exact here: rounding can only change results far above 255.
+/// `to_u8` clamps.
+@inline(always)
+priv fn div_255(a: i32, b: i32) -> i32 { (a.to_f32() / b.to_f32()).to_u8().to_i32() }
+
+/// One byte channel: `a` from `src1`, `b` from `src2`, and `t`, the alpha of `src2`.
+/// Always `a` when `t` is 0.
+@inline(always)
+@overflow(wrap)
+priv fn channel_byte(mode: i32, a: i32, b: i32, t: i32) -> i32 {
+    let m = 255 - t
+    let v: i32 = match mode {
+        ADD => return min_i(div_round(a * 255 + b * t, 255), 255),
+        SUB => return max_i(div_round(a * 255 - b * t, 255), 0),
+        MUL => return div_round(m * a * 255 + t * a * b, 255 * 255),
+        LIGHTEN => return div_round(m * a + t * max_i(a, b), 255),
+        DARKEN => return div_round(m * a + t * min_i(a, b), 255),
+        SOFT_LIGHT => return soft_light_byte(a, b, t),
+        OVERLAY => if a > 127 { 255 - ((255 - 2 * (a - 127)) * (255 - b) / 255) } else { (2 * a * b) >> 8 },
+        HARD_LIGHT => if b > 127 { 255 - ((255 - 2 * (b - 127)) * (255 - a) / 255) } else { (2 * b * a) >> 8 },
+        COLOR_BURN => if b == 0 { 0 } else { 255 - div_255((255 - a) * 255, b) },
+        LINEAR_BURN => max_i(a + b - 255, 0),
+        DODGE => if b == 255 { 255 } else { div_255(a * 255, 255 - b) },
+        SCREEN => max_i(255 - (((255 - a) * (255 - b)) / 255), 0),
+        PIN_LIGHT => min_i(if b > 127 { max_i(2 * (b - 127), a) } else { min_i(2 * b, a) }, 255),
+        LIN_LIGHT => if b > 127 { min_i(a + 2 * (b - 127), 255) } else { max_i(a + 2 * b - 255, 0) },
+        VIVID_LIGHT => {
+            if b == 255 {
+                if a == 0 { 127 } else { 255 }
+            } else if b == 0 {
+                if a == 255 { 127 } else { 0 }
+            } else {
+                // Color dodge for bright colors, color burn for dark ones. One division for both.
+                let bright = b > 127
+                let x: i32 = if bright { a } else { 255 - a }
+                let y: i32 = if bright { 255 - b } else { b }
+                let q = div_255(x * 255, 2 * y)
+                if bright { q } else { 255 - q }
+            }
+        }
+        DIFFERENCE => if a > b { a - b } else { b - a },
+        _ => 127 - min_i((2 * (a - 127) * (b - 127)) / 255, 127),
+    }
+    min_i((v * t + a * m) / 255, 255)
+}
+
+/// "Pegtop" formula: `(1 - 2b) * a^2 + 2ab`. See https://en.wikipedia.org/wiki/Blend_modes
+@inline(always)
+priv fn soft_light_byte(ai: i32, bi: i32, ti: i32) -> i32 {
+    let t = ti.to_f32() / 255.0
+    let a = ai.to_f32() / 255.0
+    let b = bi.to_f32() / 255.0
+    let v = (a * (1.0 - t) + soft_light(a, b) * t) * 255.0
+    let r = (v + 0.5).floor()
+    if r <= 0.0 { 0 } else if r >= 255.0 { 255 } else { r.to_i32() }
+}
+
+@inline(always)
+priv fn soft_light(a: f32, b: f32) -> f32 {
+    let screen = 1.0 - (1.0 - a) * (1.0 - b)
+    ((1.0 - a) * b + screen) * a
+}
+
+/// One float channel. `sa` is the alpha of `src1`.
+@inline(always)
+priv fn channel_float(mode: i32, a: f32, b: f32, t: f32, sa: f32) -> f32 {
+    let m = 1.0 - t
+    let v: f32 = match mode {
+        // These take away the premultiplied alpha, blend, and put it back, simplified.
+        ADD => return a + b * sa,
+        SUB => return max_f(a - b * sa, 0.0),
+        MUL => return m * a + a * b * sa,
+        LIGHTEN => return m * a + t * max_f(a, b * (sa / t)),
+        DARKEN => return m * a + t * min_f(a, b * (sa / t)),
+        SOFT_LIGHT => return a * m + soft_light(a, b) * t,
+        OVERLAY => {
+            let v: f32 = if a > 0.5 { 1.0 - (1.0 - 2.0 * (a - 0.5)) * (1.0 - b) } else { 2.0 * a * b }
+            return min_f(v * t + a * m, 1.0)
+        }
+        HARD_LIGHT => {
+            let v: f32 = if b > 0.5 { 1.0 - (1.0 - 2.0 * (b - 0.5)) * (1.0 - a) } else { 2.0 * b * a }
+            return min_f(v * t + a * m, 1.0)
+        }
+        COLOR_BURN => if b == 0.0 { 0.0 } else { max_f(1.0 - (1.0 - a) / b, 0.0) },
+        LINEAR_BURN => max_f(a + b - 1.0, 0.0),
+        DODGE => if b >= 1.0 { 1.0 } else { min_f(a / (1.0 - b), 1.0) },
+        SCREEN => max_f(1.0 - (1.0 - a) * (1.0 - b), 0.0),
+        PIN_LIGHT => if b > 0.5 { max_f(2.0 * (b - 0.5), a) } else { min_f(2.0 * b, a) },
+        LIN_LIGHT => if b > 0.5 { min_f(a + 2.0 * (b - 0.5), 1.0) } else { max_f(a + 2.0 * b - 1.0, 0.0) },
+        VIVID_LIGHT => {
+            if b == 1.0 {
+                if a == 0.0 { 0.5 } else { 1.0 }
+            } else if b == 0.0 {
+                if a == 1.0 { 0.5 } else { 0.0 }
+            } else if b > 0.5 {
+                min_f(a / (2.0 * (1.0 - b)), 1.0)
+            } else {
+                max_f(1.0 - (1.0 - a) / (2.0 * b), 0.0)
+            }
+        }
+        DIFFERENCE => (a - b).abs(),
+        _ => 0.5 - 2.0 * (a - 0.5) * (b - 0.5),
+    }
+    v * t + a * m
+}
+
+priv fn is_hsv_mode(mode: i32) -> bool { mode >= HUE && mode <= BLEND_COLOR }
+
+// Every mode gets its own loop, because `mode` is a constant in each call.
+
+@inline(always)
+priv fn scale_alpha(alpha: u8, fac: f32) -> i32 { (alpha.to_f32() * fac).to_i32().to_u8().to_i32() }
+
+/// Works on channels, four per pixel.
+@inline(always)
+priv fn loop_byte(mode: i32, fac: f32, src1: [u8], src2: [u8], mut dst: [u8]) {
+    let t: [i32; 256] = [0; 256]
+    let from: u64 = 0
+    while from < dst.len() {
+        let to = std.num.min(from + blender.seq.BLOCK * 4, dst.len())
+        let n = to - from
+        let a = src1[from..to]
+        let b = src2[from..to]
+        for i in 0..n / 4 {
+            blender.seq.spread(mut t, i, scale_alpha(b[i * 4 + 3], fac))
+        }
+        block_byte(mode, a, b, t[..n], mut dst[from..to])
+        from = to
+    }
+}
+
+@inline(always)
+priv fn block_byte(mode: i32, src1: [u8], src2: [u8], alpha: [i32], mut dst: [u8]) {
+    let n = dst.len()
+    let a = src1[..n]
+    let b = src2[..n]
+    let t = alpha[..n]
+    for i in 0..n {
+        dst[i] = channel_byte(mode, a[i].to_i32(), b[i].to_i32(), t[i]).to_u8()
+    }
+}
+
+@inline(always)
+priv fn loop_hsv_byte(mode: i32, fac: f32, src1: [u8], src2: [u8], mut dst: [u8]) {
+    let n = dst.len()
+    let s1 = src1[..n]
+    let s2 = src2[..n]
+    let i: u64 = 0
+    while i + 4 <= n {
+        let a = s1[i..i + 4]
+        let b = s2[i..i + 4]
+        let t = scale_alpha(b[3], fac)
+        let r = a[0]
+        let g = a[1]
+        let bl = a[2]
+        if t != 0 {
+            let x = Hsv.of(r.to_f32() / 255.0, g.to_f32() / 255.0, bl.to_f32() / 255.0)
+            let y = Hsv.of(b[0].to_f32() / 255.0, b[1].to_f32() / 255.0, b[2].to_f32() / 255.0)
+            let c = hsv_mode(mode, x, y).to_rgb()
+            r = mix_byte(c.r, r, t)
+            g = mix_byte(c.g, g, t)
+            bl = mix_byte(c.b, bl, t)
+        }
+        dst[i] = r
+        dst[i + 1] = g
+        dst[i + 2] = bl
+        dst[i + 3] = a[3]
+        i += 4
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mix_byte(v: f32, a: u8, t: i32) -> u8 { (((v * 255.0).to_i32() * t + a.to_i32() * (255 - t)) / 255).to_u8() }
+
+/// `same` tells that `src1` and `src2` are one image. The C++ code scales the alpha of `src2`
+/// in place while it blends a pixel, so then the alpha of `src1` is scaled too.
+@inline(always)
+priv fn loop_float(mode: i32, fac: f32, src1: [blender.seq.F4], src2: [blender.seq.F4], mut dst: [blender.seq.F4], same: bool) {
+    let n = dst.len()
+    let s1 = src1[..n]
+    let s2 = src2[..n]
+    for i in 0..n {
+        let a = s1[i]
+        let b = s2[i]
+        let t = b.a * fac
+        if t == 0.0 {
+            dst[i] = a
+            continue
+        }
+        if is_hsv_mode(mode) {
+            let c = hsv_mode(mode, Hsv.of(a.r, a.g, a.b), Hsv.of(b.r, b.g, b.b)).to_rgb()
+            let m = 1.0 - t
+            dst[i] = blender.seq.F4 { r: c.r * t + a.r * m, g: c.g * t + a.g * m, b: c.b * t + a.b * m, a: a.a }
+        } else {
+            let sa: f32 = if same { t } else { a.a }
+            dst[i] = blender.seq.F4 {
+                r: channel_float(mode, a.r, b.r, t, sa),
+                g: channel_float(mode, a.g, b.g, t, sa),
+                b: channel_float(mode, a.b, b.b, t, sa),
+                a: a.a,
+            }
+        }
+    }
+}
+
+/// Other modes leave `dst` alone.
+pub fn blend_byte(mode: i32, fac: f32, src1: [u8], src2: [u8], mut dst: [u8]) {
+    match mode {
+        ADD => loop_byte(ADD, fac, src1, src2, mut dst),
+        SUB => loop_byte(SUB, fac, src1, src2, mut dst),
+        MUL => loop_byte(MUL, fac, src1, src2, mut dst),
+        SCREEN => loop_byte(SCREEN, fac, src1, src2, mut dst),
+        LIGHTEN => loop_byte(LIGHTEN, fac, src1, src2, mut dst),
+        DODGE => loop_byte(DODGE, fac, src1, src2, mut dst),
+        DARKEN => loop_byte(DARKEN, fac, src1, src2, mut dst),
+        COLOR_BURN => loop_byte(COLOR_BURN, fac, src1, src2, mut dst),
+        LINEAR_BURN => loop_byte(LINEAR_BURN, fac, src1, src2, mut dst),
+        OVERLAY => loop_byte(OVERLAY, fac, src1, src2, mut dst),
+        HARD_LIGHT => loop_byte(HARD_LIGHT, fac, src1, src2, mut dst),
+        SOFT_LIGHT => loop_byte(SOFT_LIGHT, fac, src1, src2, mut dst),
+        PIN_LIGHT => loop_byte(PIN_LIGHT, fac, src1, src2, mut dst),
+        LIN_LIGHT => loop_byte(LIN_LIGHT, fac, src1, src2, mut dst),
+        VIVID_LIGHT => loop_byte(VIVID_LIGHT, fac, src1, src2, mut dst),
+        HUE => loop_hsv_byte(HUE, fac, src1, src2, mut dst),
+        SATURATION => loop_hsv_byte(SATURATION, fac, src1, src2, mut dst),
+        VALUE => loop_hsv_byte(VALUE, fac, src1, src2, mut dst),
+        BLEND_COLOR => loop_hsv_byte(BLEND_COLOR, fac, src1, src2, mut dst),
+        DIFFERENCE => loop_byte(DIFFERENCE, fac, src1, src2, mut dst),
+        EXCLUSION => loop_byte(EXCLUSION, fac, src1, src2, mut dst),
+        _ => {}
+    }
+}
+
+/// Other modes leave `dst` alone.
+pub fn blend_float(mode: i32, fac: f32, src1: [blender.seq.F4], src2: [blender.seq.F4], mut dst: [blender.seq.F4], same: bool) {
+    match mode {
+        ADD => loop_float(ADD, fac, src1, src2, mut dst, same),
+        SUB => loop_float(SUB, fac, src1, src2, mut dst, same),
+        MUL => loop_float(MUL, fac, src1, src2, mut dst, same),
+        SCREEN => loop_float(SCREEN, fac, src1, src2, mut dst, same),
+        LIGHTEN => loop_float(LIGHTEN, fac, src1, src2, mut dst, same),
+        DODGE => loop_float(DODGE, fac, src1, src2, mut dst, same),
+        DARKEN => loop_float(DARKEN, fac, src1, src2, mut dst, same),
+        COLOR_BURN => loop_float(COLOR_BURN, fac, src1, src2, mut dst, same),
+        LINEAR_BURN => loop_float(LINEAR_BURN, fac, src1, src2, mut dst, same),
+        OVERLAY => loop_float(OVERLAY, fac, src1, src2, mut dst, same),
+        HARD_LIGHT => loop_float(HARD_LIGHT, fac, src1, src2, mut dst, same),
+        SOFT_LIGHT => loop_float(SOFT_LIGHT, fac, src1, src2, mut dst, same),
+        PIN_LIGHT => loop_float(PIN_LIGHT, fac, src1, src2, mut dst, same),
+        LIN_LIGHT => loop_float(LIN_LIGHT, fac, src1, src2, mut dst, same),
+        VIVID_LIGHT => loop_float(VIVID_LIGHT, fac, src1, src2, mut dst, same),
+        HUE => loop_float(HUE, fac, src1, src2, mut dst, same),
+        SATURATION => loop_float(SATURATION, fac, src1, src2, mut dst, same),
+        VALUE => loop_float(VALUE, fac, src1, src2, mut dst, same),
+        BLEND_COLOR => loop_float(BLEND_COLOR, fac, src1, src2, mut dst, same),
+        DIFFERENCE => loop_float(DIFFERENCE, fac, src1, src2, mut dst, same),
+        EXCLUSION => loop_float(EXCLUSION, fac, src1, src2, mut dst, same),
+        _ => {}
+    }
+}
+
+@export("bld_effect_blend_over_byte")
+pub fn export_over_byte(fac: f32, src1: [blender.seq.B4], src2: [blender.seq.B4], mut dst: [blender.seq.B4]) { over_byte(fac, src1, src2, mut dst) }
+
+@export("bld_effect_blend_over_float")
+pub fn export_over_float(fac: f32, src1: [blender.seq.F4], src2: [blender.seq.F4], mut dst: [blender.seq.F4]) { over_float(fac, src1, src2, mut dst) }
+
+@export("bld_effect_blend_under_byte")
+pub fn export_under_byte(fac: f32, src1: [blender.seq.B4], src2: [blender.seq.B4], mut dst: [blender.seq.B4]) { under_byte(fac, src1, src2, mut dst) }
+
+@export("bld_effect_blend_under_float")
+pub fn export_under_float(fac: f32, src1: [blender.seq.F4], src2: [blender.seq.F4], mut dst: [blender.seq.F4]) { under_float(fac, src1, src2, mut dst) }
+
+@export("bld_effect_blend_byte")
+pub fn export_blend_byte(mode: i32, fac: f32, src1: [u8], src2: [u8], mut dst: [u8]) {
+    blend_byte(mode, fac, src1, src2, mut dst)
+}
+
+@export("bld_effect_blend_float")
+pub fn export_blend_float(
+    mode: i32,
+    fac: f32,
+    src1: [blender.seq.F4],
+    src2: [blender.seq.F4],
+    mut dst: [blender.seq.F4],
+    same: bool
+) {
+    blend_float(mode, fac, src1, src2, mut dst, same)
+}

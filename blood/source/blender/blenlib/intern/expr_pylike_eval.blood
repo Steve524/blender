@@ -1,0 +1,844 @@
+// SPDX-FileCopyrightText: 2018 Blender Authors, Alexander Gavrilov. All rights reserved.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenlib/intern/expr_pylike_eval.cc@25b6b3621f685ece3e92e6a2b8731ad582377d6a
+// port-uses: source/blender/blenlib/BLI_expr_pylike_eval.hh@13b697012f1aa81b15b55ebfbae1def103e65743
+
+/// Simple evaluator for a subset of Python expressions that can be
+/// computed using purely double precision floating point values.
+///
+/// Supported subset:
+///
+///  - Identifiers use only ASCII characters.
+///  - Literals: floating point and decimal integer.
+///  - Constants: pi, True, False
+///  - Operators: +, -, *, /, ==, !=, <, <=, >, >=, and, or, not, ternary if
+///  - Functions: see `find_function`, plus min and max.
+///
+/// C++ detects errors with the floating point exception flags. Those can't be read here, so each
+/// function reports the errors it would have raised.
+namespace blender.expr_pylike
+
+// `eExprPyLike_EvalStatus`.
+const STATUS_SUCCESS: i32 = 0
+const STATUS_DIV_BY_ZERO: i32 = 1
+const STATUS_MATH_ERROR: i32 = 2
+const STATUS_FATAL_ERROR: i32 = 4
+
+/// `(-> value)`
+const OP_CONST: u16 = 0
+/// `(a -> func(a))`
+const OP_FUNC1: u16 = 1
+/// `(a b -> func(a, b))`
+const OP_FUNC2: u16 = 2
+/// `(a b c -> func(a, b, c))`
+const OP_FUNC3: u16 = 3
+/// `(-> params[arg])`
+const OP_PARAMETER: u16 = 4
+/// `(a b c... -> min)`, `arg` is the count.
+const OP_MIN: u16 = 5
+/// `(a b c... -> max)`, `arg` is the count.
+const OP_MAX: u16 = 6
+/// Jump by `arg`.
+const OP_JMP: u16 = 7
+/// Pop and jump if zero: `(a -> ); JUMP IF NOT a`.
+const OP_JMP_ELSE: u16 = 8
+/// Jump if nonzero, or pop: `(a -> a JUMP) IF a ELSE (a -> )`.
+const OP_JMP_OR: u16 = 9
+/// Jump if zero, or pop: `(a -> a JUMP) IF NOT a ELSE (a -> )`.
+const OP_JMP_AND: u16 = 10
+/// For comparison chaining: `(a b -> 0 JUMP) IF NOT func(a, b) ELSE (a b -> b)`.
+const OP_CMP_CHAIN: u16 = 11
+
+/// One instruction. C++ stores the array.
+@repr(C)
+@derive(Copy)
+pub struct Op {
+    code: u16
+    func: u16
+    arg: i32
+    value: f64
+}
+
+const F_RADIANS: u16 = 0
+const F_DEGREES: u16 = 1
+const F_ABS: u16 = 2
+const F_FLOOR: u16 = 3
+const F_CEIL: u16 = 4
+const F_TRUNC: u16 = 5
+const F_ROUND: u16 = 6
+const F_SIN: u16 = 7
+const F_COS: u16 = 8
+const F_TAN: u16 = 9
+const F_ASIN: u16 = 10
+const F_ACOS: u16 = 11
+const F_ATAN: u16 = 12
+const F_ATAN2: u16 = 13
+const F_EXP: u16 = 14
+const F_LOG: u16 = 15
+const F_LOG2: u16 = 16
+const F_SQRT: u16 = 17
+const F_POW: u16 = 18
+const F_FMOD: u16 = 19
+const F_LERP: u16 = 20
+const F_CLAMP: u16 = 21
+const F_CLAMP3: u16 = 22
+const F_SMOOTHSTEP: u16 = 23
+const F_NEGATE: u16 = 24
+const F_NOT: u16 = 25
+const F_MUL: u16 = 26
+const F_DIV: u16 = 27
+const F_ADD: u16 = 28
+const F_SUB: u16 = 29
+const F_EQ: u16 = 30
+const F_NE: u16 = 31
+const F_LT: u16 = 32
+const F_LE: u16 = 33
+const F_GT: u16 = 34
+const F_GE: u16 = 35
+const F_NONE: u16 = 0xffff
+
+@derive(Copy)
+priv struct Function {
+    func: u16
+    args: i32
+}
+
+priv fn one(func: u16) -> Option<Function> { .Some(Function { func, args: 1 }) }
+
+priv fn two(func: u16) -> Option<Function> { .Some(Function { func, args: 2 }) }
+
+priv fn three(func: u16) -> Option<Function> { .Some(Function { func, args: 3 }) }
+
+/// Looks up a function by name and argument count. The count only matters for overloads.
+priv fn find_function(name: [u8], args: i32) -> Option<Function> {
+    if name.eq(b"radians") { return one(F_RADIANS) }
+    if name.eq(b"degrees") { return one(F_DEGREES) }
+    if name.eq(b"abs") || name.eq(b"fabs") { return one(F_ABS) }
+    if name.eq(b"floor") { return one(F_FLOOR) }
+    if name.eq(b"ceil") { return one(F_CEIL) }
+    if name.eq(b"trunc") || name.eq(b"int") { return one(F_TRUNC) }
+    if name.eq(b"round") { return one(F_ROUND) }
+    if name.eq(b"sin") { return one(F_SIN) }
+    if name.eq(b"cos") { return one(F_COS) }
+    if name.eq(b"tan") { return one(F_TAN) }
+    if name.eq(b"asin") { return one(F_ASIN) }
+    if name.eq(b"acos") { return one(F_ACOS) }
+    if name.eq(b"atan") { return one(F_ATAN) }
+    if name.eq(b"atan2") { return two(F_ATAN2) }
+    if name.eq(b"exp") { return one(F_EXP) }
+    if name.eq(b"log") { return if args == 2 { two(F_LOG2) } else { one(F_LOG) } }
+    if name.eq(b"sqrt") { return one(F_SQRT) }
+    if name.eq(b"pow") { return two(F_POW) }
+    if name.eq(b"fmod") { return two(F_FMOD) }
+    if name.eq(b"lerp") { return three(F_LERP) }
+    if name.eq(b"clamp") { return if args == 3 { three(F_CLAMP3) } else { one(F_CLAMP) } }
+    if name.eq(b"smoothstep") { return three(F_SMOOTHSTEP) }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Operations.
+
+/// The floating point errors raised so far.
+@derive(Copy)
+priv struct Errors {
+    invalid: bool
+    div_by_zero: bool
+}
+
+priv fn no_errors() -> Errors { Errors { invalid: false, div_by_zero: false } }
+
+priv fn Errors.any(e: Errors) -> bool { e.invalid || e.div_by_zero }
+
+/// An operation is invalid when it makes a NaN out of numbers. Passing on a NaN is not an error.
+@inline(always)
+priv fn made_nan(mut e: Errors, r: f64, a: f64, b: f64) -> f64 {
+    if r != r && a == a && b == b {
+        e.invalid = true
+    }
+    r
+}
+
+/// Ordering a NaN is invalid.
+@inline(always)
+priv fn is_less(mut e: Errors, a: f64, b: f64) -> bool {
+    if a != a || b != b {
+        e.invalid = true
+    }
+    a < b
+}
+
+@inline(always)
+priv fn add(mut e: Errors, a: f64, b: f64) -> f64 { made_nan(mut e, a + b, a, b) }
+
+@inline(always)
+priv fn sub(mut e: Errors, a: f64, b: f64) -> f64 { made_nan(mut e, a - b, a, b) }
+
+@inline(always)
+priv fn mul(mut e: Errors, a: f64, b: f64) -> f64 { made_nan(mut e, a * b, a, b) }
+
+@inline(always)
+priv fn div(mut e: Errors, a: f64, b: f64) -> f64 {
+    if b == 0.0 && a != 0.0 && a.is_finite() {
+        e.div_by_zero = true
+    }
+    made_nan(mut e, a / b, a, b)
+}
+
+priv fn log(mut e: Errors, a: f64) -> f64 needs { blender.libm.F64 } {
+    if a == 0.0 {
+        e.div_by_zero = true
+        return std.f64.NEG_INFINITY
+    }
+    made_nan(mut e, blender.libm.F64.log(a), a, a)
+}
+
+priv fn clamp(mut e: Errors, x: f64, low: f64, high: f64) -> f64 {
+    if is_less(mut e, x, low) {
+        return low
+    }
+    if is_less(mut e, high, x) { high } else { x }
+}
+
+priv fn from_bool(x: bool) -> f64 { if x { 1.0 } else { 0.0 } }
+
+priv fn call1(mut e: Errors, func: u16, a: f64) -> f64 needs { blender.libm.F64 } {
+    let r = match func {
+        F_RADIANS => a * std.f64.PI / 180.0
+        F_DEGREES => a * 180.0 / std.f64.PI
+        F_ABS => a.abs()
+        F_FLOOR => a.floor()
+        F_CEIL => a.ceil()
+        F_TRUNC => a.trunc()
+        F_ROUND => a.round()
+        F_SIN => blender.libm.F64.sin(a)
+        F_COS => blender.libm.F64.cos(a)
+        F_TAN => blender.libm.F64.tan(a)
+        F_ASIN => blender.libm.F64.asin(a)
+        F_ACOS => blender.libm.F64.acos(a)
+        F_ATAN => blender.libm.F64.atan(a)
+        F_EXP => blender.libm.F64.exp(a)
+        F_LOG => { return log(mut e, a) }
+        F_SQRT => a.sqrt()
+        F_CLAMP => { return clamp(mut e, a, 0.0, 1.0) }
+        F_NEGATE => -a
+        _ => from_bool(a == 0.0)
+    }
+    made_nan(mut e, r, a, a)
+}
+
+priv fn call2(mut e: Errors, func: u16, a: f64, b: f64) -> f64 needs { blender.libm.F64 } {
+    match func {
+        F_MUL => mul(mut e, a, b)
+        F_DIV => div(mut e, a, b)
+        F_ADD => add(mut e, a, b)
+        F_SUB => sub(mut e, a, b)
+        F_ATAN2 => blender.libm.F64.atan2(a, b)
+        F_LOG2 => {
+            let x = log(mut e, a)
+            let y = log(mut e, b)
+            div(mut e, x, y)
+        }
+        F_POW => {
+            if a == 0.0 && b < 0.0 && b.is_finite() {
+                e.div_by_zero = true
+            }
+            made_nan(mut e, blender.libm.F64.pow(a, b), a, b)
+        }
+        F_FMOD => made_nan(mut e, a % b, a, b)
+        F_EQ => from_bool(a == b)
+        F_NE => from_bool(a != b)
+        F_LT => from_bool(is_less(mut e, a, b))
+        F_GT => from_bool(is_less(mut e, b, a))
+        F_LE => {
+            let _ = is_less(mut e, a, b)
+            from_bool(a <= b)
+        }
+        _ => {
+            let _ = is_less(mut e, a, b)
+            from_bool(a >= b)
+        }
+    }
+}
+
+priv fn call3(mut e: Errors, func: u16, a: f64, b: f64, c: f64) -> f64 {
+    match func {
+        F_LERP => {
+            let from = mul(mut e, a, sub(mut e, 1.0, c))
+            let to = mul(mut e, b, c)
+            add(mut e, from, to)
+        }
+        F_CLAMP3 => clamp(mut e, a, b, c)
+        _ => {
+            let offset = sub(mut e, c, a)
+            let range = sub(mut e, b, a)
+            let t = clamp(mut e, div(mut e, offset, range), 0.0, 1.0)
+            t * t * (3.0 - 2.0 * t)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stack machine.
+
+/// Runs the instructions. `stack` holds as many values as `parse` asked for.
+@export("bld_expr_pylike_eval")
+pub fn eval(ops: [Op], params: [f64], mut stack: [f64], mut result: f64) -> i32 {
+    provide { blender.libm.F64 } { run(ops, params, mut stack, mut result) }
+}
+
+@overflow(wrap)
+priv fn run(ops: [Op], params: [f64], mut stack: [f64], mut result: f64) -> i32 needs { blender.libm.F64 } {
+    let e = no_errors()
+    let sp: u64 = 0
+    let pc: u64 = 0
+    while pc < ops.len() {
+        let op = ops[pc]
+        pc += 1
+        match op.code {
+            OP_CONST => {
+                if sp >= stack.len() { return STATUS_FATAL_ERROR }
+                stack[sp] = op.value
+                sp += 1
+            }
+            OP_PARAMETER => {
+                let i = op.arg.to_u64()
+                if sp >= stack.len() || i >= params.len() { return STATUS_FATAL_ERROR }
+                stack[sp] = params[i]
+                sp += 1
+            }
+            OP_FUNC1 => {
+                if sp < 1 || sp > stack.len() { return STATUS_FATAL_ERROR }
+                stack[sp - 1] = call1(mut e, op.func, stack[sp - 1])
+            }
+            OP_FUNC2 => {
+                if sp < 2 || sp > stack.len() { return STATUS_FATAL_ERROR }
+                stack[sp - 2] = call2(mut e, op.func, stack[sp - 2], stack[sp - 1])
+                sp -= 1
+            }
+            OP_FUNC3 => {
+                if sp < 3 || sp > stack.len() { return STATUS_FATAL_ERROR }
+                stack[sp - 3] = call3(mut e, op.func, stack[sp - 3], stack[sp - 2], stack[sp - 1])
+                sp -= 2
+            }
+            OP_MIN | OP_MAX => {
+                let count = op.arg.to_u64()
+                if sp < count || sp > stack.len() { return STATUS_FATAL_ERROR }
+                while count > 1 && sp >= 2 {
+                    let a = stack[sp - 2]
+                    let b = stack[sp - 1]
+                    let use_b = if op.code == OP_MIN { is_less(mut e, b, a) } else { is_less(mut e, a, b) }
+                    if use_b {
+                        stack[sp - 2] = b
+                    }
+                    sp -= 1
+                    count -= 1
+                }
+            }
+            OP_JMP => { pc += op.arg.to_u64() }
+            OP_JMP_ELSE => {
+                if sp < 1 || sp > stack.len() { return STATUS_FATAL_ERROR }
+                sp -= 1
+                if stack[sp] == 0.0 {
+                    pc += op.arg.to_u64()
+                }
+            }
+            OP_JMP_OR | OP_JMP_AND => {
+                if sp < 1 || sp > stack.len() { return STATUS_FATAL_ERROR }
+                if (stack[sp - 1] != 0.0) == (op.code == OP_JMP_OR) {
+                    pc += op.arg.to_u64()
+                } else {
+                    sp -= 1
+                }
+            }
+            OP_CMP_CHAIN => {
+                if sp < 2 || sp > stack.len() { return STATUS_FATAL_ERROR }
+                // If the comparison fails, return 0 and jump to the end.
+                if call2(mut e, op.func, stack[sp - 2], stack[sp - 1]) == 0.0 {
+                    stack[sp - 2] = 0.0
+                    pc += op.arg.to_u64()
+                } else {
+                    stack[sp - 2] = stack[sp - 1]
+                }
+                sp -= 1
+            }
+            _ => { return STATUS_FATAL_ERROR }
+        }
+    }
+    if sp != 1 || pc != ops.len() || stack.len() == 0 {
+        return STATUS_FATAL_ERROR
+    }
+    result = stack[0]
+    if e.invalid {
+        return STATUS_MATH_ERROR
+    }
+    if e.div_by_zero { STATUS_DIV_BY_ZERO } else { STATUS_SUCCESS }
+}
+
+@export("bld_expr_pylike_is_constant")
+pub fn is_constant(ops: [Op]) -> bool { ops.len() == 1 && ops[0].code == OP_CONST }
+
+@export("bld_expr_pylike_is_using_param")
+pub fn is_using_param(ops: [Op], index: i32) -> bool {
+    for op in ops {
+        if op.code == OP_PARAMETER && op.arg == index {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Parser.
+
+// Single character tokens are represented by their own character.
+const T_END: u16 = 0
+const T_ID: u16 = 256
+const T_NUMBER: u16 = 257
+const T_GE: u16 = 258
+const T_LE: u16 = 259
+const T_NE: u16 = 260
+const T_EQ: u16 = 261
+const T_AND: u16 = 262
+const T_OR: u16 = 263
+const T_NOT: u16 = 264
+const T_IF: u16 = 265
+const T_ELSE: u16 = 266
+
+priv struct State {
+    /// Next character.
+    cur: u64
+    token: u16
+    /// Where the current identifier is in the expression.
+    id_start: u64
+    id_end: u64
+    number: f64
+    /// Constants before this instruction can't be folded, since a jump may land there.
+    last_jmp: u64
+    ops: Vec<Op>
+    stack: i64
+    max_stack: i64
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn is_id_start(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+
+priv fn at(text: [u8], i: u64) -> u8 { if i < text.len() { text[i] } else { 0 } }
+
+/// Adds one instruction and tracks the stack use.
+priv fn add_op(mut s: State, code: u16, func: u16, arg: i32, value: f64, stack_delta: i64) {
+    s.stack = std.num.max(s.stack + stack_delta, 0)
+    s.max_stack = std.num.max(s.max_stack, s.stack)
+    s.ops.push(Op { code, func, arg, value })
+}
+
+/// Adds a jump and returns the index to pass to `set_jump`.
+priv fn add_jump(mut s: State, code: u16, func: u16) -> u64 {
+    add_op(mut s, code, func, 0, 0.0, -1)
+    s.last_jmp = s.ops.len()
+    s.last_jmp
+}
+
+/// Makes the jump land after the last instruction.
+priv fn set_jump(mut s: State, jump: u64) {
+    s.last_jmp = s.ops.len()
+    s.ops[jump - 1].arg = (s.ops.len() - jump).to_i32()
+}
+
+/// Adds a function call, or its result when all arguments are constant and there is no error.
+priv fn add_func(mut s: State, func: u16, args: u64) needs { blender.libm.F64 } {
+    let size = s.ops.len()
+    if size - s.last_jmp >= args {
+        let first = size - args
+        let all_const = true
+        for i in first..size {
+            if s.ops[i].code != OP_CONST {
+                all_const = false
+            }
+        }
+        if all_const {
+            let e = no_errors()
+            let a = s.ops[first].value
+            let value = match args {
+                1 => call1(mut e, func, a)
+                2 => call2(mut e, func, a, s.ops[first + 1].value)
+                _ => call3(mut e, func, a, s.ops[first + 1].value, s.ops[first + 2].value)
+            }
+            if !e.any() {
+                s.ops[first].value = value
+                s.ops.truncate(first + 1)
+                s.stack -= args.to_i64() - 1
+                return
+            }
+        }
+    }
+    let code = match args {
+        1 => OP_FUNC1
+        2 => OP_FUNC2
+        _ => OP_FUNC3
+    }
+    add_op(mut s, code, func, 0, 0.0, 1 - args.to_i64())
+}
+
+priv fn next_number(mut s: State, text: [u8]) -> bool {
+    let start = s.cur
+    let is_float = false
+    while is_digit(at(text, s.cur)) { s.cur += 1 }
+    if at(text, s.cur) == '.' {
+        is_float = true
+        s.cur += 1
+        while is_digit(at(text, s.cur)) { s.cur += 1 }
+    }
+    if at(text, s.cur) == 'e' || at(text, s.cur) == 'E' {
+        is_float = true
+        s.cur += 1
+        if at(text, s.cur) == '+' || at(text, s.cur) == '-' {
+            s.cur += 1
+        }
+        if !is_digit(at(text, s.cur)) {
+            return false
+        }
+        while is_digit(at(text, s.cur)) { s.cur += 1 }
+    }
+    // Forbid C-style octal constants.
+    if !is_float && text[start] == '0' {
+        for i in start..s.cur {
+            if text[i] != '0' {
+                return false
+            }
+        }
+    }
+    s.token = T_NUMBER
+    s.number = std.num.parse_f64_bytes(text[start..s.cur]) catch { std.Malformed { .. } => { return false } }
+    true
+}
+
+/// Extracts the next token. False when there is none that is valid.
+priv fn next_token(mut s: State, text: [u8]) -> bool {
+    while at(text, s.cur) == ' ' || (at(text, s.cur) >= 9 && at(text, s.cur) <= 13) {
+        s.cur += 1
+    }
+    let c = at(text, s.cur)
+    let c_next = at(text, s.cur + 1)
+    if c == 0 {
+        s.token = T_END
+        return true
+    }
+    if is_digit(c) || (c == '.' && is_digit(c_next)) {
+        return next_number(mut s, text)
+    }
+    if c_next == '=' && (c == '!' || c == '=' || c == '>' || c == '<') {
+        s.token = match c {
+            '!' => T_NE
+            '=' => T_EQ
+            '>' => T_GE
+            _ => T_LE
+        }
+        s.cur += 2
+        return true
+    }
+    if is_id_start(c) {
+        s.id_start = s.cur
+        while is_id_start(at(text, s.cur)) || is_digit(at(text, s.cur)) { s.cur += 1 }
+        s.id_end = s.cur
+        let name = text[s.id_start..s.id_end]
+        s.token = if name.eq(b"and") {
+            T_AND
+        } else if name.eq(b"or") {
+            T_OR
+        } else if name.eq(b"not") {
+            T_NOT
+        } else if name.eq(b"if") {
+            T_IF
+        } else if name.eq(b"else") {
+            T_ELSE
+        } else {
+            T_ID
+        }
+        return true
+    }
+    // The rest of printable ASCII is punctuation.
+    if c > ' ' && c < 127 {
+        s.token = c.to_u16()
+        s.cur += 1
+        return true
+    }
+    false
+}
+
+/// The index of the parameter with this name. The last one wins when there are duplicates.
+/// Each name in `params` ends with a zero.
+priv fn find_param(params: [u8], name: [u8]) -> i32 {
+    let found: i32 = -1
+    let index: i32 = 0
+    let start: u64 = 0
+    for i in 0..params.len() {
+        if params[i] == 0 {
+            if name.eq(params[start..i]) {
+                found = index
+            }
+            index += 1
+            start = i + 1
+        }
+    }
+    found
+}
+
+/// Parses `(a, b, ...)` and returns the argument count, or -1.
+priv fn parse_args(mut s: State, text: [u8], params: [u8]) -> i32 needs { blender.libm.F64 } {
+    if !next_token(mut s, text) || s.token != '(' || !next_token(mut s, text) {
+        return -1
+    }
+    let count: i32 = 0
+    while true {
+        if !parse_expr(mut s, text, params) {
+            return -1
+        }
+        count += 1
+        let token = s.token
+        if (token != ',' && token != ')') || !next_token(mut s, text) {
+            return -1
+        }
+        if token == ')' {
+            break
+        }
+    }
+    count
+}
+
+priv fn parse_id(mut s: State, text: [u8], params: [u8]) -> bool needs { blender.libm.F64 } {
+    let name = text[s.id_start..s.id_end]
+    let param = find_param(params, name)
+    if param >= 0 {
+        add_op(mut s, OP_PARAMETER, 0, param, 0.0, 1)
+        return next_token(mut s, text)
+    }
+    let is_pi = name.eq(b"pi")
+    let is_true = name.eq(b"True")
+    if is_pi || is_true || name.eq(b"False") {
+        add_op(mut s, OP_CONST, 0, 0, if is_pi { std.f64.PI } else { from_bool(is_true) }, 1)
+        return next_token(mut s, text)
+    }
+    let is_min = name.eq(b"min")
+    if is_min || name.eq(b"max") {
+        let count = parse_args(mut s, text, params)
+        if count <= 0 {
+            return false
+        }
+        add_op(mut s, if is_min { OP_MIN } else { OP_MAX }, 0, count, 0.0, 1 - count.to_i64())
+        return true
+    }
+    if find_function(name, 1) is .None {
+        return false
+    }
+    let count = parse_args(mut s, text, params)
+    let .Some(function) = find_function(name, count) else { return false }
+    if function.args != count {
+        return false
+    }
+    add_func(mut s, function.func, count.to_u64())
+    true
+}
+
+priv fn parse_unary(mut s: State, text: [u8], params: [u8]) -> bool needs { blender.libm.F64 } {
+    match s.token {
+        '+' => next_token(mut s, text) && parse_unary(mut s, text, params)
+        '-' => {
+            if !next_token(mut s, text) || !parse_unary(mut s, text, params) {
+                return false
+            }
+            add_func(mut s, F_NEGATE, 1)
+            true
+        }
+        '(' => next_token(mut s, text) && parse_expr(mut s, text, params) && s.token == ')' && next_token(mut s, text)
+        T_NUMBER => {
+            let value = s.number
+            add_op(mut s, OP_CONST, 0, 0, value, 1)
+            next_token(mut s, text)
+        }
+        T_ID => parse_id(mut s, text, params)
+        _ => false
+    }
+}
+
+priv fn parse_mul(mut s: State, text: [u8], params: [u8]) -> bool needs { blender.libm.F64 } {
+    if !parse_unary(mut s, text, params) {
+        return false
+    }
+    while s.token == '*' || s.token == '/' {
+        let func = if s.token == '*' { F_MUL } else { F_DIV }
+        if !next_token(mut s, text) || !parse_unary(mut s, text, params) {
+            return false
+        }
+        add_func(mut s, func, 2)
+    }
+    true
+}
+
+priv fn parse_add(mut s: State, text: [u8], params: [u8]) -> bool needs { blender.libm.F64 } {
+    if !parse_mul(mut s, text, params) {
+        return false
+    }
+    while s.token == '+' || s.token == '-' {
+        let func = if s.token == '+' { F_ADD } else { F_SUB }
+        if !next_token(mut s, text) || !parse_mul(mut s, text, params) {
+            return false
+        }
+        add_func(mut s, func, 2)
+    }
+    true
+}
+
+priv fn cmp_func(token: u16) -> u16 {
+    match token {
+        T_EQ => F_EQ
+        T_NE => F_NE
+        '>' => F_GT
+        T_GE => F_GE
+        '<' => F_LT
+        T_LE => F_LE
+        _ => F_NONE
+    }
+}
+
+priv fn parse_cmp_chain(mut s: State, text: [u8], params: [u8], func: u16) -> bool needs { blender.libm.F64 } {
+    let next_func = cmp_func(s.token)
+    if next_func == F_NONE {
+        add_func(mut s, func, 2)
+        return true
+    }
+    let jump = add_jump(mut s, OP_CMP_CHAIN, func)
+    if !next_token(mut s, text) || !parse_add(mut s, text, params) {
+        return false
+    }
+    if !parse_cmp_chain(mut s, text, params, next_func) {
+        return false
+    }
+    set_jump(mut s, jump)
+    true
+}
+
+priv fn parse_cmp(mut s: State, text: [u8], params: [u8]) -> bool needs { blender.libm.F64 } {
+    if !parse_add(mut s, text, params) {
+        return false
+    }
+    let func = cmp_func(s.token)
+    if func == F_NONE {
+        return true
+    }
+    next_token(mut s, text) && parse_add(mut s, text, params) && parse_cmp_chain(mut s, text, params, func)
+}
+
+priv fn parse_not(mut s: State, text: [u8], params: [u8]) -> bool needs { blender.libm.F64 } {
+    if s.token != T_NOT {
+        return parse_cmp(mut s, text, params)
+    }
+    if !next_token(mut s, text) || !parse_not(mut s, text, params) {
+        return false
+    }
+    add_func(mut s, F_NOT, 1)
+    true
+}
+
+priv fn parse_and(mut s: State, text: [u8], params: [u8]) -> bool needs { blender.libm.F64 } {
+    if !parse_not(mut s, text, params) {
+        return false
+    }
+    if s.token == T_AND {
+        let jump = add_jump(mut s, OP_JMP_AND, 0)
+        if !next_token(mut s, text) || !parse_and(mut s, text, params) {
+            return false
+        }
+        set_jump(mut s, jump)
+    }
+    true
+}
+
+priv fn parse_or(mut s: State, text: [u8], params: [u8]) -> bool needs { blender.libm.F64 } {
+    if !parse_and(mut s, text, params) {
+        return false
+    }
+    if s.token == T_OR {
+        let jump = add_jump(mut s, OP_JMP_OR, 0)
+        if !next_token(mut s, text) || !parse_or(mut s, text, params) {
+            return false
+        }
+        set_jump(mut s, jump)
+    }
+    true
+}
+
+priv fn parse_expr(mut s: State, text: [u8], params: [u8]) -> bool needs { blender.libm.F64 } {
+    // Don't fold constants from before this expression, in case it turns out to be a ternary.
+    let prev_last_jmp = s.last_jmp
+    let start = s.ops.len()
+    s.last_jmp = start
+    if !parse_or(mut s, text, params) {
+        return false
+    }
+    if s.token != T_IF {
+        // If no actual jumps happened, restore the previous barrier.
+        if s.last_jmp == start {
+            s.last_jmp = prev_last_jmp
+        }
+        return true
+    }
+
+    // The condition runs before the body, so move the body out of the way.
+    let body = s.ops.slice(start, s.ops.len())
+    s.ops.truncate(start)
+    s.last_jmp = start
+    s.stack -= 1
+    if !next_token(mut s, text) || !parse_or(mut s, text, params) || s.token != T_ELSE || !next_token(mut s, text) {
+        return false
+    }
+    let jump_else = add_jump(mut s, OP_JMP_ELSE, 0)
+    for op in body {
+        s.ops.push(op)
+    }
+    s.stack += 1
+    let jump_end = add_jump(mut s, OP_JMP, 0)
+    set_jump(mut s, jump_else)
+    if !parse_expr(mut s, text, params) {
+        return false
+    }
+    set_jump(mut s, jump_end)
+    true
+}
+
+/// Writes the instructions to `ops` and the stack size they need to `max_stack`. Returns their
+/// count, zero when `text` is not valid. There is never more than one instruction per character.
+@export("bld_expr_pylike_parse")
+pub fn parse(text: [u8], params: [u8], mut ops: [Op], mut max_stack: i32) -> u64 {
+    let s = State {
+        cur: 0, token: T_END, id_start: 0, id_end: 0, number: 0.0, last_jmp: 0, ops: [], stack: 0, max_stack: 0
+    }
+    let ok = provide { blender.libm.F64 } { next_token(mut s, text) && parse_expr(mut s, text, params) }
+    if !ok || s.token != T_END {
+        return 0
+    }
+    if s.ops.len() > ops.len() {
+        return 0
+    }
+    max_stack = s.max_stack.to_i32()
+    std.slice.copy_from(mut ops, s.ops)
+}
+
+test "parses and evaluates" {
+    let ops: [Op; 64] = [Op { code: 0, func: 0, arg: 0, value: 0.0 }; 64]
+    let stack: [f64; 16] = [0.0; 16]
+    let max_stack: i32 = 0
+    let result: f64 = 0.0
+    let n = parse(b"x * 2 if 1 < x <= 3 else -y", b"x\0y\0", mut ops, mut max_stack)
+    assert n > 0
+    assert eval(ops[0..n], [3.0, 5.0], mut stack, mut result) == STATUS_SUCCESS
+    assert result == 6.0
+    assert eval(ops[0..n], [4.0, 5.0], mut stack, mut result) == STATUS_SUCCESS
+    assert result == -5.0
+    n = parse(b"1 / 0", b"", mut ops, mut max_stack)
+    assert eval(ops[0..n], [], mut stack, mut result) == STATUS_DIV_BY_ZERO
+    assert parse(b"1 +", b"", mut ops, mut max_stack) == 0
+}

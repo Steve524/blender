@@ -1,0 +1,471 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+// SPDX-FileCopyrightText: 2001 softSurfer (http://www.softsurfer.com)
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenlib/intern/convexhull_2d.cc@5d7b7907e09eeda4ad63742edaa381d519ea649f
+
+// The hull is "Andrew's monotone chain 2D convex hull algorithm".
+//
+// Copyright 2001, softSurfer (http://www.softsurfer.com)
+// This code may be freely used and modified for any purpose
+// providing that this copyright notice is included with it.
+// SoftSurfer makes no warranty for this code, and cannot be held
+// liable for any real or imagined damage resulting from its use.
+// Users of this code must verify correctness for their application.
+// http://softsurfer.com/Archive/algorithm_0203/algorithm_0203.htm
+
+namespace blender.convexhull_2d
+
+@repr(C)
+@derive(Copy)
+pub struct HullPoint {
+    pub x: f32
+    pub y: f32
+}
+
+/// The range of the hull indices to use (inclusive).
+///
+/// Points may be dropped from the beginning, so skipping them keeps the order predictable.
+@repr(C)
+@derive(Copy)
+pub struct HullRange {
+    pub bot: i32
+    pub top: i32
+}
+
+// Rotation by a `(sin, cos)` pair, stored as `(x, y)`.
+
+@inline
+priv fn rotate_cw_x(sincos: HullPoint, p: HullPoint) -> f32 {
+    (sincos.x * p.x) + (sincos.y * p.y)
+}
+
+@inline
+priv fn rotate_cw_y(sincos: HullPoint, p: HullPoint) -> f32 {
+    (sincos.y * p.x) - (sincos.x * p.y)
+}
+
+// -----------------------------------------------------------------------------
+// Main convex-hull calculation.
+
+/// Positive when `p2` is left of the line through `p0` and `p1`, zero on it, negative right of it.
+///
+/// When checking that the hull is convex, the first two arguments are the larger span across the hull
+/// (lowest to highest index) and the mid-point is last. Keep that order: it changes the rounding.
+@inline
+priv fn is_left(p0: HullPoint, p1: HullPoint, p2: HullPoint) -> f32 {
+    ((p1.x - p0.x) * (p2.y - p0.y)) - ((p2.x - p0.x) * (p1.y - p0.y))
+}
+
+/// Drops points that make the start or end of the hull concave.
+priv fn stack_finalize(points: [HullPoint], stack: [i32], top_init: i64) -> HullRange {
+    let bot: i64 = 0
+    let top = top_init
+    while top - bot >= 2 {
+        // Dropping values off the end is preferred since it doesn't require re-ordering.
+        if is_left(at(points, stack, top - 1), at(points, stack, bot), at(points, stack, top)) >= 0.0 {
+            top -= 1
+            continue
+        }
+        if is_left(at(points, stack, top), at(points, stack, bot + 1), at(points, stack, bot)) >= 0.0 {
+            bot += 1
+            continue
+        }
+        break
+    }
+    HullRange { bot: bot.to_i32(), top: top.to_i32() }
+}
+
+@inline
+priv fn at(points: [HullPoint], stack: [i32], i: i64) -> HullPoint {
+    points[stack[i.to_u64()].to_u64()]
+}
+
+/// Nearly always just pushes `index`. In rare cases points that would become concave are dropped first.
+/// Returns the new top.
+@inline
+priv fn stack_push(points: [HullPoint], mut stack: [i32], top_init: i64, index: i64) -> i64 {
+    let top = top_init
+    let p = points[index.to_u64()]
+    while top > 0 && is_left(at(points, stack, top - 1), p, at(points, stack, top)) >= 0.0 {
+        top -= 1
+    }
+    top += 1
+    stack[top.to_u64()] = index.to_i32()
+    top
+}
+
+/// `points` are sorted by ascending Y with X as a tie breaker, and there are at least 2.
+/// Returns the number of points in `stack` minus 1.
+priv fn hull_sorted(points: [HullPoint], mut stack: [i32]) -> i64 {
+    let maxmax = points.len().to_i64() - 1
+    let top: i64 = -1
+
+    // The points with min X, and min or max Y.
+    let xmin = points[0].x
+    let i: i64 = 1
+    while i <= maxmax && points[i.to_u64()].x == xmin {
+        i += 1
+    }
+    let minmax = i - 1
+    if minmax == maxmax {
+        // Degenerate case: every X is the same.
+        top = stack_push(points, mut stack, top, 0)
+        if points[minmax.to_u64()].y != points[0].y {
+            // A nontrivial segment.
+            top = stack_push(points, mut stack, top, minmax)
+        }
+        return top
+    }
+
+    // The points with max X, and min or max Y.
+    let xmax = points[maxmax.to_u64()].x
+    i = maxmax - 1
+    while i >= 0 && points[i.to_u64()].x == xmax {
+        i -= 1
+    }
+    let maxmin = i + 1
+
+    // Compute the lower hull.
+    top = stack_push(points, mut stack, top, 0)
+    let line_a = points[0]
+    let line_b = points[maxmin.to_u64()]
+    i = minmax + 1
+    while i <= maxmin {
+        let p = points[i.to_u64()]
+        // Ignore points above or on the lower line.
+        if !(i < maxmin && is_left(line_a, line_b, p) >= 0.0) {
+            while top > 0 {
+                if is_left(at(points, stack, top - 1), at(points, stack, top), p) > 0.0 {
+                    break
+                }
+                top -= 1
+            }
+            top = stack_push(points, mut stack, top, i)
+        }
+        i += 1
+    }
+
+    // Compute the upper hull on the stack above the lower hull.
+    if maxmax != maxmin {
+        top = stack_push(points, mut stack, top, maxmax)
+    }
+    let bot = top
+    line_a = points[maxmax.to_u64()]
+    line_b = points[minmax.to_u64()]
+    i = maxmin - 1
+    while i >= minmax {
+        let p = points[i.to_u64()]
+        // Ignore points below or on the upper line.
+        if !(i > minmax && is_left(line_a, line_b, p) >= 0.0) {
+            while top > bot {
+                if is_left(at(points, stack, top - 1), at(points, stack, top), p) > 0.0 {
+                    break
+                }
+                top -= 1
+            }
+            let first = at(points, stack, 0)
+            if p.x == first.x && p.y == first.y {
+                return top
+            }
+            top = stack_push(points, mut stack, top, i)
+        }
+        i -= 1
+    }
+
+    if minmax != 0 && stack[0] != 0 {
+        // Push the joining endpoint.
+        top = stack_push(points, mut stack, top, 0)
+    }
+    top
+}
+
+/// `points_sort` are the points in sorted order, `points_map` their original indices.
+/// Writes original indices to `r_points`, only valid inside the returned range.
+///
+/// Rounding on nearly collinear points can put a point on both the lower and the upper hull, so `stack`
+/// needs room for `2 * points + 1` indices. Upstream uses `r_points` as the stack and writes past its end.
+pub fn hull(points_sort: [HullPoint], points_map: [i32], mut stack: [i32], mut r_points: [i32]) -> HullRange {
+    let top = hull_sorted(points_sort, mut stack)
+    let range = stack_finalize(points_sort, stack, top)
+    let bot = range.bot.to_u64()
+    let end = std.num.min(range.top.to_u64() + 1, r_points.len())
+    for i in 0..end {
+        // Upstream leaves the skipped points unmapped.
+        r_points[i] = if i < bot { stack[i] } else { points_map[stack[i].to_u64()] }
+    }
+    HullRange { bot: range.bot, top: end.to_i32() - 1 }
+}
+
+// -----------------------------------------------------------------------------
+// Hull angle iteration.
+//
+// Steps over all angles defined by a convex hull in order from 0-90 degrees,
+// when angles are converted into their canonical form (see `sincos_canonical`).
+
+/// Maps any sin/cos pair to the 0-1 range, for the purpose of bounding box fitting.
+priv fn sincos_canonical(s: HullPoint) -> HullPoint {
+    // Normalizing doesn't ensure that a sin or cos of 1.0/-1.0 makes the other value zero.
+    // Without the check for both 0.0 and 1.0, iteration may not be ordered.
+    if s.x < 0.0 {
+        if s.y < 0.0 {
+            HullPoint { x: -s.x, y: -s.y }
+        } else if s.x == -1.0 && s.y == 0.0 {
+            HullPoint { x: -s.x, y: s.y }
+        } else {
+            HullPoint { x: s.y, y: -s.x }
+        }
+    } else if s.y < 0.0 {
+        HullPoint { x: -s.y, y: s.x }
+    } else if s.x == 0.0 && s.y == 1.0 {
+        HullPoint { x: s.y, y: s.x }
+    } else {
+        s
+    }
+}
+
+@derive(Copy)
+priv struct Edge {
+    dir: HullPoint
+    /// False when the points are too close to have a direction.
+    valid: bool
+}
+
+/// `math::normalize_and_get_length(b - a)`.
+priv fn edge_direction(a: HullPoint, b: HullPoint) -> Edge {
+    let x = b.x - a.x
+    let y = b.y - a.y
+    let len_sq = x * x + y * y
+    if len_sq > 1.0e-35 {
+        let len = len_sq.sqrt()
+        return Edge { dir: HullPoint { x: x / len, y: y / len }, valid: true }
+    }
+    Edge { dir: HullPoint { x: 0.0, y: 0.0 }, valid: false }
+}
+
+/// One of the four sides of the hull. Walks the edges until the next side starts.
+@derive(Copy)
+priv struct AngleStep {
+    /// The edge's normalized vector.
+    sincos: HullPoint
+    canonical: HullPoint
+    /// The edge `sincos` was calculated from, used as a tie breaker.
+    edge: u64
+    /// The next index to step into.
+    index: u64
+    /// Do not seek past this index.
+    index_max: u64
+}
+
+/// True when `a` must be visited after `b`.
+priv fn angle_after(a: AngleStep, b: AngleStep) -> bool {
+    if a.canonical.x < b.canonical.x {
+        return false
+    }
+    if a.canonical.x > b.canonical.x {
+        return true
+    }
+    // Flipped intentionally.
+    if a.canonical.y > b.canonical.y {
+        return false
+    }
+    if a.canonical.y < b.canonical.y {
+        return true
+    }
+    a.edge < b.edge
+}
+
+/// The sides in the order to visit them. Only the first `num` of `order` are used.
+priv struct AngleIter {
+    steps: [AngleStep; 4]
+    order: [u64; 4]
+    num: u64
+}
+
+@inline
+priv fn next_index(i: u64, n: u64) -> u64 {
+    if i + 1 == n { 0 } else { i + 1 }
+}
+
+/// Moves a side to its next edge. Returns false at the end of the side.
+priv fn step_on_axis(hull: [HullPoint], mut step: AngleStep) -> bool {
+    while step.index != step.index_max {
+        let i_curr = step.index
+        let i_next = next_index(i_curr, hull.len())
+        let e = edge_direction(hull[i_curr], hull[i_next])
+        step.index = i_next
+        if e.valid {
+            step.sincos = e.dir
+            step.canonical = sincos_canonical(e.dir)
+            step.edge = i_curr
+            return true
+        }
+    }
+    false
+}
+
+priv fn insert_ordered(mut iter: AngleIter, side: u64) {
+    let at: u64 = 0
+    while at < iter.num && angle_after(iter.steps[iter.order[at]], iter.steps[side]) {
+        at += 1
+    }
+    let i = iter.num
+    while i > at {
+        iter.order[i] = iter.order[i - 1]
+        i -= 1
+    }
+    iter.order[at] = side
+    iter.num += 1
+}
+
+@inline
+priv fn axis_value(p: HullPoint, axis: u64) -> f32 {
+    if axis == 0 { p.x } else { p.y }
+}
+
+/// Sides are `axis * 2 + i`, where `i` is 0 for the largest value on the axis and 1 for the smallest.
+priv fn angle_iter_init(hull: [HullPoint]) -> AngleIter {
+    let n = hull.len()
+    let start: [u64; 4] = [0, 0, 0, 0]
+    let range: [f32; 4] = [hull[0].x, hull[0].x, hull[0].y, hull[0].y]
+    // Don't attempt to pick either side when there are multiple equal points.
+    // Walking backwards while checking `sincos_canonical` handles that.
+    for i in 1..n {
+        let p = hull[i]
+        if range[0] < p.x {
+            range[0] = p.x
+            start[0] = i
+        }
+        if range[1] > p.x {
+            range[1] = p.x
+            start[1] = i
+        }
+        if range[2] < p.y {
+            range[2] = p.y
+            start[2] = i
+        }
+        if range[3] > p.y {
+            range[3] = p.y
+            start[3] = i
+        }
+    }
+
+    // Step backwards while the canonical angle has a sin of 1.0, which must always come first.
+    // An edge which is not *exactly* axis aligned may still normalize to a value which is,
+    // so calculate the value instead of guessing when that happens.
+    for side in 0..4 {
+        let i_orig = start[side]
+        let i_curr = i_orig
+        loop {
+            let i_prev = if i_curr == 0 { n - 1 } else { i_curr - 1 }
+            // Prevent an eternal loop (incredibly unlikely).
+            if i_prev == i_orig {
+                break
+            }
+            let e = edge_direction(hull[i_prev], hull[i_curr])
+            if e.valid {
+                // Account for 90 degree corners that may also have an axis-aligned canonical angle.
+                if axis_value(e.dir, side / 2).abs() > 0.5 {
+                    break
+                }
+                if sincos_canonical(e.dir).x != 1.0 {
+                    break
+                }
+            }
+            i_curr = i_prev
+            start[side] = i_curr
+        }
+    }
+
+    // Counter-clockwise limits: west to south, south to east, east to north, north to west.
+    let limit: [u64; 4] = [start[2], start[3], start[1], start[0]]
+    let zero = HullPoint { x: 0.0, y: 0.0 }
+    let blank = AngleStep { sincos: zero, canonical: zero, edge: 0, index: 0, index_max: 0 }
+    let iter = AngleIter { steps: [blank, blank, blank, blank], order: [0, 0, 0, 0], num: 0 }
+    for side in 0..4 {
+        iter.steps[side] = AngleStep { edge: start[side], index: start[side], index_max: limit[side], ..blank }
+        if step_on_axis(hull, mut iter.steps[side]) {
+            insert_ordered(mut iter, side)
+        }
+    }
+    iter
+}
+
+priv fn angle_iter_step(hull: [HullPoint], mut iter: AngleIter) {
+    let side = iter.order[0]
+    iter.num -= 1
+    for i in 0..iter.num {
+        iter.order[i] = iter.order[i + 1]
+    }
+    if step_on_axis(hull, mut iter.steps[side]) {
+        insert_ordered(mut iter, side)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// AABB fitting angle.
+
+/// Steps one half of the rotating caliper to a new index and returns the extent there.
+///
+/// A forward search is enough: the calipers test ordered rotations between 0-90 degrees,
+/// so few calls step over many points. Relies on the hull being ordered counter-clockwise.
+@inline
+priv fn extent_on_axis(hull: [HullPoint], sincos: HullPoint, mut index: u64, y_axis: bool, find_min: bool) -> f32 {
+    let n = hull.len()
+    let best = if y_axis { rotate_cw_y(sincos, hull[index]) } else { rotate_cw_x(sincos, hull[index]) }
+    let i = index
+    for _ in 1..n {
+        i = next_index(i, n)
+        let value = if y_axis { rotate_cw_y(sincos, hull[i]) } else { rotate_cw_x(sincos, hull[i]) }
+        if if find_min { value > best } else { value < best } {
+            break
+        }
+        best = value
+        index = i
+    }
+    best
+}
+
+/// The sin/cos of the rotation that gives the smallest bounding box.
+pub fn aabb_fit(hull: [HullPoint]) -> HullPoint {
+    let area_best = std.f32.MAX
+    // Track the best angle as a unit vector, delaying `atan2`.
+    let sincos_best = HullPoint { x: 0.0, y: 1.0 }
+    let index_best = std.u64.MAX
+
+    let iter = angle_iter_init(hull)
+    // Use the axis aligned bounds as starting points.
+    let x_min = iter.steps[1].edge
+    let x_max = iter.steps[0].edge
+    let y_min = iter.steps[2].edge
+    let y_max = iter.steps[3].edge
+    while iter.num != 0 {
+        let step = iter.steps[iter.order[0]]
+        let s = step.canonical
+        let x0 = extent_on_axis(hull, s, mut x_min, false, true)
+        let x1 = extent_on_axis(hull, s, mut x_max, false, false)
+        let y0 = extent_on_axis(hull, s, mut y_min, true, true)
+        let y1 = extent_on_axis(hull, s, mut y_max, true, false)
+        let area = (x1 - x0) * (y1 - y0)
+        // The index as a tie breaker matches checking all edges in order
+        // and only overwriting past results when they're an improvement.
+        if area < area_best || (area == area_best && step.edge < index_best) {
+            area_best = area
+            sincos_best = step.sincos
+            index_best = step.edge
+        }
+        angle_iter_step(hull, mut iter)
+    }
+    sincos_best
+}
+
+@export("bld_convexhull_2d_hull")
+pub fn c_hull(points_sort: [HullPoint], points_map: [i32], mut stack: [i32], mut r_points: [i32]) -> HullRange {
+    hull(points_sort, points_map, mut stack, mut r_points)
+}
+
+@export("bld_convexhull_2d_aabb_fit")
+pub fn c_aabb_fit(hull: [HullPoint]) -> HullPoint {
+    aabb_fit(hull)
+}

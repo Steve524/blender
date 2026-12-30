@@ -1,0 +1,59 @@
+// SPDX-FileCopyrightText: 2018 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenlib/intern/hash_mm3.cc@ce082e333531ba48cc982ef96f00890ebc13dd4c
+
+// MurmurHash3 was written by Austin Appleby, and is placed in the public
+// domain. The author hereby disclaims copyright to this source code.
+
+namespace blender.hash_mm3
+
+const C1: u32 = 0xcc9e2d51
+const C2: u32 = 0x1b873593
+
+@inline(always)
+@overflow(wrap)
+priv fn scramble(k: u32) -> u32 { (k * C1).rotate_left(15) * C2 }
+
+@inline(always)
+priv fn word(data: [u8], at: u64) -> u32 {
+    data[at].to_u32() | (data[at + 1].to_u32() << 8) | (data[at + 2].to_u32() << 16) | (data[at + 3].to_u32() << 24)
+}
+
+/// Finalization mix: forces all bits of a hash block to avalanche.
+@inline(always)
+@overflow(wrap)
+priv fn fmix32(x: u32) -> u32 {
+    let h = x ^ (x >> 16)
+    h = h * 0x85ebca6b
+    h = h ^ (h >> 13)
+    h = h * 0xc2b2ae35
+    h ^ (h >> 16)
+}
+
+@overflow(wrap)
+pub fn hash(data: [u8], seed: u32) -> u32 {
+    let h = seed
+    let at: u64 = 0
+    while data.len() - at >= 4 {
+        h = (h ^ scramble(word(data, at))).rotate_left(13) * 5 + 0xe6546b64
+        at += 4
+    }
+    let left = data.len() - at
+    let k: u32 = 0
+    if left == 3 {
+        k = k ^ (data[at + 2].to_u32() << 16)
+    }
+    if left >= 2 {
+        k = k ^ (data[at + 1].to_u32() << 8)
+    }
+    if left >= 1 {
+        k = k ^ data[at].to_u32()
+        h = h ^ scramble(k)
+    }
+    fmix32(h ^ data.len().to_u32())
+}
+
+@export("bld_hash_mm3")
+pub fn export_hash(data: [u8], seed: u32) -> u32 { hash(data, seed) }

@@ -1,0 +1,468 @@
+// SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenlib/intern/bitmap_draw_2d.cc@62535b3aa00d2848ba3b553665dc5d63b57eec2d
+
+// Utility functions for primitive drawing operations.
+//
+// Each shape is drawn in steps. A step fills a buffer that the C++ side passes on to the caller's callback.
+// The first step also sets up the shape, so that small shapes only take one call.
+
+namespace blender.bitmap_draw_2d
+
+@repr(C)
+@derive(Copy)
+pub struct DrawPoint {
+    pub x: i32
+    pub y: i32
+}
+
+/// Pixels `x..x_end` of a row.
+@repr(C)
+@derive(Copy)
+pub struct DrawSpan {
+    pub x: i32
+    pub x_end: i32
+    pub y: i32
+}
+
+/// A C++ cast to `int` on x86, where values that don't fit give the lowest integer.
+@inline
+priv fn to_int(v: f64) -> i32 {
+    if v > -2147483649.0 && v < 2147483648.0 { v.to_i32() } else { std.i32.MIN }
+}
+
+@inline
+priv fn to_int_f32(v: f32) -> i32 {
+    if v >= -2147483648.0 && v < 2147483648.0 { v.to_i32() } else { std.i32.MIN }
+}
+
+// -----------------------------------------------------------------------------
+// Draw line.
+
+@repr(C)
+@derive(Copy)
+pub struct DrawLine {
+    /// The next point.
+    pub x: i32
+    pub y: i32
+    pub x_end: i32
+    pub y_end: i32
+    pub sign_x: i32
+    pub sign_y: i32
+    pub delta_x_step: i32
+    pub delta_y_step: i32
+    pub error: i32
+    /// Zero when each step moves along X, one for steep lines.
+    pub steep: i32
+    pub done: i32
+}
+
+@overflow(wrap)
+pub fn line_start(p1: DrawPoint, p2: DrawPoint) -> DrawLine {
+    // If the line is straight, then it does not matter what the sign is.
+    let sign_x: i32 = if p2.x > p1.x { 1 } else { -1 }
+    let sign_y: i32 = if p2.y > p1.y { 1 } else { -1 }
+    let delta_x = if sign_x == 1 { p2.x - p1.x } else { p1.x - p2.x }
+    let delta_y = if sign_y == 1 { p2.y - p1.y } else { p1.y - p2.y }
+    let steep = delta_x < delta_y
+    DrawLine {
+        x: p1.x,
+        y: p1.y,
+        x_end: p2.x,
+        y_end: p2.y,
+        sign_x,
+        sign_y,
+        delta_x_step: delta_x * 2,
+        delta_y_step: delta_y * 2,
+        // May go below zero.
+        error: if steep { delta_x * 2 - delta_y } else { delta_y * 2 - delta_x },
+        steep: if steep { 1 } else { 0 },
+        done: 0,
+    }
+}
+
+/// Bresenham's line algorithm. Returns the number of points written, less than fit in `out` when the line is done.
+@overflow(wrap)
+pub fn line_step(mut line: DrawLine, mut out: [DrawPoint]) -> u64 {
+    let l = line
+    let num: u64 = 0
+    while num < out.len() && l.done == 0 {
+        out[num] = DrawPoint { x: l.x, y: l.y }
+        num += 1
+        if l.steep == 0 {
+            if l.x == l.x_end {
+                l.done = 1
+            } else {
+                if l.error > 0 || (l.error == 0 && l.sign_x == 1) {
+                    l.y += l.sign_y
+                    l.error -= l.delta_x_step
+                }
+                l.x += l.sign_x
+                l.error += l.delta_y_step
+            }
+        } else if l.y == l.y_end {
+            l.done = 1
+        } else {
+            if l.error > 0 || (l.error == 0 && l.sign_y == 1) {
+                l.x += l.sign_x
+                l.error -= l.delta_y_step
+            }
+            l.y += l.sign_y
+            l.error += l.delta_x_step
+        }
+    }
+    line = l
+    num
+}
+
+// -----------------------------------------------------------------------------
+// Draw filled triangle.
+//
+// Standard algorithm,
+// see: http://www.sunshine2k.de/coding/java/TriangleRasterization/TriangleRasterization.html
+//
+// Changes to the basic implementation:
+//
+// - Reuse slope calculation when drawing the second triangle.
+// - Don't calculate the 4th point at all for the triangle split.
+// - Order line drawing from left to right (minor detail).
+// - 1-pixel offsets are applied so adjacent triangles don't overlap.
+//
+// This is not clipped, a clipped version can be added if needed.
+
+/// A triangle with one flat side, drawn row by row from the corner opposite to it.
+@repr(C)
+@derive(Copy)
+pub struct DrawFlatTri {
+    pub x1: f32
+    pub x2: f32
+    /// How far each side moves per row.
+    pub slope1: f32
+    pub slope2: f32
+    pub y: i32
+    pub y_end: i32
+    pub y_step: i32
+}
+
+@overflow(wrap)
+priv fn inv_slope(a: DrawPoint, b: DrawPoint) -> f32 {
+    (a.x - b.x).to_f32() / (a.y - b.y).to_f32()
+}
+
+@repr(C)
+@derive(Copy)
+pub struct DrawTri {
+    pub first: DrawFlatTri
+    pub second: DrawFlatTri
+}
+
+/// From `p` up to and including row `y_max`.
+@overflow(wrap)
+priv fn flat_max(p: DrawPoint, y_max: i32, slope1: f32, slope2: f32) -> DrawFlatTri {
+    let x = p.x.to_f32()
+    DrawFlatTri { x1: x, x2: x, slope1, slope2, y: p.y, y_end: y_max + 1, y_step: 1 }
+}
+
+/// From `p` down to the row above `y_end`.
+priv fn flat_min(p: DrawPoint, y_end: i32, slope1: f32, slope2: f32) -> DrawFlatTri {
+    let x = p.x.to_f32()
+    DrawFlatTri { x1: x, x2: x, slope1: -slope1, slope2: -slope2, y: p.y, y_end, y_step: -1 }
+}
+
+/// Splits a triangle in two with a flat side, the second one may be empty.
+pub fn tri_start(a: DrawPoint, b: DrawPoint, c: DrawPoint) -> DrawTri {
+    let p1 = a
+    let p2 = b
+    let p3 = c
+    // Sort by Y so `p1` is the top-most vertex.
+    if p2.y > p3.y {
+        let t = p2
+        p2 = p3
+        p3 = t
+    }
+    if p1.y > p3.y {
+        let t = p1
+        p1 = p3
+        p3 = t
+    }
+    if p1.y > p2.y {
+        let t = p1
+        p1 = p2
+        p2 = t
+    }
+
+    let first = DrawFlatTri { x1: 0.0, x2: 0.0, slope1: 0.0, slope2: 0.0, y: 0, y_end: 0, y_step: 1 }
+    let second = first
+    if p2.y == p3.y {
+        let s1 = inv_slope(p2, p1)
+        let s2 = inv_slope(p3, p1)
+        first = if s1 > s2 { flat_max(p1, p2.y, s2, s1) } else { flat_max(p1, p2.y, s1, s2) }
+    } else if p1.y == p2.y {
+        let s1 = inv_slope(p3, p1)
+        let s2 = inv_slope(p3, p2)
+        first = if s2 > s1 { flat_min(p3, p2.y, s2, s1) } else { flat_min(p3, p2.y, s1, s2) }
+    } else {
+        // General case.
+        let s21 = inv_slope(p2, p1)
+        let s31 = inv_slope(p3, p1)
+        let s32 = inv_slope(p3, p2)
+        if s21 < s31 {
+            first = flat_max(p1, p2.y, s21, s31)
+            second = flat_min(p3, p2.y, s32, s31)
+        } else {
+            first = flat_max(p1, p2.y, s31, s21)
+            second = flat_min(p3, p2.y, s31, s32)
+        }
+    }
+    DrawTri { first, second }
+}
+
+/// Writes rows after the first `start` items of `out`. Returns the number of items it has then.
+@overflow(wrap)
+priv fn flat_tri_step(mut tri: DrawFlatTri, mut out: [DrawSpan], start: u64) -> u64 {
+    let t = tri
+    let num = start
+    while num < out.len() && t.y != t.y_end {
+        out[num] = DrawSpan { x: to_int_f32(t.x1), x_end: 1 + to_int_f32(t.x2), y: t.y }
+        num += 1
+        t.x1 += t.slope1
+        t.x2 += t.slope2
+        t.y += t.y_step
+    }
+    tri = t
+    num
+}
+
+/// Returns the number of rows written. Less than fit in `out` when the triangle is done.
+pub fn tri_step(mut tri: DrawTri, mut out: [DrawSpan]) -> u64 {
+    let num = flat_tri_step(mut tri.first, mut out, 0)
+    flat_tri_step(mut tri.second, mut out, num)
+}
+
+// -----------------------------------------------------------------------------
+// Draw filled polygon.
+//
+// Originally by Darel Rex Finley, 2007.
+// Optimized by Campbell Barton, 2016 to track sorted intersections.
+
+/// A segment of the polygon that isn't horizontal, as vertex indices.
+@repr(C)
+@derive(Copy)
+pub struct DrawEdge {
+    pub lo: i32
+    pub hi: i32
+}
+
+/// A segment that crosses the current row.
+@repr(C)
+@derive(Copy)
+pub struct DrawNode {
+    pub edge: i32
+    pub x: i32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct DrawPoly {
+    pub xmin: i32
+    pub ymin: i32
+    pub xmax: i32
+    pub ymax: i32
+    /// The next row.
+    pub y: i32
+    pub nodes_num: i32
+    pub edges_num: i32
+    /// The next edge to add to the nodes.
+    pub edge_next: i32
+}
+
+/// Sort edges on Y, then X. When both start at the same point, the edge closest to the lowest X is first.
+@overflow(wrap)
+priv fn edge_cmp(verts: [DrawPoint], a: DrawEdge, b: DrawEdge) -> Ordering {
+    let co = verts[a.lo.to_u64()]
+    let co_b = verts[b.lo.to_u64()]
+    if co.y != co_b.y {
+        return if co.y < co_b.y { .Less } else { .Greater }
+    }
+    if co.x != co_b.x {
+        return if co.x < co_b.x { .Less } else { .Greater }
+    }
+    let end_a = verts[a.hi.to_u64()]
+    let end_b = verts[b.hi.to_u64()]
+    let ord = ((end_b.x - co.x) * (end_a.y - co.y)) - ((end_a.x - co.x) * (end_b.y - co.y))
+    if ord > 0 {
+        .Less
+    } else if ord < 0 {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// `edges` and `nodes` need room for one item more than there are vertices.
+/// They don't have to be initialized, and have to be passed to each step.
+pub fn poly_start(mut poly: DrawPoly, verts: [DrawPoint], mut edges: [DrawEdge], mut nodes: [DrawNode]) {
+    let edges_num: u64 = 0
+    let prev = verts.len() - 1
+    for curr in 0..verts.len() {
+        let y_prev = verts[prev].y
+        let y_curr = verts[curr].y
+        let up = y_prev < y_curr
+        // Any segments entirely above or below the area of interest can be skipped.
+        if y_prev != y_curr && (if up { y_prev } else { y_curr }) < poly.ymax
+            && (if up { y_curr } else { y_prev }) >= poly.ymin
+        {
+            edges[edges_num] = if up {
+                DrawEdge { lo: prev.to_i32(), hi: curr.to_i32() }
+            } else {
+                DrawEdge { lo: curr.to_i32(), hi: prev.to_i32() }
+            }
+            edges_num += 1
+        }
+        prev = curr
+    }
+    // The order of equal edges doesn't matter: they give the same nodes, which are sorted again.
+    std.slice.sort_unstable_by(mut edges[0..edges_num]) { a, b => edge_cmp(verts, a, b) }
+
+    let nodes_num: u64 = 0
+    let next: u64 = 0
+    while next < edges_num && verts[edges[next].lo.to_u64()].y < poly.ymin {
+        if verts[edges[next].hi.to_u64()].y >= poly.ymin {
+            nodes[nodes_num] = DrawNode { edge: next.to_i32(), x: 0 }
+            nodes_num += 1
+        }
+        next += 1
+    }
+    poly.y = poly.ymin
+    poly.nodes_num = nodes_num.to_i32()
+    poly.edges_num = edges_num.to_i32()
+    poly.edge_next = next.to_i32()
+}
+
+/// Returns the number of spans written. `out` must have room for one row, half the number of vertices plus one.
+@overflow(wrap)
+pub fn poly_step(mut poly: DrawPoly, verts: [DrawPoint], edges: [DrawEdge], mut nodes: [DrawNode], mut out: [DrawSpan]) -> u64 {
+    let num: u64 = 0
+    let y = poly.y
+    let nodes_num = poly.nodes_num.to_u64()
+    let edges_num = poly.edges_num.to_u64()
+    let next = poly.edge_next.to_u64()
+
+    while y < poly.ymax && num + nodes_num / 2 + 1 <= out.len() {
+        let is_sorted = true
+        let do_remove = false
+        let x_prev = std.i32.MIN
+        for i in 0..nodes_num {
+            let edge = edges[nodes[i].edge.to_u64()]
+            let lo = verts[edge.lo.to_u64()]
+            let hi = verts[edge.hi.to_u64()]
+            let dx = (lo.x - hi.x).to_f64()
+            let dy = (lo.y - hi.y).to_f64()
+            let x = to_int(hi.x.to_f64() + (((y - hi.y).to_f64() / dy) * dx))
+            nodes[i].x = x
+            if x_prev > x {
+                is_sorted = false
+            }
+            if hi.y == y {
+                do_remove = true
+            }
+            x_prev = x
+        }
+
+        // Sort the nodes, via a simple "Bubble" sort.
+        if !is_sorted {
+            let i: u64 = 0
+            while i + 1 < nodes_num {
+                if nodes[i].x > nodes[i + 1].x {
+                    let t = nodes[i]
+                    nodes[i] = nodes[i + 1]
+                    nodes[i + 1] = t
+                    if i != 0 {
+                        i -= 1
+                    }
+                } else {
+                    i += 1
+                }
+            }
+        }
+
+        // Fill the pixels between node pairs.
+        let i: u64 = 0
+        while i + 1 < nodes_num {
+            let x_src = nodes[i].x
+            let x_dst = nodes[i + 1].x
+            i += 2
+            if x_src >= poly.xmax {
+                break
+            }
+            if x_dst > poly.xmin {
+                x_src = std.num.max(x_src, poly.xmin)
+                x_dst = std.num.min(x_dst, poly.xmax)
+                if x_src < x_dst {
+                    out[num] = DrawSpan { x: x_src - poly.xmin, x_end: x_dst - poly.xmin, y: y - poly.ymin }
+                    num += 1
+                }
+            }
+        }
+
+        // Clear finalized nodes in one pass, only when needed.
+        if do_remove {
+            let dst: u64 = 0
+            for src in 0..nodes_num {
+                if verts[edges[nodes[src].edge.to_u64()].hi.to_u64()].y != y {
+                    nodes[dst] = nodes[src]
+                    dst += 1
+                }
+            }
+            nodes_num = dst
+        }
+
+        // Add nodes for edges that start here. Sorting them in is left to the next row.
+        while next < edges_num && verts[edges[next].lo.to_u64()].y == y {
+            nodes[nodes_num] = DrawNode { edge: next.to_i32(), x: 0 }
+            nodes_num += 1
+            next += 1
+        }
+        y += 1
+    }
+    poly.y = y
+    poly.nodes_num = nodes_num.to_i32()
+    poly.edge_next = next.to_i32()
+    num
+}
+
+/// `line` is set up by the first step.
+@export("bld_bitmap_draw_2d_line_step")
+pub fn c_line_step(p1: DrawPoint, p2: DrawPoint, first: bool, mut line: DrawLine, mut out: [DrawPoint]) -> u64 {
+    if first {
+        line = line_start(p1, p2)
+    }
+    line_step(mut line, mut out)
+}
+
+/// `tri` is set up by the first step.
+@export("bld_bitmap_draw_2d_tri_step")
+pub fn c_tri_step(a: DrawPoint, b: DrawPoint, c: DrawPoint, first: bool, mut tri: DrawTri, mut out: [DrawSpan]) -> u64 {
+    if first {
+        tri = tri_start(a, b, c)
+    }
+    tri_step(mut tri, mut out)
+}
+
+/// The first step needs the bounds in `poly` and sets the rest, `edges` and `nodes`.
+@export("bld_bitmap_draw_2d_poly_step")
+pub fn c_poly_step(
+    first: bool,
+    mut poly: DrawPoly,
+    verts: [DrawPoint],
+    mut edges: [DrawEdge],
+    mut nodes: [DrawNode],
+    mut out: [DrawSpan]
+) -> u64 {
+    if first {
+        poly_start(mut poly, verts, mut edges, mut nodes)
+    }
+    poly_step(mut poly, verts, edges, mut nodes, mut out)
+}

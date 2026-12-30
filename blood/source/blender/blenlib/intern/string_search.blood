@@ -1,0 +1,528 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenlib/intern/string_search.cc@4390009a3278e009191f5c2619e3a94b07b09ad1
+// port-uses: source/blender/blenlib/BLI_string_search.hh@c308d77cfe8328d9f00a45c3c7b90952fdeeea74
+
+/// Fuzzy search in the names of items, such as menu entries. C++ owns the items and runs the
+/// scoring in parallel.
+namespace blender.string_search
+
+/// Same layout as `StringRef`.
+@repr(C)
+@derive(Copy)
+pub struct Ref {
+    data: u64
+    size: i64
+}
+
+/// Same layout as `SearchItem`.
+@repr(C)
+@derive(Copy)
+pub struct Item {
+    user_data: u64
+    words_data: u64
+    words_size: i64
+    group_ids_data: u64
+    group_ids_size: i64
+    main_group_id: i32
+    main_group_length: i32
+    total_length: i32
+    weight: f32
+    recent_time: i32
+    is_deprecated: bool
+}
+
+// ---------------------------------------------------------------------------
+// Distance between strings.
+
+/// A part of a text. Decoding can look past the end of the part, as in C++.
+@derive(Copy)
+priv struct Part {
+    text: view [u8]
+    start: u64
+    end: u64
+}
+
+@inline(always)
+priv fn bytes(p: Part) -> [u8] from { p } { p.text[p.start..p.end] }
+
+priv fn count(p: Part) -> u64 { blender.utf8.count(p.text, p.start, p.end) }
+
+/// Rows that fit on the stack.
+const ROWS_SIZE: u64 = 192
+
+/// The number of deletions, insertions, substitutions and transpositions that turn `a` into `b`.
+priv fn distance(a: Part, b: Part) -> i32 {
+    let row_len = count(b) + 1
+    if row_len * 3 <= ROWS_SIZE {
+        let rows: [i32; 192] = [0; 192]
+        return distance_with_rows(a, b, row_len, mut rows)
+    }
+    let rows = Vec.filled<i32>(row_len * 3, 0)
+    distance_with_rows(a, b, row_len, mut rows.view_of_mut())
+}
+
+/// Only the last three rows of the table are needed. `rows` has space for them.
+priv fn distance_with_rows(a: Part, b: Part, row_len: u64, mut rows: [i32]) -> i32 {
+    let size_a = count(a)
+    let v0: u64 = 0
+    let v1 = row_len
+    let v2 = row_len * 2
+    for i in 0..row_len {
+        rows[v1 + i] = i.to_i32()
+    }
+    let prev_a: u32 = 0
+    let at_a = a.start
+    for i in 0..size_a {
+        rows[v2] = (i + 1).to_i32()
+        let c_a = blender.utf8.step(a.text, a.end, mut at_a)
+        let prev_b: u32 = 0
+        let at_b = b.start
+        let left = rows[v2]
+        let diagonal = rows[v1]
+        for j in 0..row_len - 1 {
+            let c_b = blender.utf8.step(b.text, b.end, mut at_b)
+            let above = rows[v1 + j + 1]
+            let cost = diagonal + (if c_a == c_b { 0 } else { 1 })
+            cost = std.num.min(cost, std.num.min(above, left) + 1)
+            if i > 0 && j > 0 && c_a == prev_b && prev_a == c_b {
+                cost = std.num.min(cost, rows[v0 + j - 1] + 1)
+            }
+            rows[v2 + j + 1] = cost
+            left = cost
+            diagonal = above
+            prev_b = c_b
+        }
+        let oldest = v0
+        v0 = v1
+        v1 = v2
+        v2 = oldest
+        prev_a = c_a
+    }
+    rows[v1 + row_len - 1]
+}
+
+/// The character at `i`, or its first byte when it is invalid.
+priv fn char_at(text: [u8], i: u64) -> u32 {
+    let c = blender.utf8.decode(text, i, blender.utf8.MAX)
+    if c == blender.utf8.ERR { blender.utf8.at(text, i).to_u32() } else { c }
+}
+
+/// The number of errors, or -1 when this is not a reasonably good match.
+priv fn fuzzy_errors(query: Part, full: Part) -> i32 {
+    let query_len = query.end - query.start
+    if query_len == 0 {
+        return 0
+    }
+    // A perfect partial match.
+    if std.bytes.find(full.text, full.start, full.end, bytes(query)) < full.end {
+        return 0
+    }
+    let query_size = count(query).to_i32()
+    let full_size = count(full).to_i32()
+    if query_size == 1 {
+        return -1
+    }
+    // Allow more errors when the size grows larger.
+    let max_errors: i32 = if query_size <= 1 { 0 } else { query_size / 8 + 1 }
+    if query_size - full_size > max_errors {
+        return -1
+    }
+    let first = char_at(query.text, query.start)
+    let second = char_at(query.text, query.start + blender.utf8.size_safe(query.text, query.start))
+
+    let window_size = std.num.min(query_size + max_errors, full_size)
+    let extra_chars = std.num.max(window_size - query_size, 0)
+    let max_distance = max_errors + extra_chars
+    let begin = full.start
+    let end = begin
+    for _ in 0..window_size {
+        end += blender.utf8.size_safe(full.text, end)
+    }
+    while true {
+        let c = char_at(full.text, begin)
+        let found: i32 = 0
+        // Expect that the first or second character of the query is correct. This helps to avoid
+        // computing the more expensive distance.
+        if c == first || c == second {
+            found = distance(query, Part { text: full.text, start: begin, end })
+            if found <= max_distance {
+                return found
+            }
+        }
+        if end >= full.end {
+            return -1
+        }
+        // When the distance is way too large, skip a couple of characters, because it can't
+        // possibly become as short as required.
+        let offset = std.num.max(1, found / 2)
+        while offset > 0 && end < full.end {
+            begin += blender.utf8.size_safe(full.text, begin)
+            end += blender.utf8.size_safe(full.text, end)
+            offset -= 1
+        }
+    }
+    -1
+}
+
+priv fn whole(text: [u8]) -> Part from { text } { Part { text, start: 0, end: text.len() } }
+
+@export("bld_string_search_distance")
+pub fn damerau_levenshtein_distance(a: [u8], b: [u8]) -> i32 { distance(whole(a), whole(b)) }
+
+@export("bld_string_search_fuzzy_errors")
+pub fn get_fuzzy_match_errors(query: [u8], full: [u8]) -> i32 { fuzzy_errors(whole(query), whole(full)) }
+
+// ---------------------------------------------------------------------------
+// Matching the words of a query against an item.
+
+const UNUSED: i32 = -1
+
+/// The words of one item or query. They all point into `text`, which begins at address `base`.
+@derive(Copy)
+priv struct Words {
+    text: view [u8]
+    base: u64
+    refs: view [Ref]
+}
+
+@inline(always)
+priv fn word_at(w: Words, i: u64) -> Part from { w } {
+    let start = w.refs[i].data - w.base
+    Part { text: w.text, start, end: start + w.refs[i].size.to_u64() }
+}
+
+priv fn starts_with(w: Words, i: u64, prefix: Part) -> bool { bytes(word_at(w, i)).starts_with(bytes(prefix)) }
+
+/// Reads the character at `offset` in word `i` and moves past it. `ERR` at the end of the word.
+priv fn step_in_word(w: Words, i: u64, mut offset: u64) -> u32 {
+    let part = word_at(w, i)
+    let at = part.start + offset
+    if at >= part.end {
+        return blender.utf8.ERR
+    }
+    let c = blender.utf8.step(part.text, part.end, mut at)
+    offset = at - part.start
+    c
+}
+
+/// The menu group of each word.
+@derive(Copy)
+priv struct Groups {
+    ids: view [i32]
+    main_id: i32
+}
+
+@inline(always)
+priv fn is_main(g: Groups, word: u64) -> bool { g.ids[word] == g.main_id }
+
+priv fn count_main_group(groups: Groups, matched: Vec<u64>) -> u64 {
+    let n: u64 = 0
+    for i in matched {
+        if is_main(groups, i) {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Matches the query with the first characters of some words, and writes the words to `matched`.
+/// It stays empty when there is no match. For example, "msfv" matches "Mark Sharp from Vertices"
+/// and "seboulo" matches "select boundary loop". The order of words is important, but words can be
+/// skipped: "rocc" matches "rotate edge ccw".
+priv fn match_initials(query: Part, words: Words, groups: Groups, used: [i32], first_word: u64, mut matched: Vec<u64>) {
+    let start = first_word
+    // Each round tries to begin at a later word.
+    while start < words.refs.len {
+        matched.clear()
+        let is_match = match_initials_from(query, words, used, start, mut matched)
+        if matched.is_empty() {
+            return
+        }
+        start = matched[0] + 1
+        if is_match {
+            // Check if there is a better match that starts at a later word.
+            let later: Vec<u64> = []
+            match_initials(query, words, groups, used, start, mut later)
+            if count_main_group(groups, later) > count_main_group(groups, matched) {
+                matched = later
+            }
+            return
+        }
+    }
+    matched.clear()
+}
+
+/// Matches from `first_word` on. If that fails, `matched` has the words up to there.
+priv fn match_initials_from(query: Part, words: Words, used: [i32], first_word: u64, mut matched: Vec<u64>) -> bool {
+    let word = first_word
+    // Where to continue in the word, zero at its start.
+    let offset: u64 = 0
+    let at_query = query.start
+    while at_query < query.end {
+        let c = blender.utf8.step(query.text, query.end, mut at_query)
+        while true {
+            if word >= words.refs.len {
+                return false
+            }
+            if used[word] == UNUSED && step_in_word(words, word, mut offset) == c {
+                matched.push(word)
+                break
+            }
+            word += 1
+            offset = 0
+        }
+    }
+    true
+}
+
+/// The best word that starts with the query word, chosen by word weight and length, or -1.
+priv fn best_prefix_word(query: Words, query_index: u64, words: Words, groups: Groups, used: [i32]) -> i64 {
+    let query_word = word_at(query, query_index)
+    // If a later query word starts with this one, take the shortest match. Otherwise the longer
+    // word could be used up, so that the later query word has no match anymore. For example, the
+    // query `T > Test` would not match itself if `T` was matched with `Test`.
+    let use_shortest = for i in query_index + 1..query.refs.len {
+        if starts_with(query, i, query_word) {
+            break true
+        }
+    } else { false }
+    let best: i64 = -1
+    let best_size: i64 = std.i64.MAX
+    let best_in_main_group = false
+    for i in 0..words.refs.len {
+        if used[i] != UNUSED || !starts_with(words, i, query_word) {
+            continue
+        }
+        let size = words.refs[i].size
+        let is_better = if use_shortest { size < best_size } else { !best_in_main_group }
+        if is_better {
+            best = i.to_i64()
+            best_size = size
+            best_in_main_group = is_main(groups, i)
+        }
+    }
+    best
+}
+
+/// The score of a match, higher is better, or NaN when the item does not match.
+priv fn score_words(query: Words, words: Words, groups: Groups, is_deprecated: bool, mut used: [i32]) -> f32 {
+    for i in 0..used.len() {
+        used[i] = UNUSED
+    }
+    // Start with some high score, because otherwise the final score might become negative.
+    let score: i32 = if is_deprecated { 500 } else { 1000 }
+
+    for q in 0..query.refs.len {
+        let mark = q.to_i32()
+        let prefix = best_prefix_word(query, q, words, groups, used)
+        if prefix >= 0 {
+            let i = prefix.to_u64()
+            // A match in the main group has a higher priority.
+            score += if is_main(groups, i) { 10 } else { 9 }
+            used[i] = mark
+            continue
+        }
+        let query_word = word_at(query, q)
+        let matched: Vec<u64> = []
+        match_initials(query_word, words, groups, used, 0, mut matched)
+        if !matched.is_empty() {
+            score += if count_main_group(groups, matched) == matched.len() { 4 } else { 3 }
+            for i in matched {
+                used[i] = mark
+            }
+            continue
+        }
+        let found = for i in 0..words.refs.len {
+            if used[i] != UNUSED {
+                continue
+            }
+            let errors = fuzzy_errors(query_word, word_at(words, i))
+            if errors >= 0 {
+                score += 3 - errors
+                used[i] = mark
+                break true
+            }
+        } else { false }
+        if !found {
+            return std.f32.NAN
+        }
+    }
+
+    // Add a penalty when the query words are not in the correct order.
+    let last = UNUSED
+    for index in used {
+        if index != UNUSED {
+            if last > index {
+                score -= 1
+            }
+            last = index
+        }
+    }
+    score.to_f32()
+}
+
+/// Scores one item. `used` is scratch space with one value for each word of the item.
+@export("bld_string_search_score")
+pub fn score_item(
+    query_text: [u8],
+    query_words: [Ref],
+    item_text: [u8],
+    item_words: [Ref],
+    group_ids: [i32],
+    main_group_id: i32,
+    is_deprecated: bool,
+    mut used: [i32]
+) -> f32 {
+    let query_base = if query_words.len() > 0 { query_words[0].data } else { 0 }
+    let item_base = if item_words.len() > 0 { item_words[0].data } else { 0 }
+    let query = Words { text: query_text, base: query_base, refs: query_words }
+    let words = Words { text: item_text, base: item_base, refs: item_words }
+    score_words(query, words, Groups { ids: group_ids, main_id: main_group_id }, is_deprecated, mut used)
+}
+
+// ---------------------------------------------------------------------------
+// Adding items.
+
+priv fn is_separator(c: u32) -> bool {
+    // The last one is `UI_MENU_ARROW_SEP`, between the parts of a menu path.
+    c == ' ' || c == '-' || c == '_' || c == '/' || c == 0x25b8
+}
+
+/// Makes `text` lower case and finds its words. Words between the same menu arrows have the same
+/// group id. The addresses of the words begin at `base`. Returns the number of words, which is at
+/// most half the size of the text, rounded up.
+@export("bld_string_search_extract_words")
+pub fn extract_words(mut text: [u8], base: u64, mut words: [Ref], mut group_ids: [i32]) -> u64 {
+    for i in 0..text.len() {
+        let c = text[i]
+        if c == 0 {
+            break
+        }
+        if c >= 'A' && c <= 'Z' {
+            text[i] = c + 32
+        }
+    }
+    let words_num: u64 = 0
+    let group_id: i32 = 0
+    let is_in_word = false
+    let word_start: u64 = 0
+    let i: u64 = 0
+    while i <= text.len() {
+        let start = i
+        let at_end = start == text.len()
+        let c: u32 = if at_end { ' ' } else { blender.utf8.step(text, text.len(), mut i) }
+        if !is_separator(c) {
+            if !is_in_word {
+                word_start = start
+                is_in_word = true
+            }
+            continue
+        }
+        if is_in_word {
+            words[words_num] = Ref { data: base + word_start, size: (start - word_start).to_i64() }
+            group_ids[words_num] = group_id
+            words_num += 1
+            is_in_word = false
+        }
+        if at_end {
+            break
+        }
+        if c == 0x25b8 {
+            group_id += 1
+        }
+    }
+    words_num
+}
+
+const HEURISTIC_FIRST_GROUP: i32 = 0
+const HEURISTIC_LAST_GROUP: i32 = 1
+
+/// Picks the main group with `MainWordsHeuristic`, and sets the fields of `item` that depend on
+/// the text. `original` is the text before it was made lower case.
+@export("bld_string_search_init_item")
+pub fn init_item(original: [u8], words: [Ref], mut group_ids: [i32], heuristic: i32, mut item: Item) {
+    let main_id: i32 = 0
+    if heuristic == HEURISTIC_LAST_GROUP {
+        if group_ids.len() > 0 {
+            main_id = group_ids[group_ids.len() - 1]
+        }
+    } else if heuristic != HEURISTIC_FIRST_GROUP {
+        for i in 0..group_ids.len() {
+            group_ids[i] = 0
+        }
+    }
+    let length: i32 = 0
+    for i in 0..words.len() {
+        if group_ids[i] == main_id {
+            length += words[i].size.to_i32()
+        }
+    }
+    item.main_group_id = main_id
+    item.main_group_length = length
+    item.total_length = original.len().to_i32()
+    // Not checking for the "D" to avoid problems with upper and lower case.
+    item.is_deprecated = std.bytes.find(original, 0, original.len(), b"eprecated") < original.len()
+}
+
+// ---------------------------------------------------------------------------
+// Sorting the results.
+
+/// Writes the indices of the items that match, best score first, and returns their number. `top` is
+/// how many have the best score. Items with the same score stay in the order they were added.
+@export("bld_string_search_rank")
+pub fn rank(scores: [f32], mut order: [i32], mut top: u64) -> u64 {
+    let best = std.f32.NEG_INFINITY
+    for score in scores {
+        if score > best {
+            best = score
+        }
+    }
+    let found: u64 = 0
+    for i in 0..scores.len() {
+        if scores[i] == best {
+            order[found] = i.to_i32()
+            found += 1
+        }
+    }
+    top = found
+    let rest: Vec<i32> = []
+    for i in 0..scores.len() {
+        // Without a score the item does not match.
+        if scores[i] == scores[i] && scores[i] != best {
+            rest.push(i.to_i32())
+        }
+    }
+    rest.sort_by { a, b => scores[b.to_u64()].cmp(scores[a.to_u64()]) }
+    for i in 0..rest.len() {
+        order[found + i] = rest[i]
+    }
+    found + rest.len()
+}
+
+/// Sorts the items with the best score, which C++ has already sorted by length.
+@export("bld_string_search_rank_top")
+pub fn rank_top(items: [Item], query_len: u64, mut order: [i32]) {
+    // Both sorts are stable, and there is often nothing to do.
+    if query_len > 0 {
+        let is_sorted = true
+        for i in 1..order.len() {
+            is_sorted = is_sorted && items[order[i - 1].to_u64()].weight >= items[order[i].to_u64()].weight
+        }
+        if !is_sorted {
+            order.sort_by { a, b => items[b.to_u64()].weight.cmp(items[a.to_u64()].weight) }
+        }
+    }
+    // If the query gets longer, it's less likely that accessing recent items is desired.
+    if query_len <= 1 {
+        let is_sorted = true
+        for i in 1..order.len() {
+            is_sorted = is_sorted && items[order[i - 1].to_u64()].recent_time >= items[order[i].to_u64()].recent_time
+        }
+        if !is_sorted {
+            order.sort_by { a, b => items[b.to_u64()].recent_time.cmp(items[a.to_u64()].recent_time) }
+        }
+    }
+}
