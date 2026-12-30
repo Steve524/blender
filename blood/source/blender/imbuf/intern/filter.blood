@@ -9,62 +9,78 @@ namespace blender.imbuf.filter
 /// `FILTER_MASK_MARGIN` in `IMB_filter.hh`.
 const MASK_MARGIN: u8 = 1
 
-/// Smooths one channel of one column with a 1-2-1 kernel, carrying the rounding error down.
-priv fn filter_column_byte(mut pixels: [u8], start: u64, height: u64, skip: u64) {
-    if height < 2 {
-        return
-    }
-    let at = start
-    let next = start
-    let c2 = pixels[at].to_u32()
-    let c1 = c2
-    let error: u32 = 2
-    for _y in 1..height {
-        next += skip
-        let c3 = pixels[next].to_u32()
-        c1 += c2 * 2 + c3 + error
-        error = c1 & 3
-        pixels[at] = (c1 >> 2).to_u8()
-        at = next
-        c1 = c2
-        c2 = c3
-    }
-    pixels[at] = ((c1 + c2 * 2 + c2 + error) >> 2).to_u8()
+/// Spreads the bytes of a pixel over the 16 bit parts of a `u64`, so that all four channels can be
+/// added up at once.
+@inline(always)
+priv fn spread(pixel: u32) -> u64 {
+    let x = pixel.to_u64()
+    x = (x | (x << 16)) & 0x0000ffff0000ffff
+    (x | (x << 8)) & 0x00ff00ff00ff00ff
 }
 
-priv fn filter_column_float(mut pixels: [f32], start: u64, height: u64, skip: u64) {
-    if height < 2 {
-        return
-    }
-    let at = start
-    let next = start
-    let c2 = pixels[at]
-    let c1 = c2
-    for _y in 1..height {
-        next += skip
-        let c3 = pixels[next]
-        c1 += c2 * 2.0 + c3
-        pixels[at] = 0.25 * c1
-        at = next
-        c1 = c2
-        c2 = c3
-    }
-    pixels[at] = 0.25 * (c1 + c2 * 2.0 + c2)
+@inline(always)
+priv fn gather(parts: u64) -> u32 {
+    let x = (parts | (parts >> 8)) & 0x0000ffff0000ffff
+    (x | (x >> 16)).to_u32()
 }
 
+/// Smooths the columns with a 1-2-1 kernel, carrying the rounding errors down.
 /// `with_first` includes channel 0, which upstream only filters for images with alpha.
 pub fn filter_y_byte(mut pixels: [u8], width: u64, height: u64, with_first: bool) {
-    for i in 0..width * 4 {
-        if with_first || i % 4 != 0 {
-            filter_column_byte(mut pixels, i, height, width * 4)
+    if height < 2 {
+        return
+    }
+    let keep: u32 = if with_first { 0 } else { 0xff }
+    for x in 0..width {
+        let at = x * 4
+        let pixel = std.bytes.load_u32_le(pixels, at)
+        let current = spread(pixel)
+        let sum = current
+        let error: u64 = 0x0002000200020002
+        for y in 0..height {
+            let next_pixel = pixel
+            if y + 1 < height {
+                next_pixel = std.bytes.load_u32_le(pixels, at + width * 4)
+            }
+            let next = spread(next_pixel)
+            sum += current * 2 + next + error
+            error = sum & 0x0003000300030003
+            let smooth = gather((sum >> 2) & 0x00ff00ff00ff00ff)
+            std.bytes.store_u32_le_slice(mut pixels, at, (smooth & ~keep) | (pixel & keep))
+            sum = current
+            current = next
+            pixel = next_pixel
+            at += width * 4
         }
     }
 }
 
 pub fn filter_y_float(mut pixels: [f32], width: u64, height: u64, with_first: bool) {
-    for i in 0..width * 4 {
-        if with_first || i % 4 != 0 {
-            filter_column_float(mut pixels, i, height, width * 4)
+    if height < 2 {
+        return
+    }
+    let quarter = std.simd.f32x4.splat(0.25)
+    for x in 0..width {
+        let at = x * 4
+        let current = std.simd.f32x4.load_slice(pixels, at)
+        let previous = current
+        for y in 0..height {
+            let double = std.simd.f32x4.add(current, current)
+            let next = current
+            let sum = std.simd.f32x4.add(std.simd.f32x4.add(previous, double), current)
+            // The additions are in another order on the last row, which changes the rounding.
+            if y + 1 < height {
+                next = std.simd.f32x4.load_slice(pixels, at + width * 4)
+                sum = std.simd.f32x4.add(previous, std.simd.f32x4.add(double, next))
+            }
+            let first = pixels[at]
+            std.simd.f32x4.store_slice(std.simd.f32x4.mul(quarter, sum), mut pixels, at)
+            if !with_first {
+                pixels[at] = first
+            }
+            previous = current
+            current = next
+            at += width * 4
         }
     }
 }
