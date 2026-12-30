@@ -23,7 +23,7 @@ static_assert(sizeof(BloodM3) == sizeof(float[3][3]));
 namespace {
 
 struct Segment {
-  blender_ik_Segment data;
+  blender_ik_Segment data = {};
 
   Segment *parent = nullptr;
   /* The newest child, which links to the one before. */
@@ -75,7 +75,7 @@ struct Segment {
 };
 
 struct Solver {
-  blender_ik_Solver data;
+  blender_ik_Solver data = {};
   Segment *root = nullptr;
   Segment *pole_tip = nullptr;
   std::vector<blender_ik_Task> tasks;

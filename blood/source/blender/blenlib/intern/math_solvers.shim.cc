@@ -98,7 +98,7 @@ bool BLI_newton3d_solve(Newton3D_DeltaFunc func_delta,
                         const float x_init[3],
                         float result[3])
 {
-  blender_math_solvers_Callbacks callbacks;
+  blender_math_solvers_Callbacks callbacks = {};
   callbacks.delta = uint64_t(func_delta);
   callbacks.jacobian = uint64_t(func_jacobian);
   callbacks.correction = uint64_t(func_correction);
