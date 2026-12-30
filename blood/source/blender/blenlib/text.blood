@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+// port-uses: source/blender/blenlib/intern/string.cc@22549bc18de7f923e7d3b5ad069afe7f6f15967c
+// port-uses: source/blender/blenlib/intern/string_utf8.cc@06dd4df8da132f8741a80ac3eed45ac28439bb03
+
 /// C string helpers for the other ports, with the same results as `string.cc` and
 /// `string_utf8.cc`, which are still C++.
 ///

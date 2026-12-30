@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-of: source/blender/sequencer/intern/effects/effect_wipe.cc@26a5c41fb77872eaf3aee9c4da26c67da3a7d83a
+// port-uses: source/blender/makesdna/DNA_sequence_types.h@abf252283350c2d776d7c4f64dab770c04ffe1d1
 
 namespace blender.effect_wipe
 

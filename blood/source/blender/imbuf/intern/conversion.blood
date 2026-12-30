@@ -4,6 +4,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-of: source/blender/imbuf/intern/conversion.cc@29a0da64729e17b700c72c9c6af540044ca357ca
+// port-uses: source/blender/imbuf/IMB_imbuf.hh@b049750a5961d357d3c0c17b07cbb7115cf754ae
+// port-uses: source/blender/blenlib/intern/math_color.cc@116e869f64a4ea73f64d4f9585b7040ad3ff2da4
 
 // Color management and threading stay in the shim. Everything that touches pixels is here.
 

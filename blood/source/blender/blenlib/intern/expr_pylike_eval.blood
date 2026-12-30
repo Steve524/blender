@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-of: source/blender/blenlib/intern/expr_pylike_eval.cc@25b6b3621f685ece3e92e6a2b8731ad582377d6a
+// port-uses: source/blender/blenlib/BLI_expr_pylike_eval.hh@13b697012f1aa81b15b55ebfbae1def103e65743
 
 /// Simple evaluator for a subset of Python expressions that can be
 /// computed using purely double precision floating point values.
@@ -186,12 +187,12 @@ priv fn div(mut e: Errors, a: f64, b: f64) -> f64 {
     made_nan(mut e, a / b, a, b)
 }
 
-priv fn log(mut e: Errors, a: f64) -> f64 {
+priv fn log(mut e: Errors, a: f64) -> f64 needs { blender.libm.F64 } {
     if a == 0.0 {
         e.div_by_zero = true
         return std.f64.NEG_INFINITY
     }
-    made_nan(mut e, a.ln(), a, a)
+    made_nan(mut e, blender.libm.F64.log(a), a, a)
 }
 
 priv fn clamp(mut e: Errors, x: f64, low: f64, high: f64) -> f64 {
@@ -203,7 +204,7 @@ priv fn clamp(mut e: Errors, x: f64, low: f64, high: f64) -> f64 {
 
 priv fn from_bool(x: bool) -> f64 { if x { 1.0 } else { 0.0 } }
 
-priv fn call1(mut e: Errors, func: u16, a: f64) -> f64 {
+priv fn call1(mut e: Errors, func: u16, a: f64) -> f64 needs { blender.libm.F64 } {
     let r = match func {
         F_RADIANS => a * std.f64.PI / 180.0
         F_DEGREES => a * 180.0 / std.f64.PI
@@ -212,13 +213,13 @@ priv fn call1(mut e: Errors, func: u16, a: f64) -> f64 {
         F_CEIL => a.ceil()
         F_TRUNC => a.trunc()
         F_ROUND => a.round()
-        F_SIN => a.sin()
-        F_COS => a.cos()
-        F_TAN => a.tan()
-        F_ASIN => a.asin()
-        F_ACOS => a.acos()
-        F_ATAN => a.atan()
-        F_EXP => a.exp()
+        F_SIN => blender.libm.F64.sin(a)
+        F_COS => blender.libm.F64.cos(a)
+        F_TAN => blender.libm.F64.tan(a)
+        F_ASIN => blender.libm.F64.asin(a)
+        F_ACOS => blender.libm.F64.acos(a)
+        F_ATAN => blender.libm.F64.atan(a)
+        F_EXP => blender.libm.F64.exp(a)
         F_LOG => { return log(mut e, a) }
         F_SQRT => a.sqrt()
         F_CLAMP => { return clamp(mut e, a, 0.0, 1.0) }
@@ -228,13 +229,13 @@ priv fn call1(mut e: Errors, func: u16, a: f64) -> f64 {
     made_nan(mut e, r, a, a)
 }
 
-priv fn call2(mut e: Errors, func: u16, a: f64, b: f64) -> f64 {
+priv fn call2(mut e: Errors, func: u16, a: f64, b: f64) -> f64 needs { blender.libm.F64 } {
     match func {
         F_MUL => mul(mut e, a, b)
         F_DIV => div(mut e, a, b)
         F_ADD => add(mut e, a, b)
         F_SUB => sub(mut e, a, b)
-        F_ATAN2 => std.f64.atan2(a, b)
+        F_ATAN2 => blender.libm.F64.atan2(a, b)
         F_LOG2 => {
             let x = log(mut e, a)
             let y = log(mut e, b)
@@ -244,7 +245,7 @@ priv fn call2(mut e: Errors, func: u16, a: f64, b: f64) -> f64 {
             if a == 0.0 && b < 0.0 && b.is_finite() {
                 e.div_by_zero = true
             }
-            made_nan(mut e, std.f64.pow(a, b), a, b)
+            made_nan(mut e, blender.libm.F64.pow(a, b), a, b)
         }
         F_FMOD => made_nan(mut e, a % b, a, b)
         F_EQ => from_bool(a == b)
@@ -284,8 +285,12 @@ priv fn call3(mut e: Errors, func: u16, a: f64, b: f64, c: f64) -> f64 {
 
 /// Runs the instructions. `stack` holds as many values as `parse` asked for.
 @export("bld_expr_pylike_eval")
-@overflow(wrap)
 pub fn eval(ops: [Op], params: [f64], mut stack: [f64], mut result: f64) -> i32 {
+    provide { blender.libm.F64 } { run(ops, params, mut stack, mut result) }
+}
+
+@overflow(wrap)
+priv fn run(ops: [Op], params: [f64], mut stack: [f64], mut result: f64) -> i32 needs { blender.libm.F64 } {
     let e = no_errors()
     let sp: u64 = 0
     let pc: u64 = 0
@@ -444,7 +449,7 @@ priv fn set_jump(mut s: State, jump: u64) {
 }
 
 /// Adds a function call, or its result when all arguments are constant and there is no error.
-priv fn add_func(mut s: State, func: u16, args: u64) {
+priv fn add_func(mut s: State, func: u16, args: u64) needs { blender.libm.F64 } {
     let size = s.ops.len()
     if size - s.last_jmp >= args {
         let first = size - args
@@ -583,7 +588,7 @@ priv fn find_param(params: [u8], name: [u8]) -> i32 {
 }
 
 /// Parses `(a, b, ...)` and returns the argument count, or -1.
-priv fn parse_args(mut s: State, text: [u8], params: [u8]) -> i32 {
+priv fn parse_args(mut s: State, text: [u8], params: [u8]) -> i32 needs { blender.libm.F64 } {
     if !next_token(mut s, text) || s.token != '(' || !next_token(mut s, text) {
         return -1
     }
@@ -604,7 +609,7 @@ priv fn parse_args(mut s: State, text: [u8], params: [u8]) -> i32 {
     count
 }
 
-priv fn parse_id(mut s: State, text: [u8], params: [u8]) -> bool {
+priv fn parse_id(mut s: State, text: [u8], params: [u8]) -> bool needs { blender.libm.F64 } {
     let name = text[s.id_start..s.id_end]
     let param = find_param(params, name)
     if param >= 0 {
@@ -638,7 +643,7 @@ priv fn parse_id(mut s: State, text: [u8], params: [u8]) -> bool {
     true
 }
 
-priv fn parse_unary(mut s: State, text: [u8], params: [u8]) -> bool {
+priv fn parse_unary(mut s: State, text: [u8], params: [u8]) -> bool needs { blender.libm.F64 } {
     match s.token {
         '+' => next_token(mut s, text) && parse_unary(mut s, text, params)
         '-' => {
@@ -659,7 +664,7 @@ priv fn parse_unary(mut s: State, text: [u8], params: [u8]) -> bool {
     }
 }
 
-priv fn parse_mul(mut s: State, text: [u8], params: [u8]) -> bool {
+priv fn parse_mul(mut s: State, text: [u8], params: [u8]) -> bool needs { blender.libm.F64 } {
     if !parse_unary(mut s, text, params) {
         return false
     }
@@ -673,7 +678,7 @@ priv fn parse_mul(mut s: State, text: [u8], params: [u8]) -> bool {
     true
 }
 
-priv fn parse_add(mut s: State, text: [u8], params: [u8]) -> bool {
+priv fn parse_add(mut s: State, text: [u8], params: [u8]) -> bool needs { blender.libm.F64 } {
     if !parse_mul(mut s, text, params) {
         return false
     }
@@ -699,7 +704,7 @@ priv fn cmp_func(token: u16) -> u16 {
     }
 }
 
-priv fn parse_cmp_chain(mut s: State, text: [u8], params: [u8], func: u16) -> bool {
+priv fn parse_cmp_chain(mut s: State, text: [u8], params: [u8], func: u16) -> bool needs { blender.libm.F64 } {
     let next_func = cmp_func(s.token)
     if next_func == F_NONE {
         add_func(mut s, func, 2)
@@ -716,7 +721,7 @@ priv fn parse_cmp_chain(mut s: State, text: [u8], params: [u8], func: u16) -> bo
     true
 }
 
-priv fn parse_cmp(mut s: State, text: [u8], params: [u8]) -> bool {
+priv fn parse_cmp(mut s: State, text: [u8], params: [u8]) -> bool needs { blender.libm.F64 } {
     if !parse_add(mut s, text, params) {
         return false
     }
@@ -727,7 +732,7 @@ priv fn parse_cmp(mut s: State, text: [u8], params: [u8]) -> bool {
     next_token(mut s, text) && parse_add(mut s, text, params) && parse_cmp_chain(mut s, text, params, func)
 }
 
-priv fn parse_not(mut s: State, text: [u8], params: [u8]) -> bool {
+priv fn parse_not(mut s: State, text: [u8], params: [u8]) -> bool needs { blender.libm.F64 } {
     if s.token != T_NOT {
         return parse_cmp(mut s, text, params)
     }
@@ -738,7 +743,7 @@ priv fn parse_not(mut s: State, text: [u8], params: [u8]) -> bool {
     true
 }
 
-priv fn parse_and(mut s: State, text: [u8], params: [u8]) -> bool {
+priv fn parse_and(mut s: State, text: [u8], params: [u8]) -> bool needs { blender.libm.F64 } {
     if !parse_not(mut s, text, params) {
         return false
     }
@@ -752,7 +757,7 @@ priv fn parse_and(mut s: State, text: [u8], params: [u8]) -> bool {
     true
 }
 
-priv fn parse_or(mut s: State, text: [u8], params: [u8]) -> bool {
+priv fn parse_or(mut s: State, text: [u8], params: [u8]) -> bool needs { blender.libm.F64 } {
     if !parse_and(mut s, text, params) {
         return false
     }
@@ -766,7 +771,7 @@ priv fn parse_or(mut s: State, text: [u8], params: [u8]) -> bool {
     true
 }
 
-priv fn parse_expr(mut s: State, text: [u8], params: [u8]) -> bool {
+priv fn parse_expr(mut s: State, text: [u8], params: [u8]) -> bool needs { blender.libm.F64 } {
     // Don't fold constants from before this expression, in case it turns out to be a ternary.
     let prev_last_jmp = s.last_jmp
     let start = s.ops.len()
@@ -811,7 +816,8 @@ pub fn parse(text: [u8], params: [u8], mut ops: [Op], mut max_stack: i32) -> u64
     let s = State {
         cur: 0, token: T_END, id_start: 0, id_end: 0, number: 0.0, last_jmp: 0, ops: [], stack: 0, max_stack: 0
     }
-    if !next_token(mut s, text) || !parse_expr(mut s, text, params) || s.token != T_END {
+    let ok = provide { blender.libm.F64 } { next_token(mut s, text) && parse_expr(mut s, text, params) }
+    if !ok || s.token != T_END {
         return 0
     }
     if s.ops.len() > ops.len() {

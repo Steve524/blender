@@ -4,6 +4,7 @@
 
 /* C++ side of `string_search.blood`. Owns the items and scores them in parallel. */
 
+#include <algorithm>
 #include <cstddef>
 
 #include "BLI_array.hh"
@@ -142,14 +143,31 @@ Vector<void *> StringSearchBase::query_impl(const StringRef query) const
   });
 
   Array<int> order(items_.size());
-  const int64_t results_num = int64_t(
-      bld_string_search_rank(reinterpret_cast<const BloodItem *>(items_.data()),
+  uint64_t top_num = 0;
+  const int64_t results_num = int64_t(bld_string_search_rank(
+      all_scores.data(), size_t(all_scores.size()), order.data(), size_t(order.size()), &top_num));
+
+  MutableSpan<int> top = order.as_mutable_span().take_front(int64_t(top_num));
+  if (!query.is_empty()) {
+    /* Sort items with best score by length. Shorter items are more likely the ones you are
+     * looking for. This also ensures that exact matches will be at the top, even if the query
+     * is a sub-string of another item.
+     *
+     * This sort is not stable, so the order of items with the same length depends on the C++
+     * library. It stays here because users see that order. */
+    std::ranges::sort(top, [&](int a, int b) {
+      const SearchItem &item_a = items_[a];
+      const SearchItem &item_b = items_[b];
+      return item_a.main_group_length < item_b.main_group_length ||
+             (item_a.main_group_length == item_b.main_group_length &&
+              item_a.total_length < item_b.total_length);
+    });
+  }
+  bld_string_search_rank_top(reinterpret_cast<const BloodItem *>(items_.data()),
                              size_t(items_.size()),
-                             all_scores.data(),
-                             size_t(all_scores.size()),
                              uint64_t(query.size()),
-                             order.data(),
-                             size_t(order.size())));
+                             top.data(),
+                             size_t(top.size()));
 
   Vector<void *> sorted_data;
   sorted_data.reserve(results_num);

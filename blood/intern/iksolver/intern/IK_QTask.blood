@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-of: intern/iksolver/intern/IK_QTask.cpp@aab110b55238ee82aee550df867b24b5aab5ee7b
+// port-uses: intern/iksolver/intern/IK_QTask.h@0d8c5f86bd5e9a38ab0a3786732627c69cbc52c3
 
 namespace blender.ik
 

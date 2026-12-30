@@ -1,0 +1,696 @@
+// SPDX-FileCopyrightText: 2015-2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/simulation/intern/hair_volume.cc@ca8f2635a8642e0a4389a2bddefa9864e3f481fd
+
+// Volumetric Hair Interaction, adapted from
+//
+// Volumetric Methods for Simulation and Rendering of Hair
+//     (Petrovic, Henne, Anderson, Pixar Technical Memo #06-08, Pixar Animation Studios)
+//
+// as well as
+//
+// "Detail Preserving Continuum Simulation of Straight Hair"
+//     (McAdams, Selle 2009)
+//
+// The arrays here are one-dimensional. The relation between 3D indices and the array offset is
+// `offset = x + res_x * y + res_x * res_y * z`.
+//
+// The grid lives in Blood, C++ only has a handle to it.
+
+namespace blender.hair_volume
+
+const MAX_RES: i32 = 256
+
+/// Cells with density below this are considered empty.
+const DENSITY_THRESHOLD: f32 = 0.001
+
+@derive(Copy)
+pub struct GridVert {
+    velocity: blender.implicit.Vec3
+    density: f32
+    velocity_smooth: blender.implicit.Vec3
+    samples: i32
+}
+
+const EMPTY_VERT: GridVert = GridVert {
+    velocity: blender.implicit.ZERO3,
+    density: 0.0,
+    velocity_smooth: blender.implicit.ZERO3,
+    samples: 0,
+}
+
+@repr(C)
+@derive(Copy)
+pub struct GridGeometry {
+    pub res: [i32; 3]
+    pub gmin: blender.implicit.Vec3
+    pub gmax: blender.implicit.Vec3
+    pub cellsize: f32
+    pub inv_cellsize: f32
+}
+
+pub struct Grid {
+    pub geometry: GridGeometry
+    verts: Vec<GridVert>
+}
+
+pub extern service HairCallbacks {
+    /// `logf` of the C library. Blood's own rounds differently now and then, which would change simulations.
+    @indirect fn log(fp: u64, x: f32) -> f32;
+}
+
+/// A C++ cast to `int` on x86, where values that don't fit give the lowest integer.
+@inline
+priv fn to_int(v: f32) -> i32 {
+    if v >= -2147483648.0 && v < 2147483648.0 { v.to_i32() } else { std.i32.MIN }
+}
+
+@inline
+@overflow(wrap)
+priv fn floor_int(v: f32) -> i32 {
+    if v > 0.0 { to_int(v) } else { to_int(v) - 1 }
+}
+
+// -----------------------------------------------------------------------------
+// Create.
+
+@derive(Copy)
+priv struct AxisRange {
+    res: i32
+    min: f32
+    max: f32
+}
+
+@overflow(wrap)
+priv fn axis_range(gmin: f32, gmax: f32, cellsize: f32, scale: f32) -> AxisRange {
+    // Add a margin of 1 cell.
+    let min = floor_int(gmin * scale) - 1
+    let max = floor_int(gmax * scale) + 1 + 1
+    let res = max - min + 1
+    // Sanity check: avoid null-sized grid.
+    if res < 4 {
+        res = 4
+        max = min + 4
+    }
+    // Sanity check: avoid too large grid size.
+    if res > MAX_RES {
+        res = MAX_RES
+        max = min + MAX_RES
+    }
+    AxisRange { res, min: min.to_f32() * cellsize, max: max.to_f32() * cellsize }
+}
+
+pub fn Grid.create(cell: f32, gmin: blender.implicit.Vec3, gmax: blender.implicit.Vec3) -> Grid {
+    let cellsize = if cell <= 0.0 { 1.0 } else { cell }
+    let scale = 1.0 / cellsize
+    let x = axis_range(gmin.x, gmax.x, cellsize, scale)
+    let y = axis_range(gmin.y, gmax.y, cellsize, scale)
+    let z = axis_range(gmin.z, gmax.z, cellsize, scale)
+    Grid {
+        geometry: GridGeometry {
+            res: [x.res, y.res, z.res],
+            gmin: blender.implicit.Vec3 { x: x.min, y: y.min, z: z.min },
+            gmax: blender.implicit.Vec3 { x: x.max, y: y.max, z: z.max },
+            cellsize,
+            inv_cellsize: scale,
+        },
+        verts: Vec.filled((x.res * y.res * z.res).to_u64(), EMPTY_VERT),
+    }
+}
+
+pub fn Grid.clear(mut g: Grid) {
+    for i in 0..g.verts.len() {
+        g.verts[i] = EMPTY_VERT
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Interpolate.
+
+/// Where a point is on an axis of the grid.
+@derive(Copy)
+priv struct AxisPlace {
+    index: i32
+    /// Position in cells.
+    pos: f32
+}
+
+@inline
+priv fn axis_place(v: f32, res: i32, gmin: f32, scale: f32) -> AxisPlace {
+    let pos = (v - gmin) * scale
+    AxisPlace { index: std.num.min(std.num.max(to_int(pos), 0), res - 2), pos }
+}
+
+/// The values of a grid at some point.
+@repr(C)
+@derive(Copy)
+pub struct GridSample {
+    pub density: f32
+    pub velocity: blender.implicit.Vec3
+    pub velocity_smooth: blender.implicit.Vec3
+    pub density_gradient: blender.implicit.Vec3
+}
+
+/// Values at the corners of a cell, and how far a point is in it.
+@derive(Copy)
+priv struct Cell {
+    u: f32
+    v: f32
+    w: f32
+    mu: f32
+    mv: f32
+    mw: f32
+}
+
+@inline
+priv fn Cell.mix(c: Cell, d: [f32; 8]) -> f32 {
+    c.mw * (c.mv * (c.mu * d[0] + c.u * d[1]) + c.v * (c.mu * d[2] + c.u * d[3]))
+        + c.w * (c.mv * (c.mu * d[4] + c.u * d[5]) + c.v * (c.mu * d[6] + c.u * d[7]))
+}
+
+@inline
+priv fn Cell.gradient(c: Cell, d: [f32; 8]) -> blender.implicit.Vec3 {
+    blender.implicit.Vec3 {
+        x: c.mv * c.mw * (d[0] - d[1]) + c.v * c.mw * (d[2] - d[3]) + c.mv * c.w * (d[4] - d[5]) + c.v * c.w * (d[6] - d[7]),
+        y: c.mw * c.mu * (d[0] - d[2]) + c.w * c.mu * (d[4] - d[6]) + c.mw * c.u * (d[1] - d[3]) + c.w * c.u * (d[5] - d[7]),
+        z: c.mw * c.mu * (d[0] - d[4]) + c.w * c.mu * (d[1] - d[5]) + c.mw * c.u * (d[2] - d[6]) + c.w * c.u * (d[3] - d[7]),
+    }
+}
+
+pub fn Grid.sample(g: Grid, p: blender.implicit.Vec3) -> GridSample {
+    let geo = g.geometry
+    let x = axis_place(p.x, geo.res[0], geo.gmin.x, geo.inv_cellsize)
+    let y = axis_place(p.y, geo.res[1], geo.gmin.y, geo.inv_cellsize)
+    let z = axis_place(p.z, geo.res[2], geo.gmin.z, geo.inv_cellsize)
+    let u = x.pos - x.index.to_f32()
+    let v = y.pos - y.index.to_f32()
+    let w = z.pos - z.index.to_f32()
+    let cell = Cell { u, v, w, mu: 1.0 - u, mv: 1.0 - v, mw: 1.0 - w }
+
+    let dy = geo.res[0].to_u64()
+    let dz = dy * geo.res[1].to_u64()
+    let at = x.index.to_u64() + y.index.to_u64() * dy + z.index.to_u64() * dz
+    let d: [GridVert; 8] = [
+        g.verts[at],
+        g.verts[at + 1],
+        g.verts[at + dy],
+        g.verts[at + dy + 1],
+        g.verts[at + dz],
+        g.verts[at + dz + 1],
+        g.verts[at + dz + dy],
+        g.verts[at + dz + dy + 1],
+    ]
+    let density: [f32; 8] = [0.0; 8]
+    let vx = density
+    let vy = density
+    let vz = density
+    let sx = density
+    let sy = density
+    let sz = density
+    for i in 0..8 {
+        density[i] = d[i].density
+        vx[i] = d[i].velocity.x
+        vy[i] = d[i].velocity.y
+        vz[i] = d[i].velocity.z
+        sx[i] = d[i].velocity_smooth.x
+        sy[i] = d[i].velocity_smooth.y
+        sz[i] = d[i].velocity_smooth.z
+    }
+    GridSample {
+        density: cell.mix(density),
+        velocity: blender.implicit.Vec3 { x: cell.mix(vx), y: cell.mix(vy), z: cell.mix(vz) },
+        velocity_smooth: blender.implicit.Vec3 { x: cell.mix(sx), y: cell.mix(sy), z: cell.mix(sz) },
+        density_gradient: cell.gradient(density),
+    }
+}
+
+@repr(C)
+@derive(Copy)
+pub struct GridForce {
+    pub f: blender.implicit.Vec3
+    /// The jacobian to the velocity, the one to the position is zero.
+    pub dfdv: blender.implicit.Mat3
+}
+
+/// Effect of fluid simulation grid on forces.
+pub fn Grid.vertex_forces(
+    g: Grid,
+    x: blender.implicit.Vec3,
+    v: blender.implicit.Vec3,
+    smooth: f32,
+    pressure: f32,
+    min_pressure: f32
+) -> GridForce {
+    let s = g.sample(x)
+    let f = blender.implicit.mul(blender.implicit.sub(s.velocity, v), smooth)
+    let gradient = blender.implicit.normalize(s.density_gradient)
+    let len = gradient.len - min_pressure
+    if len > 0.0 {
+        f = blender.implicit.madd(f, blender.implicit.mul(gradient.dir, len), pressure)
+    }
+    // XXX TODO: the velocity gradient isn't calculated.
+    let dfdv = blender.implicit.m_mul(blender.implicit.m_sub(blender.implicit.ZERO33, blender.implicit.IDENTITY), smooth)
+    GridForce { f, dfdv }
+}
+
+/// Effect of fluid simulation grid on velocities.
+/// `fluid_factor` controls blending between PIC (Particle-in-Cell) and FLIP (Fluid-Implicit-Particle)
+/// methods (0 = only PIC, 1 = only FLIP).
+pub fn Grid.fluid_velocity(g: Grid, x: blender.implicit.Vec3, v: blender.implicit.Vec3, fluid_factor: f32) -> blender.implicit.Vec3 {
+    let s = g.sample(x)
+    let pic = s.velocity_smooth
+    let flip = blender.implicit.add(blender.implicit.sub(s.velocity_smooth, s.velocity), v)
+    blender.implicit.interp(pic, flip, fluid_factor)
+}
+
+// -----------------------------------------------------------------------------
+// Fill.
+
+@inline
+priv fn tent(a: f32, b: f32) -> f32 {
+    1.0 - (a - b).abs()
+}
+
+pub fn Grid.add_vertex(mut g: Grid, x: blender.implicit.Vec3, v: blender.implicit.Vec3) {
+    let geo = g.geometry
+    if x.x < geo.gmin.x || x.y < geo.gmin.y || x.z < geo.gmin.z || x.x > geo.gmax.x || x.y > geo.gmax.y || x.z > geo.gmax.z {
+        return
+    }
+    let px = axis_place(x.x, geo.res[0], geo.gmin.x, geo.inv_cellsize)
+    let py = axis_place(x.y, geo.res[1], geo.gmin.y, geo.inv_cellsize)
+    let pz = axis_place(x.z, geo.res[2], geo.gmin.z, geo.inv_cellsize)
+    for di in 0..2 {
+        for dj in 0..2 {
+            for dk in 0..2 {
+                let i = px.index + di.to_i32()
+                let j = py.index + dj.to_i32()
+                let k = pz.index + dk.to_i32()
+                let weight = tent(px.pos, i.to_f32()) * tent(py.pos, j.to_f32()) * tent(pz.pos, k.to_f32())
+                let at = (i + (j + k * geo.res[1]) * geo.res[0]).to_u64()
+                g.verts[at].density += weight
+                g.verts[at].velocity = blender.implicit.madd(g.verts[at].velocity, v, weight)
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct IndexRange {
+    start: i32
+    end: i32
+}
+
+/// Grid indices around a position that may be in reach.
+@inline
+@overflow(wrap)
+priv fn reach(pos: f32, res: i32) -> IndexRange {
+    let i = floor_int(pos)
+    IndexRange { start: std.num.max(i - 2, 0), end: std.num.min(i + 2, res - 1) + 1 }
+}
+
+/// Adds the velocity of a hair segment from `x2` to `x3`, in grid space.
+///
+/// XXX simplified test implementation using a series of discrete sample along the segment,
+/// instead of finding the closest point for all affected grid vertices.
+pub fn Grid.add_segment(
+    mut g: Grid,
+    x2: blender.implicit.Vec3,
+    v2: blender.implicit.Vec3,
+    x3: blender.implicit.Vec3,
+    v3: blender.implicit.Vec3
+) {
+    let radius: f32 = 1.5
+    let dist_scale = g.geometry.inv_cellsize
+    let res = g.geometry.res
+    let num_samples: i32 = 10
+    for s in 0..num_samples {
+        let f = s.to_f32() / (num_samples - 1).to_f32()
+        let p = blender.implicit.interp(x2, x3, f)
+        let v = blender.implicit.interp(v2, v3, f)
+        let xs = reach(p.x, res[0])
+        let ys = reach(p.y, res[1])
+        let zs = reach(p.z, res[2])
+        for k in zs.start..zs.end {
+            for j in ys.start..ys.end {
+                let row = ((j + k * res[1]) * res[0]).to_u64()
+                for i in xs.start..xs.end {
+                    let loc = blender.implicit.Vec3 { x: i.to_f32(), y: j.to_f32(), z: k.to_f32() }
+                    let dist = blender.implicit.length(blender.implicit.sub(loc, p))
+                    let weight = (radius - dist) * dist_scale
+                    if weight > 0.0 {
+                        let at = row + i.to_u64()
+                        let vert = g.verts[at]
+                        g.verts[at] = GridVert {
+                            velocity: blender.implicit.madd(vert.velocity, v, weight),
+                            density: vert.density + weight,
+                            samples: vert.samples + 1,
+                            ..vert
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Divides velocity by density.
+pub fn Grid.normalize(mut g: Grid) {
+    for i in 0..g.verts.len() {
+        let density = g.verts[i].density
+        if density > 0.0 {
+            g.verts[i].velocity = blender.implicit.mul(g.verts[i].velocity, 1.0 / density)
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Solve.
+//
+// The matrix is the discretization of the Poisson equation `div(grad(p)) = div(v)`, see
+// https://en.wikipedia.org/wiki/Discrete_Poisson_equation. It has a factor 6 on the diagonal for cells that
+// aren't empty, and -1 for each neighbor that isn't. Other cells only have a 1 on the diagonal.
+//
+// Only the neighbors of each cell are stored. The solver follows the steps of `Eigen::ConjugateGradient` with
+// SSE, so that rounding is the same.
+
+const FILLED: u8 = 1
+const NEXT_X: u8 = 2
+const NEXT_Y: u8 = 4
+const NEXT_Z: u8 = 8
+
+/// The matrix, including a margin of one cell around the grid.
+priv struct Poisson {
+    /// Flags for each cell: if it's filled, and which of the next neighbors are too.
+    cells: Vec<u8>
+    stride_y: u64
+    stride_z: u64
+}
+
+/// `out = matrix * p`, which only uses the lower half of the symmetric matrix.
+priv fn Poisson.mul(m: Poisson, mut out: Vec<f32>, p: Vec<f32>) {
+    for i in 0..out.len() {
+        out[i] = 0.0
+    }
+    for j in 0..out.len() {
+        let flags = m.cells[j]
+        let pj = p[j]
+        if flags & FILLED == 0 {
+            out[j] = (out[j] + pj) + 0.0
+            continue
+        }
+        let value = out[j] + 6.0 * pj
+        let sum: f32 = 0.0
+        if flags & NEXT_X != 0 {
+            sum += -p[j + 1]
+            out[j + 1] += -pj
+        }
+        if flags & NEXT_Y != 0 {
+            sum += -p[j + m.stride_y]
+            out[j + m.stride_y] += -pj
+        }
+        if flags & NEXT_Z != 0 {
+            sum += -p[j + m.stride_z]
+            out[j + m.stride_z] += -pj
+        }
+        out[j] = value + sum
+    }
+}
+
+/// `Eigen::MatrixBase::dot`
+priv fn dot(a: Vec<f32>, b: Vec<f32>) -> f32 {
+    let size = a.len()
+    let packets = size / 4
+    if packets == 0 {
+        let sum = a[0] * b[0]
+        for i in 1..size {
+            sum = a[i] * b[i] + sum
+        }
+        return sum
+    }
+    // Up to four sums of each fourth packet.
+    let sums: [simd<f32, 4>; 4] = [std.simd.f32x4.splat(0.0); 4]
+    let xs = a.view_of()
+    let ys = b.view_of()
+    for i in 0..packets {
+        let product = std.simd.f32x4.mul(std.simd.f32x4.load_slice(xs, i * 4), std.simd.f32x4.load_slice(ys, i * 4))
+        sums[i % 4] = if i < 4 { product } else { std.simd.f32x4.add(product, sums[i % 4]) }
+    }
+    if packets >= 4 {
+        sums[2] = std.simd.f32x4.add(sums[2], sums[3])
+    }
+    if packets >= 3 {
+        sums[1] = std.simd.f32x4.add(sums[1], sums[2])
+    }
+    if packets >= 2 {
+        sums[0] = std.simd.f32x4.add(sums[0], sums[1])
+    }
+    let s = std.simd.f32x4.to_array(sums[0])
+    let sum = (s[0] + s[2]) + (s[1] + s[3])
+    for i in packets * 4..size {
+        sum = a[i] * b[i] + sum
+    }
+    sum
+}
+
+/// Solves `matrix * x = b`. Fails if the result isn't accurate enough.
+priv fn Poisson.solve(m: Poisson, b: Vec<f32>) -> Option<Vec<f32>> {
+    let max_iterations: i32 = 100
+    let tolerance: f32 = 0.01
+    let num = b.len()
+    let x: Vec<f32> = Vec.filled(num, 0.0)
+
+    let b_norm = dot(b, b)
+    if b_norm == 0.0 {
+        return .Some(move x)
+    }
+    let threshold = std.num.max(tolerance * tolerance * b_norm, std.f32.MIN_POSITIVE)
+    let residual = b.clone()
+    let residual_norm = b_norm
+    if residual_norm < threshold {
+        return .Some(move x)
+    }
+
+    // The preconditioner divides by the diagonal.
+    let p: Vec<f32> = Vec.with_capacity(num)
+    for i in 0..num {
+        p.push(m.inv_diagonal(i) * residual[i])
+    }
+    let z: Vec<f32> = Vec.filled(num, 0.0)
+    let tmp: Vec<f32> = Vec.filled(num, 0.0)
+    let abs_new = dot(residual, p)
+    for _ in 0..max_iterations {
+        m.mul(mut tmp, p)
+        let alpha = abs_new / dot(p, tmp)
+        for i in 0..num {
+            x[i] += alpha * p[i]
+            residual[i] -= alpha * tmp[i]
+        }
+        residual_norm = dot(residual, residual)
+        if residual_norm < threshold {
+            break
+        }
+        for i in 0..num {
+            z[i] = m.inv_diagonal(i) * residual[i]
+        }
+        let abs_old = abs_new
+        abs_new = dot(residual, z)
+        let beta = abs_new / abs_old
+        for i in 0..num {
+            p[i] = z[i] + beta * p[i]
+        }
+    }
+    if (residual_norm / b_norm).sqrt() <= tolerance { .Some(move x) } else { .None }
+}
+
+@inline
+priv fn Poisson.inv_diagonal(m: Poisson, i: u64) -> f32 {
+    if m.cells[i] & FILLED != 0 { 1.0 / 6.0 } else { 1.0 }
+}
+
+/// Calculates the smooth velocity. Returns false if there's no solution.
+pub fn Grid.solve_divergence(mut g: Grid, target_density: f32, target_strength: f32, log_fn: u64) -> bool needs { HairCallbacks } {
+    let flowfac = g.geometry.cellsize
+    let inv_flowfac = 1.0 / g.geometry.cellsize
+    let nx = g.geometry.res[0].to_u64()
+    let ny = g.geometry.res[1].to_u64()
+    let nz = g.geometry.res[2].to_u64()
+    let dy = nx
+    let dz = nx * ny
+    let ay = nx + 2
+    let az = (nx + 2) * (ny + 2)
+    let num = az * (nz + 2)
+
+    // The finite difference approximation of the velocity divergence, zero in the margin.
+    //
+    // According to the discretized Navier-Stokes equation the RHS vector and resulting pressure gradient should be
+    // multiplied by the (inverse) density; however, this is already included in the weighting of hair velocities
+    // on the grid!
+    let b: Vec<f32> = Vec.filled(num, 0.0)
+    let m = Poisson { cells: Vec.filled(num, 0), stride_y: ay, stride_z: az }
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let at = i + j * dy + k * dz
+                let to = (i + 1) + (j + 1) * ay + (k + 1) * az
+                let vert = g.verts[at]
+                let v = vert.velocity
+                let dvx: f32 = 0.0
+                let dvy: f32 = 0.0
+                let dvz: f32 = 0.0
+                if i > 0 {
+                    dvx += v.x - g.verts[at - 1].velocity.x
+                }
+                if i + 1 < nx {
+                    dvx += g.verts[at + 1].velocity.x - v.x
+                }
+                if j > 0 {
+                    dvy += v.y - g.verts[at - dy].velocity.y
+                }
+                if j + 1 < ny {
+                    dvy += g.verts[at + dy].velocity.y - v.y
+                }
+                if k > 0 {
+                    dvz += v.z - g.verts[at - dz].velocity.z
+                }
+                if k + 1 < nz {
+                    dvz += g.verts[at + dz].velocity.z - v.z
+                }
+                let divergence = -0.5 * flowfac * (dvx + dvy + dvz)
+
+                // Contribution of target density pressure to the laplacian. This is based on the model found in
+                // "Two-way Coupled SPH and Particle Level Set Fluid Simulation" (Losasso et al., 2008).
+                let target: f32 = 0.0
+                let filled = vert.density > DENSITY_THRESHOLD
+                if filled && vert.density > target_density {
+                    target = target_strength * HairCallbacks.log(log_fn, target_density / vert.density)
+                }
+                b[to] = divergence - target
+
+                if filled {
+                    let flags = FILLED
+                    if i + 1 < nx && g.verts[at + 1].density > DENSITY_THRESHOLD {
+                        flags = flags | NEXT_X
+                    }
+                    if j + 1 < ny && g.verts[at + dy].density > DENSITY_THRESHOLD {
+                        flags = flags | NEXT_Y
+                    }
+                    if k + 1 < nz && g.verts[at + dz].density > DENSITY_THRESHOLD {
+                        flags = flags | NEXT_Z
+                    }
+                    m.cells[to] = flags
+                }
+            }
+        }
+    }
+
+    let solution = m.solve(b)
+    let .Some(p) = solution else {
+        // Clear result in case of error.
+        for i in 0..g.verts.len() {
+            g.verts[i].velocity_smooth = blender.implicit.ZERO3
+        }
+        return false
+    }
+
+    // Calculate velocity = grad(p).
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let at = i + j * dy + k * dz
+                let to = (i + 1) + (j + 1) * ay + (k + 1) * az
+                let vert = g.verts[at]
+                g.verts[at].velocity_smooth = if vert.density > DENSITY_THRESHOLD {
+                    // Finite difference estimate of pressure gradient, which describes velocity delta.
+                    let gradient = blender.implicit.Vec3 { x: p[to + 1] - p[to - 1], y: p[to + ay] - p[to - ay], z: p[to + az] - p[to - az] }
+                    blender.implicit.add(vert.velocity, blender.implicit.mul(gradient, -0.5 * inv_flowfac))
+                } else {
+                    blender.implicit.ZERO3
+                }
+            }
+        }
+    }
+    true
+}
+
+// -----------------------------------------------------------------------------
+// C++ interface.
+//
+// `grid` is a handle to a `Grid`.
+
+@export("bld_hair_volume_create")
+pub fn c_create(cellsize: f32, gmin: blender.implicit.Vec3, gmax: blender.implicit.Vec3) -> u64 {
+    std.hot.box_new_shared(Grid.create(cellsize, gmin, gmax))
+}
+
+@export("bld_hair_volume_free")
+pub fn c_free(grid: u64) {
+    std.hot.box_drop<Grid>(grid)
+}
+
+@export("bld_hair_volume_clear")
+pub fn c_clear(grid: u64) {
+    std.hot.with_box_mut(grid) { mut g: Grid => g.clear() }
+}
+
+@export("bld_hair_volume_geometry")
+pub fn c_geometry(grid: u64) -> GridGeometry {
+    std.hot.with_box(grid) { g: Grid => g.geometry }
+}
+
+@export("bld_hair_volume_add_vertex")
+pub fn c_add_vertex(grid: u64, x: blender.implicit.Vec3, v: blender.implicit.Vec3) {
+    std.hot.with_box_mut(grid) { mut g: Grid => g.add_vertex(x, v) }
+}
+
+@export("bld_hair_volume_add_segment")
+pub fn c_add_segment(
+    grid: u64,
+    x2: blender.implicit.Vec3,
+    v2: blender.implicit.Vec3,
+    x3: blender.implicit.Vec3,
+    v3: blender.implicit.Vec3
+) {
+    std.hot.with_box_mut(grid) { mut g: Grid => g.add_segment(x2, v2, x3, v3) }
+}
+
+@export("bld_hair_volume_normalize")
+pub fn c_normalize(grid: u64) {
+    std.hot.with_box_mut(grid) { mut g: Grid => g.normalize() }
+}
+
+@export("bld_hair_volume_solve_divergence")
+pub fn c_solve_divergence(grid: u64, target_density: f32, target_strength: f32, log_fn: u64) -> bool {
+    let g = std.hot.box_take<Grid>(grid)
+    let ok = false
+    provide { std.Unsafe } {
+        provide { HairCallbacks } {
+            ok = g.solve_divergence(target_density, target_strength, log_fn)
+        }
+    }
+    std.hot.box_put(grid, move g)
+    ok
+}
+
+@export("bld_hair_volume_sample")
+pub fn c_sample(grid: u64, x: blender.implicit.Vec3) -> GridSample {
+    std.hot.with_box(grid) { g: Grid => g.sample(x) }
+}
+
+@export("bld_hair_volume_fluid_velocity")
+pub fn c_fluid_velocity(grid: u64, x: blender.implicit.Vec3, v: blender.implicit.Vec3, fluid_factor: f32) -> blender.implicit.Vec3 {
+    std.hot.with_box(grid) { g: Grid => g.fluid_velocity(x, v, fluid_factor) }
+}
+
+@export("bld_hair_volume_vertex_forces")
+pub fn c_vertex_forces(
+    grid: u64,
+    x: blender.implicit.Vec3,
+    v: blender.implicit.Vec3,
+    smooth: f32,
+    pressure: f32,
+    min_pressure: f32
+) -> GridForce {
+    std.hot.with_box(grid) { g: Grid => g.vertex_forces(x, v, smooth, pressure, min_pressure) }
+}

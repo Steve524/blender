@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-of: source/blender/blenlib/intern/string_search.cc@4390009a3278e009191f5c2619e3a94b07b09ad1
-// port-of: source/blender/blenlib/BLI_string_search.hh@c308d77cfe8328d9f00a45c3c7b90952fdeeea74
+// port-uses: source/blender/blenlib/BLI_string_search.hh@c308d77cfe8328d9f00a45c3c7b90952fdeeea74
 
 /// Fuzzy search in the names of items, such as menu entries. C++ owns the items and runs the
 /// scoring in parallel.
@@ -470,79 +470,59 @@ pub fn init_item(original: [u8], words: [Ref], mut group_ids: [i32], heuristic: 
 // ---------------------------------------------------------------------------
 // Sorting the results.
 
-/// What decides the order of the items with the best score.
-@derive(Copy)
-priv struct Rank {
-    index: i32
-    weight: f32
-    main_group_length: i32
-    total_length: i32
-    recent_time: i32
-}
-
-/// Shorter items are more likely the ones you are looking for. This also ensures that exact
-/// matches are at the top. The main group counts more than the whole length, and the weight counts
-/// most.
-priv fn by_weight_and_length(a: Rank, b: Rank) -> Ordering {
-    if a.weight != b.weight {
-        b.weight.cmp(a.weight)
-    } else if a.main_group_length != b.main_group_length {
-        a.main_group_length.cmp(b.main_group_length)
-    } else if a.total_length != b.total_length {
-        a.total_length.cmp(b.total_length)
-    } else {
-        a.index.cmp(b.index)
-    }
-}
-
-/// Writes the indices of the items that match, best first, and returns their number.
+/// Writes the indices of the items that match, best score first, and returns their number. `top` is
+/// how many have the best score. Items with the same score stay in the order they were added.
 @export("bld_string_search_rank")
-pub fn rank(items: [Item], scores: [f32], query_len: u64, mut order: [i32]) -> u64 {
+pub fn rank(scores: [f32], mut order: [i32], mut top: u64) -> u64 {
     let best = std.f32.NEG_INFINITY
-    let found: u64 = 0
     for score in scores {
-        if score == score {
-            found += 1
-            best = if score > best { score } else { best }
+        if score > best {
+            best = score
         }
     }
-    let top: Vec<Rank> = []
-    let rest: Vec<i32> = []
+    let found: u64 = 0
     for i in 0..scores.len() {
         if scores[i] == best {
-            top.push(Rank {
-                index: i.to_i32(),
-                weight: items[i].weight,
-                main_group_length: items[i].main_group_length,
-                total_length: items[i].total_length,
-                recent_time: items[i].recent_time,
-            })
-        } else if scores[i] == scores[i] {
+            order[found] = i.to_i32()
+            found += 1
+        }
+    }
+    top = found
+    let rest: Vec<i32> = []
+    for i in 0..scores.len() {
+        // Without a score the item does not match.
+        if scores[i] == scores[i] && scores[i] != best {
             rest.push(i.to_i32())
         }
     }
-    // Items that are equal stay in the order they were added.
+    rest.sort_by { a, b => scores[b.to_u64()].cmp(scores[a.to_u64()]) }
+    for i in 0..rest.len() {
+        order[found + i] = rest[i]
+    }
+    found + rest.len()
+}
+
+/// Sorts the items with the best score, which C++ has already sorted by length.
+@export("bld_string_search_rank_top")
+pub fn rank_top(items: [Item], query_len: u64, mut order: [i32]) {
+    // Both sorts are stable, and there is often nothing to do.
     if query_len > 0 {
-        std.slice.sort_unstable_by(mut top.view_of_mut()) { a, b => by_weight_and_length(a, b) }
+        let is_sorted = true
+        for i in 1..order.len() {
+            is_sorted = is_sorted && items[order[i - 1].to_u64()].weight >= items[order[i].to_u64()].weight
+        }
+        if !is_sorted {
+            order.sort_by { a, b => items[b.to_u64()].weight.cmp(items[a.to_u64()].weight) }
+        }
     }
     // If the query gets longer, it's less likely that accessing recent items is desired.
     if query_len <= 1 {
-        // Often nothing is recent.
         let is_sorted = true
-        for i in 1..top.len() {
-            is_sorted = is_sorted && top[i - 1].recent_time >= top[i].recent_time
+        for i in 1..order.len() {
+            is_sorted = is_sorted && items[order[i - 1].to_u64()].recent_time >= items[order[i].to_u64()].recent_time
         }
         if !is_sorted {
-            top.sort_by { a, b => b.recent_time.cmp(a.recent_time) }
+            order.sort_by { a, b => items[b.to_u64()].recent_time.cmp(items[a.to_u64()].recent_time) }
         }
     }
-    rest.sort_by { a, b => scores[b.to_u64()].cmp(scores[a.to_u64()]) }
-
-    for i in 0..top.len() {
-        order[i] = top[i].index
-    }
-    for i in 0..rest.len() {
-        order[top.len() + i] = rest[i]
-    }
-    found
 }

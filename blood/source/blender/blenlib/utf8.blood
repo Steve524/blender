@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+// port-uses: source/blender/blenlib/intern/string_utf8.cc@06dd4df8da132f8741a80ac3eed45ac28439bb03
+// port-uses: source/blender/blenlib/BLI_string_utf8.hh@502bbfa62e4122d96a1273fe7e619b41630dd6de
+
 /// UTF-8 decoding for the other ports, with the same results as `string_utf8.cc`, which is still
 /// C++. Text may be invalid. A byte past the end of the slice counts as the terminating zero.
 namespace blender.utf8
