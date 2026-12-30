@@ -45,15 +45,19 @@ add_custom_command(
   COMMAND ${CMAKE_COMMAND} -E env ${_blood_env}
     ${BLOOD_EXECUTABLE} --db ${CMAKE_CURRENT_BINARY_DIR}/store
     build blender --release --emit cdylib --emit-header ${_header} -o ${_library}
-  COMMAND ${CMAKE_COMMAND} -E make_directory ${_tools_dir} ${TESTS_OUTPUT_DIR}
-  COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_library} ${_tools_dir}
-  COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_library} ${TESTS_OUTPUT_DIR}
   DEPENDS ${_blood_sources}
   WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
   COMMENT "Building Blood sources"
   VERBATIM
 )
-add_custom_target(blender_blood_build DEPENDS ${_outputs})
+# Copies on every build, so a second Visual Studio configuration gets the library too.
+add_custom_target(blender_blood_build
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${_tools_dir} ${TESTS_OUTPUT_DIR}
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_library} ${_tools_dir}
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_library} ${TESTS_OUTPUT_DIR}
+  DEPENDS ${_outputs}
+  VERBATIM
+)
 
 add_library(blender_blood INTERFACE)
 target_include_directories(blender_blood INTERFACE ${CMAKE_CURRENT_BINARY_DIR})
