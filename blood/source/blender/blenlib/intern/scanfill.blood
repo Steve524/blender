@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-of: source/blender/blenlib/intern/scanfill.cc@52421ca0c6d187e7c23222f02ae0a75f9c9f8769
+// port-uses: source/blender/blenlib/BLI_scanfill.hh@5d6294b074abf340dce95decc1d1f2bc09da3dd9
 
 // Triangulate multiple 2D/3D polygons with support for holes,
 // use for tessellating curves, fonts and geometry. Uses the sweep-line method.

@@ -1,0 +1,106 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/compositor/algorithms/intern/morphological_distance_feather.cc@d27675d8c2673286b6655d86ab550e1fb8c4692f
+
+namespace blender.compositor.morphological_distance_feather
+
+/// What is known about a strip of pixels.
+priv struct Strip {
+    /// The blur.
+    sums: Vec<f32>
+    /// The largest distance, and the falloff it has.
+    limits: Vec<f32>
+    falloffs: Vec<f32>
+}
+
+/// All slices must have the same length, then this gets vector instructions.
+@inline(always)
+priv fn take(mut sums: [f32], mut limits: [f32], mut falloffs: [f32], values: [f32], weight: f32, falloff: f32) {
+    for i in 0..sums.len() {
+        sums[i] += values[i] * weight
+        // The distance is computed such that its highest value is the pixel value itself, so
+        // multiply the distance falloff by the pixel value.
+        let distance = values[i] * falloff
+        let further = distance > limits[i]
+        limits[i] = if further { distance } else { limits[i] }
+        falloffs[i] = if further { falloff } else { falloffs[i] }
+    }
+}
+
+/// Filters the columns from `first` on along x, and writes them as rows. `weights` and `falloffs`
+/// start with those of the center. They are symmetric, so there is only the positive half.
+///
+/// See the comment in the C++ file for how this works.
+pub fn filter(
+    input: [f32],
+    width: u64,
+    height: u64,
+    weights: [f32],
+    falloffs: [f32],
+    erode: bool,
+    first: u64,
+    mut out: [f32]
+) {
+    let strip = blender.compositor.transposed.STRIP
+    let radius = weights.len() - 1
+    let s = Strip {
+        sums: Vec.filled<f32>(strip, 0.0),
+        limits: Vec.filled<f32>(strip, 0.0),
+        falloffs: Vec.filled<f32>(strip, 0.0),
+    }
+    let lines = Vec.filled<f32>(strip + radius * 2, 0.0)
+    let columns = out.len() / height
+    let x: u64 = 0
+    while x < columns {
+        let count = std.num.min(strip, columns - x)
+        for y in 0..height {
+            let line = lines.slice_mut(0, count + radius * 2)
+            let start = (first + x).to_i64() - radius.to_i64()
+            blender.compositor.transposed.load_extended(input[y * width..(y + 1) * width], 1, start, mut line)
+            if erode {
+                for i in 0..line.len() {
+                    line[i] = 1.0 - line[i]
+                }
+            }
+            let sums = s.sums.slice_mut(0, count)
+            let limits = s.limits.slice_mut(0, count)
+            let limit_falloffs = s.falloffs.slice_mut(0, count)
+            // Start with the center value as the limit. The center falloff is always 1.
+            for i in 0..count {
+                sums[i] = 0.0 + line[radius + i] * weights[0]
+                limits[i] = line[radius + i]
+                limit_falloffs[i] = 1.0
+            }
+            for i in 1..radius + 1 {
+                take(mut sums[..count], mut limits[..count], mut limit_falloffs[..count], line[radius - i..radius - i + count], weights[i], falloffs[i])
+                take(mut sums[..count], mut limits[..count], mut limit_falloffs[..count], line[radius + i..radius + i + count], weights[i], falloffs[i])
+            }
+            // Mix between the limit distance and the blurred value such that the limit distance is
+            // used for pixels closer to the boundary and the blurred value is used for pixels away
+            // from the boundary.
+            for i in 0..count {
+                let f = limit_falloffs[i]
+                let value = sums[i] * (1.0 - f) + limits[i] * f
+                sums[i] = if erode { 1.0 - value } else { value }
+            }
+            blender.compositor.transposed.store(mut out[x * height..(x + count) * height], 1, height, y, sums)
+        }
+        x += count
+    }
+}
+
+@export("bld_morphological_distance_feather_filter")
+pub fn export_filter(
+    input: [f32],
+    width: u64,
+    height: u64,
+    weights: [f32],
+    falloffs: [f32],
+    erode: bool,
+    first: u64,
+    mut out: [f32]
+) {
+    filter(input, width, height, weights, falloffs, erode, first, mut out)
+}

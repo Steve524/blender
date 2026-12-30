@@ -1,0 +1,73 @@
+// SPDX-FileCopyrightText: 2009 Ruben Smits
+//
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// port-of: intern/itasc/WSDLSSolver.cpp@8074f0ae1ace5b45df50a7995fa87a66e104de1b
+
+// Weighted selectively damped least squares solver. Shares its building blocks with `WDLSSolver.blood`.
+
+namespace itasc.wsdls
+
+/// Sum of the lengths of each task's part of a column. A task is a run of equal values in `tasks`.
+priv fn task_lengths(a: [f64], start: u64, tasks: [u8]) -> f64 {
+    let sum: f64 = 0.0
+    let norm: f64 = 0.0
+    for i in 0..tasks.len() {
+        let value = a[start + i]
+        if i > 0 && tasks[i] != tasks[i - 1] {
+            sum = sum + norm.sqrt()
+            norm = value * value
+        } else {
+            norm = norm + value * value
+        }
+    }
+    sum + norm.sqrt()
+}
+
+/// Joint velocities from the decomposition, see `WDLSSolver.blood`. `v` has the shape of `wq_v`.
+/// `scratch` has an item per joint. Returns the nonlinearity coefficient.
+@export("bld_WSDLSSolver_joint_velocities")
+pub fn c_joint_velocities(
+    qmax: f64,
+    kdl_epsilon: f64,
+    tasks: [u8],
+    jacobian: [f64],
+    singular: [f64],
+    u: [f64],
+    v: [f64],
+    ydot: [f64],
+    wq_v: [f64],
+    mut scratch: [f64],
+    mut r_qdot: [f64]
+) -> f64 {
+    let rows = ydot.len()
+    let joints = r_qdot.len()
+    for j in 0..joints {
+        r_qdot[j] = 0.0
+        // How far each joint moves the tasks. The same for all singular values.
+        scratch[j] = task_lengths(jacobian, j * rows, tasks)
+    }
+    let gap = itasc.wdls.NO_GAP
+    for i in 0..singular.len() {
+        let s = singular[i]
+        if s < kdl_epsilon {
+            break
+        }
+        let s_inv = 1.0 / s
+        gap.add(s, i == 0)
+
+        let n = task_lengths(u, i * rows, tasks)
+        let m: f64 = 0.0
+        for j in 0..joints {
+            m = m + v[i * joints + j].abs() * scratch[j]
+        }
+        m = m * s_inv
+
+        let alpha = itasc.wdls.dot(u, i * rows, ydot)
+        let limit = if n < m { qmax * n / m } else { qmax }
+        let norm = (s_inv * alpha * itasc.wdls.max_abs(wq_v, i * joints, joints)).abs()
+        let factor = if norm > limit { s_inv * alpha * limit / norm } else { s_inv * alpha }
+        itasc.wdls.add_scaled(mut r_qdot, wq_v, i * joints, factor)
+    }
+    gap.nonlinearity(kdl_epsilon)
+}

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-of: intern/dualcon/intern/Projections.cpp@c0a8e042ce22ca2894179aeedb07901226463304
+// port-uses: intern/dualcon/intern/Projections.h@9ec5c722cfc76803296d4dad27da7a29f164bc84
 
 // Projections of triangles and cubes onto separating axes, for scan conversion.
 // Original author: Tao Ju

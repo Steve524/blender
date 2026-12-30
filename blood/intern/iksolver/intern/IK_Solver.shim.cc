@@ -252,7 +252,7 @@ void IK_SolverAddGoal(IK_Solver *solver, IK_Segment *tip, float goal[3], float w
     return;
   }
   Solver *qsolver = static_cast<Solver *>(solver);
-  blender_ik_Task task;
+  blender_ik_Task task = {};
   bld_ik_task_location(&task, reinterpret_cast<const BloodV3 *>(goal), weight);
   qsolver->tasks.push_back(task);
   qsolver->tips.push_back(static_cast<Segment *>(tip)->tip());
@@ -264,7 +264,7 @@ void IK_SolverAddGoalOrientation(IK_Solver *solver, IK_Segment *tip, float goal[
     return;
   }
   Solver *qsolver = static_cast<Solver *>(solver);
-  blender_ik_Task task;
+  blender_ik_Task task = {};
   bld_ik_task_orientation(&task, reinterpret_cast<const BloodM3 *>(goal), weight);
   qsolver->tasks.push_back(task);
   qsolver->tips.push_back(static_cast<Segment *>(tip)->tip());

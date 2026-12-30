@@ -38,18 +38,24 @@ pub fn export_segment_init(mut s: Segment, flag: i32, translate: bool) -> bool {
 
 @export("bld_ik_segment_set_transform")
 pub fn export_segment_set_transform(mut s: Segment, start: FloatV3, rest: FloatM3, basis: FloatM3, length: f32) {
-    s.set_transform(start.to_v3(), rest.to_m3(), basis.to_m3(), length.to_f64())
+    provide { blender.libm.F64 } {
+        s.set_transform(start.to_v3(), rest.to_m3(), basis.to_m3(), length.to_f64())
+    }
 }
 
 /// A second half of a bone, that starts where the first one ends.
 @export("bld_ik_segment_set_length")
 pub fn export_segment_set_length(mut s: Segment, length: f32) {
-    s.set_transform(v3(0.0, 0.0, 0.0), identity(), identity(), length.to_f64())
+    provide { blender.libm.F64 } {
+        s.set_transform(v3(0.0, 0.0, 0.0), identity(), identity(), length.to_f64())
+    }
 }
 
 @export("bld_ik_segment_set_limit")
 pub fn export_segment_set_limit(mut s: Segment, axis: i32, min: f32, max: f32) {
-    s.set_limit(axis, min.to_f64(), max.to_f64())
+    provide { blender.libm.F64 } {
+        s.set_limit(axis, min.to_f64(), max.to_f64())
+    }
 }
 
 /// `stiffness` is 0 to 1.
@@ -133,6 +139,6 @@ pub fn export_task_orientation(mut t: Task, goal: FloatM3, weight: f32) {
 @export("bld_ik_solve")
 pub fn export_solve(svd: u64, mut s: Solver, mut segments: [Segment], mut tasks: [Task], max_iterations: i32) -> bool {
     provide { std.Unsafe } {
-        provide { Eigen } { solve(svd, mut s, mut segments, mut tasks, max_iterations) }
+        provide { Eigen, blender.libm.F32, blender.libm.F64 } { solve(svd, mut s, mut segments, mut tasks, max_iterations) }
     }
 }

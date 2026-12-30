@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-of: source/blender/sequencer/intern/effects/effect_wipe.cc@26a5c41fb77872eaf3aee9c4da26c67da3a7d83a
+// port-uses: source/blender/makesdna/DNA_sequence_types.h@abf252283350c2d776d7c4f64dab770c04ffe1d1
 
 namespace blender.effect_wipe
 
@@ -60,7 +61,7 @@ priv fn safe_inverse(v: f32) -> f32 {
 }
 
 @overflow(wrap)
-priv fn Wipe.new(s: Settings) -> Wipe {
+priv fn Wipe.new(s: Settings) -> Wipe needs { blender.libm.F32 } {
     let size = V2 { x: s.width.to_f32(), y: s.height.to_f32() }
     // `fac` when going forward, and how much is left.
     let along: f32 = if s.forward { s.fac } else { 1.0 - s.fac }
@@ -84,7 +85,7 @@ priv fn Wipe.new(s: Settings) -> Wipe {
     }
 
     // The angle is negative to match how it always was.
-    let normal = V2 { x: -std.f32.sin(-s.angle), y: std.f32.cos(-s.angle) }
+    let normal = V2 { x: -blender.libm.F32.sin(-s.angle), y: blender.libm.F32.cos(-s.angle) }
 
     let blend_width = s.edge_width * ((s.width + s.height).to_f32() / 2.0)
     if s.kind == DOUBLE || s.kind == IRIS {
@@ -152,7 +153,7 @@ priv fn rough_angle(p: V2) -> f32 {
 
 /// How much of the first image shows at `p`, when going forward.
 @inline(always)
-priv fn Wipe.blend_at(w: Wipe, kind: i32, p: V2) -> f32 {
+priv fn Wipe.blend_at(w: Wipe, kind: i32, p: V2) -> f32 needs { blender.libm.F32 } {
     match kind {
         SINGLE => band(p.sub(w.pos).dot(w.normal), w.blend_width_inv),
         DOUBLE => {
@@ -173,7 +174,7 @@ priv fn Wipe.blend_at(w: Wipe, kind: i32, p: V2) -> f32 {
             if rough > w.clock_max + 0.01 {
                 return 0.0
             }
-            let angle = std.f32.atan2(offset.y, offset.x)
+            let angle = blender.libm.F32.atan2(offset.y, offset.x)
             if angle < 0.0 {
                 angle += 2.0 * std.f32.PI
             }
@@ -194,7 +195,7 @@ priv fn Wipe.blend_at(w: Wipe, kind: i32, p: V2) -> f32 {
 }
 
 /// Fills rows from `first` on. The slices hold only those rows.
-pub fn wipe_byte(s: Settings, first: i32, src1: [blender.seq.B4], src2: [blender.seq.B4], mut dst: [blender.seq.B4]) {
+pub fn wipe_byte(s: Settings, first: i32, src1: [blender.seq.B4], src2: [blender.seq.B4], mut dst: [blender.seq.B4]) needs { blender.libm.F32 } {
     let w = Wipe.new(s)
     let width = s.width.to_u64()
     let n = dst.len()
@@ -225,7 +226,7 @@ pub fn wipe_byte(s: Settings, first: i32, src1: [blender.seq.B4], src2: [blender
 }
 
 /// Fills rows from `first` on. The slices hold only those rows.
-pub fn wipe_float(s: Settings, first: i32, src1: [blender.seq.F4], src2: [blender.seq.F4], mut dst: [blender.seq.F4]) {
+pub fn wipe_float(s: Settings, first: i32, src1: [blender.seq.F4], src2: [blender.seq.F4], mut dst: [blender.seq.F4]) needs { blender.libm.F32 } {
     let w = Wipe.new(s)
     let width = s.width.to_u64()
     let n = dst.len()
@@ -257,10 +258,14 @@ pub fn wipe_float(s: Settings, first: i32, src1: [blender.seq.F4], src2: [blende
 
 @export("bld_effect_wipe_byte")
 pub fn export_wipe_byte(s: Settings, first: i32, src1: [blender.seq.B4], src2: [blender.seq.B4], mut dst: [blender.seq.B4]) {
-    wipe_byte(s, first, src1, src2, mut dst)
+    provide { blender.libm.F32 } {
+        wipe_byte(s, first, src1, src2, mut dst)
+    }
 }
 
 @export("bld_effect_wipe_float")
 pub fn export_wipe_float(s: Settings, first: i32, src1: [blender.seq.F4], src2: [blender.seq.F4], mut dst: [blender.seq.F4]) {
-    wipe_float(s, first, src1, src2, mut dst)
+    provide { blender.libm.F32 } {
+        wipe_float(s, first, src1, src2, mut dst)
+    }
 }

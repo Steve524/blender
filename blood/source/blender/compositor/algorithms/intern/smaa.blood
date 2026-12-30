@@ -1,0 +1,626 @@
+// SPDX-FileCopyrightText: 2013 Jorge Jimenez <jorge@iryoku.com>
+// SPDX-FileCopyrightText: 2013 Jose I. Echevarria <joseignacioechevarria@gmail.com>
+// SPDX-FileCopyrightText: 2013 Belen Masia <bmasia@unizar.es>
+// SPDX-FileCopyrightText: 2013 Fernando Navarro <fernandn@microsoft.com>
+// SPDX-FileCopyrightText: 2013 Diego Gutierrez <diegog@unizar.es>
+// SPDX-FileCopyrightText: 2019-2023 Blender Authors
+//
+// SPDX-License-Identifier: MIT AND GPL-2.0-or-later
+
+// port-of: source/blender/compositor/algorithms/intern/smaa.cc@58c37ed9cd52a115d63e1d895f04be1ab6227b19
+
+// Enhanced subpixel morphological antialiasing, SMAA 1x with luma edge detection and the settings
+// of the "high" preset. See the comments in the C++ file, and http://www.iryoku.com/smaa/.
+//
+// It has three passes: find the edges, find out how much to blend for each edge, and blend. Images
+// are sampled between pixels to read several of them at once, and texture coordinates go from 0 to
+// 1. Rounding must stay the same, so the coordinates have to be computed exactly like in C++.
+
+namespace blender.compositor.smaa
+
+@derive(Copy)
+priv struct V2 {
+    x: f32
+    y: f32
+}
+
+@derive(Copy)
+priv struct Size {
+    x: i32
+    y: i32
+    /// The same as floats.
+    w: f32
+    h: f32
+}
+
+const MAX_SEARCH_STEPS: f32 = 16.0
+const MAX_SEARCH_STEPS_DIAG: f32 = 8.0
+
+const AREA_SIZE: Size = Size { x: 160, y: 560, w: 160.0, h: 560.0 }
+const AREA_MAX_DISTANCE: f32 = 16.0
+const AREA_MAX_DISTANCE_DIAG: f32 = 20.0
+const AREA_PIXEL_X: f32 = 1.0 / 160.0
+const AREA_PIXEL_Y: f32 = 1.0 / 560.0
+const SEARCH_WIDTH: i32 = 64
+const SEARCH_HEIGHT: i32 = 16
+
+@inline(always)
+priv fn v2(x: f32, y: f32) -> V2 { V2 { x, y } }
+
+@inline(always)
+priv fn size_of(x: i32, y: i32) -> Size { Size { x, y, w: x.to_f32(), h: y.to_f32() } }
+
+@inline(always)
+priv fn max(a: f32, b: f32) -> f32 { if a < b { b } else { a } }
+
+/// 1 from the edge on.
+@inline(always)
+priv fn step(edge: f32, value: f32) -> f32 { if value < edge { 0.0 } else { 1.0 } }
+
+@inline(always)
+priv fn saturate(v: f32) -> f32 { if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v } }
+
+/// The pixel at a coordinate, or the closest one.
+@inline(always)
+priv fn clamp_index(v: f32, size: i32) -> u64 {
+    if v >= 0.0 && v < size.to_f32() { v.to_i32().to_u64() } else if v >= 0.0 { (size - 1).to_u64() } else { 0 }
+}
+
+// Images with two channels: the edges at the left (x) and at the top (y) of each pixel, and the
+// table of areas.
+
+@inline(always)
+priv fn load2(image: [f32], pixel: u64) -> V2 {
+    let p = image[pixel * 2..pixel * 2 + 2]
+    v2(p[0], p[1])
+}
+
+@inline(always)
+priv fn nearest2(image: [f32], size: Size, x: f32, y: f32) -> V2 {
+    load2(image, clamp_index(y * size.h, size.y) * size.x.to_u64() + clamp_index(x * size.w, size.x))
+}
+
+@inline(always)
+priv fn bilinear2(image: [f32], size: Size, x: f32, y: f32) -> V2 {
+    let u = x * size.w - 0.5
+    let v = y * size.h - 0.5
+    let x1 = clamp_index(u, size.x)
+    let x2 = clamp_index(u + 1.0, size.x)
+    let row1 = clamp_index(v, size.y) * size.x.to_u64()
+    let row2 = clamp_index(v + 1.0, size.y) * size.x.to_u64()
+    let a = u - u.floor()
+    let b = v - v.floor()
+    let p1 = load2(image, row1 + x1)
+    let p2 = load2(image, row2 + x1)
+    let p3 = load2(image, row1 + x2)
+    let p4 = load2(image, row2 + x2)
+    let f1 = (1.0 - a) * (1.0 - b)
+    let f2 = (1.0 - a) * b
+    let f3 = a * (1.0 - b)
+    let f4 = a * b
+    v2(f1 * p1.x + f3 * p3.x + f2 * p2.x + f4 * p4.x, f1 * p1.y + f3 * p3.y + f2 * p2.y + f4 * p4.y)
+}
+
+/// Like `bilinear2`, some pixels away.
+@inline(always)
+priv fn bilinear2_at(image: [f32], size: Size, x: f32, y: f32, dx: f32, dy: f32) -> V2 {
+    bilinear2(image, size, x + dx / size.w, y + dy / size.h)
+}
+
+// First pass.
+
+/// Luminance of row `y`, or of the closest one that exists.
+priv fn load_lumas(input: [f32], channels: u64, height: i32, y: i32, weights: [f32], mut lumas: [f32]) {
+    let row = std.num.clamp(y, 0, height - 1).to_u64()
+    let width = lumas.len()
+    let pixels = input[row * width * channels..(row + 1) * width * channels]
+    if channels == 1 {
+        for x in 0..width {
+            let v = pixels[x]
+            lumas[x] = v * weights[0] + v * weights[1] + v * weights[2] + v * 0.0
+        }
+    } else {
+        for x in 0..width {
+            let p = pixels[x * 4..x * 4 + 4]
+            lumas[x] = p[0] * weights[0] + p[1] * weights[1] + p[2] * weights[2] + p[3] * 0.0
+        }
+    }
+}
+
+/// Finds the edges of the rows from `first` on.
+pub fn detect_edges(
+    input: [f32],
+    channels: u64,
+    width: i32,
+    height: i32,
+    threshold: f32,
+    luminance_coefficients: [f32],
+    local_contrast_adaptation_factor: f32,
+    first: i32,
+    mut edges: [f32]
+) {
+    let w = width.to_u64()
+    // Luminance of this row, the next one, and the last two.
+    let buffer = Vec.filled<f32>(w * 4, 0.0)
+    for y in first - 2..first + 1 {
+        load_lumas(input, channels, height, y, luminance_coefficients, mut buffer.slice_mut(slot(y) * w, (slot(y) + 1) * w))
+    }
+    for i in 0..(edges.len() / (w * 2)).to_i32() {
+        let y = first + i
+        let next = slot(y + 1)
+        load_lumas(input, channels, height, y + 1, luminance_coefficients, mut buffer.slice_mut(next * w, (next + 1) * w))
+        let lumas = buffer.view_of()
+        let start = i.to_u64() * w * 2
+        detect_row(
+            lumas[slot(y) * w..(slot(y) + 1) * w],
+            lumas[slot(y - 1) * w..(slot(y - 1) + 1) * w],
+            lumas[slot(y - 2) * w..(slot(y - 2) + 1) * w],
+            lumas[next * w..(next + 1) * w],
+            threshold,
+            local_contrast_adaptation_factor,
+            mut edges[start..start + w * 2]
+        )
+    }
+}
+
+/// Which quarter of the buffer has row `y`. The first row can be -2.
+@inline(always)
+priv fn slot(y: i32) -> u64 { ((y + 4) & 3).to_u64() }
+
+priv fn detect_row(
+    lumas: [f32],
+    above: [f32],
+    above2: [f32],
+    below: [f32],
+    threshold: f32,
+    factor: f32,
+    mut edges: [f32]
+) {
+    let width = lumas.len()
+    for x in 0..width {
+        let luma = lumas[x]
+        let left = lumas[if x > 0 { x - 1 } else { 0 }]
+        let top = above[x]
+        let delta_left = (luma - left).abs()
+        let delta_top = (luma - top).abs()
+        let edge = v2(step(threshold, delta_left), step(threshold, delta_top))
+        if edge.x + edge.y != 0.0 {
+            // The maximum delta in the direct neighborhood, then with left-left and top-top.
+            let right = lumas[if x + 1 < width { x + 1 } else { x }]
+            let left2 = lumas[if x > 1 { x - 2 } else { 0 }]
+            let max_x = max(max(delta_left, (luma - right).abs()), (left - left2).abs())
+            let max_y = max(max(delta_top, (luma - below[x]).abs()), (top - above2[x]).abs())
+            let final_delta = max(max_x, max_y)
+            // Local contrast adaptation.
+            edge.x *= step(final_delta, factor * delta_left)
+            edge.y *= step(final_delta, factor * delta_top)
+        }
+        edges[x * 2] = edge.x
+        edges[x * 2 + 1] = edge.y
+    }
+}
+
+// Second pass.
+
+/// What all searches need.
+@derive(Copy)
+priv struct Place {
+    size: Size
+    x: f32
+    y: f32
+}
+
+/// The end of a line.
+@derive(Copy)
+priv struct End {
+    distance: f32
+    /// More than 0.9 if the line goes on there.
+    more: f32
+    edge: V2
+}
+
+/// Allows to decode two binary values from a bilinear-filtered access.
+///
+/// Bilinear access for fetching 'e' have a 0.25 offset, and we are interested in the R and G
+/// edges:
+///
+/// +---G---+-------+
+/// |   x o R   x   |
+/// +-------+-------+
+///
+/// Then, if one of these edge is enabled:
+///   Red:   `(0.75 * X + 0.25 * 1) => 0.25 or 1.0`
+///   Green: `(0.75 * 1 + 0.25 * X) => 0.75 or 1.0`
+///
+/// This function will unpack the values `(mad + mul + round)`:
+/// wolframalpha.com: `round(x * abs(5 * x - 5 * 0.75))` plot 0 to 1
+@inline(always)
+priv fn decode_diag(e: V2) -> V2 {
+    v2(std.f32.round(e.x * (5.0 * e.x - 3.75).abs()), std.f32.round(e.y))
+}
+
+/// Searches along a diagonal. `second` is for the pattern where both edges come from one sample.
+@inline(always)
+priv fn search_diag(edges: [f32], p: Place, dx: f32, dy: f32, second: bool) -> End {
+    let x = p.x
+    let y = p.y
+    if second {
+        x += 0.25 / p.size.w
+    }
+    let tx = 1.0 / p.size.w
+    let ty = 1.0 / p.size.h
+    let distance: f32 = -1.0
+    let more: f32 = 1.0
+    let e = v2(0.0, 0.0)
+    while distance < MAX_SEARCH_STEPS_DIAG - 1.0 && more > 0.9 {
+        x = tx * dx + x
+        y = ty * dy + y
+        distance = 1.0 + distance
+        e = if second { decode_diag(bilinear2(edges, p.size, x, y)) } else { nearest2(edges, p.size, x, y) }
+        more = e.x * 0.5 + e.y * 0.5
+    }
+    End { distance, more, edge: e }
+}
+
+/// The area for a diagonal line with these distances to its ends, and crossing edges `e`.
+priv fn area_diag(area: [f32], d: V2, e: V2) -> V2 {
+    let tx = AREA_MAX_DISTANCE_DIAG * e.x + d.x
+    let ty = AREA_MAX_DISTANCE_DIAG * e.y + d.y
+    // Scale and bias for mapping to texel space. Diagonal areas are on the second half.
+    let x = AREA_PIXEL_X * tx + 0.5 * AREA_PIXEL_X + 0.5
+    let y = AREA_PIXEL_Y * ty + 0.5 * AREA_PIXEL_Y
+    bilinear2(area, AREA_SIZE, x, y)
+}
+
+/// Merges the crossing edges at one side into a single value. Without an end of the line there is
+/// none.
+@inline(always)
+priv fn merge_crossing(a: f32, b: f32, more: f32) -> f32 {
+    let c = step(0.9, more)
+    (2.0 * a + b) * (1.0 - c) + 0.0 * c
+}
+
+/// Searches for diagonal patterns and returns the corresponding weights.
+priv fn diag_weights(edges: [f32], area: [f32], p: Place, e: V2) -> V2 {
+    let s = p.size
+    let weights = v2(0.0, 0.0)
+
+    // Search for the line ends.
+    let d = v2(0.0, 0.0)
+    let more = v2(0.0, 0.0)
+    if e.x > 0.0 {
+        let end = search_diag(edges, p, -1.0, 1.0, false)
+        d.x = end.distance + (if end.edge.y > 0.9 { 1.0 } else { 0.0 })
+        more.x = end.more
+    }
+    let end = search_diag(edges, p, 1.0, -1.0, false)
+    d.y = end.distance
+    more.y = end.more
+    if d.x + d.y > 2.0 {
+        // Fetch the crossing edges.
+        let left = decode_diag(bilinear2_at(edges, s, p.x + (-d.x + 0.25) / s.w, p.y + d.x / s.h, -1.0, 0.0))
+        let right = decode_diag(bilinear2_at(edges, s, p.x + d.y / s.w, p.y + (-d.y - 0.25) / s.h, 1.0, 0.0))
+        let crossing = v2(merge_crossing(left.y, left.x, more.x), merge_crossing(right.y, right.x, more.y))
+        let a = area_diag(area, d, crossing)
+        weights.x += a.x
+        weights.y += a.y
+    }
+
+    // Search for the line ends.
+    let end = search_diag(edges, p, -1.0, -1.0, true)
+    d.x = end.distance
+    more.x = end.more
+    if nearest2(edges, s, p.x + 1.0 / s.w, p.y + 0.0 / s.h).x > 0.0 {
+        let end = search_diag(edges, p, 1.0, 1.0, true)
+        d.y = end.distance + (if end.edge.y > 0.9 { 1.0 } else { 0.0 })
+        more.y = end.more
+    } else {
+        d.y = 0.0
+        more.y = 0.0
+    }
+    if d.x + d.y > 2.0 {
+        // Fetch the crossing edges.
+        let x1 = p.x + -d.x / s.w
+        let y1 = p.y + -d.x / s.h
+        let c1 = bilinear2_at(edges, s, x1, y1, -1.0, 0.0).y
+        let c2 = bilinear2_at(edges, s, x1, y1, 0.0, -1.0).x
+        let right = bilinear2_at(edges, s, p.x + d.y / s.w, p.y + d.y / s.h, 1.0, 0.0)
+        let crossing = v2(merge_crossing(c1, c2, more.x), merge_crossing(right.y, right.x, more.y))
+        let a = area_diag(area, d, crossing)
+        weights.x += a.y
+        weights.y += a.x
+    }
+    weights
+}
+
+/// How much length to add in the last step of a search. Takes the bilinearly interpolated edge (see
+/// `search`) and adds 0, 1 or 2, depending on which edges and crossing edges are active. `offset`
+/// is 0 for left and up, and 0.5 for right and down, they are the two halves of the table.
+priv fn search_length(table: [f32], ex: f32, ey: f32, offset: f32) -> f32 {
+    // The table is flipped vertically, and cropped from 66 * 33 to 64 * 16.
+    let x = 0.5 * ex + (66.0 * offset + 0.5) * (1.0 / 64.0)
+    let y = -2.0 * ey + 2.03125
+    let u = x * SEARCH_WIDTH.to_f32() - 0.5
+    let v = y * SEARCH_HEIGHT.to_f32() - 0.5
+    let x1 = clamp_index(u, SEARCH_WIDTH)
+    let x2 = clamp_index(u + 1.0, SEARCH_WIDTH)
+    let row1 = clamp_index(v, SEARCH_HEIGHT) * SEARCH_WIDTH.to_u64()
+    let row2 = clamp_index(v + 1.0, SEARCH_HEIGHT) * SEARCH_WIDTH.to_u64()
+    let a = u - u.floor()
+    let b = v - v.floor()
+    (1.0 - a) * (1.0 - b) * table[row1 + x1]
+        + a * (1.0 - b) * table[row1 + x2]
+        + (1.0 - a) * b * table[row2 + x1]
+        + a * b * table[row2 + x2]
+}
+
+/// Horizontal/vertical search for the end of a line, from `x`, `y` until `end`. Two pixels at a
+/// time: the start is a bit off the center, so that a sample has four edges in a row. Sampling with
+/// different offsets in each direction allows to disambiguate which edges are active.
+@inline(always)
+priv fn search(edges: [f32], table: [f32], s: Size, x: f32, y: f32, end: f32, vertical: bool, forward: bool) -> f32 {
+    let at = if vertical { y } else { x }
+    let across = if vertical { x } else { y }
+    let pixels = if vertical { s.h } else { s.w }
+    let stride = 2.0 / pixels
+    // The edge along the line, and the one that crosses it.
+    let along: f32 = 1.0
+    let crossing: f32 = 0.0
+    while (if forward { at < end } else { at > end }) && along > 0.8281 && crossing == 0.0 {
+        let e = if vertical { bilinear2(edges, s, across, at) } else { bilinear2(edges, s, at, across) }
+        along = if vertical { e.x } else { e.y }
+        crossing = if vertical { e.y } else { e.x }
+        at = if forward { at + stride } else { at - stride }
+    }
+    let length = search_length(table, crossing, along, if forward { 0.5 } else { 0.0 })
+    let offset = -(255.0 / 127.0) * length + 3.25
+    if forward { at - offset / pixels } else { at + offset / pixels }
+}
+
+/// The area for a line with these distances to its ends, and crossing edges `e1` and `e2`.
+priv fn line_area(area: [f32], d: V2, e1: f32, e2: f32) -> V2 {
+    // Rounding prevents precision errors of bilinear filtering.
+    let tx = AREA_MAX_DISTANCE * std.f32.round(4.0 * e1) + d.x
+    let ty = AREA_MAX_DISTANCE * std.f32.round(4.0 * e2) + d.y
+    bilinear2(area, AREA_SIZE, AREA_PIXEL_X * tx + 0.5 * AREA_PIXEL_X, AREA_PIXEL_Y * ty + 0.5 * AREA_PIXEL_Y)
+}
+
+/// Keeps corners sharp. `x1`, `y1` and `x2`, `y2` are the ends of the line.
+@inline(always)
+priv fn fix_corners(
+    edges: [f32],
+    s: Size,
+    weights: V2,
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+    d: V2,
+    rounding: f32,
+    vertical: bool
+) -> V2 {
+    let left = step(d.x, d.y)
+    let right = step(d.y, d.x)
+    // Reduce blending for pixels in the center of a line.
+    let r1 = rounding * left / (left + right)
+    let r2 = rounding * right / (left + right)
+    let a = v2(1.0, 1.0)
+    if vertical {
+        a.x -= r1 * bilinear2_at(edges, s, x1, y1, 1.0, 0.0).y
+        a.x -= r2 * bilinear2_at(edges, s, x2, y2, 1.0, 1.0).y
+        a.y -= r1 * bilinear2_at(edges, s, x1, y1, -2.0, 0.0).y
+        a.y -= r2 * bilinear2_at(edges, s, x2, y2, -2.0, 1.0).y
+    } else {
+        a.x -= r1 * bilinear2_at(edges, s, x1, y1, 0.0, 1.0).x
+        a.x -= r2 * bilinear2_at(edges, s, x2, y2, 1.0, 1.0).x
+        a.y -= r1 * bilinear2_at(edges, s, x1, y1, 0.0, -2.0).x
+        a.y -= r2 * bilinear2_at(edges, s, x2, y2, 1.0, -2.0).x
+    }
+    v2(weights.x * saturate(a.x), weights.y * saturate(a.y))
+}
+
+/// Distance to an end of the line in whole pixels.
+@inline(always)
+priv fn pixel_distance(at: f32, pixels: f32, pixel: f32) -> f32 {
+    std.f32.round(pixels * at + -pixel).abs()
+}
+
+/// Weights for an edge at the top.
+priv fn horizontal_weights(edges: [f32], area: [f32], table: [f32], p: Place, rounding: f32) -> V2 {
+    let s = p.size
+    let y = p.y + -0.125 / s.h
+    let x1 = p.x + -0.25 / s.w
+    let x2 = p.x + 1.25 / s.w
+    let left = search(edges, table, s, x1, y, x1 + -2.0 * MAX_SEARCH_STEPS / s.w, false, false)
+    // Fetch the crossing edges, two at a time using bilinear filtering. Sampling at -0.25 enables to
+    // discern what value each edge has.
+    let crossing_y = p.y + -0.25 / s.h
+    let e1 = bilinear2(edges, s, left, crossing_y).x
+    let right = search(edges, table, s, x2, y, x2 + 2.0 * MAX_SEARCH_STEPS / s.w, false, true)
+    let pixel = p.x * s.w
+    let d = v2(pixel_distance(left, s.w, pixel), pixel_distance(right, s.w, pixel))
+    let e2 = bilinear2_at(edges, s, right, crossing_y, 1.0, 0.0).x
+    // The table of areas is compressed quadratically.
+    let weights = line_area(area, v2(d.x.sqrt(), d.y.sqrt()), e1, e2)
+    fix_corners(edges, s, weights, left, p.y, right, p.y, d, rounding, false)
+}
+
+/// Weights for an edge at the left.
+priv fn vertical_weights(edges: [f32], area: [f32], table: [f32], p: Place, rounding: f32) -> V2 {
+    let s = p.size
+    let x = p.x + -0.125 / s.w
+    let y1 = p.y + -0.25 / s.h
+    let y2 = p.y + 1.25 / s.h
+    let top = search(edges, table, s, x, y1, y1 + -2.0 * MAX_SEARCH_STEPS / s.h, true, false)
+    let crossing_x = p.x + -0.25 / s.w
+    let e1 = bilinear2(edges, s, crossing_x, top).y
+    let bottom = search(edges, table, s, x, y2, y2 + 2.0 * MAX_SEARCH_STEPS / s.h, true, true)
+    let pixel = p.y * s.h
+    let d = v2(pixel_distance(top, s.h, pixel), pixel_distance(bottom, s.h, pixel))
+    let e2 = bilinear2_at(edges, s, crossing_x, bottom, 0.0, 1.0).y
+    let weights = line_area(area, v2(d.x.sqrt(), d.y.sqrt()), e1, e2)
+    fix_corners(edges, s, weights, p.x, top, p.x, bottom, d, rounding, true)
+}
+
+/// Finds out how much to blend, for the rows from `first` on. `area` and `table` are the
+/// precomputed textures.
+pub fn blending_weights(
+    edges: [f32],
+    area: [f32],
+    table: [f32],
+    width: i32,
+    height: i32,
+    corner_rounding: i32,
+    first: i32,
+    mut weights: [f32]
+) {
+    let s = size_of(width, height)
+    let rounding = 1.0 - corner_rounding.to_f32() / 100.0
+    let w = width.to_u64()
+    let start = first.to_u64() * w
+    for i in 0..weights.len() / 4 {
+        let e = load2(edges, start + i)
+        let top = v2(0.0, 0.0)
+        let left = v2(0.0, 0.0)
+        if e.x > 0.0 || e.y > 0.0 {
+            let x = (i % w).to_i32().to_f32()
+            let y = (first + (i / w).to_i32()).to_f32()
+            let p = Place { size: s, x: (x + 0.5) / s.w, y: (y + 0.5) / s.h }
+            let is_diagonal = false
+            if e.y > 0.0 {
+                // Diagonals have both north and west edges, so searching for them in one of the
+                // boundaries is enough. They have priority.
+                top = diag_weights(edges, area, p, e)
+                is_diagonal = top.x != -top.y
+                if !is_diagonal {
+                    top = horizontal_weights(edges, area, table, p, rounding)
+                }
+            }
+            if e.x > 0.0 && !is_diagonal {
+                left = vertical_weights(edges, area, table, p, rounding)
+            }
+        }
+        std.simd.f32x4.store_slice(std.simd.f32x4.from_array([top.x, top.y, left.x, left.y]), mut weights, i * 4)
+    }
+}
+
+// Third pass.
+
+@inline(always)
+priv fn sample(image: [f32], channels: u64, s: Size, x: f32, y: f32) -> simd<f32, 4> {
+    blender.imbuf.interp.bilinear_float(image, s.x, s.y, channels, x * s.w - 0.5, y * s.h - 0.5, false)
+}
+
+@inline(always)
+priv fn blend_loop(input: [f32], weights: [f32], channels: u64, s: Size, first: i32, mut out: [f32]) {
+    let w = s.x.to_u64()
+    for i in 0..out.len() / channels {
+        let x = ((i % w).to_i32().to_f32() + 0.5) / s.w
+        let y = ((first + (i / w).to_i32()).to_f32() + 0.5) / s.h
+        // The blending weights for this pixel.
+        let own = std.simd.f32x4.to_array(sample(weights, 4, s, x, y))
+        let right = std.simd.f32x4.lane(sample(weights, 4, s, x + 1.0 / s.w, y + 0.0 / s.h), 3)
+        let top = std.simd.f32x4.lane(sample(weights, 4, s, x + 0.0 / s.w, y + 1.0 / s.h), 1)
+        let left = own[2]
+        let bottom = own[0]
+        let color = std.simd.f32x4.splat(0.0)
+        if right + top + left + bottom < 1e-5 {
+            color = sample(input, channels, s, x, y)
+        } else {
+            // Bilinear filtering mixes the pixel with the chosen neighbor.
+            let horizontal = max(right, left) > max(top, bottom)
+            let a = if horizontal { right } else { top }
+            let b = if horizontal { left } else { bottom }
+            let sum = a + b
+            let c1 = if horizontal {
+                sample(input, channels, s, x + a / s.w, y + 0.0 / s.h)
+            } else {
+                sample(input, channels, s, x + 0.0 / s.w, y + a / s.h)
+            }
+            let c2 = if horizontal {
+                sample(input, channels, s, x + b / -s.w, y + 0.0 / -s.h)
+            } else {
+                sample(input, channels, s, x + 0.0 / -s.w, y + b / -s.h)
+            }
+            color = std.simd.f32x4.add(
+                std.simd.f32x4.mul(std.simd.f32x4.splat(a / sum), c1),
+                std.simd.f32x4.mul(std.simd.f32x4.splat(b / sum), c2)
+            )
+        }
+        if channels == 4 {
+            std.simd.f32x4.store_slice(color, mut out, i * 4)
+        } else {
+            out[i] = std.simd.f32x4.lane(color, 0)
+        }
+    }
+}
+
+/// Blends pixels with their neighbors, for the rows from `first` on.
+pub fn blend(
+    input: [f32],
+    weights: [f32],
+    channels: u64,
+    width: i32,
+    height: i32,
+    first: i32,
+    mut out: [f32]
+) {
+    let s = size_of(width, height)
+    if channels == 4 {
+        blend_loop(input, weights, 4, s, first, mut out)
+    } else {
+        blend_loop(input, weights, 1, s, first, mut out)
+    }
+}
+
+@export("bld_smaa_detect_edges")
+pub fn export_detect_edges(
+    input: [f32],
+    channels: u64,
+    width: i32,
+    height: i32,
+    threshold: f32,
+    luminance_coefficients: [f32],
+    local_contrast_adaptation_factor: f32,
+    first: i32,
+    mut edges: [f32]
+) {
+    detect_edges(
+        input,
+        channels,
+        width,
+        height,
+        threshold,
+        luminance_coefficients,
+        local_contrast_adaptation_factor,
+        first,
+        mut edges
+    )
+}
+
+@export("bld_smaa_blending_weights")
+pub fn export_blending_weights(
+    edges: [f32],
+    area: [f32],
+    table: [f32],
+    width: i32,
+    height: i32,
+    corner_rounding: i32,
+    first: i32,
+    mut weights: [f32]
+) {
+    blending_weights(edges, area, table, width, height, corner_rounding, first, mut weights)
+}
+
+@export("bld_smaa_blend")
+pub fn export_blend(
+    input: [f32],
+    weights: [f32],
+    channels: u64,
+    width: i32,
+    height: i32,
+    first: i32,
+    mut out: [f32]
+) {
+    blend(input, weights, channels, width, height, first, mut out)
+}
