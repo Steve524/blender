@@ -1,0 +1,1542 @@
+// SPDX-FileCopyrightText: 2006 NaN Holding BV. All rights reserved.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenlib/intern/BLI_kdopbvh.cc@890203cfce6d2a830813800ad2f2b2cabb1a6860
+
+// KD-Overlap-BVH, implements a bvh-tree structure with support for:
+//
+// - Ray-cast: `BLI_bvhtree_ray_cast`
+// - Nearest point on surface: `BLI_bvhtree_find_nearest`
+// - Overlapping 2 trees: `BLI_bvhtree_overlap`
+// - Range query and nearest projected.
+//
+// The C++ side owns the arrays of the tree. Nodes refer to each other by index: leafs come first in the order
+// they were inserted, then the branches starting with the root.
+
+namespace blender.kdopbvh
+
+/// The axes to test overlap on. The first three are the bounding box.
+const AXES: [[f32; 3]; 13] = [
+    [1.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0],
+    [0.0, 0.0, 1.0],
+    [1.0, 1.0, 1.0],
+    [1.0, -1.0, 1.0],
+    [1.0, 1.0, -1.0],
+    [1.0, -1.0, -1.0],
+    [1.0, 1.0, 0.0],
+    [1.0, 0.0, 1.0],
+    [0.0, 1.0, 1.0],
+    [1.0, -1.0, 0.0],
+    [1.0, 0.0, -1.0],
+    [0.0, 1.0, -1.0],
+]
+
+/// Used to correct the epsilon and thus match the overlap distance.
+const AXES_LENGTH: [f32; 13] = [
+    1.0,
+    1.0,
+    1.0,
+    1.7320508075688772,
+    1.7320508075688772,
+    1.7320508075688772,
+    1.7320508075688772,
+    1.4142135623730951,
+    1.4142135623730951,
+    1.4142135623730951,
+    1.4142135623730951,
+    1.4142135623730951,
+    1.4142135623730951,
+]
+
+@repr(C)
+@derive(Copy)
+pub struct BvhInfo {
+    /// Epsilon is used for inflation of the K-DOP.
+    pub epsilon: f32
+    pub leaf_num: i32
+    pub branch_num: i32
+    /// Allocated number of nodes.
+    pub nodes_num_alloc: i32
+    /// Maximum number of children per node (4 => quad-tree).
+    pub tree_type: i32
+    /// K-DOP type (6 => OBB, 8 => AABB, ...).
+    pub axis: i32
+    /// The part of `AXES` that is used.
+    pub start_axis: i32
+    pub stop_axis: i32
+    /// Number of `extra` bounds per node: the minimum and maximum on the axes after the bounding box.
+    pub extra_num: i32
+}
+
+/// Half a cache line, so queries that only need the bounding box don't read other memory.
+@repr(C)
+@derive(Copy)
+pub struct BvhNode {
+    /// The minimum and maximum of X, Y and Z.
+    pub box: [f32; 6]
+    /// Index of the face, edge or vertex.
+    pub index: i32
+    /// Number of children, zero for leafs.
+    pub num: u8
+    /// Axis used to split this node.
+    pub main_axis: u8
+}
+
+@repr(C)
+@derive(Copy)
+pub struct BvhVec3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct BvhPlane {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub w: f32
+}
+
+/// `BVHTreeNearest`
+@repr(C)
+@derive(Copy)
+pub struct BvhNearest {
+    pub index: i32
+    pub co: BvhVec3
+    pub no: BvhVec3
+    pub dist_sq: f32
+    pub flags: i32
+}
+
+/// `BVHTreeRay`
+@repr(C)
+@derive(Copy)
+pub struct BvhRay {
+    pub origin: BvhVec3
+    pub direction: BvhVec3
+    pub radius: f32
+    /// A pointer for the callback.
+    pub isect_precalc: u64
+}
+
+/// `BVHTreeRayHit`
+@repr(C)
+@derive(Copy)
+pub struct BvhHit {
+    pub index: i32
+    pub co: BvhVec3
+    pub no: BvhVec3
+    pub dist: f32
+}
+
+/// `DistProjectedAABBPrecalc`
+@repr(C)
+@derive(Copy)
+pub struct BvhProjection {
+    pub ray_origin: [f32; 3]
+    pub ray_direction: [f32; 3]
+    pub ray_inv_dir: [f32; 3]
+    pub pmat: [[f32; 4]; 4]
+    pub mval: [f32; 2]
+}
+
+/// `BVHTreeOverlap`
+@repr(C)
+@derive(Copy)
+pub struct BvhOverlap {
+    pub index_a: i32
+    pub index_b: i32
+}
+
+/// The callbacks of the caller, `fp` is a pointer to the C++ function.
+pub extern service BvhCallbacks {
+    @indirect fn nearest(fp: u64, user_data: u64, index: i32, co: BvhVec3, mut nearest: BvhNearest);
+    @indirect fn ray_cast(fp: u64, user_data: u64, index: i32, ray: BvhRay, mut hit: BvhHit);
+    @indirect fn overlap(fp: u64, user_data: u64, index_a: i32, index_b: i32, thread: i32) -> bool;
+    @indirect fn range(fp: u64, user_data: u64, index: i32, co: BvhVec3, dist_sq: f32);
+    /// `planes` is a pointer that may be null.
+    @indirect fn projected(
+        fp: u64,
+        user_data: u64,
+        index: i32,
+        projection: BvhProjection,
+        planes: u64,
+        planes_num: i32,
+        mut nearest: BvhNearest
+    );
+    // These hand over the result.
+    @indirect fn store_overlaps(fp: u64, user_data: u64, overlaps: [BvhOverlap]);
+    @indirect fn store_indices(fp: u64, user_data: u64, indices: [i32]);
+}
+
+/// The arrays of a tree.
+@derive(Copy)
+priv struct Tree {
+    nodes: view [BvhNode]
+    /// `arity` items per node.
+    children: view [u32]
+    arity: u64
+}
+
+@inline
+priv fn tree_of(info: BvhInfo, nodes: [BvhNode], children: [u32]) -> Tree {
+    Tree { nodes, children, arity: info.tree_type.to_u64() }
+}
+
+@inline
+priv fn Tree.child(t: Tree, node: u64, i: u64) -> u64 {
+    t.children[node * t.arity + i].to_u64()
+}
+
+@inline
+priv fn Tree.children_of(t: Tree, node: u64, num: u64) -> [u32] {
+    t.children[node * t.arity..node * t.arity + num]
+}
+
+/// The node to start at, if the tree is balanced.
+@inline
+priv fn root_of(info: BvhInfo) -> u64 {
+    info.leaf_num.to_u64()
+}
+
+// `std::min(a, b)` and `std::max(a, b)`.
+
+@inline
+priv fn min(a: f32, b: f32) -> f32 {
+    if b < a { b } else { a }
+}
+
+@inline
+priv fn max(a: f32, b: f32) -> f32 {
+    if a < b { b } else { a }
+}
+
+@inline
+priv fn axis_of(v: BvhVec3, axis: u64) -> f32 {
+    if axis == 0 { v.x } else if axis == 1 { v.y } else { v.z }
+}
+
+// -----------------------------------------------------------------------------
+// Bounds of a single node.
+
+/// The lowest and highest value of points on an axis.
+@derive(Copy)
+priv struct Range {
+    lo: f32
+    hi: f32
+}
+
+@inline
+priv fn range_add(r: Range, points: [BvhVec3], x: f32, y: f32, z: f32) -> Range {
+    let lo = r.lo
+    let hi = r.hi
+    for p in points {
+        let v = p.x * x + p.y * y + p.z * z
+        lo = min(v, lo)
+        hi = max(v, hi)
+    }
+    Range { lo, hi }
+}
+
+/// Sets the bounds of a leaf from its points, and the points it moves to if there are any.
+/// `extra` starts at the leaf.
+pub fn leaf_bounds(info: BvhInfo, mut node: BvhNode, mut extra: [f32], points: [BvhVec3], points_moving: [BvhVec3]) {
+    for a in info.start_axis.to_u64()..info.stop_axis.to_u64() {
+        let axis = AXES[a]
+        let range = range_add(Range { lo: std.f32.MAX, hi: -std.f32.MAX }, points, axis[0], axis[1], axis[2])
+        if points_moving.len() != 0 {
+            range = range_add(range, points_moving, axis[0], axis[1], axis[2])
+        }
+        // Inflate with some epsilon.
+        let dist = info.epsilon * AXES_LENGTH[a]
+        if a < 3 {
+            node.box[2 * a] = range.lo - dist
+            node.box[2 * a + 1] = range.hi + dist
+        } else {
+            extra[2 * (a - 3)] = range.lo - dist
+            extra[2 * (a - 3) + 1] = range.hi + dist
+        }
+    }
+}
+
+/// A box that contains nothing.
+const EMPTY_BOX: [f32; 6] = [std.f32.MAX, -std.f32.MAX, std.f32.MAX, -std.f32.MAX, std.f32.MAX, -std.f32.MAX]
+
+@inline
+priv fn box_join(a: [f32; 6], b: [f32; 6]) -> [f32; 6] {
+    [min(b[0], a[0]), max(b[1], a[1]), min(b[2], a[2]), max(b[3], a[3]), min(b[4], a[4]), max(b[5], a[5])]
+}
+
+/// Updates the bounds of all branches from their children, which are leafs or have a higher index.
+pub fn update_branches(info: BvhInfo, mut nodes: [BvhNode], mut extra: [f32], children: [u32]) {
+    let arity = info.tree_type.to_u64()
+    let extra_num = info.extra_num.to_u64()
+    let first = info.leaf_num.to_u64()
+    let node = first + info.branch_num.to_u64()
+    while node > first {
+        node -= 1
+        let node_children = children[node * arity..node * arity + nodes[node].num.to_u64()]
+        let box = EMPTY_BOX
+        for child in node_children {
+            box = box_join(box, nodes[child.to_u64()].box)
+        }
+        nodes[node].box = box
+        let at = node * extra_num
+        for i in 0..extra_num / 2 {
+            let lo = std.f32.MAX
+            let hi = -std.f32.MAX
+            for child in node_children {
+                lo = min(extra[child.to_u64() * extra_num + 2 * i], lo)
+                hi = max(extra[child.to_u64() * extra_num + 2 * i + 1], hi)
+            }
+            extra[at + 2 * i] = lo
+            extra[at + 2 * i + 1] = hi
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Implicit tree construction.
+//
+// An implicit tree is a tree where its structure is implied, so the position of a child or the parent follows
+// from simple math. This type of tree is for example used on heaps, where node N has its child at indices
+// N*2 and N*2+1. Here `K = tree_type` is the maximum number of children, all types >= 2 are supported.
+//
+// - Any node child always has an index greater than the parent.
+// - Brother nodes are sequential in memory.
+// - `ROOT = 1`, and child N of node A is `A * K + (2 - K) + N`, (0 <= N < K).
+
+@repr(C)
+@derive(Copy)
+pub struct BvhBuilder {
+    pub leafs_num: i32
+    pub branches_num: i32
+    /// Number of leafs that are placed on the level that is not 100% filled.
+    pub remain_leafs: i32
+    /// Min number of leafs that are achievable from a node at depth `N`.
+    pub leafs_per_child: [i32; 32]
+    /// Number of nodes at depth `N` (`tree_type^N`).
+    pub branches_on_level: [i32; 32]
+}
+
+/// The number of branches needed to have the requested number of leafs.
+priv fn needed_branches(tree_type: i32, leafs: i32) -> i32 {
+    std.num.max(1, (leafs + tree_type - 3) / (tree_type - 1))
+}
+
+/// The settings for an empty tree. No nodes are allocated if `axis` isn't valid.
+pub fn info_init(maxsize: i32, epsilon: f32, tree_type: i32, axis: i32) -> BvhInfo {
+    let info = BvhInfo {
+        // Must be >= FLT_EPSILON so that tangent rays can still hit a bounding volume.
+        // This bug would show up when casting a ray aligned with a KDOP-axis and with an edge of 2 faces.
+        epsilon: if std.f32.EPSILON > epsilon { std.f32.EPSILON } else { epsilon },
+        leaf_num: 0,
+        branch_num: 0,
+        nodes_num_alloc: maxsize + needed_branches(tree_type, maxsize) + tree_type,
+        tree_type,
+        axis,
+        start_axis: 0,
+        stop_axis: 0,
+        extra_num: 0,
+    }
+    if axis == 26 {
+        info.stop_axis = 13
+    } else if axis == 18 {
+        info.start_axis = 7
+        info.stop_axis = 13
+    } else if axis == 14 {
+        info.stop_axis = 7
+    } else if axis == 8 {
+        info.stop_axis = 4
+    } else if axis == 6 {
+        info.stop_axis = 3
+    } else {
+        info.nodes_num_alloc = 0
+        return info
+    }
+    info.extra_num = (info.stop_axis - 3) * 2
+    info
+}
+
+@overflow(wrap)
+pub fn builder_init(info: BvhInfo) -> BvhBuilder {
+    let k = info.tree_type
+    let b = BvhBuilder {
+        leafs_num: info.leaf_num,
+        branches_num: needed_branches(k, info.leaf_num),
+        remain_leafs: 0,
+        leafs_per_child: [0; 32],
+        branches_on_level: [0; 32],
+    }
+    // The smallest `tree_type^n` such that `tree_type^n >= leafs_num`.
+    let full: i32 = 1
+    while full < b.leafs_num {
+        full *= k
+    }
+    b.leafs_per_child[0] = full
+    b.branches_on_level[0] = 1
+    let depth: u64 = 1
+    while depth < 32 && b.leafs_per_child[depth - 1] != 0 {
+        b.branches_on_level[depth] = b.branches_on_level[depth - 1] * k
+        b.leafs_per_child[depth] = b.leafs_per_child[depth - 1] / k
+        depth += 1
+    }
+    let remain = b.leafs_num - b.leafs_per_child[1]
+    b.remain_leafs = remain + (remain + k - 2) / (k - 1)
+    b
+}
+
+/// The min index of all the leafs achievable with the given branch.
+@overflow(wrap)
+priv fn leafs_index(b: BvhBuilder, depth: u64, child_index: i32) -> i32 {
+    let min_leaf = child_index * b.leafs_per_child[depth - 1]
+    if min_leaf <= b.remain_leafs {
+        return min_leaf
+    }
+    if b.leafs_per_child[depth] != 0 {
+        return b.leafs_num - (b.branches_on_level[depth - 1] - child_index) * b.leafs_per_child[depth]
+    }
+    b.remain_leafs
+}
+
+/// The arrays while building. Several threads write to them at the same time, each to its own branches
+/// and part of `order`, so these can't be slices.
+@derive(Copy)
+priv struct BuildTree {
+    nodes: std.ffi.MutPtr<BvhNode>
+    /// The same memory, `NODE_STRIDE` items per node that start with the box.
+    boxes: std.ffi.MutPtr<f32>
+    extra: std.ffi.MutPtr<f32>
+    children: std.ffi.MutPtr<u32>
+    /// The leafs in the order of the tree.
+    order: std.ffi.MutPtr<u32>
+}
+
+const NODE_STRIDE: u64 = 8
+
+/// The value a leaf is sorted by.
+@inline
+priv fn key(t: BuildTree, leaf: u32, split: u64) -> f32 needs { std.Unsafe } {
+    t.boxes.read_at(leaf.to_u64() * NODE_STRIDE + split)
+}
+
+@inline
+priv fn key_at(t: BuildTree, i: u64, split: u64) -> f32 needs { std.Unsafe } {
+    key(t, t.order.read_at(i), split)
+}
+
+priv fn insertion_sort(t: BuildTree, lo: u64, hi: u64, split: u64) needs { std.Unsafe } {
+    for i in lo..hi {
+        let leaf = t.order.read_at(i)
+        let k = key(t, leaf, split)
+        let j = i
+        while j != lo && k < key_at(t, j - 1, split) {
+            t.order.write_at(j, t.order.read_at(j - 1))
+            j -= 1
+        }
+        t.order.write_at(j, leaf)
+    }
+}
+
+priv fn partition(t: BuildTree, lo: u64, hi: u64, pivot: f32, split: u64) -> u64 needs { std.Unsafe } {
+    let i = lo
+    let j = hi
+    loop {
+        while key_at(t, i, split) < pivot {
+            i += 1
+        }
+        j -= 1
+        while pivot < key_at(t, j, split) {
+            j -= 1
+        }
+        if i >= j {
+            return i
+        }
+        let leaf = t.order.read_at(i)
+        t.order.write_at(i, t.order.read_at(j))
+        t.order.write_at(j, leaf)
+        i += 1
+    }
+}
+
+priv fn median_of_3(a: f32, b: f32, c: f32) -> f32 {
+    if b < a {
+        if c < b {
+            b
+        } else if c < a {
+            c
+        } else {
+            a
+        }
+    } else if c < b {
+        if c < a { a } else { c }
+    } else {
+        b
+    }
+}
+
+/// After this, leafs before `n` aren't higher than the one at `n`, and those after it aren't lower.
+priv fn partition_nth_element(t: BuildTree, start: u64, stop: u64, n: u64, split: u64) needs { std.Unsafe } {
+    let begin = start
+    let end = stop
+    while end - begin > 3 {
+        let pivot = median_of_3(
+            key_at(t, begin, split),
+            key_at(t, (begin + end) / 2, split),
+            key_at(t, end - 1, split)
+        )
+        let cut = partition(t, begin, end, pivot, split)
+        if cut <= n {
+            begin = cut
+        } else {
+            end = cut
+        }
+    }
+    insertion_sort(t, begin, end, split)
+}
+
+/// The largest side of a box, as the index of its maximum in the bounds.
+priv fn largest_axis(box: [f32; 6]) -> u64 {
+    let x = box[1] - box[0]
+    let y = box[3] - box[2]
+    let z = box[5] - box[4]
+    if x > y {
+        if x > z { 1 } else { 5 }
+    } else if y > z {
+        3
+    } else {
+        5
+    }
+}
+
+/// Calculates the bounds of a branch from the leafs `start..stop`. Returns the box, the rest is stored.
+priv fn refit(t: BuildTree, info: BvhInfo, node: u64, start: u64, stop: u64) -> [f32; 6] needs { std.Unsafe } {
+    let extra_num = info.extra_num.to_u64()
+    for i in 0..extra_num / 2 {
+        let lo = std.f32.MAX
+        let hi = -std.f32.MAX
+        for k in start..stop {
+            let from = t.order.read_at(k).to_u64() * extra_num + 2 * i
+            lo = min(t.extra.read_at(from), lo)
+            hi = max(t.extra.read_at(from + 1), hi)
+        }
+        t.extra.write_at(node * extra_num + 2 * i, lo)
+        t.extra.write_at(node * extra_num + 2 * i + 1, hi)
+    }
+    let box = EMPTY_BOX
+    for k in start..stop {
+        box = box_join(box, t.nodes.read_at(t.order.read_at(k).to_u64()).box)
+    }
+    box
+}
+
+/// Builds branch `j` of the level that starts at branch `level_start`.
+///
+/// Calculates its bounding box, chooses the largest axis to divide its leafs over the children, and links those.
+priv fn build_branch(t: BuildTree, info: BvhInfo, b: BvhBuilder, depth: u64, level_start: i32, j: i32) needs { std.Unsafe } {
+    let k = info.tree_type
+    let next_level_start = level_start * k + 2 - k
+    let begin = leafs_index(b, depth, j - level_start)
+    let end = leafs_index(b, depth, j - level_start + 1)
+    let node = (j + info.leaf_num - 1).to_u64()
+    let box = refit(t, info, node, begin.to_u64(), end.to_u64())
+    let split = largest_axis(box)
+
+    // It's not needed to sort all leafs, only to divide them over the children
+    // in the same way as if they were sorted.
+    let first_child = j * k + 2 - k
+    let starts: [i32; 33] = [0; 33]
+    let arity = k.to_u64()
+    for i in 0..k {
+        starts[i.to_u64()] = leafs_index(b, depth + 1, first_child + i - next_level_start)
+    }
+    starts[0] = begin
+    starts[arity] = end
+    for i in 0..arity - 1 {
+        if starts[i] >= end {
+            break
+        }
+        partition_nth_element(t, starts[i].to_u64(), end.to_u64(), starts[i + 1].to_u64(), split)
+    }
+
+    let num: i32 = 0
+    while num < k {
+        let child = first_child + num
+        let child_begin = leafs_index(b, depth + 1, child - next_level_start)
+        let child_end = leafs_index(b, depth + 1, child - next_level_start + 1)
+        if child_end - child_begin < 1 {
+            break
+        }
+        let child_node = if child_end - child_begin > 1 {
+            (child + info.leaf_num - 1).to_u32()
+        } else {
+            t.order.read_at(child_begin.to_u64())
+        }
+        t.children.write_at(node * arity + num.to_u64(), child_node)
+        num += 1
+    }
+    t.nodes.write_at(node, BvhNode { box, index: 0, num: num.to_u8(), main_axis: (split / 2).to_u8() })
+}
+
+/// Most code relies on trees with one leaf having a branch.
+priv fn build_single(t: BuildTree, info: BvhInfo) needs { std.Unsafe } {
+    let box = refit(t, info, 1, 0, 1)
+    let split = largest_axis(box)
+    t.children.write_at(info.tree_type.to_u64(), t.order.read_at(0))
+    t.nodes.write_at(1, BvhNode { box, index: 0, num: 1, main_axis: (split / 2).to_u8() })
+}
+
+// -----------------------------------------------------------------------------
+// Overlap.
+
+@derive(Copy)
+priv struct OverlapQuery {
+    start_axis: u64
+    stop_axis: u64
+    /// The bounds that aren't in the nodes, and how many there are per node.
+    extra1: view [f32]
+    extra2: view [f32]
+    extra1_num: u64
+    extra2_num: u64
+    same_tree: bool
+    store: bool
+    fp: u64
+    user_data: u64
+    thread: i32
+}
+
+@inline
+priv fn overlap_test(q: OverlapQuery, t1: Tree, t2: Tree, a: u64, b: u64) -> bool {
+    let start = q.start_axis
+    if start == 0 {
+        // All trees that start at the first axis have a bounding box.
+        let b1 = t1.nodes[a].box
+        let b2 = t2.nodes[b].box
+        if b1[0] > b2[1] || b2[0] > b1[1] || b1[2] > b2[3] || b2[2] > b1[3] || b1[4] > b2[5] || b2[4] > b1[5] {
+            return false
+        }
+        if q.stop_axis == 3 {
+            return true
+        }
+        start = 3
+    }
+    let num = 2 * (q.stop_axis - 3)
+    let b1 = q.extra1[a * q.extra1_num..a * q.extra1_num + num]
+    let b2 = q.extra2[b * q.extra2_num..b * q.extra2_num + num]
+    for i in start - 3..q.stop_axis - 3 {
+        if b1[2 * i] > b2[2 * i + 1] || b2[2 * i] > b1[2 * i + 1] {
+            return false
+        }
+    }
+    true
+}
+
+/// Both nodes are leafs. Returns true if they are added.
+@inline
+priv fn overlap_leafs(q: OverlapQuery, t1: Tree, t2: Tree, a: u64, b: u64, mut out: Vec<BvhOverlap>) -> bool needs { BvhCallbacks } {
+    if q.same_tree && a == b {
+        return false
+    }
+    let index_a = t1.nodes[a].index
+    let index_b = t2.nodes[b].index
+    if q.fp != 0 && !BvhCallbacks.overlap(q.fp, q.user_data, index_a, index_b, q.thread) {
+        return false
+    }
+    if q.store {
+        out.push(BvhOverlap { index_a, index_b })
+    }
+    true
+}
+
+priv fn overlap_traverse(q: OverlapQuery, t1: Tree, t2: Tree, a: u64, b: u64, mut out: Vec<BvhOverlap>) needs { BvhCallbacks } {
+    if !overlap_test(q, t1, t2, a, b) {
+        return
+    }
+    let num_a = t1.nodes[a].num.to_u64()
+    if num_a != 0 {
+        for child in t1.children_of(a, num_a) {
+            overlap_traverse(q, t1, t2, child.to_u64(), b, mut out)
+        }
+        return
+    }
+    let num_b = t2.nodes[b].num.to_u64()
+    if num_b != 0 {
+        for child in t2.children_of(b, num_b) {
+            overlap_traverse(q, t1, t2, a, child.to_u64(), mut out)
+        }
+        return
+    }
+    let _ = overlap_leafs(q, t1, t2, a, b, mut out)
+}
+
+/// A version of `overlap_traverse` that stops at a number of overlaps for each leaf of the first tree.
+/// Returns true to stop.
+@overflow(wrap)
+priv fn overlap_traverse_num(
+    q: OverlapQuery,
+    t1: Tree,
+    t2: Tree,
+    a: u64,
+    b: u64,
+    mut left: u32,
+    mut out: Vec<BvhOverlap>
+) -> bool needs { BvhCallbacks } {
+    if !overlap_test(q, t1, t2, a, b) {
+        return false
+    }
+    let num_a = t1.nodes[a].num.to_u64()
+    if num_a != 0 {
+        let max_interactions = left
+        for i in 0..num_a {
+            if overlap_traverse_num(q, t1, t2, t1.child(a, i), b, mut left, mut out) {
+                left = max_interactions
+            }
+        }
+        return false
+    }
+    let num_b = t2.nodes[b].num.to_u64()
+    if num_b != 0 {
+        for i in 0..num_b {
+            if overlap_traverse_num(q, t1, t2, a, t2.child(b, i), mut left, mut out) {
+                return true
+            }
+        }
+        return false
+    }
+    if overlap_leafs(q, t1, t2, a, b, mut out) {
+        left -= 1
+        return left == 0
+    }
+    false
+}
+
+/// Overlaps between the children of a node, testing each pair only once (assume symmetry).
+priv fn overlap_traverse_self(q: OverlapQuery, t: Tree, node: u64, mut out: Vec<BvhOverlap>) needs { BvhCallbacks } {
+    let num = t.nodes[node].num.to_u64()
+    for i in 0..num {
+        let child = t.child(node, i)
+        overlap_traverse_self(q, t, child, mut out)
+        for j in i + 1..num {
+            overlap_traverse(q, t, t, child, t.child(node, j), mut out)
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Intersect plane.
+
+/// Is the point on the positive side?
+@inline
+priv fn plane_side(p: BvhPlane, x: f32, y: f32, z: f32) -> f32 {
+    x * p.x + y * p.y + z * p.z + p.w
+}
+
+/// Which side of a plane a box is on, by the corners that are nearest and furthest along its normal.
+@derive(Copy)
+priv struct PlaneSides {
+    near: f32
+    far: f32
+}
+
+@inline
+priv fn box_plane_sides(n: BvhNode, p: BvhPlane) -> PlaneSides {
+    let x: u64 = if p.x < 0.0 { 1 } else { 0 }
+    let y: u64 = if p.y < 0.0 { 3 } else { 2 }
+    let z: u64 = if p.z < 0.0 { 5 } else { 4 }
+    PlaneSides { near: plane_side(p, n.box[x], n.box[y], n.box[z]), far: plane_side(p, n.box[1 - x], n.box[5 - y], n.box[9 - z]) }
+}
+
+priv fn intersect_plane(t: Tree, plane: BvhPlane, node: u64, mut out: Vec<i32>) {
+    // TODO(@germano): Support other KDOP geometries.
+    let s = box_plane_sides(t.nodes[node], plane)
+    if (s.near > 0.0) == (s.far > 0.0) {
+        return
+    }
+    let n = t.nodes[node]
+    if n.num == 0 {
+        out.push(n.index)
+    }
+    for i in 0..n.num.to_u64() {
+        intersect_plane(t, plane, t.child(node, i), mut out)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Find nearest.
+
+@derive(Copy)
+priv struct PointQuery {
+    co: BvhVec3
+    /// The coordinate projected on the first axes.
+    proj: BvhVec3
+    fp: u64
+    user_data: u64
+}
+
+/// The nearest point in a box.
+@inline
+priv fn box_nearest(n: BvhNode, p: BvhVec3) -> BvhVec3 {
+    BvhVec3 { x: min(n.box[1], max(n.box[0], p.x)), y: min(n.box[3], max(n.box[2], p.y)), z: min(n.box[5], max(n.box[4], p.z)) }
+}
+
+/// The squared distance to a box.
+@inline
+priv fn box_dist_sq(n: BvhNode, p: BvhVec3) -> f32 {
+    let near = box_nearest(n, p)
+    let x = near.x - p.x
+    let y = near.y - p.y
+    let z = near.z - p.z
+    x * x + y * y + z * z
+}
+
+priv fn point_query(co: BvhVec3, fp: u64, user_data: u64) -> PointQuery {
+    PointQuery {
+        co,
+        proj: BvhVec3 {
+            x: co.x * 1.0 + co.y * 0.0 + co.z * 0.0,
+            y: co.x * 0.0 + co.y * 1.0 + co.z * 0.0,
+            z: co.x * 0.0 + co.y * 0.0 + co.z * 1.0,
+        },
+        fp,
+        user_data,
+    }
+}
+
+priv fn nearest_leaf(t: Tree, q: PointQuery, node: u64, mut nearest: BvhNearest) needs { BvhCallbacks } {
+    let index = t.nodes[node].index
+    if q.fp != 0 {
+        BvhCallbacks.nearest(q.fp, q.user_data, index, q.co, mut nearest)
+        return
+    }
+    let b = t.nodes[node]
+    nearest.index = index
+    nearest.co = box_nearest(b, q.proj)
+    nearest.dist_sq = box_dist_sq(b, q.proj)
+}
+
+/// Better heuristic to pick the closest node to dive on: true to start with the first child.
+@inline
+priv fn first_is_near(t: Tree, q: PointQuery, axis: u64, first_child: u32) -> bool {
+    axis_of(q.proj, axis) <= t.nodes[first_child.to_u64()].box[axis * 2 + 1]
+}
+
+/// Depth first search method.
+priv fn nearest_dfs(t: Tree, q: PointQuery, node: u64, mut nearest: BvhNearest) needs { BvhCallbacks } {
+    let n = t.nodes[node]
+    let num = n.num.to_u64()
+    if num == 0 {
+        nearest_leaf(t, q, node, mut nearest)
+        return
+    }
+    let children = t.children_of(node, num)
+    if first_is_near(t, q, n.main_axis.to_u64(), children[0]) {
+        for child in children {
+            if !(box_dist_sq(t.nodes[child.to_u64()], q.proj) >= nearest.dist_sq) {
+                nearest_dfs(t, q, child.to_u64(), mut nearest)
+            }
+        }
+    } else {
+        let i = num
+        while i > 0 {
+            i -= 1
+            let child = children[i].to_u64()
+            if !(box_dist_sq(t.nodes[child], q.proj) >= nearest.dist_sq) {
+                nearest_dfs(t, q, child, mut nearest)
+            }
+        }
+    }
+}
+
+/// An item of a heap that has the lowest value first. Also used by `astar.blood`.
+@derive(Copy)
+pub struct HeapItem {
+    pub value: f32
+    pub node: u32
+}
+
+/// The steps match `BLI_heap_simple.cc`: nodes at the same distance come out in an order that depends on them.
+pub fn heap_insert(mut heap: Vec<HeapItem>, item: HeapItem) {
+    let i = heap.len()
+    heap.push(item)
+    while i > 0 {
+        let p = (i - 1) / 2
+        if item.value >= heap[p].value {
+            break
+        }
+        heap[i] = heap[p]
+        i = p
+    }
+    heap[i] = item
+}
+
+/// Removes the first item.
+pub fn heap_pop(mut heap: Vec<HeapItem>) {
+    let size = heap.len() - 1
+    let item = heap[size]
+    heap.truncate(size)
+    if size == 0 {
+        return
+    }
+    let i: u64 = 0
+    loop {
+        let l = 2 * i + 1
+        let r = l + 1
+        let smallest = i
+        let value = item.value
+        if l < size && heap[l].value < value {
+            smallest = l
+            value = heap[l].value
+        }
+        if r < size && heap[r].value < value {
+            smallest = r
+        }
+        if smallest == i {
+            break
+        }
+        heap[i] = heap[smallest]
+        i = smallest
+    }
+    heap[i] = item
+}
+
+/// Priority queue method.
+priv fn nearest_heap(t: Tree, q: PointQuery, root: u64, mut nearest: BvhNearest) needs { BvhCallbacks } {
+    let heap: Vec<HeapItem> = Vec.with_capacity(32)
+    let node = root
+    loop {
+        let num = t.nodes[node].num.to_u64()
+        if num == 0 {
+            nearest_leaf(t, q, node, mut nearest)
+        }
+        for i in 0..num {
+            let child = t.child(node, i)
+            let value = box_dist_sq(t.nodes[child], q.proj)
+            if value < nearest.dist_sq {
+                heap_insert(mut heap, HeapItem { value, node: child.to_u32() })
+            }
+        }
+        if heap.len() == 0 || !(heap[0].value < nearest.dist_sq) {
+            break
+        }
+        node = heap[0].node.to_u64()
+        heap_pop(mut heap)
+    }
+}
+
+@inline
+priv fn box_has(n: BvhNode, co: BvhVec3) -> bool {
+    co.x > n.box[0] && co.x < n.box[1] && co.y > n.box[2] && co.y < n.box[3] && co.z > n.box[4] && co.z < n.box[5]
+}
+
+/// Stops at the first leaf that is close enough. Returns true when it's found.
+priv fn nearest_first(t: Tree, q: PointQuery, node: u64, mut nearest: BvhNearest) -> bool needs { BvhCallbacks } {
+    let num = t.nodes[node].num.to_u64()
+    if num == 0 {
+        if !box_has(t.nodes[node], q.co) {
+            return false
+        }
+        if q.fp != 0 {
+            let dist_sq = nearest.dist_sq
+            BvhCallbacks.nearest(q.fp, q.user_data, t.nodes[node].index, q.co, mut nearest)
+            return nearest.dist_sq < dist_sq
+        }
+        nearest.index = t.nodes[node].index
+        return true
+    }
+    let children = t.children_of(node, num)
+    let forward = first_is_near(t, q, t.nodes[node].main_axis.to_u64(), children[0])
+    for i in 0..num {
+        let child = children[if forward { i } else { num - 1 - i }].to_u64()
+        if box_has(t.nodes[child], q.co) && nearest_first(t, q, child, mut nearest) {
+            return true
+        }
+    }
+    false
+}
+
+// -----------------------------------------------------------------------------
+// Ray cast, by performing a DFS on the tree and saving the closest hit.
+
+@derive(Copy)
+priv struct RayQuery {
+    dot_axis: [f32; 3]
+    inv_axis: [f32; 3]
+    /// For each axis, the bounds the ray enters and leaves through.
+    enter: [u64; 3]
+    leave: [u64; 3]
+    fp: u64
+    user_data: u64
+    /// Reset the hit for each leaf.
+    all: bool
+}
+
+/// The distance that the ray must travel to hit a box.
+priv fn ray_box(n: BvhNode, ray: BvhRay, dot_axis: [f32; 3], max_dist: f32) -> f32 {
+    let low: f32 = 0.0
+    let upper = max_dist
+    for i in 0..3 {
+        let lo = n.box[2 * i]
+        let hi = n.box[2 * i + 1]
+        let origin = axis_of(ray.origin, i)
+        if dot_axis[i] == 0.0 {
+            // Axis aligned ray.
+            if origin < lo - ray.radius || origin > hi + ray.radius {
+                return std.f32.MAX
+            }
+        } else {
+            let ll = (lo - ray.radius - origin) / dot_axis[i]
+            let lu = (hi + ray.radius - origin) / dot_axis[i]
+            if dot_axis[i] > 0.0 {
+                low = max(ll, low)
+                upper = min(lu, upper)
+            } else {
+                low = max(lu, low)
+                upper = min(ll, upper)
+            }
+            if low > upper {
+                return std.f32.MAX
+            }
+        }
+    }
+    low
+}
+
+/// The distance that the ray must travel to hit a box, ignoring the radius.
+/// Based on Tactical Optimization of Ray/Box Intersection, by Graham Fyffe
+/// (http://tog.acm.org/resources/RTNews/html/rtnv21n1.html#art9).
+@inline
+priv fn ray_box_fast(n: BvhNode, ray: BvhRay, q: RayQuery, max_dist: f32) -> f32 {
+    let t1x = (n.box[q.enter[0]] - ray.origin.x) * q.inv_axis[0]
+    let t2x = (n.box[q.leave[0]] - ray.origin.x) * q.inv_axis[0]
+    let t1y = (n.box[q.enter[1]] - ray.origin.y) * q.inv_axis[1]
+    let t2y = (n.box[q.leave[1]] - ray.origin.y) * q.inv_axis[1]
+    let t1z = (n.box[q.enter[2]] - ray.origin.z) * q.inv_axis[2]
+    let t2z = (n.box[q.leave[2]] - ray.origin.z) * q.inv_axis[2]
+    if t1x > t2y || t2x < t1y || t1x > t2z || t2x < t1z || t1y > t2z || t2y < t1z || t2x < 0.0 || t2y < 0.0
+        || t2z < 0.0 || t1x > max_dist || t1y > max_dist || t1z > max_dist
+    {
+        return std.f32.MAX
+    }
+    max(max(t1x, t1y), t1z)
+}
+
+priv fn ray_dfs(t: Tree, q: RayQuery, ray: BvhRay, node: u64, mut hit: BvhHit) needs { BvhCallbacks } {
+    // Testing the box is really fast, and worth it before calling the ray-primitive functions.
+    let n = t.nodes[node]
+    let dist = if ray.radius == 0.0 {
+        ray_box_fast(n, ray, q, hit.dist)
+    } else {
+        ray_box(n, ray, q.dot_axis, hit.dist)
+    }
+    if dist >= hit.dist {
+        return
+    }
+    let num = n.num.to_u64()
+    if num == 0 {
+        if q.fp == 0 {
+            hit.index = n.index
+            hit.dist = dist
+            hit.co = along(ray.origin, ray.direction, dist)
+            return
+        }
+        let old_dist = hit.dist
+        BvhCallbacks.ray_cast(q.fp, q.user_data, n.index, ray, mut hit)
+        if q.all {
+            hit.index = -1
+            hit.dist = old_dist
+        }
+        return
+    }
+    // Pick loop direction to dive into the tree (based on ray direction and split axis).
+    if q.dot_axis[n.main_axis.to_u64()] > 0.0 {
+        for i in 0..num {
+            ray_dfs(t, q, ray, t.child(node, i), mut hit)
+        }
+    } else {
+        for i in 0..num {
+            ray_dfs(t, q, ray, t.child(node, num - 1 - i), mut hit)
+        }
+    }
+}
+
+@inline
+priv fn along(a: BvhVec3, d: BvhVec3, f: f32) -> BvhVec3 {
+    BvhVec3 { x: a.x + d.x * f, y: a.y + d.y * f, z: a.z + d.z * f }
+}
+
+priv fn ray_query(ray: BvhRay, all: bool, fp: u64, user_data: u64) -> RayQuery {
+    let q = RayQuery {
+        dot_axis: [ray.direction.x, ray.direction.y, ray.direction.z],
+        inv_axis: [0.0, 0.0, 0.0],
+        enter: [0, 0, 0],
+        leave: [0, 0, 0],
+        fp,
+        user_data,
+        all,
+    }
+    for i in 0..3 {
+        if q.dot_axis[i].abs() < std.f32.EPSILON {
+            q.dot_axis[i] = 0.0
+            q.inv_axis[i] = std.f32.MAX
+        } else {
+            q.inv_axis[i] = 1.0 / q.dot_axis[i]
+        }
+        let negative = q.inv_axis[i] < 0.0
+        q.enter[i] = if negative { 2 * i + 1 } else { 2 * i }
+        q.leave[i] = if negative { 2 * i } else { 2 * i + 1 }
+    }
+    q
+}
+
+// -----------------------------------------------------------------------------
+// Range query.
+
+/// `node` is in range. Returns the number of leafs in range.
+priv fn range_dfs(t: Tree, q: PointQuery, radius_sq: f32, node: u64, dist_sq: f32) -> i32 needs { BvhCallbacks } {
+    let n = t.nodes[node]
+    if n.num == 0 {
+        BvhCallbacks.range(q.fp, q.user_data, n.index, q.co, dist_sq)
+        return 1
+    }
+    let hits: i32 = 0
+    for i in 0..n.num.to_u64() {
+        let child = t.child(node, i)
+        let d = box_dist_sq(t.nodes[child], q.co)
+        if d < radius_sq {
+            hits += range_dfs(t, q, radius_sq, child, d)
+        }
+    }
+    hits
+}
+
+// -----------------------------------------------------------------------------
+// Nearest projected.
+
+@derive(Copy)
+priv struct ProjectedBox {
+    dist_sq: f32
+    /// For each axis, if the lowest side of the box is the closest one.
+    low_is_near: [bool; 3]
+}
+
+@derive(Copy)
+priv struct ProjectedQuery {
+    planes: view [BvhPlane]
+    /// For the callback.
+    planes_ptr: u64
+    planes_num: i32
+    fp: u64
+    user_data: u64
+}
+
+/// `isect_aabb_planes_v3`: 0 when a box is behind any plane, 1 when it crosses one, or else 2.
+priv fn box_planes(n: BvhNode, planes: [BvhPlane]) -> i32 {
+    let ret: i32 = 2
+    for p in planes {
+        let s = box_plane_sides(n, p)
+        if s.far < 0.0 {
+            return 0
+        }
+        if s.near < 0.0 {
+            ret = 1
+        }
+    }
+    ret
+}
+
+/// `dist_squared_to_projected_aabb` from `math_geom.cc`.
+priv fn projected_box(p: BvhProjection, n: BvhNode) -> ProjectedBox {
+    let near: [f32; 3] = [0.0, 0.0, 0.0]
+    let far: [f32; 3] = [0.0, 0.0, 0.0]
+    let tmin: [f32; 3] = [0.0, 0.0, 0.0]
+    let tmax: [f32; 3] = [0.0, 0.0, 0.0]
+    for i in 0..3 {
+        let negative = p.ray_direction[i] < 0.0
+        near[i] = if negative { n.box[2 * i + 1] } else { n.box[2 * i] }
+        far[i] = if negative { n.box[2 * i] } else { n.box[2 * i + 1] }
+        tmin[i] = (near[i] - p.ray_origin[i]) * p.ray_inv_dir[i]
+        tmax[i] = (far[i] - p.ray_origin[i]) * p.ray_inv_dir[i]
+    }
+    let closest: [bool; 3] = [false, false, false]
+
+    // `va` and `vb` are the ends of the edge closest to the ray.
+    // It's along the axis that isn't the first to leave the box, or the last to enter it.
+    let va: [f32; 3] = [0.0, 0.0, 0.0]
+    let leave: u64 = if tmax[0] <= tmax[1] && tmax[0] <= tmax[2] {
+        0
+    } else if tmax[1] <= tmax[0] && tmax[1] <= tmax[2] {
+        1
+    } else {
+        2
+    }
+    let enter: u64 = if tmin[0] >= tmin[1] && tmin[0] >= tmin[2] {
+        0
+    } else if tmin[1] >= tmin[0] && tmin[1] >= tmin[2] {
+        1
+    } else {
+        2
+    }
+    va[leave] = far[leave]
+    closest[leave] = p.ray_direction[leave] < 0.0
+    va[enter] = near[enter]
+    closest[enter] = p.ray_direction[enter] >= 0.0
+
+    if tmin[enter] <= tmax[leave] {
+        // The ray intersects the box.
+        return ProjectedBox { dist_sq: 0.0, low_is_near: closest }
+    }
+    // The values upstream gets from adding and subtracting per axis.
+    let leave_code: [i32; 3] = [3, 2, 1]
+    let enter_code: [i32; 3] = [3, 1, 2]
+    let code = leave_code[leave] - enter_code[enter]
+    let axis: u64 = if code < 0 { (code + 3).to_u64() } else { code.to_u64() }
+
+    va[axis] = if p.ray_direction[axis] >= 0.0 { near[axis] } else { far[axis] }
+    let scale = (far[axis] - near[axis]).abs()
+    let m = p.pmat
+    let ax = (m[0][0] * va[0] + m[1][0] * va[1] + m[2][0] * va[2]) + m[3][0]
+    let ay = (m[0][1] * va[0] + m[1][1] * va[1] + m[2][1] * va[2]) + m[3][1]
+    let bx = ax + m[axis][0] * scale
+    let by = ay + m[axis][1] * scale
+    let w_a = (m[0][3] * va[0]) + (m[1][3] * va[1]) + (m[2][3] * va[2]) + m[3][3]
+    if w_a != 1.0 {
+        // Perspective projection.
+        let w_b = w_a + m[axis][3] * scale
+        ax /= w_a
+        ay /= w_a
+        bx /= w_b
+        by /= w_b
+    }
+
+    let ex = bx - ax
+    let ey = by - ay
+    let lambda = (p.mval[0] - ax) * ex + (p.mval[1] - ay) * ey
+    let x = ax
+    let y = ay
+    if lambda != 0.0 {
+        lambda /= ex * ex + ey * ey
+        if lambda <= 0.0 {
+            closest[axis] = true
+        } else if lambda >= 1.0 {
+            x = bx
+            y = by
+            closest[axis] = false
+        } else {
+            x += ex * lambda
+            y += ey * lambda
+            closest[axis] = lambda < 0.5
+        }
+    }
+    let dx = x - p.mval[0]
+    let dy = y - p.mval[1]
+    ProjectedBox { dist_sq: dx * dx + dy * dy, low_is_near: closest }
+}
+
+/// Goes into a node if it's close enough and not clipped.
+/// `parent_clip` is false once a parent is in front of all planes.
+priv fn projected_dfs(
+    t: Tree,
+    q: ProjectedQuery,
+    projection: BvhProjection,
+    node: u64,
+    parent_clip: bool,
+    mut nearest: BvhNearest
+) needs { BvhCallbacks } {
+    let side = if parent_clip { box_planes(t.nodes[node], q.planes) } else { 2 }
+    if side == 0 {
+        return
+    }
+    let box = projected_box(projection, t.nodes[node])
+    if !(box.dist_sq <= nearest.dist_sq) {
+        return
+    }
+    let clip = side == 1
+    let n = t.nodes[node]
+    let num = n.num.to_u64()
+    if num == 0 {
+        if q.fp == 0 {
+            nearest.index = n.index
+            nearest.dist_sq = box.dist_sq
+            return
+        }
+        let planes = if clip { q.planes_ptr } else { 0 }
+        let planes_num = if clip { q.planes_num } else { 0 }
+        BvhCallbacks.projected(q.fp, q.user_data, n.index, projection, planes, planes_num, mut nearest)
+        return
+    }
+    // First pick the closest node to recurse into.
+    let forward = box.low_is_near[n.main_axis.to_u64()]
+    for i in 0..num {
+        projected_dfs(t, q, projection, t.child(node, if forward { i } else { num - 1 - i }), clip, mut nearest)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// C++ interface.
+
+@export("bld_kdopbvh_info_init")
+pub fn c_info_init(maxsize: i32, epsilon: f32, tree_type: i32, axis: i32) -> BvhInfo {
+    info_init(maxsize, epsilon, tree_type, axis)
+}
+
+/// `extra` starts at the node.
+@export("bld_kdopbvh_leaf_bounds")
+pub fn c_leaf_bounds(info: BvhInfo, mut node: BvhNode, mut extra: [f32], points: [BvhVec3], points_moving: [BvhVec3]) {
+    leaf_bounds(info, mut node, mut extra, points, points_moving)
+}
+
+@export("bld_kdopbvh_update_branches")
+pub fn c_update_branches(info: BvhInfo, mut nodes: [BvhNode], mut extra: [f32], children: [u32]) {
+    update_branches(info, mut nodes, mut extra, children)
+}
+
+@export("bld_kdopbvh_builder_init")
+pub fn c_builder_init(info: BvhInfo) -> BvhBuilder {
+    builder_init(info)
+}
+
+/// Builds branches `start..stop` of a level, those can be built at the same time by several threads.
+/// The levels above have to be done. The pointers are to whole arrays, `order` has an item per leaf.
+@export("bld_kdopbvh_build_branches")
+pub fn c_build_branches(
+    info: BvhInfo,
+    builder: BvhBuilder,
+    depth: i32,
+    level_start: i32,
+    start: i32,
+    stop: i32,
+    nodes: std.ffi.MutPtr<BvhNode>,
+    extra: std.ffi.MutPtr<f32>,
+    children: std.ffi.MutPtr<u32>,
+    order: std.ffi.MutPtr<u32>
+) {
+    provide { std.Unsafe } {
+        let t = BuildTree { nodes, boxes: std.ffi.MutPtr.from_raw(nodes.raw()), extra, children, order }
+        if info.leaf_num == 1 {
+            build_single(t, info)
+        } else {
+            for j in start..stop {
+                build_branch(t, info, builder, depth.to_u64(), level_start, j)
+            }
+        }
+    }
+}
+
+/// Calculates the overlaps of `branch` of the root, or all if it's negative.
+/// Returns false if the bounds of the trees don't overlap. Otherwise calls `store` once if it isn't zero.
+@export("bld_kdopbvh_overlap")
+pub fn c_overlap(
+    info1: BvhInfo,
+    nodes1: [BvhNode],
+    extra1: [f32],
+    children1: [u32],
+    info2: BvhInfo,
+    nodes2: [BvhNode],
+    extra2: [f32],
+    children2: [u32],
+    same_tree: bool,
+    use_self: bool,
+    max_interactions: u32,
+    branch: i32,
+    fp: u64,
+    user_data: u64,
+    store: u64,
+    store_data: u64
+) -> bool {
+    let t1 = tree_of(info1, nodes1, children1)
+    let t2 = tree_of(info2, nodes2, children2)
+    let q = OverlapQuery {
+        start_axis: std.num.min(info1.start_axis, info2.start_axis).to_u64(),
+        stop_axis: std.num.min(info1.stop_axis, info2.stop_axis).to_u64(),
+        extra1,
+        extra2,
+        extra1_num: info1.extra_num.to_u64(),
+        extra2_num: info2.extra_num.to_u64(),
+        same_tree,
+        store: store != 0,
+        fp,
+        user_data,
+        thread: std.num.max(branch, 0),
+    }
+    let root1 = root_of(info1)
+    let root2 = root_of(info2)
+    let node1 = if branch < 0 { root1 } else { t1.child(root1, branch.to_u64()) }
+    if !overlap_test(q, t1, t2, root1, root2) {
+        return false
+    }
+    let out: Vec<BvhOverlap> = []
+    provide { std.Unsafe } {
+        provide { BvhCallbacks } {
+            if use_self {
+                overlap_traverse_self(q, t1, node1, mut out)
+                if branch >= 0 {
+                    // The part of `overlap_traverse_self` for one child.
+                    for i in branch.to_u64() + 1..t1.nodes[root1].num.to_u64() {
+                        overlap_traverse(q, t1, t1, node1, t1.child(root1, i), mut out)
+                    }
+                }
+            } else if max_interactions != 0 {
+                let left = max_interactions
+                let _ = overlap_traverse_num(q, t1, t2, node1, root2, mut left, mut out)
+            } else {
+                overlap_traverse(q, t1, t2, node1, root2, mut out)
+            }
+            if store != 0 {
+                BvhCallbacks.store_overlaps(store, store_data, out.view_of())
+            }
+        }
+    }
+    true
+}
+
+/// Calls `store` once.
+@export("bld_kdopbvh_intersect_plane")
+pub fn c_intersect_plane(
+    info: BvhInfo,
+    nodes: [BvhNode],
+    children: [u32],
+    plane: BvhPlane,
+    store: u64,
+    store_data: u64
+) {
+    let out: Vec<i32> = []
+    intersect_plane(tree_of(info, nodes, children), plane, root_of(info), mut out)
+    provide { std.Unsafe } {
+        provide { BvhCallbacks } {
+            BvhCallbacks.store_indices(store, store_data, out.view_of())
+        }
+    }
+}
+
+@export("bld_kdopbvh_find_nearest")
+pub fn c_find_nearest(
+    info: BvhInfo,
+    nodes: [BvhNode],
+    children: [u32],
+    co: BvhVec3,
+    use_heap: bool,
+    mut nearest: BvhNearest,
+    fp: u64,
+    user_data: u64
+) {
+    let t = tree_of(info, nodes, children)
+    let q = point_query(co, fp, user_data)
+    let root = root_of(info)
+    let dist_sq = box_dist_sq(t.nodes[root], q.proj)
+    if if use_heap { !(dist_sq < nearest.dist_sq) } else { dist_sq >= nearest.dist_sq } {
+        return
+    }
+    provide { std.Unsafe } {
+        provide { BvhCallbacks } {
+            if use_heap {
+                nearest_heap(t, q, root, mut nearest)
+            } else {
+                nearest_dfs(t, q, root, mut nearest)
+            }
+        }
+    }
+}
+
+@export("bld_kdopbvh_find_nearest_first")
+pub fn c_find_nearest_first(
+    info: BvhInfo,
+    nodes: [BvhNode],
+    children: [u32],
+    co: BvhVec3,
+    mut nearest: BvhNearest,
+    fp: u64,
+    user_data: u64
+) {
+    let t = tree_of(info, nodes, children)
+    provide { std.Unsafe } {
+        provide { BvhCallbacks } {
+            let _ = nearest_first(t, point_query(co, fp, user_data), root_of(info), mut nearest)
+        }
+    }
+}
+
+@export("bld_kdopbvh_ray_cast")
+pub fn c_ray_cast(
+    info: BvhInfo,
+    nodes: [BvhNode],
+    children: [u32],
+    ray: BvhRay,
+    all: bool,
+    mut hit: BvhHit,
+    fp: u64,
+    user_data: u64
+) {
+    let t = tree_of(info, nodes, children)
+    let q = ray_query(ray, all, fp, user_data)
+    provide { std.Unsafe } {
+        provide { BvhCallbacks } {
+            ray_dfs(t, q, ray, root_of(info), mut hit)
+        }
+    }
+}
+
+/// The distance from `ray.origin` to a box. The direction doesn't have to be normalized,
+/// sets `pos` to where the ray hits the box.
+@export("bld_kdopbvh_bb_ray_cast")
+pub fn c_bb_ray_cast(node: BvhNode, start: BvhVec3, end: BvhVec3, max_dist: f32, mut pos: BvhVec3) -> f32 {
+    let d = BvhVec3 { x: end.x - start.x, y: end.y - start.y, z: end.z - start.z }
+    let len_sq = d.x * d.x + d.y * d.y + d.z * d.z
+    if len_sq > 1.0e-35 {
+        let inv = 1.0 / len_sq.sqrt()
+        d = BvhVec3 { x: d.x * inv, y: d.y * inv, z: d.z * inv }
+    } else {
+        d = BvhVec3 { x: 0.0, y: 0.0, z: 0.0 }
+    }
+    let ray = BvhRay { origin: start, direction: d, radius: 0.0, isect_precalc: 0 }
+    let dist = ray_box(node, ray, [d.x, d.y, d.z], max_dist)
+    pos = along(start, d, dist)
+    dist
+}
+
+@export("bld_kdopbvh_range_query")
+pub fn c_range_query(
+    info: BvhInfo,
+    nodes: [BvhNode],
+    children: [u32],
+    co: BvhVec3,
+    radius: f32,
+    fp: u64,
+    user_data: u64
+) -> i32 {
+    let t = tree_of(info, nodes, children)
+    let radius_sq = radius * radius
+    let dist_sq = box_dist_sq(t.nodes[root_of(info)], co)
+    if !(dist_sq < radius_sq) {
+        return 0
+    }
+    provide { std.Unsafe } {
+        provide { BvhCallbacks } {
+            range_dfs(t, PointQuery { co, proj: co, fp, user_data }, radius_sq, root_of(info), dist_sq)
+        }
+    }
+}
+
+@export("bld_kdopbvh_find_nearest_projected")
+pub fn c_find_nearest_projected(
+    info: BvhInfo,
+    nodes: [BvhNode],
+    children: [u32],
+    projection: BvhProjection,
+    planes: [BvhPlane],
+    planes_ptr: u64,
+    mut nearest: BvhNearest,
+    fp: u64,
+    user_data: u64
+) {
+    let t = tree_of(info, nodes, children)
+    let q = ProjectedQuery { planes, planes_ptr, planes_num: planes.len().to_i32(), fp, user_data }
+    provide { std.Unsafe } {
+        provide { BvhCallbacks } {
+            projected_dfs(t, q, projection, root_of(info), true, mut nearest)
+        }
+    }
+}
