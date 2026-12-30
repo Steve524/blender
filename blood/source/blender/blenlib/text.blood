@@ -1,0 +1,134 @@
+// SPDX-FileCopyrightText: 2026 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// C string helpers for the other ports, with the same results as `string.cc` and
+/// `string_utf8.cc`, which are still C++.
+///
+/// Text is a slice without its terminating zero. A buffer is a slice of its full size, and what is
+/// written to it always ends with a zero.
+namespace blender.text
+
+@inline(always)
+pub fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+@inline(always)
+pub fn is_upper(c: u8) -> bool { c >= 'A' && c <= 'Z' }
+
+@inline(always)
+pub fn to_lower(c: u8) -> u8 { if is_upper(c) { c + 32 } else { c } }
+
+/// Length of the text in a buffer.
+pub fn len(buffer: [u8]) -> u64 { std.bytes.find_byte(buffer, 0, buffer.len(), 0) }
+
+/// Same as `BLI_strncpy_rlen`. Cuts off what does not fit and returns the new length.
+pub fn copy(mut out: [u8], text: [u8]) -> u64 {
+    if out.len() == 0 {
+        return 0
+    }
+    let n = std.num.min(text.len(), out.len() - 1)
+    let _ = std.slice.copy_bytes(mut out[0..n], text[0..n])
+    out[n] = 0
+    n
+}
+
+/// How much of `text` fits in `max` bytes without cutting a character in half.
+pub fn fit_utf8(text: [u8], max: u64) -> u64 {
+    if text.len() < max { text.len() } else { blender.utf8.trim_cut_off(text, 0, max) }
+}
+
+/// Same as `BLI_strncpy_utf8_rlen`. Like `copy`, but never cuts a character in half.
+pub fn copy_utf8(mut out: [u8], text: [u8]) -> u64 {
+    if out.len() == 0 {
+        return 0
+    }
+    copy(mut out, text[0..fit_utf8(text, out.len() - 1)])
+}
+
+/// Appends to the text of length `at`, and cuts off what does not fit.
+pub fn append(mut out: [u8], mut at: u64, text: [u8]) {
+    if at < out.len() {
+        at += copy(mut out[at..], text)
+    }
+}
+
+/// Same as `%.<digits>u`: at least that many digits, and nothing for a zero with no digits.
+pub fn append_number(mut out: [u8], mut at: u64, value: u32, digits: u64) {
+    let buffer: [u8; 10] = [0; 10]
+    let first: u64 = 10
+    let rest = value
+    while rest > 0 {
+        first -= 1
+        buffer[first] = (rest % 10).to_u8() + '0'
+        rest = rest / 10
+    }
+    let zeros = 10 - first
+    while zeros < digits && at + 1 < out.len() {
+        append(mut out, mut at, b"0")
+        zeros += 1
+    }
+    append(mut out, mut at, buffer[first..10])
+}
+
+/// Index of `needle` when upper and lower case ASCII are the same, or the length when not found.
+/// `needle` has to be lower case.
+pub fn find_ignore_case(text: [u8], needle: [u8]) -> u64 {
+    let i: u64 = 0
+    while i + needle.len() <= text.len() {
+        let k: u64 = 0
+        while k < needle.len() && to_lower(text[i + k]) == needle[k] {
+            k += 1
+        }
+        if k == needle.len() {
+            return i
+        }
+        i += 1
+    }
+    text.len()
+}
+
+/// Index of the last `c`, or the length when not found.
+pub fn find_last(text: [u8], c: u8) -> u64 {
+    let i = text.len()
+    while i > 0 {
+        i -= 1
+        if text[i] == c {
+            return i
+        }
+    }
+    text.len()
+}
+
+pub fn eq_ignore_case(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if to_lower(a[i]) != to_lower(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Moves `count` bytes inside the buffer, which may overlap.
+pub fn move_bytes(mut buffer: [u8], to: u64, from: u64, count: u64) {
+    std.slice.copy_within(mut buffer, to, from, count)
+}
+
+/// Replaces every `from` with `to`.
+pub fn replace_byte(mut text: [u8], from: u8, to: u8) {
+    for i in 0..text.len() {
+        if text[i] == from {
+            text[i] = to
+        }
+    }
+}
+
+test "copies" {
+    let out: [u8; 4] = [1; 4]
+    assert copy(mut out, b"abcdef") == 3 && out[3] == 0
+    assert copy_utf8(mut out, b"ab\xc3\xa9") == 2 && out[2] == 0
+    assert find_ignore_case(b"a.RiGht", b"right") == 2
+    assert find_last(b"a.b.c", '.') == 3
+}

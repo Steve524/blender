@@ -1,0 +1,300 @@
+// SPDX-FileCopyrightText: 2011 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenlib/intern/string_cursor_utf8.cc@eab78b8af68c808dcea463e9a559e7a345dd1d56
+
+/// Moves a text cursor by characters or words, in UTF-8 and UTF-32 text.
+namespace blender.string_cursor
+
+/// `BLI_wcwidth_or_error`. The Unicode width table stays in C.
+extern service Width {
+    @indirect fn columns(fp: u64, codepoint: u32) -> i32;
+}
+
+const DIR_NEXT: i32 = 1
+
+const JUMP_NONE: i32 = 0
+const JUMP_ALL: i32 = 2
+
+/// The category of a character.
+///
+/// Don't compare with any values besides `NONE`, as cursor motion should only delimit on changes,
+/// not treat some groups differently.
+///
+/// For ranges the order gives the direction to expand in: when the cursor is between two different
+/// categories, the smaller value is used. White-space is last, so that expanding at a word boundary
+/// always chooses the word.
+@derive(Copy, Eq, Ord)
+priv enum Delim {
+    None
+    Alphanumeric
+    Punct
+    Brace
+    Operator
+    Quote
+    Other
+    Whitespace
+}
+
+priv fn delim_of(codepoint: u32) -> Delim {
+    match codepoint {
+        ',' | '.' => Delim.Punct
+        // Horizontal ellipsis, then the CJK full width full stop and comma, and half width full stop.
+        0x2026 | 0x3002 | 0xFF0C | 0xFF61 => Delim.Punct
+
+        '{' | '}' | '[' | ']' | '(' | ')' => Delim.Brace
+        // CJK full width black lenticular brackets and parentheses.
+        0x3010 | 0x3011 | 0xFF08 | 0xFF09 => Delim.Brace
+
+        '+' | '-' | '=' | '~' | '%' | '/' | '<' | '>' | '^' | '*' | '&' | '|' => Delim.Operator
+        // Em dash, then the CJK full width double angle brackets, solidus and tilde.
+        0x2014 | 0x300A | 0x300B | 0xFF0F | 0xFF5E => Delim.Operator
+
+        '\'' | '"' | '`' => Delim.Quote
+        // Acute accent, then the left and right, single and double quotation marks.
+        0xB4 | 0x2018 | 0x2019 | 0x201C | 0x201D => Delim.Quote
+
+        ' ' | '\t' | '\n' => Delim.Whitespace
+
+        // `_` is not here, a special case for Python.
+        '\\' | '@' | '#' | '$' | ':' | ';' | '?' | '!' => Delim.Other
+        // Pound and euro sign.
+        0xA3 | 0x80 => Delim.Other
+        // CJK ideographic comma, full width exclamation mark, half width ideographic comma, Katakana
+        // half width middle dot, then the full width colon, semicolon and question mark.
+        0x3001 | 0xFF01 | 0xFF64 | 0xFF65 | 0xFF1A | 0xFF1B | 0xFF1F => Delim.Other
+
+        // Not quite true, but OK for now.
+        _ => Delim.Alphanumeric
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The two kinds of text.
+//
+// UTF-8 is read only as far as C++ would read it, which can be past the length for a character that
+// is cut off. That is why the slices are a little longer than the text.
+
+@derive(Copy)
+priv enum Chars {
+    Utf8(view [u8])
+    Utf32(view [u32])
+}
+
+@derive(Copy)
+priv struct Text {
+    chars: Chars
+    /// The length C++ calls `str_maxlen`.
+    size: u64
+    width_fn: u64
+}
+
+priv fn text_utf8(text: [u8], size: u64, width_fn: u64) -> Text from { text } {
+    Text { chars: .Utf8(text), size, width_fn }
+}
+
+priv fn text_utf32(text: [u32], size: u64, width_fn: u64) -> Text from { text } {
+    Text { chars: .Utf32(text), size, width_fn }
+}
+
+priv fn is_zero_width(codepoint: u32, width_fn: u64) -> bool needs { Width } {
+    // Bytes that are not valid UTF-8 are shown.
+    codepoint != blender.utf8.ERR && Width.columns(width_fn, codepoint) == 0
+}
+
+priv fn next_utf8(s: [u8], size: u64, width_fn: u64, mut pos: u64) needs { Width } {
+    // One past the terminating zero.
+    let end = size + 1
+    let i = pos
+    while true {
+        if i < end && blender.utf8.at(s, i) != 0 {
+            i += 1
+            while i < end && blender.utf8.is_continuation(blender.utf8.at(s, i)) {
+                i += 1
+            }
+        }
+        if i >= end || blender.utf8.at(s, i) == 0 || !is_zero_width(blender.utf8.decode(s, i, blender.utf8.MAX), width_fn) {
+            break
+        }
+    }
+    pos = std.num.min(i, size)
+}
+
+/// Moves to the next character that takes up space. False at the end.
+priv fn move_next(t: Text, mut pos: u64) -> bool needs { Width } {
+    if pos >= t.size {
+        return false
+    }
+    match t.chars {
+        .Utf8(s) => next_utf8(s, t.size, t.width_fn, mut pos)
+        .Utf32(s) => {
+            pos += 1
+            while pos < t.size && s[pos] != 0 && Width.columns(t.width_fn, s[pos]) == 0 {
+                pos += 1
+            }
+        }
+    }
+    true
+}
+
+/// Moves to the previous character that takes up space. False at the start.
+priv fn move_prev(t: Text, mut pos: u64) -> bool needs { Width } {
+    if pos == 0 {
+        return false
+    }
+    match t.chars {
+        .Utf8(s) => {
+            if pos > t.size {
+                return false
+            }
+            while true {
+                pos -= 1
+                while pos > 0 && blender.utf8.is_continuation(blender.utf8.at(s, pos)) {
+                    pos -= 1
+                }
+                if pos == 0 || !is_zero_width(blender.utf8.decode(s, pos, blender.utf8.MAX), t.width_fn) {
+                    break
+                }
+            }
+        }
+        .Utf32(s) => {
+            pos -= 1
+            while pos > 0 && Width.columns(t.width_fn, s[pos]) == 0 {
+                pos -= 1
+            }
+        }
+    }
+    true
+}
+
+priv fn delim_at(t: Text, pos: u64) -> Delim {
+    match t.chars {
+        .Utf8(s) => delim_of(if pos < t.size { blender.utf8.decode(s, pos, t.size - pos) } else { blender.utf8.ERR })
+        .Utf32(s) => delim_of(s[pos])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cursor motion.
+
+priv fn step_next(t: Text, mut pos: u64, jump: i32, use_init_step: bool) needs { Width } {
+    if use_init_step {
+        let _ = move_next(t, mut pos)
+    }
+    if jump == JUMP_NONE || pos >= t.size {
+        return
+    }
+    // Jump between special characters (`/`, `\`, `_`, `-`, etc.).
+    let delim = delim_at(t, pos)
+    while move_next(t, mut pos) {
+        if pos >= t.size || (jump != JUMP_ALL && delim_at(t, pos) != delim) {
+            break
+        }
+    }
+}
+
+priv fn step_prev(t: Text, mut pos: u64, jump: i32, use_init_step: bool) needs { Width } {
+    let pos_orig = pos
+    if use_init_step {
+        let _ = move_prev(t, mut pos)
+    }
+    if jump == JUMP_NONE || pos == 0 {
+        return
+    }
+    let delim = delim_at(t, pos - 1)
+    while pos > 0 {
+        let pos_prev = pos
+        if !move_prev(t, mut pos) {
+            break
+        }
+        if jump != JUMP_ALL && delim_at(t, pos) != delim {
+            // Left only: compensate for the change in direction.
+            if pos_orig > pos {
+                pos = pos_prev
+            }
+            break
+        }
+    }
+}
+
+priv fn step(t: Text, pos: i32, direction: i32, jump: i32, use_init_step: bool) -> i32 needs { Width } {
+    let p = pos.to_u64()
+    if direction == DIR_NEXT {
+        step_next(t, mut p, jump, use_init_step)
+    } else {
+        step_prev(t, mut p, jump, use_init_step)
+    }
+    p.to_i32()
+}
+
+/// The new position, or -1 when the cursor can't move.
+priv fn step_char(t: Text, pos: i32, direction: i32) -> i32 needs { Width } {
+    let p = pos.to_u64()
+    let ok = if direction == DIR_NEXT { move_next(t, mut p) } else { move_prev(t, mut p) }
+    if ok { p.to_i32() } else { -1 }
+}
+
+/// Finds the word around `pos`. The start is in the low half of the result, the end in the high half.
+priv fn step_bounds(t: Text, pos: i32) -> u64 needs { Width } {
+    let start = pos.to_u64()
+    let end = start
+    let before = if start > 0 { delim_at(t, start - 1) } else { Delim.None }
+    let after = if start < t.size { delim_at(t, start) } else { Delim.None }
+    // Expand in both directions between similar content.
+    if before != Delim.None && (before <= after || after == Delim.None) {
+        step_prev(t, mut start, 1, false)
+    }
+    if after != Delim.None && (after <= before || before == Delim.None) {
+        step_next(t, mut end, 1, false)
+    }
+    start | (end << 32)
+}
+
+// ---------------------------------------------------------------------------
+// Exports. `size` is the length C++ calls `str_maxlen`, and `width_fn` is `BLI_wcwidth_or_error`.
+//
+// Results are returned, not written: `text` is longer than the string, so the caller's variables
+// may be inside it, and Blood refuses to write to those.
+
+@export("bld_string_cursor_step_char_utf8")
+pub fn step_char_utf8(text: [u8], size: u64, width_fn: u64, pos: i32, direction: i32) -> i32 {
+    provide { std.Unsafe } {
+        provide { Width } { step_char(text_utf8(text, size, width_fn), pos, direction) }
+    }
+}
+
+@export("bld_string_cursor_step_char_utf32")
+pub fn step_char_utf32(text: [u32], size: u64, width_fn: u64, pos: i32, direction: i32) -> i32 {
+    provide { std.Unsafe } {
+        provide { Width } { step_char(text_utf32(text, size, width_fn), pos, direction) }
+    }
+}
+
+@export("bld_string_cursor_step_utf8")
+pub fn step_utf8(text: [u8], size: u64, width_fn: u64, pos: i32, direction: i32, jump: i32, use_init_step: bool) -> i32 {
+    provide { std.Unsafe } {
+        provide { Width } { step(text_utf8(text, size, width_fn), pos, direction, jump, use_init_step) }
+    }
+}
+
+@export("bld_string_cursor_step_utf32")
+pub fn step_utf32(text: [u32], size: u64, width_fn: u64, pos: i32, direction: i32, jump: i32, use_init_step: bool) -> i32 {
+    provide { std.Unsafe } {
+        provide { Width } { step(text_utf32(text, size, width_fn), pos, direction, jump, use_init_step) }
+    }
+}
+
+@export("bld_string_cursor_step_bounds_utf8")
+pub fn step_bounds_utf8(text: [u8], size: u64, width_fn: u64, pos: i32) -> u64 {
+    provide { std.Unsafe } {
+        provide { Width } { step_bounds(text_utf8(text, size, width_fn), pos) }
+    }
+}
+
+@export("bld_string_cursor_step_bounds_utf32")
+pub fn step_bounds_utf32(text: [u32], size: u64, width_fn: u64, pos: i32) -> u64 {
+    provide { std.Unsafe } {
+        provide { Width } { step_bounds(text_utf32(text, size, width_fn), pos) }
+    }
+}
