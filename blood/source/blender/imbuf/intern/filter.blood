@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-of: source/blender/imbuf/intern/filter.cc@61cf3113be0ae55f495ccf478c9b27a6e593d8dd
+// port-uses: source/blender/imbuf/intern/IMB_filter.hh@62af2b676bdbf07d1a27a83416225f0d3e1825ae
 
 namespace blender.imbuf.filter
 

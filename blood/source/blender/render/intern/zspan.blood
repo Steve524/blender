@@ -1,0 +1,278 @@
+// SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-uses: source/blender/render/intern/zbuf.cc@c324eb53886fd42eb26817a5d3b8822f7589383b
+
+// Rasterizes triangles for the baking ports. It follows `zbuf.cc`, which stays in C++ for its other
+// users. That one has a callback for each pixel; here the caller loops over the rows.
+
+namespace blender.render.zspan
+
+// Pixel aligned UVs are common, and make pixels fall between two faces. A small offset prevents
+// that (see #18685).
+const X_OFFSET: f32 = 0.5 + 0.001
+const Y_OFFSET: f32 = 0.5 + 0.002
+
+const NONE: u64 = 3
+
+/// The pixels of a row from `x0` to `x1`, which are none when `x1` is smaller. `u` and `v` are the
+/// barycentric coordinates of the first one.
+@derive(Copy)
+pub struct Row {
+    pub x0: i32
+    pub x1: i32
+    pub u: f32
+    pub v: f32
+}
+
+/// One of the two edges of a triangle that limit its rows. The corners are indices.
+@derive(Copy)
+priv struct Side {
+    lowest: u64
+    highest: u64
+    y_min: i32
+    y_max: i32
+}
+
+/// Where the rows of an image start and end. Reused for all triangles.
+pub struct Spans {
+    width: i32
+    height: i32
+    first: Vec<f32>
+    second: Vec<f32>
+}
+
+/// A triangle that is ready to go through its rows, from `y_max` down to `y_min`.
+@derive(Copy)
+pub struct Triangle {
+    pub y_min: i32
+    pub y_max: i32
+    /// How much the coordinates change per pixel.
+    pub u_x: f32
+    pub v_x: f32
+    u_y: f32
+    v_y: f32
+    u_start: f32
+    v_start: f32
+}
+
+pub fn Spans.new(width: i32, height: i32) -> Spans {
+    let rows = if height > 0 { height.to_u64() } else { 0 }
+    Spans { width: width, height: height, first: Vec.filled(rows, 0.0), second: Vec.filled(rows, 0.0) }
+}
+
+@inline
+priv fn floor_int(x: f32) -> i32 { blender.imbuf.pixel.to_int(std.f32.floor(x)) }
+
+@inline
+priv fn smaller(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+
+@inline
+priv fn larger(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+
+priv fn Side.extend(mut s: Side, corners: [[f32; 2]; 3], low: u64, high: u64, y_min: i32, y_max: i32) {
+    if s.lowest == NONE || corners[s.lowest][1] > corners[low][1] {
+        s.lowest = low
+    }
+    if s.highest == NONE || corners[s.highest][1] < corners[high][1] {
+        s.highest = high
+    }
+    s.y_min = smaller(y_min, s.y_min)
+    s.y_max = larger(y_max, s.y_max)
+}
+
+/// Writes the x coordinates of an edge for its rows.
+priv fn Spans.add_edge(mut s: Spans, corners: [[f32; 2]; 3], a: u64, b: u64, mut one: Side, mut two: Side) {
+    let low = b
+    let high = a
+    if corners[a][1] < corners[b][1] {
+        low = a
+        high = b
+    }
+    let from: [f32; 2] = corners[low]
+    let to: [f32; 2] = corners[high]
+    let y_min = blender.imbuf.pixel.to_int(std.f32.ceil(from[1]))
+    let y_max = floor_int(to[1])
+    if y_max < 0 || y_min >= s.height {
+        return
+    }
+    y_max = smaller(y_max, s.height - 1)
+    y_min = larger(y_min, 0)
+    if y_min > y_max {
+        return
+    }
+
+    let size = to[1] - from[1]
+    let step: f32 = 0.0
+    let x = if from[0] < to[0] { from[0] } else { to[0] }
+    if size > 1.1920929e-7 {
+        step = (from[0] - to[0]) / size
+        x = step * (from[1] - y_max.to_f32()) + from[0]
+    }
+
+    // The first side is done when this edge continues it.
+    let is_first = one.highest == NONE || high == one.lowest || low == one.highest
+    if is_first {
+        one.extend(corners, low, high, y_min, y_max)
+    } else {
+        two.extend(corners, low, high, y_min, y_max)
+    }
+    for i in 0..(y_max - y_min + 1).to_u64() {
+        let y = y_max.to_u64() - i
+        if is_first {
+            s.first[y] = x
+        } else {
+            s.second[y] = x
+        }
+        x += step
+    }
+}
+
+@inline
+priv fn moved(v: [f32; 2]) -> [f32; 2] { [v[0] - X_OFFSET, v[1] - Y_OFFSET] }
+
+/// Prepares a triangle. Corners are in pixels.
+pub fn Spans.triangle(mut s: Spans, a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> Triangle {
+    let t = Triangle { y_min: 0, y_max: -1, u_x: 0.0, v_x: 0.0, u_y: 0.0, v_y: 0.0, u_start: 0.0, v_start: 0.0 }
+    let corners = [moved(a), moved(b), moved(c)]
+    let one = Side { lowest: NONE, highest: NONE, y_min: s.height + 1, y_max: -1 }
+    let two = one
+    s.add_edge(corners, 0, 1, mut one, mut two)
+    s.add_edge(corners, 1, 2, mut one, mut two)
+    s.add_edge(corners, 2, 0, mut one, mut two)
+    if two.lowest == NONE || two.highest == NONE {
+        return t
+    }
+    let y_min = larger(one.y_min, two.y_min)
+    let y_max = smaller(one.y_max, two.y_max)
+    if y_max < y_min {
+        return t
+    }
+
+    let v1 = corners[0]
+    let v2 = corners[1]
+    let v3 = corners[2]
+    let x1 = v1[0] - v2[0]
+    let x2 = v2[0] - v3[0]
+    let y1 = v1[1] - v2[1]
+    let y2 = v2[1] - v3[1]
+    let area = x1 * y2 - y1 * x2
+    if area == 0.0 {
+        return t
+    }
+
+    // `z1` and `z2` are how the coordinate changes along the first two edges.
+    let ux = plane(x1, x2, y1, y2, 1.0, 0.0)
+    let u_offset = (ux[0] * v1[0] + ux[1] * v1[1]) / area + 1.0
+    t.u_x = (-(ux[0].to_f64()) / area.to_f64()).to_f32()
+    t.u_y = (-(ux[1].to_f64()) / area.to_f64()).to_f32()
+    t.u_start = (y_max.to_f64() * t.u_y.to_f64() + u_offset.to_f64()).to_f32()
+    let vx = plane(x1, x2, y1, y2, -1.0, 1.0)
+    let v_offset = (vx[0] * v1[0] + vx[1] * v1[1]) / area
+    t.v_x = (-(vx[0].to_f64()) / area.to_f64()).to_f32()
+    t.v_y = (-(vx[1].to_f64()) / area.to_f64()).to_f32()
+    t.v_start = (y_max.to_f64() * t.v_y.to_f64() + v_offset.to_f64()).to_f32()
+    t.y_min = y_min
+    t.y_max = y_max
+    t
+}
+
+@inline
+priv fn plane(x1: f32, x2: f32, y1: f32, y2: f32, z1: f32, z2: f32) -> [f32; 2] {
+    [y1 * z2 - z1 * y2, z1 * x2 - x1 * z2]
+}
+
+/// The pixels of the triangle in row `y`. Their coordinates change by `u_x` and `v_x`.
+pub fn Spans.row(s: Spans, t: Triangle, y: i32) -> Row {
+    let a = s.first[y.to_u64()]
+    let b = s.second[y.to_u64()]
+    let x0 = floor_int(if a < b { a } else { b }).wrapping_add(1)
+    let x1 = floor_int(if a > b { a } else { b })
+    if x1 >= s.width {
+        x1 = s.width - 1
+    }
+    x0 = larger(x0, 0)
+    let i = (t.y_max - y).to_f32()
+    let u = (x0.to_f64() * t.u_x.to_f64() + t.u_start.to_f64() - (i * t.u_y).to_f64()).to_f32()
+    let v = (x0.to_f64() * t.v_x.to_f64() + t.v_start.to_f64() - (i * t.v_y).to_f64()).to_f32()
+    Row { x0: x0, x1: x1, u: u, v: v }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lines
+
+/// A line that touches every pixel it goes through, from `y_min` up to `y_max`.
+@derive(Copy)
+pub struct Line {
+    pub y_min: i32
+    pub y_max: i32
+    from: [f32; 2]
+    /// The direction divided by the length.
+    direction: [f32; 2]
+    low: f32
+    high: f32
+    x_low: f32
+    x_high: f32
+    inverse_height: f32
+}
+
+@inline
+priv fn limited(x: f32, low: f32, high: f32) -> f32 {
+    if x < low { low } else if x > high { high } else { x }
+}
+
+@inline
+priv fn interpolate(a: f32, b: f32, t: f32) -> f32 { a * (1.0 - t) + b * t }
+
+/// Prepares a line for an image. Ends are in pixels.
+pub fn line(a: [f32; 2], b: [f32; 2], height: i32) -> Line {
+    let v1 = moved(a)
+    let v2 = moved(b)
+    let low = if v2[1] < v1[1] { v2[1] } else { v1[1] }
+    let high = if v1[1] < v2[1] { v2[1] } else { v1[1] }
+    let y_min = larger(floor_int(low + 0.5), 0)
+    let y_max = floor_int(high + 0.5)
+    if y_max >= height {
+        y_max = height - 1
+    }
+
+    let direction = [v2[0] - v1[0], v2[1] - v1[1]]
+    let squared = direction[0] * direction[0] + direction[1] * direction[1]
+    if squared > 1.1920929e-7 {
+        direction = [direction[0] / squared, direction[1] / squared]
+    }
+    let goes_up = v1[1] < v2[1]
+    let size = high - low
+    Line {
+        y_min: y_min,
+        y_max: y_max,
+        from: v1,
+        direction: direction,
+        low: low,
+        high: high,
+        x_low: if goes_up { v1[0] } else { v2[0] },
+        x_high: if goes_up { v2[0] } else { v1[0] },
+        inverse_height: if size != 0.0 { 1.0 / size } else { 0.0 }
+    }
+}
+
+/// The pixels of the line in row `y`, for an image of this width.
+pub fn Line.row(l: Line, y: i32, width: i32) -> Row {
+    let ta = (limited(y.to_f32() - 0.5, l.low, l.high) - l.low) * l.inverse_height
+    let tb = (l.high - limited(y.to_f32() + 0.5, l.low, l.high)) * l.inverse_height
+    let xa = interpolate(l.x_low, l.x_high, ta)
+    let xb = interpolate(l.x_low, l.x_high, 1.0 - tb)
+    let x0 = larger(floor_int((if xb < xa { xb } else { xa }) + 0.5), 0)
+    let x1 = floor_int((if xa < xb { xb } else { xa }) + 0.5)
+    if x1 >= width {
+        x1 = width - 1
+    }
+    Row { x0: x0, x1: x1, u: 0.0, v: 0.0 }
+}
+
+/// How far a pixel is along the line, from 0 to 1.
+@inline
+pub fn Line.position(l: Line, x: i32, y: i32) -> f32 {
+    limited((x.to_f32() - l.from[0]) * l.direction[0] + (y.to_f32() - l.from[1]) * l.direction[1], 0.0, 1.0)
+}

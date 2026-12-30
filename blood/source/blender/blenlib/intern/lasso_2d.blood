@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-of: source/blender/blenlib/intern/lasso_2d.cc@3d47bcc0cb7eda401f6b643127f68399d85156d8
+// port-uses: source/blender/blenlib/intern/math_geom.cc@18e763eadcaa9fb8e9cdccab7c145f61647707d0
 
 namespace blender.lasso_2d
 

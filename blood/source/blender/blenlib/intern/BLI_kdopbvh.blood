@@ -3,6 +3,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-of: source/blender/blenlib/intern/BLI_kdopbvh.cc@890203cfce6d2a830813800ad2f2b2cabb1a6860
+// port-uses: source/blender/blenlib/BLI_kdopbvh.hh@1159f94389813213c27c5b2a7f35c4ed537e2d90
+// port-uses: source/blender/blenlib/intern/BLI_heap_simple.cc@7f50f8ddf5751166ee6612c0d82287b108afa01b
+// port-uses: source/blender/blenlib/intern/math_geom.cc@18e763eadcaa9fb8e9cdccab7c145f61647707d0
 
 // KD-Overlap-BVH, implements a bvh-tree structure with support for:
 //

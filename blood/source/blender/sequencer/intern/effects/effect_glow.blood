@@ -26,11 +26,11 @@ pub fn half_width(blur: f32, quality: i32) -> i32 {
 
 /// Gaussian weights that add up to 1. `filter` has room for `half * 2`.
 @overflow(wrap)
-pub fn make_filter(blur: f32, half: i32, mut filter: [f32]) {
+pub fn make_filter(blur: f32, half: i32, mut filter: [f32]) needs { blender.libm.F64 } {
     let k = -1.0 / (2.0 * std.f32.PI * blur * blur)
     let weight: f32 = 0.0
     for i in 0..half {
-        weight = std.f64.exp((k * (i * i).to_f32()).to_f64()).to_f32()
+        weight = blender.libm.F64.exp((k * (i * i).to_f32()).to_f64()).to_f32()
         filter[(half - i).to_u64()] = weight
         filter[(half + i).to_u64()] = weight
     }
@@ -157,7 +157,11 @@ pub fn isolate_highlights(src: [blender.seq.F4], mut dst: [blender.seq.F4], thre
 pub fn export_half_width(blur: f32, quality: i32) -> i32 { half_width(blur, quality) }
 
 @export("bld_effect_glow_make_filter")
-pub fn export_make_filter(blur: f32, half: i32, mut filter: [f32]) { make_filter(blur, half, mut filter) }
+pub fn export_make_filter(blur: f32, half: i32, mut filter: [f32]) {
+    provide { blender.libm.F64 } {
+        make_filter(blur, half, mut filter)
+    }
+}
 
 @export("bld_effect_glow_blur_x")
 pub fn export_blur_x(filter: [f32], half: i32, width: i32, rows: i32, src: [blender.seq.F4], mut dst: [blender.seq.F4]) {

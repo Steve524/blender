@@ -45,7 +45,7 @@ static void do_wipe_effect(FnT fn,
 {
   const WipeVars *wipe = static_cast<const WipeVars *>(strip->effectdata);
 
-  blender_effect_wipe_Settings settings;
+  blender_effect_wipe_Settings settings = {};
   settings.kind = wipe->wipetype;
   settings.width = width;
   settings.height = height;

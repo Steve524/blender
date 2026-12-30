@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-of: intern/dualcon/intern/octree.cpp@3cbcc9d9f2336cf83a766fc800890ae479e20779
+// port-uses: intern/dualcon/intern/octree.h@d54f8ffd23617aab1f7ad5f9556d098bfeedeafd
 
 // Dual contouring: scan conversion of a mesh into an octree, closing its holes, finding out what
 // is inside and outside, and making a new surface.

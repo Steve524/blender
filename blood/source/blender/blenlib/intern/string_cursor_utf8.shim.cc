@@ -35,14 +35,15 @@ static const uint32_t *text_data(const char32_t *str)
 
 /** The most that may be read: the null terminator and a character that is cut off by the length.
  * As in C++, reading stops at the first byte that ends the character. */
-static size_t text_span(const char * /*str*/, const int str_maxlen, const int /*pos*/)
+static size_t text_span(const char *str, const int str_maxlen, const int /*pos*/)
 {
-  return size_t(str_maxlen) + BLI_UTF8_MAX;
+  /* An empty `StringRef` has no text at all. */
+  return str ? size_t(str_maxlen) + BLI_UTF8_MAX : 0;
 }
 
-static size_t text_span(const char32_t * /*str*/, const int str_maxlen, const int pos)
+static size_t text_span(const char32_t *str, const int str_maxlen, const int pos)
 {
-  return size_t(std::max(str_maxlen, pos));
+  return str ? size_t(std::max(str_maxlen, pos)) : 0;
 }
 
 /** Move by one character. */

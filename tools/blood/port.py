@@ -43,13 +43,13 @@ def git(*args: str) -> str:
 
 
 def upstream_blobs() -> dict[str, str]:
-    """Every source file at HEAD, with its blob id."""
+    """Every source file git tracks, with its blob id. Includes a merge that isn't committed yet."""
     blobs = {}
-    for line in git("ls-tree", "-r", "-z", "HEAD").split("\0"):
+    for line in git("ls-files", "-s", "-z").split("\0"):
         if line:
             meta, path = line.split("\t", 1)
             if Path(path).suffix in CODE and not path.startswith(SKIP):
-                blobs[path] = meta.split()[2]
+                blobs[path] = meta.split()[1]
     return blobs
 
 
@@ -88,19 +88,39 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def unstamped() -> list[Path]:
+    """Ports with a missing or misspelled stamp, which `stale` could not check."""
+    ports_of = {(port, path) for port, kind, path, _ in stamps() if kind == "port-of"}
+    bad = []
+    for shim in sorted((ROOT / "blood").rglob("*.shim.cc")):
+        name = shim.name.removesuffix(".shim.cc")
+        port = shim.with_name(name + ".blood")
+        prefix = shim.with_name(name).relative_to(ROOT / "blood").as_posix() + "."
+        if not any(p == port and path.startswith(prefix) for p, path in ports_of):
+            bad.append(port)
+    for port in sorted((ROOT / "blood").rglob("*.blood")):
+        text = port.read_text(encoding="utf-8")
+        if len(re.findall(r"^// *port-", text, re.M)) != len(STAMP.findall(text)):
+            bad.append(port)
+    return bad
+
+
 def cmd_stale(_args: argparse.Namespace) -> int:
     blobs = upstream_blobs()
     stale = [(port, path) for port, _, path, blob in stamps() if blobs.get(path) != blob]
     for port, path in stale:
         what = "changed" if path in blobs else "deleted or renamed"
         print(f"{port.relative_to(ROOT).as_posix()}: {path} {what}")
+    bad = unstamped()
+    for port in bad:
+        print(f"{port.relative_to(ROOT).as_posix()}: missing or misspelled port-of line")
     print(f"{len(stale)} stale")
-    return 1 if stale else 0
+    return 1 if stale or bad else 0
 
 
 def cmd_diff(args: argparse.Namespace) -> int:
     for _, path, blob in STAMP.findall(args.port.read_text(encoding="utf-8")):
-        print(git("diff", blob, f"HEAD:{path}"), end="")
+        print(git("diff", blob, f":{path}"), end="")
     return 0
 
 
