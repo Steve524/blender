@@ -284,13 +284,11 @@ priv fn best_prefix_word(query: Words, query_index: u64, words: Words, groups: G
     // If a later query word starts with this one, take the shortest match. Otherwise the longer
     // word could be used up, so that the later query word has no match anymore. For example, the
     // query `T > Test` would not match itself if `T` was matched with `Test`.
-    let use_shortest = false
-    for i in query_index + 1..query.refs.len {
+    let use_shortest = for i in query_index + 1..query.refs.len {
         if starts_with(query, i, query_word) {
-            use_shortest = true
-            break
+            break true
         }
-    }
+    } else { false }
     let best: i64 = -1
     let best_size: i64 = std.i64.MAX
     let best_in_main_group = false
@@ -337,8 +335,7 @@ priv fn score_words(query: Words, words: Words, groups: Groups, is_deprecated: b
             }
             continue
         }
-        let found = false
-        for i in 0..words.refs.len {
+        let found = for i in 0..words.refs.len {
             if used[i] != UNUSED {
                 continue
             }
@@ -346,10 +343,9 @@ priv fn score_words(query: Words, words: Words, groups: Groups, is_deprecated: b
             if errors >= 0 {
                 score += 3 - errors
                 used[i] = mark
-                found = true
-                break
+                break true
             }
-        }
+        } else { false }
         if !found {
             return std.f32.NAN
         }

@@ -52,18 +52,18 @@ pub fn append(mut out: [u8], mut at: u64, text: [u8]) {
     }
 }
 
-/// Appends `value` with at least `digits` digits.
+/// Same as `%.<digits>u`: at least that many digits, and nothing for a zero with no digits.
 pub fn append_number(mut out: [u8], mut at: u64, value: u32, digits: u64) {
     let buffer: [u8; 10] = [0; 10]
     let first: u64 = 10
     let rest = value
-    while rest > 0 || (first == 10 && digits == 0) {
+    while rest > 0 {
         first -= 1
         buffer[first] = (rest % 10).to_u8() + '0'
         rest = rest / 10
     }
     let zeros = 10 - first
-    while zeros < digits {
+    while zeros < digits && at + 1 < out.len() {
         append(mut out, mut at, b"0")
         zeros += 1
     }
@@ -97,6 +97,23 @@ pub fn find_last(text: [u8], c: u8) -> u64 {
         }
     }
     text.len()
+}
+
+pub fn eq_ignore_case(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if to_lower(a[i]) != to_lower(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Moves `count` bytes inside the buffer, which may overlap.
+pub fn move_bytes(mut buffer: [u8], to: u64, from: u64, count: u64) {
+    std.slice.copy_within(mut buffer, to, from, count)
 }
 
 /// Replaces every `from` with `to`.

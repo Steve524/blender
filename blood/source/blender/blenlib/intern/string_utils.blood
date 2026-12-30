@@ -99,9 +99,13 @@ pub fn replace_table_exact(mut buffer: [u8], text_len: u64, table: std.ffi.Ptr<u
     }
 }
 
-/// Replaces the text from `start` to `end`. What does not fit is cut off. Returns the new length.
 @export("bld_string_utils_replace_range")
 pub fn replace_range(mut buffer: [u8], text_len: u64, start: u64, end: u64, new: [u8]) -> u64 {
+    replace_text_range(mut buffer, text_len, start, end, new)
+}
+
+/// Replaces the text from `start` to `end`. What does not fit is cut off. Returns the new length.
+pub fn replace_text_range(mut buffer: [u8], text_len: u64, start: u64, end: u64, new: [u8]) -> u64 {
     let len = text_len
     let new_len = new.len()
     if new_len > end - start {

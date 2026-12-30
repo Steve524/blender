@@ -209,6 +209,9 @@ priv fn matches_star(pattern: [u8], p_start: u64, string: [u8], n_start: u64, fl
     false
 }
 
+/// Whether `string` matches the filename `pattern` when upper and lower case are the same.
+pub fn is_match_ignore_case(pattern: [u8], string: [u8]) -> bool { matches(pattern, 0, string, 0, CASEFOLD) }
+
 /// Zero when `string` matches the filename `pattern`, one when it does not.
 @export("bld_fnmatch_fnmatch")
 pub fn fnmatch(pattern: [u8], string: [u8], flags: i32) -> i32 {

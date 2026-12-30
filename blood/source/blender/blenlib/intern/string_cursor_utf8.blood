@@ -76,11 +76,13 @@ priv fn delim_of(codepoint: u32) -> Delim {
 // UTF-8 is read only as far as C++ would read it, which can be past the length for a character that
 // is cut off. That is why the slices are a little longer than the text.
 
+@derive(Copy)
 priv enum Chars {
     Utf8(view [u8])
     Utf32(view [u32])
 }
 
+@derive(Copy)
 priv struct Text {
     chars: Chars
     /// The length C++ calls `str_maxlen`.
