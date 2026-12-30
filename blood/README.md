@@ -34,6 +34,9 @@ Ports never edit upstream files, so they can't cause merge conflicts. Only the s
 2. Make the same change in the port.
 3. `python tools/blood/port.py stamp blood/.../file.blood` records the new version.
 
+If a port relies on constants or types from an upstream header, add a second `port-of` line for that
+header, so `stale` catches changes there too.
+
 New upstream files build as C++ until someone ports them. `port.py status` shows progress.
 
 ## Port a file
@@ -52,7 +55,10 @@ Rules that bite:
 - `mut` slices and structs must not overlap any other argument. Blood traps if they do.
   Many Blender functions allow `r_out == in`, so copy the input in the shim.
 - A trap returns zero to C++ instead of crashing. Don't let bad input reach Blood unnoticed.
-- Each call crosses a shared library. Keep loops on the Blood side, not in the shim.
+- Each call from C++ costs about 8 ns. Keep loops on the Blood side, not in the shim. Port tiny
+  functions together with the code that calls them, or they get slower.
+- Set `BLOOD_CPU=x86-64-v2` when you time a port by hand. The build uses it, because Blender
+  still supports CPUs without AVX2.
 - Blood has no mutable globals. State stays with the C++ caller, or in `std.hot`.
 
 ## Needs

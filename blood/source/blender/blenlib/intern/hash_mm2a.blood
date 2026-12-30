@@ -1,0 +1,130 @@
+// SPDX-FileCopyrightText: 2014 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenlib/intern/hash_mm2a.cc@591e9f4d33fee893768ab39ee460b31ca90d0d5d
+
+namespace blender.hash_mm2a
+
+const M: u32 = 0x5bd1e995
+
+/// Same layout as `BLI_HashMurmur2A`.
+@repr(C)
+@derive(Copy)
+pub struct Murmur2A {
+    hash: u32
+    tail: u32
+    count: u32
+    size: u32
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mix(h: u32, k: u32) -> u32 {
+    let a = k * M
+    a = a ^ (a >> 24)
+    a = a * M
+    (h * M) ^ a
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn finalize(h: u32) -> u32 {
+    let a = h ^ (h >> 13)
+    a = a * M
+    a ^ (a >> 15)
+}
+
+@inline(always)
+priv fn word(data: [u8], at: u64) -> u32 {
+    data[at].to_u32() | (data[at + 1].to_u32() << 8) | (data[at + 2].to_u32() << 16) | (data[at + 3].to_u32() << 24)
+}
+
+/// Feeds single bytes while a partial word is pending, or when fewer than 4 bytes are left.
+/// Returns the new read position.
+@overflow(wrap)
+priv fn mix_tail(mut s: Murmur2A, data: [u8], from: u64) -> u64 {
+    let at = from
+    while at < data.len() && (data.len() - at < 4 || s.count != 0) {
+        s.tail = s.tail | (data[at].to_u32() << (s.count * 8))
+        s.count += 1
+        at += 1
+        if s.count == 4 {
+            s.hash = mix(s.hash, s.tail)
+            s.tail = 0
+            s.count = 0
+        }
+    }
+    at
+}
+
+@overflow(wrap)
+pub fn add(mut s: Murmur2A, data: [u8]) {
+    s.size += data.len().to_u32()
+    let words = data[mix_tail(mut s, data, 0)..]
+    // A local, so that the loop does not write to memory every time.
+    let h = s.hash
+    let at: u64 = 0
+    while words.len() - at >= 4 {
+        h = mix(h, word(words, at))
+        at += 4
+    }
+    s.hash = h
+    let _ = mix_tail(mut s, words, at)
+}
+
+/// The same as `add` with the 4 bytes of `value`.
+@overflow(wrap)
+pub fn add_int(mut s: Murmur2A, value: u32) {
+    s.size += 4
+    if s.count == 0 {
+        s.hash = mix(s.hash, value)
+        return
+    }
+    let shift = s.count * 8
+    s.hash = mix(s.hash, s.tail | (value << shift))
+    s.tail = value >> (32 - shift)
+}
+
+pub fn end(mut s: Murmur2A) -> u32 {
+    s.hash = finalize(mix(mix(s.hash, s.tail), s.size))
+    s.hash
+}
+
+@overflow(wrap)
+pub fn hash(data: [u8], seed: u32) -> u32 {
+    let h = seed ^ data.len().to_u32()
+    let at: u64 = 0
+    while data.len() - at >= 4 {
+        h = mix(h, word(data, at))
+        at += 4
+    }
+    let left = data.len() - at
+    if left == 3 {
+        h = h ^ (data[at + 2].to_u32() << 16)
+    }
+    if left >= 2 {
+        h = h ^ (data[at + 1].to_u32() << 8)
+    }
+    if left >= 1 {
+        h = (h ^ data[at].to_u32()) * M
+    }
+    finalize(h)
+}
+
+@export("bld_hash_mm2a_init")
+pub fn export_init(mut s: Murmur2A, seed: u32) {
+    s = Murmur2A { hash: seed, tail: 0, count: 0, size: 0 }
+}
+
+@export("bld_hash_mm2a_add")
+pub fn export_add(mut s: Murmur2A, data: [u8]) { add(mut s, data) }
+
+@export("bld_hash_mm2a_add_int")
+pub fn export_add_int(mut s: Murmur2A, value: u32) { add_int(mut s, value) }
+
+@export("bld_hash_mm2a_end")
+pub fn export_end(mut s: Murmur2A) -> u32 { end(mut s) }
+
+@export("bld_hash_mm2a_mm2")
+pub fn export_mm2(data: [u8], seed: u32) -> u32 { hash(data, seed) }
