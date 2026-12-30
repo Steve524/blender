@@ -3,13 +3,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-of: source/blender/geometry/intern/uv_parametrizer.cc@ed02645711178eeb4d51d48d8c069ffe1f349ecd
+// port-uses: source/blender/blenlib/intern/math_vector_inline.cc@324f696b11cd5a226207164705c9d19b48dc0814
+// port-uses: source/blender/blenlib/intern/math_vector.cc@e9e556092168708ac542509aa097be61785fc2a5
+// port-uses: source/blender/blenlib/intern/math_geom.cc@18e763eadcaa9fb8e9cdccab7c145f61647707d0
 
 // A `Param` owns the mesh and charts of one unwrap. C++ holds it as an opaque handle.
 //
 // Where upstream links structs with pointers, this uses indices into the arrays of `Mesh`, and
 // `NIL` for null. UV pointers stay in C++, which passes the UVs as one array and copies it back.
-// `Host` has what still comes from C++: the Eigen solver, the 2D polygon fill and hull, and the C
-// math functions, so that results are the same to the last bit.
+// `Host` has what still comes from C++: the Eigen solver, and the 2D polygon fill and hull.
 //
 // Left out, since nothing calls it upstream: edge collapsing (`p_chart_collapse_doubles`).
 
@@ -46,11 +48,6 @@ pub struct Hooks {
     pub fill_data: u64
     pub fill: u64
     pub fit_box: u64
-    pub asin_f32: u64
-    pub sin_f32: u64
-    pub cos_f32: u64
-    pub sin_f64: u64
-    pub cos_f64: u64
     pub sin_cos_all: u64
     pub solver_new: u64
     pub solver_delete: u64
@@ -66,8 +63,6 @@ extern service Host {
     @indirect fn fill(fp: u64, data: u64, points: [f32], mut triangles: [u32])
     /// Sine and cosine of the rotation that makes the bounds of the points smallest.
     @indirect fn fit_box(fp: u64, points: [f32], mut sin_cos: [f32])
-    @indirect fn call_f32(fp: u64, x: f32) -> f32
-    @indirect fn call_f64(fp: u64, x: f64) -> f64
     @indirect fn sin_cos_all(fp: u64, angles: [f32], mut sines: [f32], mut cosines: [f32])
     @indirect fn solver_new(fp: u64, rows: i32, columns: i32, least_squares: bool) -> u64
     @indirect fn solver_delete(fp: u64, solver: u64)
@@ -282,28 +277,28 @@ priv fn triangle_area(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f32 {
 
 /// Angle between unit vectors, from the distance between them. More accurate than `acos`.
 @inline
-priv fn angle_from_chord(chord: f32, h: Hooks) -> f32 needs { Host } {
-    2.0 * Host.call_f32(h.asin_f32, clamped(chord / 2.0, -1.0, 1.0))
+priv fn angle_from_chord(chord: f32) -> f32 needs { blender.libm.F32 } {
+    2.0 * blender.libm.F32.asin(clamped(chord / 2.0, -1.0, 1.0))
 }
 
 /// Angle at `b`.
-priv fn angle3(a: [f32; 3], b: [f32; 3], c: [f32; 3], h: Hooks) -> f32 needs { Host } {
+priv fn angle3(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f32 needs { blender.libm.F32 } {
     let v1 = normalized3(sub3(b, a))
     let v2 = normalized3(sub3(b, c))
     if dot3(v1, v2) >= 0.0 {
-        return angle_from_chord(distance3(v1, v2), h)
+        return angle_from_chord(distance3(v1, v2))
     }
-    PI_F - angle_from_chord(distance3(v1, [-v2[0], -v2[1], -v2[2]]), h)
+    PI_F - angle_from_chord(distance3(v1, [-v2[0], -v2[1], -v2[2]]))
 }
 
 /// Angle at `b`.
-priv fn angle2(a: [f32; 2], b: [f32; 2], c: [f32; 2], h: Hooks) -> f32 needs { Host } {
+priv fn angle2(a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> f32 needs { blender.libm.F32 } {
     let v1 = normalized2(sub2(b, a))
     let v2 = normalized2(sub2(b, c))
     if dot2(v1, v2) >= 0.0 {
-        return angle_from_chord(distance2(v1, v2), h)
+        return angle_from_chord(distance2(v1, v2))
     }
-    PI_F - angle_from_chord(distance2(v1, [-v2[0], -v2[1]]), h)
+    PI_F - angle_from_chord(distance2(v1, [-v2[0], -v2[1]]))
 }
 
 /// Cosine of the angle at `b`.
@@ -342,11 +337,11 @@ priv fn fix_large_angle(fix: [f32; 3], co1: [f32; 3], co2: [f32; 3], angles: Ang
     }
 }
 
-priv fn triangle_angles(v1: [f32; 3], v2: [f32; 3], v3: [f32; 3], h: Hooks) -> Angles needs { Host } {
+priv fn triangle_angles(v1: [f32; 3], v2: [f32; 3], v3: [f32; 3]) -> Angles needs { blender.libm.F32 } {
     let t = Angles {
-        a: angle3(v3, v1, v2, h).to_f64(),
-        b: angle3(v1, v2, v3, h).to_f64(),
-        c: angle3(v2, v3, v1, h).to_f64()
+        a: angle3(v3, v1, v2).to_f64(),
+        b: angle3(v1, v2, v3).to_f64(),
+        c: angle3(v2, v3, v1).to_f64()
     }
     // Fix for degenerate geometry e.g. v1 = sum(v2 + v3). See #100874
     t = fix_large_angle(v1, v2, v3, t)
@@ -446,9 +441,9 @@ priv fn Mesh.face_uv_area(m: Mesh, f: u64) -> f32 {
     signed_area(m.verts[v.a].uv, m.verts[v.b].uv, m.verts[v.c].uv)
 }
 
-priv fn Mesh.face_angles(m: Mesh, f: u64, h: Hooks) -> Angles needs { Host } {
+priv fn Mesh.face_angles(m: Mesh, f: u64) -> Angles needs { blender.libm.F32 } {
     let v = m.face_verts(f)
-    triangle_angles(m.verts[v.a].co, m.verts[v.b].co, m.verts[v.c].co, h)
+    triangle_angles(m.verts[v.a].co, m.verts[v.b].co, m.verts[v.c].co)
 }
 
 /// Turns a face around. The pin flag belongs to the start of an edge, so it moves along.
@@ -1313,12 +1308,12 @@ priv fn Chart.transform_uvs(c: Chart, mut m: Mesh, x: [f32; 2], y: [f32; 2]) {
 }
 
 /// Rotates around the origin of the chart.
-priv fn Chart.rotate_uvs(c: Chart, mut m: Mesh, angle: f32, h: Hooks) needs { Host } {
+priv fn Chart.rotate_uvs(c: Chart, mut m: Mesh, angle: f32) needs { blender.libm.F32 } {
     if angle == 0.0 {
         return
     }
-    let cosine = Host.call_f32(h.cos_f32, angle)
-    let sine = Host.call_f32(h.sin_f32, angle)
+    let cosine = blender.libm.F32.cos(angle)
+    let sine = blender.libm.F32.sin(angle)
     let v = c.verts
     while v != NIL {
         let x = m.verts[v].uv[0] - c.origin[0]
@@ -1460,7 +1455,7 @@ priv fn rectangle_area(p1: [f32; 2], dir: [f32; 2], p2: [f32; 2], p3: [f32; 2], 
 
 /// Rotation that gives the enclosing rectangle with the smallest area, with rotating calipers:
 /// http://cgm.cs.mcgill.ca/~orm/maer.html
-priv fn Chart.smallest_box_angle(mut c: Chart, mut m: Mesh, h: Hooks) -> f32 needs { Host } {
+priv fn Chart.smallest_box_angle(mut c: Chart, mut m: Mesh) -> f32 needs { blender.libm.F32 } {
     let .Some(hull) = c.convex_hull(mut m) else { return 0.0 }
     let points = hull.points.view_of()
     let count = points.len()
@@ -1473,7 +1468,7 @@ priv fn Chart.smallest_box_angle(mut c: Chart, mut m: Mesh, h: Hooks) -> f32 nee
     for i in 0..count {
         let p = points[i]
         let before = points[(i + count - 1) % count]
-        angles.push(PI_F - angle2(before, p, points[(i + 1) % count], h))
+        angles.push(PI_F - angle2(before, p, points[(i + 1) % count]))
         if p[1] < min_y {
             min_y = p[1]
             lowest = i
@@ -1491,7 +1486,7 @@ priv fn Chart.smallest_box_angle(mut c: Chart, mut m: Mesh, h: Hooks) -> f32 nee
     for i in 0..4 {
         let p = points[sides[i]]
         let along = [p[0] + directions[i][0], p[1] + directions[i][1]]
-        turns[i] = angle2(points[(sides[i] + 1) % count], p, along, h)
+        turns[i] = angle2(points[(sides[i] + 1) % count], p, along)
     }
 
     let rotated: f32 = 0.0
@@ -1536,10 +1531,10 @@ priv fn Chart.smallest_box_angle(mut c: Chart, mut m: Mesh, h: Hooks) -> f32 nee
     if best_angle > PI_F / 4.0 { best_angle - PI_F / 2.0 } else { best_angle }
 }
 
-priv fn Chart.rotate_to_smallest_box(mut c: Chart, mut m: Mesh, h: Hooks) needs { Host } {
-    let angle = c.smallest_box_angle(mut m, h)
-    let sine = Host.call_f32(h.sin_f32, angle)
-    let cosine = Host.call_f32(h.cos_f32, angle)
+priv fn Chart.rotate_to_smallest_box(mut c: Chart, mut m: Mesh) needs { blender.libm.F32 } {
+    let angle = c.smallest_box_angle(mut m)
+    let sine = blender.libm.F32.sin(angle)
+    let cosine = blender.libm.F32.cos(angle)
     let v = c.verts
     while v != NIL {
         let uv = m.verts[v].uv
@@ -1564,8 +1559,8 @@ priv fn Chart.rotate_to_fit_box(c: Chart, mut m: Mesh, h: Hooks) needs { Host } 
 }
 
 /// Stores the current orientation and bounds, so that the result can be fit back into them.
-priv fn Chart.store_bounds(mut c: Chart, mut m: Mesh, h: Hooks) needs { Host } {
-    let angle = c.smallest_box_angle(mut m, h)
+priv fn Chart.store_bounds(mut c: Chart, mut m: Mesh) needs { blender.libm.F32 } {
+    let angle = c.smallest_box_angle(mut m)
     let r = c.uv_box(m)
     c.orig_bounds = .Some(OrigBounds { min: r.min, max: r.max, angle })
 }
@@ -1869,7 +1864,7 @@ priv fn Abf.apply_step(mut s: Abf, m: Mesh, f: u64, x: Vec<f64>) {
 }
 
 /// Finds angles that can be laid out flat, for `abf_alpha`. Leaves that empty if it can't.
-priv fn Chart.solve_abf(mut c: Chart, mut m: Mesh, h: Hooks) needs { Host } {
+priv fn Chart.solve_abf(mut c: Chart, mut m: Mesh, h: Hooks) needs { Host, blender.libm.F32 } {
     let interior: i32 = 0
     let v = c.verts
     while v != NIL {
@@ -1908,7 +1903,7 @@ priv fn Chart.solve_abf(mut c: Chart, mut m: Mesh, h: Hooks) needs { Host } {
     let f = c.faces
     while f != NIL {
         let edges = m.face_edges(f)
-        let t = m.face_angles(f, h)
+        let t = m.face_angles(f)
         let e = [edges.a, edges.b, edges.c]
         let a = [t.a, t.b, t.c]
         m.faces[f].id = face_id
@@ -2176,9 +2171,9 @@ priv fn Chart.begin_lscm(
     abf: bool,
     use_original_bounds: bool,
     h: Hooks
-) needs { Host } {
+) needs { Host, blender.libm.F32 } {
     if use_original_bounds {
-        c.store_bounds(mut m, h)
+        c.store_bounds(mut m)
     }
     if live && !c.can_move_live(m) {
         c.skip_flush = true
@@ -2248,7 +2243,7 @@ priv fn Chart.is_pinned_upside_down(c: Chart, m: Mesh) -> bool {
     down > up
 }
 
-priv fn Chart.lscm_entries(c: Chart, m: Mesh, flip: bool, h: Hooks) -> Entries needs { Host } {
+priv fn Chart.lscm_entries(c: Chart, m: Mesh, flip: bool) -> Entries needs { blender.libm.F32, blender.libm.F64 } {
     let entries = Entries.new(c.face_count.to_u64() * 10)
     let row: i32 = 0
     let f = c.faces
@@ -2257,7 +2252,7 @@ priv fn Chart.lscm_entries(c: Chart, m: Mesh, flip: bool, h: Hooks) -> Entries n
         let v = [m.verts[verts.a].id, m.verts[verts.b].id, m.verts[verts.c].id]
         let a: [f64; 3] = [0.0, 0.0, 0.0]
         if c.abf_alpha.is_empty() {
-            let t = m.face_angles(f, h)
+            let t = m.face_angles(f)
             a = [t.a, t.b, t.c]
         } else {
             let first = row.to_u64() / 2 * 3
@@ -2272,9 +2267,9 @@ priv fn Chart.lscm_entries(c: Chart, m: Mesh, flip: bool, h: Hooks) -> Entries n
             v = [v[0], v[2], v[1]]
         }
         let s = [
-            Host.call_f64(h.sin_f64, a[0]),
-            Host.call_f64(h.sin_f64, a[1]),
-            Host.call_f64(h.sin_f64, a[2])
+            blender.libm.F64.sin(a[0]),
+            blender.libm.F64.sin(a[1]),
+            blender.libm.F64.sin(a[2])
         ]
         let most = s[0]
         if most < s[1] {
@@ -2297,7 +2292,7 @@ priv fn Chart.lscm_entries(c: Chart, m: Mesh, flip: bool, h: Hooks) -> Entries n
 
         // Angle based lscm formulation.
         let ratio: f64 = if s[2] == 0.0 { 1.0 } else { s[1] / s[2] }
-        let cosine = Host.call_f64(h.cos_f64, a[0]) * ratio
+        let cosine = blender.libm.F64.cos(a[0]) * ratio
         let sine = s[0] * ratio
 
         entries.add(row, 2 * v[0], cosine - 1.0)
@@ -2318,7 +2313,7 @@ priv fn Chart.lscm_entries(c: Chart, m: Mesh, flip: bool, h: Hooks) -> Entries n
     entries
 }
 
-priv fn Chart.solve_lscm(mut c: Chart, mut m: Mesh, uvs: [f32], aspect_y: f32, h: Hooks) -> bool needs { Host } {
+priv fn Chart.solve_lscm(mut c: Chart, mut m: Mesh, uvs: [f32], aspect_y: f32, h: Hooks) -> bool needs { Host, blender.libm.F32, blender.libm.F64 } {
     let v = c.verts
     while v != NIL {
         if m.has_vert_flag(v, VERT_PIN) {
@@ -2345,7 +2340,7 @@ priv fn Chart.solve_lscm(mut c: Chart, mut m: Mesh, uvs: [f32], aspect_y: f32, h
     }
 
     if !c.has_matrix {
-        let entries = c.lscm_entries(m, c.is_pinned_upside_down(m), h)
+        let entries = c.lscm_entries(m, c.is_pinned_upside_down(m))
         Host.solver_add(h.solver_add, c.solver, entries.rows, entries.columns, entries.values)
         c.has_matrix = true
     }
@@ -2395,7 +2390,7 @@ pub struct Counts {
     pub failed: i32
 }
 
-priv fn Param.solve_lscm(mut p: Param, uvs: [f32], aspect_y: f32, h: Hooks) -> Counts needs { Host } {
+priv fn Param.solve_lscm(mut p: Param, uvs: [f32], aspect_y: f32, h: Hooks) -> Counts needs { Host, blender.libm.F32, blender.libm.F64 } {
     let counts = Counts { changed: 0, failed: 0 }
     for i in 0..p.charts.len() {
         if p.charts[i].solver == 0 {
@@ -2405,7 +2400,7 @@ priv fn Param.solve_lscm(mut p: Param, uvs: [f32], aspect_y: f32, h: Hooks) -> C
         let has_pins = p.charts[i].has_pins
         if ok && !has_pins {
             // Packing rotates too, so this might be redundant.
-            p.charts[i].rotate_to_smallest_box(mut p.mesh, h)
+            p.charts[i].rotate_to_smallest_box(mut p.mesh)
         } else if ok && p.charts[i].single_pin != NIL {
             p.charts[i].rotate_to_fit_box(mut p.mesh, h)
             p.charts[i].fit_to_single_pin(mut p.mesh)
@@ -2494,7 +2489,7 @@ priv fn next_random(mut state: u64) -> f32 {
 }
 
 /// Moves each vertex in a random direction, as far as that lowers the stretch.
-priv fn Chart.minimize_stretch(c: Chart, mut m: Mesh, mut random: u64, h: Hooks) needs { Host } {
+priv fn Chart.minimize_stretch(c: Chart, mut m: Mesh, mut random: u64) needs { blender.libm.F32 } {
     let fan: Vec<FanFace> = []
     let v = c.verts
     while v != NIL {
@@ -2532,7 +2527,7 @@ priv fn Chart.minimize_stretch(c: Chart, mut m: Mesh, mut random: u64, h: Hooks)
         let old_uv = m.verts[current].uv
         let old_stretch = fan_stretch(fan, old_uv)
         let angle = next_random(mut random) * 2.0 * PI_F
-        let dir = [radius * Host.call_f32(h.cos_f32, angle), radius * Host.call_f32(h.sin_f32, angle)]
+        let dir = [radius * blender.libm.F32.cos(angle), radius * blender.libm.F32.sin(angle)]
 
         // Binary search for the position with the lowest stretch.
         let low: f32 = 0.0
@@ -2582,7 +2577,7 @@ priv fn Param.begin_stretch(mut p: Param, uvs: [f32]) {
 // ---------------------------------------------------------------------------------------------
 // Bounds and scale of charts
 
-priv fn Param.fit_original_bounds(mut p: Param, h: Hooks) needs { Host } {
+priv fn Param.fit_original_bounds(mut p: Param) needs { blender.libm.F32 } {
     for i in 0..p.charts.len() {
         let all_selected = true
         let v = p.charts[i].verts
@@ -2597,8 +2592,8 @@ priv fn Param.fit_original_bounds(mut p: Param, h: Hooks) needs { Host } {
             continue
         }
         let .Some(old) = p.charts[i].orig_bounds else { continue }
-        let angle = p.charts[i].smallest_box_angle(mut p.mesh, h)
-        p.charts[i].rotate_uvs(mut p.mesh, old.angle - angle, h)
+        let angle = p.charts[i].smallest_box_angle(mut p.mesh)
+        p.charts[i].rotate_uvs(mut p.mesh, old.angle - angle)
 
         let r = p.charts[i].uv_box(p.mesh)
         let size = larger(old.max[0] - old.min[0], old.max[1] - old.min[1])
@@ -2824,7 +2819,7 @@ const REFERENCE_EDGE: [f32; 3] = [1.0, 0.0, 0.0]
 ///
 /// Upstream has a list of directions to try, but gives up or succeeds with the first. So this only
 /// has that one.
-priv fn Mesh.fix_point_triangle(mut m: Mesh, f: u64, min_area: f32, min_angle_cos: f32, h: Hooks) needs { Host } {
+priv fn Mesh.fix_point_triangle(mut m: Mesh, f: u64, min_area: f32, min_angle_cos: f32) needs { blender.libm.F32 } {
     let three: f32 = 3.0
     let length = 2.0 * ((min_area + ZERO_AREA) / 3.0 / three.sqrt()).sqrt()
     let .Some(basis) = edge_basis(REFERENCE_EDGE) else { return }
@@ -2833,7 +2828,7 @@ priv fn Mesh.fix_point_triangle(mut m: Mesh, f: u64, min_area: f32, min_angle_co
     let co: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
     for i in 0..3 {
         let angle = i.to_f32() / 3.0 * (2.0 * PI).to_f32()
-        let dir: [f32; 3] = [0.0, Host.call_f32(h.cos_f32, angle), Host.call_f32(h.sin_f32, angle)]
+        let dir: [f32; 3] = [0.0, blender.libm.F32.cos(angle), blender.libm.F32.sin(angle)]
         co[i] = add3(m.verts[m.edges[e[i]].vert].co, scale3(basis_mul(basis, dir), length))
     }
     for i in 0..3 {
@@ -2854,9 +2849,8 @@ priv fn Mesh.fix_triangle(
     f: u64,
     min_area: f32,
     min_angle_cos: f32,
-    min_angle_sin: f32,
-    h: Hooks
-) needs { Host } {
+    min_angle_sin: f32
+) needs { blender.libm.F32 } {
     let area = m.face_area(f)
     let longest = NIL
     let longest_length = std.f32.NEG_INFINITY
@@ -2881,7 +2875,7 @@ priv fn Mesh.fix_triangle(
     }
 
     if longest_length < 1.0e-6 || (area <= min_area && shortest == longest) {
-        m.fix_point_triangle(f, min_area, min_angle_cos, h)
+        m.fix_point_triangle(f, min_area, min_angle_cos)
         return
     }
     if shortest == longest {
@@ -2918,7 +2912,7 @@ priv fn Mesh.fix_triangle(
     for step in 1i32..3 {
         for d in 0i32..16 {
             let angle = d.to_f32() / 16.0 * (2.0 * PI).to_f32()
-            let dir: [f32; 3] = [0.0, Host.call_f32(h.cos_f32, angle), Host.call_f32(h.sin_f32, angle)]
+            let dir: [f32; 3] = [0.0, blender.libm.F32.cos(angle), blender.libm.F32.sin(angle)]
             let co = add3(m.verts[v].co, scale3(basis_mul(basis, dir), length * step.to_f32()))
             if m.can_move_vert(moved, co, .None, min_area, min_angle_cos) {
                 m.faces[f].flag |= FACE_DONE
@@ -2929,15 +2923,15 @@ priv fn Mesh.fix_triangle(
     }
 }
 
-priv fn Chart.fix_degenerate_triangles(c: Chart, mut m: Mesh, h: Hooks) needs { Host } {
+priv fn Chart.fix_degenerate_triangles(c: Chart, mut m: Mesh) needs { blender.libm.F32 } {
     let min_area: f32 = 1.0e-8
     let min_angle = 1.0 * (PI / 180.0).to_f32()
-    let min_angle_cos = Host.call_f32(h.cos_f32, min_angle)
-    let min_angle_sin = Host.call_f32(h.sin_f32, min_angle + ZERO_AREA)
+    let min_angle_cos = blender.libm.F32.cos(min_angle)
+    let min_angle_sin = blender.libm.F32.sin(min_angle + ZERO_AREA)
     let f = c.faces
     while f != NIL {
         if m.faces[f].flag & FACE_DONE == 0 {
-            m.fix_triangle(f, min_area, min_angle_cos, min_angle_sin, h)
+            m.fix_triangle(f, min_area, min_angle_cos, min_angle_sin)
         }
         f = m.faces[f].next_in_list
     }
@@ -2962,11 +2956,11 @@ pub struct SlimSizes {
 }
 
 /// Fixes the triangles of a chart, and numbers its vertices: first those on the boundary.
-priv fn Chart.prepare_slim(mut c: Chart, mut m: Mesh, use_original_bounds: bool, h: Hooks) -> SlimSizes needs { Host } {
+priv fn Chart.prepare_slim(mut c: Chart, mut m: Mesh, use_original_bounds: bool) -> SlimSizes needs { blender.libm.F32 } {
     if use_original_bounds {
-        c.store_bounds(mut m, h)
+        c.store_bounds(mut m)
     }
-    c.fix_degenerate_triangles(mut m, h)
+    c.fix_degenerate_triangles(mut m)
 
     let v = c.verts
     while v != NIL {
@@ -3227,7 +3221,7 @@ pub fn export_construct(
     let .Some(p) = std.hot.try_box_take<Param>(param) else { return Counts { changed: 0, failed: 0 } }
     let failed: i32 = 0
     provide { std.Unsafe } {
-        provide { Host } {
+        provide { Host, blender.libm.F32, blender.libm.F64 } {
             failed = p.construct(commands, corners, uvs, aspect_y, fill_holes, topology_from_uvs, h)
         }
     }
@@ -3247,7 +3241,7 @@ pub fn export_lscm_begin(
 ) {
     let .Some(p) = std.hot.try_box_take<Param>(param) else { return }
     provide { std.Unsafe } {
-        provide { Host } {
+        provide { Host, blender.libm.F32, blender.libm.F64 } {
             for i in 0..p.charts.len() {
                 p.charts[i].backup_uvs(mut p.mesh, uvs)
                 p.charts[i].begin_lscm(mut p.mesh, live, abf, use_original_bounds, h)
@@ -3262,7 +3256,7 @@ pub fn export_lscm_solve(param: u64, uvs: [f32], aspect_y: f32, h: Hooks) -> Cou
     let counts = Counts { changed: 0, failed: 0 }
     let .Some(p) = std.hot.try_box_take<Param>(param) else { return counts }
     provide { std.Unsafe } {
-        provide { Host } {
+        provide { Host, blender.libm.F32, blender.libm.F64 } {
             counts = p.solve_lscm(uvs, aspect_y, h)
         }
     }
@@ -3274,7 +3268,7 @@ pub fn export_lscm_solve(param: u64, uvs: [f32], aspect_y: f32, h: Hooks) -> Cou
 pub fn export_lscm_end(param: u64, h: Hooks) {
     let .Some(p) = std.hot.try_box_take<Param>(param) else { return }
     provide { std.Unsafe } {
-        provide { Host } {
+        provide { Host, blender.libm.F32, blender.libm.F64 } {
             for i in 0..p.charts.len() {
                 p.charts[i].end_lscm(h)
             }
@@ -3289,12 +3283,12 @@ pub fn export_stretch_begin(param: u64, uvs: [f32]) {
 }
 
 @export("bld_uv_parametrizer_stretch_iter")
-pub fn export_stretch_iter(param: u64, h: Hooks) {
+pub fn export_stretch_iter(param: u64) {
     let .Some(p) = std.hot.try_box_take<Param>(param) else { return }
     provide { std.Unsafe } {
-        provide { Host } {
+        provide { blender.libm.F32, blender.libm.F64 } {
             for i in 0..p.charts.len() {
-                p.charts[i].minimize_stretch(mut p.mesh, mut p.random, h)
+                p.charts[i].minimize_stretch(mut p.mesh, mut p.random)
             }
         }
     }
@@ -3302,11 +3296,11 @@ pub fn export_stretch_iter(param: u64, h: Hooks) {
 }
 
 @export("bld_uv_parametrizer_original_bounds")
-pub fn export_original_bounds(param: u64, h: Hooks) {
+pub fn export_original_bounds(param: u64) {
     let .Some(p) = std.hot.try_box_take<Param>(param) else { return }
     provide { std.Unsafe } {
-        provide { Host } {
-            p.fit_original_bounds(h)
+        provide { blender.libm.F32, blender.libm.F64 } {
+            p.fit_original_bounds()
         }
     }
     let _ = std.hot.try_box_put(param, move p)
@@ -3398,12 +3392,12 @@ pub fn export_chart_place(param: u64, chart: u64, matrix: [f32], before: [f32], 
 }
 
 @export("bld_uv_parametrizer_slim_prepare")
-pub fn export_slim_prepare(param: u64, chart: u64, use_original_bounds: bool, h: Hooks) -> SlimSizes {
+pub fn export_slim_prepare(param: u64, chart: u64, use_original_bounds: bool) -> SlimSizes {
     let sizes = SlimSizes { verts: 0, faces: 0, edges: 0, boundary: 0, pins: 0 }
     let .Some(p) = std.hot.try_box_take<Param>(param) else { return sizes }
     provide { std.Unsafe } {
-        provide { Host } {
-            sizes = p.charts[chart].prepare_slim(mut p.mesh, use_original_bounds, h)
+        provide { blender.libm.F32, blender.libm.F64 } {
+            sizes = p.charts[chart].prepare_slim(mut p.mesh, use_original_bounds)
         }
     }
     let _ = std.hot.try_box_put(param, move p)

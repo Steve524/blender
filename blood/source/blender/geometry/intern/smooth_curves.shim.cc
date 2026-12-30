@@ -4,8 +4,6 @@
 
 /* C++ side of `smooth_curves.blood`: threading, and reading and writing the curves. */
 
-#include <cmath>
-
 #include "BKE_attribute_math.hh"
 #include "BKE_curves.hh"
 #include "BKE_curves_utils.hh"
@@ -22,11 +20,6 @@
 #include "blender_blood.h"
 
 namespace blender::geometry {
-
-static double hook_exp(const double x)
-{
-  return exp(x);
-}
 
 void gaussian_blur_1D(const GSpan src,
                       const int iterations,
@@ -55,8 +48,11 @@ void gaussian_blur_1D(const GSpan src,
   const Span<float> influence = single_influence ? Span<float>(&*single_influence, 1) :
                                                    Span<float>(influences);
 
-  const blender_smooth_curves_Options options = {
-      iterations, smooth_ends, keep_shape, is_cyclic, uint64_t(hook_exp)};
+  blender_smooth_curves_Options options = {};
+  options.iterations = iterations;
+  options.smooth_ends = smooth_ends;
+  options.keep_shape = keep_shape;
+  options.cyclic = is_cyclic;
   const int64_t size = type.size / sizeof(float);
   Array<double> total_weight(src.size());
   threading::parallel_for(IndexRange(src.size()), 1024, [&](const IndexRange range) {

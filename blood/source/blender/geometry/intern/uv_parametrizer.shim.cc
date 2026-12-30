@@ -73,27 +73,6 @@ static void hook_fit_box(const float *points, size_t points_len, float *sin_cos,
   sin_cos[1] = result[1];
 }
 
-static float hook_asin(float x)
-{
-  return asinf(x);
-}
-static float hook_sin(float x)
-{
-  return sinf(x);
-}
-static float hook_cos(float x)
-{
-  return cosf(x);
-}
-static double hook_sin_double(double x)
-{
-  return sin(x);
-}
-static double hook_cos_double(double x)
-{
-  return cos(x);
-}
-
 static void hook_sin_cos_all(const float *angles,
                              size_t len,
                              float *sines,
@@ -165,15 +144,10 @@ static void hook_solver_get(uint64_t solver, double *values, size_t len)
 
 static Hooks hooks_for(ParamHandle *phandle)
 {
-  Hooks hooks;
+  Hooks hooks = {};
   hooks.fill_data = uint64_t(phandle);
   hooks.fill = uint64_t(hook_fill);
   hooks.fit_box = uint64_t(hook_fit_box);
-  hooks.asin_f32 = uint64_t(hook_asin);
-  hooks.sin_f32 = uint64_t(hook_sin);
-  hooks.cos_f32 = uint64_t(hook_cos);
-  hooks.sin_f64 = uint64_t(hook_sin_double);
-  hooks.cos_f64 = uint64_t(hook_cos_double);
   hooks.sin_cos_all = uint64_t(hook_sin_cos_all);
   hooks.solver_new = uint64_t(hook_solver_new);
   hooks.solver_delete = uint64_t(hook_solver_delete);
@@ -281,7 +255,7 @@ void uv_parametrizer_face_add(ParamHandle *phandle,
   PChart &data = *phandle->construction_chart;
   data.commands.append({key, uint(nverts), false});
   for (int i = 0; i < nverts; i++) {
-    Corner corner;
+    Corner corner = {};
     corner.key = vkeys[i];
     corner.co[0] = co[i][0];
     corner.co[1] = co[i][1];
@@ -410,8 +384,7 @@ void uv_parametrizer_stretch_blend(ParamHandle *phandle, float blend)
 void uv_parametrizer_stretch_iter(ParamHandle *phandle)
 {
   BLI_assert(phandle->state == PHANDLE_STATE_STRETCH);
-  const Hooks hooks = hooks_for(phandle);
-  bld_uv_parametrizer_stretch_iter(param_of(phandle), &hooks);
+  bld_uv_parametrizer_stretch_iter(param_of(phandle));
 }
 
 void uv_parametrizer_stretch_end(ParamHandle *phandle)
@@ -481,8 +454,7 @@ void uv_parametrizer_pack(ParamHandle *handle, const UVPackIsland_Params &params
 
 void uv_parametrizer_original_bounds(ParamHandle *phandle)
 {
-  const Hooks hooks = hooks_for(phandle);
-  bld_uv_parametrizer_original_bounds(param_of(phandle), &hooks);
+  bld_uv_parametrizer_original_bounds(param_of(phandle));
 }
 
 void uv_parametrizer_average(ParamHandle *phandle, bool ignore_pinned, bool scale_uv, bool shear)
@@ -527,11 +499,10 @@ static void slim_transfer_data_to_slim(ParamHandle *phandle,
   phandle->slim_mt = mt;
 
   const uint64_t param = param_of(phandle);
-  const Hooks hooks = hooks_for(phandle);
   for (int i = 0; i < phandle->ncharts; i++) {
     slim::MatrixTransferChart &chart = mt->charts[i];
     const blender_uv_parametrizer_SlimSizes sizes = bld_uv_parametrizer_slim_prepare(
-        param, i, use_original_bounds, &hooks);
+        param, i, use_original_bounds);
     chart.verts_num = sizes.verts;
     chart.faces_num = sizes.faces;
     chart.edges_num = sizes.edges;

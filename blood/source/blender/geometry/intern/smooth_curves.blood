@@ -20,12 +20,6 @@ pub struct Options {
     /// Stops the points from severely deforming.
     pub keep_shape: bool
     pub cyclic: bool
-    /// The C function `exp`, so that results are the same to the last bit.
-    pub exp: u64
-}
-
-extern service Host {
-    @indirect fn call_f64(fp: u64, x: f64) -> f64
 }
 
 /// Weights of the points that are `iterations` away, then of the ones that are closer.
@@ -47,14 +41,14 @@ priv struct Kernel {
     w2: f64
 }
 
-priv fn Kernel.new(o: Options) -> Kernel needs { Host } {
+priv fn Kernel.new(o: Options) -> Kernel needs { blender.libm.F64 } {
     let i = o.iterations.to_i64()
     if !o.keep_shape {
         return Kernel { n_half: i * i / 4 + 2 * i + 12, w: 1.0, w2: 0.0 }
     }
     let n_half = i * i / 8 + i
     let exponent = (2 * i * i).to_f64() / (n_half * 3).to_f64()
-    Kernel { n_half: n_half, w: 2.0, w2: 1.0 / SQRT3 * Host.call_f64(o.exp, exponent) }
+    Kernel { n_half: n_half, w: 2.0, w2: 1.0 / SQRT3 * blender.libm.F64.exp(exponent) }
 }
 
 /// Goes from the weight at `offset` to the one a point closer.
@@ -169,7 +163,7 @@ priv fn blur(
     o: Options,
     mut sums: [f64],
     mut result: [f32]
-) needs { Host } {
+) needs { blender.libm.F64 } {
     let p = Part.new(start, sums.len(), src.len() / size, o)
     for at in p.from..p.to {
         for k in 0..size {
@@ -280,7 +274,7 @@ pub fn export_blur(
     mut result: [f32]
 ) {
     provide { std.Unsafe } {
-        provide { Host } {
+        provide { blender.libm.F64 } {
             // Constant sizes, so that the loops over them get unrolled.
             if size == 1 {
                 blur(src, 1, start, influence, o, mut sums, mut result)

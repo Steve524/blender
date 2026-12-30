@@ -195,23 +195,6 @@ static void hook_advance(uint64_t data, float reduction)
   *params.progress = 1.0f - (1.0f - *params.progress) * reduction;
 }
 
-static double hook_sin(double x)
-{
-  return sin(x);
-}
-static double hook_cos(double x)
-{
-  return cos(x);
-}
-static float hook_cos_float(float x)
-{
-  return cosf(x);
-}
-static float hook_atan2(float y, float x)
-{
-  return atan2f(y, x);
-}
-
 /** \} */
 
 float pack_islands(const Span<PackIsland *> islands, const UVPackIsland_Params &params)
@@ -255,7 +238,7 @@ float pack_islands(const Span<PackIsland *> islands, const UVPackIsland_Params &
   p.merge_overlap = params.merge_overlap;
   p.has_progress = params.progress != nullptr;
 
-  HookData hook_data;
+  HookData hook_data = {};
   hook_data.params = &params;
   hook_data.arena = BLI_memarena_new(BLI_MEMARENA_STD_BUFSIZE, __func__);
   hook_data.heap = BLI_heap_new();
@@ -268,10 +251,6 @@ float pack_islands(const Span<PackIsland *> islands, const UVPackIsland_Params &
   hooks.pack_boxes = uint64_t(hook_pack_boxes);
   hooks.is_cancelled = uint64_t(hook_is_cancelled);
   hooks.advance = uint64_t(hook_advance);
-  hooks.sin_f64 = uint64_t(hook_sin);
-  hooks.cos_f64 = uint64_t(hook_cos);
-  hooks.cos_f32 = uint64_t(hook_cos_float);
-  hooks.atan2_f32 = uint64_t(hook_atan2);
 
   const float scale = bld_uv_pack_islands(data.data(),
                                           data.size(),

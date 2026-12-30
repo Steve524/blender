@@ -3,6 +3,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-of: source/blender/blenkernel/intern/curve_poly.cc@26bd69da07a835f215a1dcb9837d07b50037fc65
+// port-uses: source/blender/blenlib/BLI_math_vector.hh@efae354f17f64ace2a1e02b7425aec06a12cfc17
+// port-uses: source/blender/blenlib/intern/math_vector.cc@e9e556092168708ac542509aa097be61785fc2a5
+// port-uses: source/blender/blenlib/intern/math_rotation.cc@43ba440b76b16cb41b798a974e729d57a4a8f3f3
 
 namespace blender.curve_poly
 
@@ -10,19 +13,6 @@ const PI: f64 = 3.14159265358979323846
 
 /// Lengths below this are treated as zero.
 const EPSILON: f32 = 1.0e-9
-
-/// C math functions, so that results are the same to the last bit.
-@repr(C)
-@derive(Copy)
-pub struct Trig {
-    pub sin: u64
-    pub cos: u64
-    pub asin: u64
-}
-
-extern service Host {
-    @indirect fn call_f32(fp: u64, x: f32) -> f32
-}
 
 // ---------------------------------------------------------------------------------------------
 // Vectors
@@ -71,33 +61,33 @@ priv fn normalize_by_factor(a: [f32; 3]) -> [f32; 3] {
     if squared > 1.0e-35 { scale(a, 1.0 / squared.sqrt()) } else { [0.0, 0.0, 0.0] }
 }
 
-priv fn safe_asin(x: f32, trig: Trig) -> f32 needs { Host } {
+priv fn safe_asin(x: f32) -> f32 needs { blender.libm.F32 } {
     let clamped = x
     if clamped < -1.0 {
         clamped = -1.0
     } else if clamped > 1.0 {
         clamped = 1.0
     }
-    Host.call_f32(trig.asin, clamped)
+    blender.libm.F32.asin(clamped)
 }
 
 /// The angle between two unit vectors.
-priv fn angle_normalized(a: [f32; 3], b: [f32; 3], trig: Trig) -> f32 needs { Host } {
+priv fn angle_normalized(a: [f32; 3], b: [f32; 3]) -> f32 needs { blender.libm.F32 } {
     if dot(a, b) >= 0.0 {
-        return 2.0 * safe_asin(length(sub(a, b)) / 2.0, trig)
+        return 2.0 * safe_asin(length(sub(a, b)) / 2.0)
     }
-    PI.to_f32() - 2.0 * safe_asin(length(add(a, b)) / 2.0, trig)
+    PI.to_f32() - 2.0 * safe_asin(length(add(a, b)) / 2.0)
 }
 
 /// The angle from `b` to `a` around an axis, from zero to a full turn.
-priv fn angle_signed_on_axis(a: [f32; 3], b: [f32; 3], axis: [f32; 3], trig: Trig) -> f32 needs { Host } {
+priv fn angle_signed_on_axis(a: [f32; 3], b: [f32; 3], axis: [f32; 3]) -> f32 needs { blender.libm.F32 } {
     let flat_a = add(a, scale(axis, -dot(a, axis)))
     let flat_b = add(b, scale(axis, -dot(b, axis)))
-    let angle = angle_normalized(normalize_by_factor(flat_a), normalize_by_factor(flat_b), trig)
+    let angle = angle_normalized(normalize_by_factor(flat_a), normalize_by_factor(flat_b))
     if dot(cross(flat_b, flat_a), axis) < 0.0 { (PI * 2.0).to_f32() - angle } else { angle }
 }
 
-priv fn rotate_around_axis(direction: [f32; 3], axis: [f32; 3], angle: f32, trig: Trig) -> [f32; 3] needs { Host } {
+priv fn rotate_around_axis(direction: [f32; 3], axis: [f32; 3], angle: f32) -> [f32; 3] needs { blender.libm.F32 } {
     let epsilon: f32 = 1.1920929e-7
     if angle == 0.0 {
         return direction
@@ -108,8 +98,8 @@ priv fn rotate_around_axis(direction: [f32; 3], axis: [f32; 3], angle: f32, trig
     let along = scale(axis, dot(direction, axis))
     let across = sub(direction, along)
     let side = cross(axis, across)
-    let cos = Host.call_f32(trig.cos, angle)
-    let sin = Host.call_f32(trig.sin, angle)
+    let cos = blender.libm.F32.cos(angle)
+    let sin = blender.libm.F32.sin(angle)
     add(add(along, scale(across, cos)), scale(side, sin))
 }
 
@@ -227,24 +217,24 @@ pub fn normals_z_up(tangents: [[f32; 3]], mut normals: [[f32; 3]]) {
 }
 
 /// Rotates the last normal in the same way the tangent has been rotated.
-priv fn next_normal(normal: [f32; 3], last_tangent: [f32; 3], tangent: [f32; 3], trig: Trig) -> [f32; 3] needs { Host } {
+priv fn next_normal(normal: [f32; 3], last_tangent: [f32; 3], tangent: [f32; 3]) -> [f32; 3] needs { blender.libm.F32 } {
     if is_zero(last_tangent) || is_zero(tangent) {
         return normal
     }
-    let angle = angle_normalized(last_tangent, tangent, trig)
+    let angle = angle_normalized(last_tangent, tangent)
     if angle != 0.0 {
         let axis = normalize(cross(last_tangent, tangent))
         if !is_zero(axis) {
             // Rotating the previous normal each time collects small errors, so it has to be
             // normalized again (see #121169).
-            return normalize(rotate_around_axis(normal, axis, angle, trig))
+            return normalize(rotate_around_axis(normal, axis, angle))
         }
     }
     normal
 }
 
 /// Normals with the least twist along the curve.
-pub fn normals_minimum(tangents: [[f32; 3]], cyclic: bool, mut normals: [[f32; 3]], trig: Trig) needs { Host } {
+pub fn normals_minimum(tangents: [[f32; 3]], cyclic: bool, mut normals: [[f32; 3]]) needs { blender.libm.F32 } {
     let n = normals.len()
     if n == 0 {
         return
@@ -252,7 +242,7 @@ pub fn normals_minimum(tangents: [[f32; 3]], cyclic: bool, mut normals: [[f32; 3
     let normal = normal_z_up(tangents[0])
     normals[0] = normal
     for i in 1..n {
-        normal = next_normal(normal, tangents[i - 1], tangents[i], trig)
+        normal = next_normal(normal, tangents[i - 1], tangents[i])
         normals[i] = normal
     }
     if !cyclic {
@@ -260,8 +250,8 @@ pub fn normals_minimum(tangents: [[f32; 3]], cyclic: bool, mut normals: [[f32; 3
     }
 
     // How much the first normal differs from the one that was carried around the whole curve.
-    let carried = next_normal(normal, tangents[n - 1], tangents[0], trig)
-    let correction = angle_signed_on_axis(normals[0], carried, tangents[0], trig)
+    let carried = next_normal(normal, tangents[n - 1], tangents[0])
+    let correction = angle_signed_on_axis(normals[0], carried, tangents[0])
     if correction.to_f64() > PI {
         correction = (correction.to_f64() - 2.0 * PI).to_f32()
     }
@@ -270,7 +260,7 @@ pub fn normals_minimum(tangents: [[f32; 3]], cyclic: bool, mut normals: [[f32; 3
     let step = correction / n.to_f32()
     for i in 0..n {
         if !is_zero(tangents[i]) {
-            normals[i] = rotate_around_axis(normals[i], tangents[i], step * i.to_f32(), trig)
+            normals[i] = rotate_around_axis(normals[i], tangents[i], step * i.to_f32())
         }
     }
 }
@@ -289,10 +279,10 @@ pub fn export_normals_z_up(tangents: [[f32; 3]], mut normals: [[f32; 3]]) {
 }
 
 @export("bld_curve_poly_normals_minimum")
-pub fn export_normals_minimum(tangents: [[f32; 3]], cyclic: bool, mut normals: [[f32; 3]], trig: Trig) {
+pub fn export_normals_minimum(tangents: [[f32; 3]], cyclic: bool, mut normals: [[f32; 3]]) {
     provide { std.Unsafe } {
-        provide { Host } {
-            normals_minimum(tangents, cyclic, mut normals, trig)
+        provide { blender.libm.F32 } {
+            normals_minimum(tangents, cyclic, mut normals)
         }
     }
 }

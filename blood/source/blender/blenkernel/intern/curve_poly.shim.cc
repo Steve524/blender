@@ -4,8 +4,6 @@
 
 /* C++ side of `curve_poly.blood`. */
 
-#include <cmath>
-
 #include "BKE_curves.hh"
 
 #include "blender_blood.h"
@@ -14,21 +12,6 @@ namespace blender::bke::curves::poly {
 
 using Float3 = float (*)[3];
 using ConstFloat3 = const float (*)[3];
-
-static float hook_sin(const float x)
-{
-  return sinf(x);
-}
-
-static float hook_cos(const float x)
-{
-  return cosf(x);
-}
-
-static float hook_asin(const float x)
-{
-  return asinf(x);
-}
 
 void calculate_tangents(const Span<float3> positions,
                         const bool is_cyclic,
@@ -54,14 +37,11 @@ void calculate_normals_minimum(const Span<float3> tangents,
                                MutableSpan<float3> normals)
 {
   BLI_assert(normals.size() == tangents.size());
-  const blender_curve_poly_Trig trig = {
-      uint64_t(hook_sin), uint64_t(hook_cos), uint64_t(hook_asin)};
   bld_curve_poly_normals_minimum(ConstFloat3(tangents.data()),
                                  tangents.size(),
                                  cyclic,
                                  Float3(normals.data()),
-                                 normals.size(),
-                                 &trig);
+                                 normals.size());
 }
 
 }  // namespace blender::bke::curves::poly

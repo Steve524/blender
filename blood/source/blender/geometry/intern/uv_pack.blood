@@ -3,10 +3,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-of: source/blender/geometry/intern/uv_pack.cc@74a81c1710dbd5f1c08bc130f9eaa89edd9fe703
+// port-uses: source/blender/geometry/GEO_uv_pack.hh@3d1dfe5787eb8dab4db3dba3257c3c7a826e6ba0
 
 // `PackIsland` stays a C++ class, which only collects triangles. Its shim passes all islands at
-// once, and gets a placement for each. `Host` has what still comes from C++: hulls, the box
-// packer, and the C math functions, so that results are the same to the last bit.
+// once, and gets a placement for each. `Host` has what still comes from C++: hulls and the box
+// packer.
 
 namespace blender.uv_pack
 
@@ -77,10 +78,6 @@ pub struct Hooks {
     pub pack_boxes: u64
     pub is_cancelled: u64
     pub advance: u64
-    pub sin_f64: u64
-    pub cos_f64: u64
-    pub cos_f32: u64
-    pub atan2_f32: u64
 }
 
 extern service Host {
@@ -94,9 +91,6 @@ extern service Host {
     @indirect fn is_cancelled(fp: u64, data: u64) -> bool
     /// Shrinks the work that is left by a factor.
     @indirect fn advance(fp: u64, data: u64, reduction: f32)
-    @indirect fn call_f32(fp: u64, x: f32) -> f32
-    @indirect fn call2_f32(fp: u64, y: f32, x: f32) -> f32
-    @indirect fn call_f64(fp: u64, x: f64) -> f64
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -152,9 +146,9 @@ priv fn transformation(sine: f64, cosine: f64, scale: f32, aspect_y: f32) -> Mat
     }
 }
 
-priv fn transformation_for(angle: f32, scale: f32, aspect_y: f32, h: Hooks) -> Matrix needs { Host } {
-    let cosine = Host.call_f64(h.cos_f64, angle.to_f64())
-    let sine = Host.call_f64(h.sin_f64, angle.to_f64())
+priv fn transformation_for(angle: f32, scale: f32, aspect_y: f32) -> Matrix needs { blender.libm.F64 } {
+    let cosine = blender.libm.F64.cos(angle.to_f64())
+    let sine = blender.libm.F64.sin(angle.to_f64())
     transformation(sine, cosine, scale, aspect_y)
 }
 
@@ -481,11 +475,11 @@ priv fn Island.add_polygon(mut i: Island, points: Vec<[f32; 2]>, h: Hooks) needs
 }
 
 /// Turns a placement into the values that the caller uses.
-priv fn Island.place(mut i: Island, scale: f32, placement: Placement, h: Hooks) needs { Host } {
+priv fn Island.place(mut i: Island, scale: f32, placement: Placement) needs { blender.libm.F32, blender.libm.F64 } {
     // The angle is only used for output, so differences between platforms are harmless.
-    i.angle = placement.rotation + Host.call2_f32(h.atan2_f32, i.pre_rotate[0], i.pre_rotate[1])
-    let cosine = Host.call_f64(h.cos_f64, placement.rotation.to_f64())
-    let sine = Host.call_f64(h.sin_f64, placement.rotation.to_f64())
+    i.angle = placement.rotation + blender.libm.F32.atan2(i.pre_rotate[0], i.pre_rotate[1])
+    let cosine = blender.libm.F64.cos(placement.rotation.to_f64())
+    let sine = blender.libm.F64.sin(placement.rotation.to_f64())
     let s = scale.to_f64()
     let a = i.aspect_y.to_f64()
     let inverse = Matrix {
@@ -504,7 +498,7 @@ priv fn Island.place(mut i: Island, scale: f32, placement: Placement, h: Hooks) 
 
 /// Distance from the pivot to the top-right corner of the bounds. Only exact for turns of 90
 /// degrees. For others it is an upper bound.
-priv fn Island.diagonal_support(i: Island, scale: f32, rotation: f32, margin: f32, h: Hooks) -> [f32; 2] needs { Host } {
+priv fn Island.diagonal_support(i: Island, scale: f32, rotation: f32, margin: f32) -> [f32; 2] needs { blender.libm.F64 } {
     let half = i.half_diagonal
     if rotation == -2.0 * QUARTER_TURN || rotation == 0.0 || rotation == 2.0 * QUARTER_TURN {
         return [half[0] * scale + margin, half[1] * scale + margin]
@@ -512,7 +506,7 @@ priv fn Island.diagonal_support(i: Island, scale: f32, rotation: f32, margin: f3
     if rotation == -QUARTER_TURN || rotation == QUARTER_TURN || rotation == 270.0 * DEGREE {
         return [half[1] / i.aspect_y * scale + margin, half[0] * i.aspect_y * scale + margin]
     }
-    let r = transformation_for(rotation, scale, i.aspect_y, h).apply(half)
+    let r = transformation_for(rotation, scale, i.aspect_y).apply(half)
     let x = r[0].abs()
     let y = r[1].abs()
     [x + y * 0.7071 + margin, x * 0.7071 + y + margin]
@@ -769,7 +763,7 @@ const SQUARES_26: [f32; 78] = [
 ]
 
 /// Frits Göbel, 1979.
-priv fn pack_gobel(boxes: [Aabb], scale: f32, m: i64, mut placements: Vec<Placement>, h: Hooks) needs { Host } {
+priv fn pack_gobel(boxes: [Aabb], scale: f32, m: i64, mut placements: Vec<Placement>) needs { blender.libm.F32 } {
     let half: f32 = 0.5
     let root = half.sqrt()
     let diagonal_start = m * (m + 1) + 1
@@ -791,7 +785,7 @@ priv fn pack_gobel(boxes: [Aabb], scale: f32, m: i64, mut placements: Vec<Placem
             r.at[1] -= scale
         } else if i > diagonal_start {
             r.rotation = 45.0 * DEGREE
-            let cosine = Host.call_f32(h.cos_f32, r.rotation)
+            let cosine = blender.libm.F32.cos(r.rotation)
             let along = (((i - m * (m + 1)).to_f32() - 1.5) * cosine + 1.0) * scale
             r.at = [along, along]
         }
@@ -831,9 +825,8 @@ priv fn pack_optimal(
     boxes: [Aabb],
     p: Params,
     mut placements: Vec<Placement>,
-    mut extent: Rect,
-    h: Hooks
-) needs { Host } {
+    mut extent: Rect
+) needs { blender.libm.F32 } {
     if p.shape_method == SHAPE_AABB || p.target_aspect_y != 1.0 || p.rotate_method != ROTATION_ANY {
         return
     }
@@ -868,7 +861,7 @@ priv fn pack_optimal(
             let size = square * ((a + 1).to_f32() + half.sqrt())
             if is_larger(extent, rect_to(size, size), p) {
                 extent = rect_to(size, size)
-                pack_gobel(boxes, square, a, mut placements, h)
+                pack_gobel(boxes, square, a, mut placements)
             }
             return
         }
@@ -1065,10 +1058,9 @@ priv fn Occupancy.write_island(
     island: Island,
     placement: Placement,
     scale: f32,
-    margin: f32,
-    h: Hooks
-) needs { Host } {
-    let m = transformation_for(placement.rotation, scale, island.aspect_y, h)
+    margin: f32
+) needs { blender.libm.F64 } {
+    let m = transformation_for(placement.rotation, scale, island.aspect_y)
     let delta = sub2(placement.at, m.apply(island.pivot))
     for k in 0..island.corners.len() / 3 {
         let a = add2(m.apply(island.corners[k * 3]), delta)
@@ -1125,17 +1117,16 @@ priv fn Occupancy.find_place(
     scale: f32,
     rotation: f32,
     margin: f32,
-    target_aspect_y: f32,
-    h: Hooks
-) -> Placement needs { Host } {
+    target_aspect_y: f32
+) -> Placement needs { blender.libm.F64 } {
     let pixel = 1.0 / t.resolution
     let root = target_aspect_y.sqrt()
     let scan_x = to_int(scan_line.to_f32() * root)
     let scan_y = to_int(scan_line.to_f32() / root)
-    let m = transformation_for(rotation, scale, island.aspect_y, h)
-    let support = island.diagonal_support(scale, rotation, margin, h)
+    let m = transformation_for(rotation, scale, island.aspect_y)
+    let support = island.diagonal_support(scale, rotation, margin)
     // Without margin, as this tracks the top-right corner.
-    let corner = island.diagonal_support(scale, rotation, 0.0, h)
+    let corner = island.diagonal_support(scale, rotation, 0.0)
 
     // First horizontally, using "less-than".
     let i = to_int(std.f32.ceil((2.0 * corner[0] + margin) * t.resolution))
@@ -1172,9 +1163,9 @@ priv struct SquareFinder {
 }
 
 /// Tries a rotation, and returns the size of its square.
-priv fn SquareFinder.try_angle(mut t: SquareFinder, angle: f32, h: Hooks) -> f32 needs { Host } {
-    let x = Host.call_f64(h.cos_f64, angle.to_f64()).to_f32()
-    let y = Host.call_f64(h.sin_f64, angle.to_f64()).to_f32()
+priv fn SquareFinder.try_angle(mut t: SquareFinder, angle: f32) -> f32 needs { blender.libm.F64 } {
+    let x = blender.libm.F64.cos(angle.to_f64()).to_f32()
+    let y = blender.libm.F64.sin(angle.to_f64()).to_f32()
     let r = Rect { xmin: std.f32.MAX, xmax: -std.f32.MAX, ymin: std.f32.MAX, ymax: -std.f32.MAX }
     for p in t.points {
         r.include([p[0] * x + p[1] * y, -p[0] * y + p[1] * x])
@@ -1199,9 +1190,9 @@ priv fn SquareFinder.search(
     angle1: f32,
     size1: f32,
     h: Hooks
-) needs { Host } {
+) needs { blender.libm.F64 } {
     let mid = (angle0 + angle1) * 0.5
-    let mid_size = t.try_angle(mid, h)
+    let mid_size = t.try_angle(mid)
     let separation = angle1 - angle0
     if separation < 0.002 * DEGREE {
         return
@@ -1226,7 +1217,7 @@ priv fn rotate_inside_square(
     mut placements: Vec<Placement>,
     mut extent: Rect,
     h: Hooks
-) -> bool needs { Host } {
+) -> bool needs { Host, blender.libm.F64 } {
     if boxes.len() == 0 || p.rotate_method != ROTATION_ANY {
         return false
     }
@@ -1243,7 +1234,7 @@ priv fn rotate_inside_square(
             return false
         }
         let island_scale = islands[order[i]].scale_for(scale, p)
-        let m = transformation_for(placements[i].rotation, island_scale, islands[order[i]].aspect_y, h)
+        let m = transformation_for(placements[i].rotation, island_scale, islands[order[i]].aspect_y)
         let delta = sub2(placements[i].at, m.apply(islands[order[i]].pivot))
         for c in islands[order[i]].corners {
             points.push(add2(m.apply(c), delta))
@@ -1267,7 +1258,7 @@ priv fn rotate_inside_square(
         best_bounds: rect_to(0.0, 0.0)
     }
     let half_turn = 180.0 * DEGREE
-    let size = finder.try_angle(-half_turn, h)
+    let size = finder.try_angle(-half_turn)
     finder.search(-half_turn, size, half_turn, size, h)
     if finder.best_angle == 0.0 {
         return false
@@ -1277,7 +1268,7 @@ priv fn rotate_inside_square(
     let best = finder.best_bounds
     for box in boxes {
         let i = box.index
-        let m = transformation_for(finder.best_angle, 1.0, islands[order[i]].aspect_y, h)
+        let m = transformation_for(finder.best_angle, 1.0, islands[order[i]].aspect_y)
         placements[i].rotation += finder.best_angle
         let at = m.apply(placements[i].at)
         placements[i].at = [at[0] - best.xmin, at[1] - best.ymin]
@@ -1317,7 +1308,7 @@ priv fn pack_xatlas(
     mut placements: Vec<Placement>,
     mut extent: Rect,
     h: Hooks
-) -> u64 needs { Host } {
+) -> u64 needs { Host, blender.libm.F64 } {
     if p.shape_method == SHAPE_AABB {
         return 0
     }
@@ -1346,7 +1337,7 @@ priv fn pack_xatlas(
         while traced < i {
             let k = boxes[traced].index
             let island_scale = islands[order[k]].scale_for(scale, p)
-            occupancy.write_island(islands[order[k]], found[k], island_scale, margin, h)
+            occupancy.write_island(islands[order[k]], found[k], island_scale, margin)
             traced += 1
         }
 
@@ -1377,8 +1368,7 @@ priv fn pack_xatlas(
                 island_scale,
                 rotation,
                 margin,
-                p.target_aspect_y,
-                h
+                p.target_aspect_y
             )
             if place.is_valid() {
                 break
@@ -1425,7 +1415,7 @@ priv fn pack_xatlas(
             }
         }
 
-        let top_right = add2(islands[id].diagonal_support(island_scale, place.rotation, margin, h), place.at)
+        let top_right = add2(islands[id].diagonal_support(island_scale, place.rotation, margin), place.at)
         new_extent.xmax = larger(top_right[0], new_extent.xmax)
         new_extent.ymax = larger(top_right[1], new_extent.ymax)
         if i >= square_milestone && !is_larger(extent, new_extent, p) {
@@ -1520,7 +1510,7 @@ priv fn pack_scaled(
     p: Params,
     mut placements: Vec<Placement>,
     h: Hooks
-) -> f32 needs { Host } {
+) -> f32 needs { Host, blender.libm.F32, blender.libm.F64 } {
     let count = order.len()
     let all_can_rotate = true
     let boxes: Vec<Aabb> = Vec.with_capacity(count)
@@ -1585,7 +1575,7 @@ priv fn pack_scaled(
     )
     let fast_extent = extent
     if locked_count == 0 {
-        pack_optimal(all[..slow_count], p, mut placements, mut extent, h)
+        pack_optimal(all[..slow_count], p, mut placements, mut extent)
         pack_boxes_2d(all[..slow_count], p, mut placements, mut extent, h)
     }
     let shape_count = pack_xatlas(
@@ -1642,7 +1632,7 @@ priv fn pack_to_fit(
     rescale_margin: bool,
     p: Params,
     h: Hooks
-) -> f32 needs { Host } {
+) -> f32 needs { Host, blender.libm.F32, blender.libm.F64 } {
     // Smaller scales are unlikely to fit, and destroy information in existing UVs.
     let least_scale: f32 = 1.0e-5
     let low: f32 = 0.0
@@ -1708,14 +1698,14 @@ priv fn pack_to_fit(
     if has_best {
         for k in 0..order.len() {
             let scale = islands[order[k]].scale_for(low, p)
-            islands[order[k]].place(scale, best[k], h)
+            islands[order[k]].place(scale, best[k])
         }
     }
     low
 }
 
 /// Packs the islands that `order` lists, and returns the scale for those that can scale.
-priv fn pack_list(mut islands: Vec<Island>, order: Vec<u64>, p: Params, h: Hooks) -> f32 needs { Host } {
+priv fn pack_list(mut islands: Vec<Island>, order: Vec<u64>, p: Params, h: Hooks) -> f32 needs { Host, blender.libm.F32, blender.libm.F64 } {
     if order.is_empty() {
         return 1.0
     }
@@ -1758,7 +1748,7 @@ priv fn pack_list(mut islands: Vec<Island>, order: Vec<u64>, p: Params, h: Hooks
     let placements: Vec<Placement> = Vec.filled(order.len(), NOWHERE)
     let size = pack_scaled(islands, order, 1.0, margin, p, mut placements, h)
     for k in 0..order.len() {
-        islands[order[k]].place(1.0, placements[k], h)
+        islands[order[k]].place(1.0, placements[k])
     }
     if scale_count > 0 && size > 1.0e-14 { p.target_extent / size } else { 1.0 }
 }
@@ -1918,7 +1908,7 @@ priv struct Merge {
 }
 
 /// Merges islands that overlap, packs those, and gives the parts the placement of the whole.
-priv fn pack_merged(mut islands: Vec<Island>, p: Params, h: Hooks) -> f32 needs { Host } {
+priv fn pack_merged(mut islands: Vec<Island>, p: Params, h: Hooks) -> f32 needs { Host, blender.libm.F32, blender.libm.F64 } {
     let count = islands.len()
     let order: Vec<u64> = []
     let merges: Vec<Merge> = []
@@ -1967,7 +1957,7 @@ priv fn pack_merged(mut islands: Vec<Island>, p: Params, h: Hooks) -> f32 needs 
 
 /// Packs islands, and returns the scale for those that can scale. `corners` has the triangles of
 /// all islands.
-priv fn pack(mut data: [IslandData], corners: [[f32; 2]], p: Params, h: Hooks) -> f32 needs { Host } {
+priv fn pack(mut data: [IslandData], corners: [[f32; 2]], p: Params, h: Hooks) -> f32 needs { Host, blender.libm.F32, blender.libm.F64 } {
     let islands: Vec<Island> = Vec.with_capacity(data.len())
     let order: Vec<u64> = Vec.with_capacity(data.len())
     let first: u64 = 0
@@ -1998,7 +1988,7 @@ priv fn pack(mut data: [IslandData], corners: [[f32; 2]], p: Params, h: Hooks) -
 pub fn export_pack(mut data: [IslandData], corners: [[f32; 2]], p: Params, h: Hooks) -> f32 {
     let scale: f32 = 1.0
     provide { std.Unsafe } {
-        provide { Host } {
+        provide { Host, blender.libm.F32, blender.libm.F64 } {
             scale = pack(mut data, corners, p, h)
         }
     }
