@@ -1,0 +1,399 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenkernel/intern/curve_bezier.cc@dec60846dee1e870bf3e93e43137380c1997a113
+
+// The threading, and the interpolation of attributes of any type, are in the C++ shim.
+
+namespace blender.curve_bezier
+
+// `HandleType`.
+const AUTO: i8 = 1
+const VECTOR: i8 = 2
+const ALIGN: i8 = 3
+
+@inline
+priv fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0] + b[0], a[1] + b[1], a[2] + b[2]] }
+
+@inline
+priv fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+
+@inline
+priv fn scale(a: [f32; 3], f: f32) -> [f32; 3] { [a[0] * f, a[1] * f, a[2] * f] }
+
+@inline
+priv fn divide(a: [f32; 3], f: f32) -> [f32; 3] { [a[0] / f, a[1] / f, a[2] / f] }
+
+@inline
+priv fn dot(a: [f32; 3], b: [f32; 3]) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+
+@inline
+priv fn length(a: [f32; 3]) -> f32 { dot(a, a).sqrt() }
+
+/// Also true for NaN, as upstream.
+@inline
+priv fn is_zero(a: [f32; 3]) -> bool { !(a[0].abs() > 0.0 || a[1].abs() > 0.0 || a[2].abs() > 0.0) }
+
+/// Tiny vectors become zero.
+@inline
+priv fn normalize(a: [f32; 3]) -> [f32; 3] {
+    let squared = dot(a, a)
+    if squared > 1.0e-35 { divide(a, squared.sqrt()) } else { [0.0, 0.0, 0.0] }
+}
+
+/// `a` at zero, `b` at one.
+@inline
+priv fn interpolate(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let rest = 1.0 - t
+    [a[0] * rest + b[0] * t, a[1] * rest + b[1] * t, a[2] * rest + b[2] * t]
+}
+
+// ---------------------------------------------------------------------------------------------
+// Offsets
+
+/// Writes where the evaluated points of each segment start, and the total at the end.
+pub fn evaluated_offsets(types_left: [i8], types_right: [i8], cyclic: bool, resolution: i32, mut offsets: [i32]) {
+    let n = types_left.len()
+    offsets[0] = 0
+    if n == 1 {
+        offsets[1] = 1
+        return
+    }
+    let per_segment = if resolution < 1 { 1 } else { resolution }
+    let offset: i32 = 0
+    for i in 0..n - 1 {
+        offsets[i] = offset
+        let straight = types_right[i] == VECTOR && types_left[i + 1] == VECTOR
+        offset = offset.wrapping_add(if straight { 1 } else { per_segment })
+    }
+    offsets[n - 1] = offset
+    let straight = types_right[n - 1] == VECTOR && types_left[0] == VECTOR
+    offsets[n] = offset.wrapping_add(if cyclic && !straight { per_segment } else { 1 })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Handles
+
+/// Turns a handle to point away from the other one, and keeps its length.
+@inline
+priv fn aligned_handle(position: [f32; 3], other: [f32; 3], handle: [f32; 3]) -> [f32; 3] {
+    let distance = length(sub(handle, position))
+    let direction = normalize(sub(other, position))
+    if is_zero(direction) {
+        // The other handle is at the control point, so there is no direction to align with.
+        return handle
+    }
+    sub(position, scale(direction, distance))
+}
+
+@derive(Copy)
+pub struct Handles {
+    pub left: [f32; 3]
+    pub right: [f32; 3]
+}
+
+/// Aligns the handles with each other. They keep their lengths (unless zero) and their plane.
+@inline
+priv fn Handles.align_both(h: Handles, position: [f32; 3]) -> Handles {
+    let left = sub(h.left, position)
+    let right = sub(h.right, position)
+    let left_length = length(left)
+    let right_length = length(right)
+    if left_length == 0.0 && right_length == 0.0 {
+        return h
+    }
+    // With one handle of zero length, mirror the other.
+    if left_length == 0.0 {
+        return Handles { left: sub(position, right), right: h.right }
+    }
+    if right_length == 0.0 {
+        return Handles { left: h.left, right: sub(position, left) }
+    }
+
+    // The direction halfway between the two.
+    let halfway = add(normalize(left), normalize(right))
+    let halfway_length = length(halfway)
+    if halfway_length <= 0.0001 * (left_length + right_length) {
+        // Already aligned.
+        return h
+    }
+    halfway = divide(halfway, halfway_length)
+
+    // Project the handles on the plane of that direction.
+    let new_left = sub(left, scale(halfway, dot(left, halfway)))
+    let new_right = sub(right, scale(halfway, dot(right, halfway)))
+    Handles {
+        left: add(position, scale(normalize(new_left), left_length)),
+        right: add(position, scale(normalize(new_right), right_length))
+    }
+}
+
+/// The handles of a control point, from their types and the neighboring points.
+@inline
+priv fn Handles.calculate(
+    h: Handles,
+    type_left: i8,
+    type_right: i8,
+    position: [f32; 3],
+    previous: [f32; 3],
+    next: [f32; 3]
+) -> Handles {
+    let left = h.left
+    let right = h.right
+    if type_left == AUTO || type_right == AUTO {
+        let previous_delta = sub(position, previous)
+        let next_delta = sub(next, position)
+        let previous_length = length(previous_delta)
+        let next_length = length(next_delta)
+        if previous_length == 0.0 {
+            previous_length = 1.0
+        }
+        if next_length == 0.0 {
+            next_length = 1.0
+        }
+        let direction = add(divide(next_delta, next_length), divide(previous_delta, previous_length))
+
+        // This approximates a circular arc. The exact factor is 2.562375546255352, see
+        // https://spencermortensen.com/articles/bezier-circle/. The older value is kept for
+        // compatibility.
+        let size = length(direction) * 2.5614
+        if size != 0.0 {
+            if type_left == AUTO {
+                let most = next_length * 5.0
+                let clamped = if most < previous_length { most } else { previous_length }
+                left = add(position, scale(direction, -(clamped / size)))
+            }
+            if type_right == AUTO {
+                let most = previous_length * 5.0
+                let clamped = if most < next_length { most } else { next_length }
+                right = add(position, scale(direction, clamped / size))
+            }
+        }
+    }
+    if type_left == VECTOR {
+        left = interpolate(position, previous, 1.0 / 3.0)
+    }
+    if type_right == VECTOR {
+        right = interpolate(position, next, 1.0 / 3.0)
+    }
+
+    // Two aligned handles should already be consistent, and don't depend on other points.
+    if type_left == ALIGN && type_right != ALIGN {
+        left = aligned_handle(position, right, left)
+    } else if type_left != ALIGN && type_right == ALIGN {
+        right = aligned_handle(position, left, right)
+    }
+    Handles { left: left, right: right }
+}
+
+/// Updates the handles of the points from `start`, for as many as there are in `left`.
+pub fn auto_handles(
+    cyclic: bool,
+    types_left: [i8],
+    types_right: [i8],
+    positions: [[f32; 3]],
+    start: u64,
+    mut left: [[f32; 3]],
+    mut right: [[f32; 3]]
+) {
+    let n = positions.len()
+    if n == 1 {
+        return
+    }
+    for at in 0..left.len() {
+        let i = start + at
+        let position = positions[i]
+        // Without a neighbor, continue in a straight line.
+        let previous = if i > 0 {
+            positions[i - 1]
+        } else if cyclic {
+            positions[n - 1]
+        } else {
+            sub(scale(position, 2.0), positions[1])
+        }
+        let next = if i + 1 < n {
+            positions[i + 1]
+        } else if cyclic {
+            positions[0]
+        } else {
+            sub(scale(position, 2.0), positions[n - 2])
+        }
+        let handles = Handles { left: left[at], right: right[at] }
+        let new = handles.calculate(types_left[i], types_right[i], position, previous, next)
+        left[at] = new.left
+        right[at] = new.right
+    }
+}
+
+/// Aligns `handles` with `others`. All slices start at the first index.
+pub fn align_single(indices: [i16], positions: [[f32; 3]], others: [[f32; 3]], mut handles: [[f32; 3]]) {
+    let first = indices[0]
+    for index in indices {
+        let i = (index - first).to_u64()
+        handles[i] = aligned_handle(positions[i], others[i], handles[i])
+    }
+}
+
+/// Aligns both handles with each other. All slices start at the first index.
+pub fn align_both(indices: [i16], positions: [[f32; 3]], mut left: [[f32; 3]], mut right: [[f32; 3]]) {
+    let first = indices[0]
+    for index in indices {
+        let i = (index - first).to_u64()
+        let handles = Handles { left: left[i], right: right[i] }
+        let new = handles.align_both(positions[i])
+        left[i] = new.left
+        right[i] = new.right
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Evaluation
+
+/// Forward differencing of a segment with evenly spaced parameters. Leaves out the end point.
+@inline
+pub fn evaluate_segment(p0: [f32; 3], p1: [f32; 3], p2: [f32; 3], p3: [f32; 3], mut result: [[f32; 3]]) {
+    let step = 1.0 / result.len().to_f32()
+    let step_squared = step * step
+    let step_cubed = step_squared * step
+
+    let a = scale(scale(sub(p1, p0), 3.0), step)
+    let b = scale(scale(add(sub(p0, scale(p1, 2.0)), p2), 3.0), step_squared)
+    let c = scale(add(sub(p3, p0), scale(sub(p1, p2), 3.0)), step_cubed)
+
+    let q0 = p0
+    let q1 = add(add(a, b), c)
+    let q2 = add(scale(b, 2.0), scale(c, 6.0))
+    let q3 = scale(c, 6.0)
+    for i in 0..result.len() {
+        result[i] = q0
+        q0 = add(q0, q1)
+        q1 = add(q1, q2)
+        q2 = add(q2, q3)
+    }
+}
+
+pub fn evaluate_segment_2d(p0: [f32; 2], p1: [f32; 2], p2: [f32; 2], p3: [f32; 2], mut result: [[f32; 2]]) {
+    let step = 1.0 / result.len().to_f32()
+    let step_squared = step * step
+    let step_cubed = step_squared * step
+
+    let q0 = p0
+    let q1: [f32; 2] = [0.0, 0.0]
+    let q2: [f32; 2] = [0.0, 0.0]
+    let q3: [f32; 2] = [0.0, 0.0]
+    for k in 0u64..2 {
+        let a = 3.0 * (p1[k] - p0[k]) * step
+        let b = 3.0 * (p0[k] - 2.0 * p1[k] + p2[k]) * step_squared
+        let c = (p3[k] - p0[k] + 3.0 * (p1[k] - p2[k])) * step_cubed
+        q1[k] = a + b + c
+        q2[k] = 2.0 * b + 6.0 * c
+        q3[k] = 6.0 * c
+    }
+    for i in 0..result.len() {
+        result[i] = q0
+        q0 = [q0[0] + q1[0], q0[1] + q1[1]]
+        q1 = [q1[0] + q2[0], q1[1] + q2[1]]
+        q2 = [q2[0] + q3[0], q2[1] + q3[1]]
+    }
+}
+
+/// Evaluates the segments from `start` to `end`. `result` has only the points of those.
+pub fn evaluated_positions(
+    positions: [[f32; 3]],
+    handles_left: [[f32; 3]],
+    handles_right: [[f32; 3]],
+    offsets: [i32],
+    start: u64,
+    end: u64,
+    mut result: [[f32; 3]]
+) {
+    let base = offsets[start]
+    for i in start..end {
+        let from = (offsets[i] - base).to_u64()
+        let to = (offsets[i + 1] - base).to_u64()
+        if to - from == 1 {
+            result[from] = positions[i]
+        } else {
+            // The last segment of a cyclic curve ends at the first point.
+            let next = if i + 1 < positions.len() { i + 1 } else { 0 }
+            evaluate_segment(positions[i], handles_right[i], handles_left[next], positions[next], mut result[from..to])
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Exports
+
+@export("bld_curve_bezier_evaluated_offsets")
+pub fn export_evaluated_offsets(types_left: [i8], types_right: [i8], cyclic: bool, resolution: i32, mut offsets: [i32]) {
+    evaluated_offsets(types_left, types_right, cyclic, resolution, mut offsets)
+}
+
+/// De Casteljau subdivision. `points` has the segment, `result` gets the five points of
+/// `Insertion`.
+@export("bld_curve_bezier_insert")
+pub fn export_insert(points: [[f32; 3]], parameter: f32, mut result: [[f32; 3]]) {
+    let center = interpolate(points[1], points[2], parameter)
+    let handle_previous = interpolate(points[0], points[1], parameter)
+    let handle_next = interpolate(points[2], points[3], parameter)
+    let left = interpolate(handle_previous, center, parameter)
+    let right = interpolate(center, handle_next, parameter)
+    result[0] = handle_previous
+    result[1] = left
+    result[2] = interpolate(left, right, parameter)
+    result[3] = right
+    result[4] = handle_next
+}
+
+@export("bld_curve_bezier_aligned_handle")
+pub fn export_aligned_handle(position: [[f32; 3]], other: [[f32; 3]], mut handle: [[f32; 3]]) {
+    handle[0] = aligned_handle(position[0], other[0], handle[0])
+}
+
+@export("bld_curve_bezier_auto_handles")
+pub fn export_auto_handles(
+    cyclic: bool,
+    types_left: [i8],
+    types_right: [i8],
+    positions: [[f32; 3]],
+    start: u64,
+    mut left: [[f32; 3]],
+    mut right: [[f32; 3]]
+) {
+    auto_handles(cyclic, types_left, types_right, positions, start, mut left, mut right)
+}
+
+@export("bld_curve_bezier_align_single")
+pub fn export_align_single(indices: [i16], positions: [[f32; 3]], others: [[f32; 3]], mut handles: [[f32; 3]]) {
+    align_single(indices, positions, others, mut handles)
+}
+
+@export("bld_curve_bezier_align_both")
+pub fn export_align_both(indices: [i16], positions: [[f32; 3]], mut left: [[f32; 3]], mut right: [[f32; 3]]) {
+    align_both(indices, positions, mut left, mut right)
+}
+
+/// `points` has the two ends, with the handles between them.
+@export("bld_curve_bezier_evaluate_segment")
+pub fn export_evaluate_segment(points: [[f32; 3]], mut result: [[f32; 3]]) {
+    evaluate_segment(points[0], points[1], points[2], points[3], mut result)
+}
+
+@export("bld_curve_bezier_evaluate_segment_2d")
+pub fn export_evaluate_segment_2d(points: [[f32; 2]], mut result: [[f32; 2]]) {
+    evaluate_segment_2d(points[0], points[1], points[2], points[3], mut result)
+}
+
+@export("bld_curve_bezier_evaluated_positions")
+pub fn export_evaluated_positions(
+    positions: [[f32; 3]],
+    handles_left: [[f32; 3]],
+    handles_right: [[f32; 3]],
+    offsets: [i32],
+    start: u64,
+    end: u64,
+    mut result: [[f32; 3]]
+) {
+    evaluated_positions(positions, handles_left, handles_right, offsets, start, end, mut result)
+}
