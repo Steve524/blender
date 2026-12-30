@@ -1,0 +1,573 @@
+// SPDX-FileCopyrightText: 2012 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenkernel/intern/mask_rasterize.cc@7644a4ec31e521aa42c2d5d3d373427848c2b9f1
+// port-uses: source/blender/blenlib/intern/math_geom.cc@18e763eadcaa9fb8e9cdccab7c145f61647707d0
+// port-uses: source/blender/makesdna/DNA_mask_types.h@5bb739ea62650fcc70f2b58034c54fd6e3eeb39f
+// port-uses: source/blender/makesdna/DNA_scene_types.h@d252207b6f2c4401d60a7c8c710687b7b012cfc1
+
+// The C++ side turns the splines of a layer into triangles for the inside, and quads for the
+// feather. Here those get sorted into buckets, and looked up for each pixel. See the C++ file for
+// an overview.
+
+namespace blender.mask_rasterize
+
+/// Bucket size in pixels: smaller values are more granular (less work for raster loop), but more
+/// memory and more work in single threaded initialization time. Found that 8 seems to be optimal
+/// for both simple (150 faces) & complex (16000 faces) masks at HD / 4K resolutions.
+const BUCKET_PIXELS_PER_CELL: f32 = 8.0
+
+/// The fourth vertex of a triangle.
+const NO_VERT: u32 = 0xffffffff
+
+/// Four vertices. The first two are at the inner side of the feather, the others at the outer.
+@repr(C)
+@derive(Copy)
+pub struct Face {
+    a: u32
+    b: u32
+    c: u32
+    d: u32
+}
+
+/// A spline that is not filled. Each of its points has three vertices: one in the middle, and one at
+/// both sides. After them come the vertices of the round caps.
+@repr(C)
+@derive(Copy)
+pub struct Spline {
+    vertex_offset: u32
+    vertex_total: u32
+    vertex_total_cap_head: u32
+    vertex_total_cap_tail: u32
+    is_cyclic: bool
+}
+
+/// Geometry and settings of a layer, without its arrays.
+@repr(C)
+@derive(Copy)
+pub struct Layer {
+    // 2D bounds.
+    xmin: f32
+    xmax: f32
+    ymin: f32
+    ymax: f32
+    /// `(1 / (bounds_size + FLT_EPSILON)) * buckets`
+    scalar_x: f32
+    scalar_y: f32
+    buckets_x: u32
+    buckets_y: u32
+    alpha: f32
+    blend: i32
+    falloff: i32
+    invert: bool
+}
+
+// Setup.
+
+/// Undoes the aspect ratio along one axis.
+pub fn correct_aspect(mut points: [blender.geom.V2], along_y: bool, aspect: f32) {
+    for i in 0..points.len() {
+        if along_y {
+            points[i].y = (points[i].y - 0.5) / aspect + 0.5
+        } else {
+            points[i].x = (points[i].x - 0.5) / aspect + 0.5
+        }
+    }
+}
+
+/// Moves the feather of a closed outline outwards by `offset`. With `only_close` only where it is
+/// closer than that.
+pub fn outset(
+    mut feather: [blender.geom.V2],
+    points: [blender.geom.V2],
+    offset: f32,
+    only_close: bool
+) {
+    let count = points.len()
+    if count < 2 {
+        return
+    }
+    let curr = count - 1
+    let prev_dir = points[count - 2].sub(points[curr]).normalized()
+    for next in 0..count {
+        let next_dir = points[curr].sub(points[next]).normalized()
+        // This always wrote to the next point, but with the direction of the current one.
+        let d = feather[next].sub(points[next])
+        if !only_close || d.dot(d) < offset * offset {
+            let dir = prev_dir.add(next_dir).normalized()
+            feather[next] = blender.geom.v2(points[next].x + dir.y * offset, points[next].y + -dir.x * offset)
+        }
+        prev_dir = next_dir
+        curr = next
+    }
+}
+
+@inline(always)
+priv fn push(mut faces: [Face], mut count: u64, a: u32, b: u32, c: u32, d: u32) {
+    faces[count] = Face { a, b, c, d }
+    count += 1
+}
+
+/// Feather quads and caps of splines that are not filled. Returns how many there are.
+@overflow(wrap)
+pub fn open_spline_faces(splines: [Spline], mut faces: [Face]) -> u64 {
+    let count: u64 = 0
+    for n in 0..splines.len() {
+        let s = splines[splines.len() - 1 - n]
+        let first = s.vertex_offset
+        let v = first
+        for _ in 0..s.vertex_total - 1 {
+            push(mut faces, mut count, v + 3, v, v + 1, v + 4)
+            push(mut faces, mut count, v, v + 3, v + 5, v + 2)
+            v += 3
+        }
+        if s.is_cyclic {
+            push(mut faces, mut count, first, v, v + 1, first + 1)
+            push(mut faces, mut count, v, first, first + 2, v + 2)
+            continue
+        }
+        // The cap at the start.
+        let cap = first + s.vertex_total * 3
+        for k in 0..s.vertex_total_cap_head - 2 {
+            push(mut faces, mut count, first, first, cap + k, cap + k + 1)
+        }
+        // Two triangles that join the original.
+        push(mut faces, mut count, first, first, first + 1, cap)
+        push(mut faces, mut count, first, first, cap + s.vertex_total_cap_head - 2, first + 2)
+
+        // The cap at the end, it goes the other way around.
+        let last = cap - 3
+        cap += s.vertex_total_cap_head - 1
+        for k in 0..s.vertex_total_cap_tail - 2 {
+            push(mut faces, mut count, last, last, cap + k + 1, cap + k)
+        }
+        push(mut faces, mut count, last, last, cap, last + 1)
+        push(mut faces, mut count, last, last, last + 2, cap + s.vertex_total_cap_tail - 2)
+    }
+    count
+}
+
+// Buckets.
+
+@inline(always)
+priv fn min(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+
+@inline(always)
+priv fn max(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+@inline(always)
+priv fn clamp01(v: f32) -> f32 { if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v } }
+
+@inline(always)
+priv fn flat(coords: [blender.geom.V3], i: u32) -> blender.geom.V2 {
+    let c = coords[i.to_u64()]
+    blender.geom.v2(c.x, c.y)
+}
+
+@derive(Copy)
+priv struct Box {
+    xmin: f32
+    ymin: f32
+    xmax: f32
+    ymax: f32
+}
+
+/// Whether the edge from `a` to `b` separates the box from the triangle. `c` is the third vertex.
+@inline(always)
+priv fn separates(r: Box, a: blender.geom.V2, b: blender.geom.V2, c: blender.geom.V2) -> bool {
+    let nx = -(b.y - a.y)
+    let ny = b.x - a.x
+    // Project the opposite vertex along the normal of the edge.
+    let d = nx * (c.x - a.x) + ny * (c.y - a.y)
+    // Project the box, with the vertices that are the farthest along the normal and against it.
+    let box_max = nx * (if nx >= 0.0 { r.xmax } else { r.xmin }) - nx * a.x
+        + ny * (if ny >= 0.0 { r.ymax } else { r.ymin }) - ny * a.y
+    let box_min = nx * (if nx >= 0.0 { r.xmin } else { r.xmax }) - nx * a.x
+        + ny * (if ny >= 0.0 { r.ymin } else { r.ymax }) - ny * a.y
+    box_max < (if d < 0.0 { d } else { 0.0 }) || box_min > (if d > 0.0 { d } else { 0.0 })
+}
+
+/// Whether a triangle overlaps a box. This is based on Separating Axis Theorem, note that it only
+/// checks triangle edges against the box (not box edges against triangle - the calling code already
+/// only visits cells that are within triangle bounding box).
+@inline(always)
+priv fn overlaps(r: Box, a: blender.geom.V2, b: blender.geom.V2, c: blender.geom.V2) -> bool {
+    !separates(r, a, b, c) && !separates(r, b, c, a) && !separates(r, c, a, b)
+}
+
+pub extern service Host {
+    /// Returns memory for `count` numbers.
+    @indirect
+    fn allocate(fp: u64, userdata: u64, count: u64) -> u64
+}
+
+/// A face in a bucket. All faces in the same bucket are a list, the newest is first.
+@derive(Copy)
+priv struct Entry {
+    face: u32
+    next: u32
+}
+
+const END: u32 = 0xffffffff
+
+/// How many buckets fit along one axis.
+priv fn bucket_count(size: f32, pixel_size: f32) -> u32 {
+    std.num.clamp((size / pixel_size / BUCKET_PIXELS_PER_CELL).to_i64(), 8, 512).to_u32()
+}
+
+/// Sets the buckets of the layer, but does not fill them.
+pub fn init_buckets(mut layer: Layer, pixel_size: f32) {
+    let width = layer.xmax - layer.xmin
+    let height = layer.ymax - layer.ymin
+    layer.buckets_x = bucket_count(width, pixel_size)
+    layer.buckets_y = bucket_count(height, pixel_size)
+    layer.scalar_x = (1.0 / (width + std.f32.EPSILON)) * layer.buckets_x.to_f32()
+    layer.scalar_y = (1.0 / (height + std.f32.EPSILON)) * layer.buckets_y.to_f32()
+}
+
+/// Puts the faces into all buckets they touch. The faces of bucket `i` go from `offsets[i]` to
+/// `offsets[i + 1]` in the memory that `allocate` returns.
+pub fn fill_buckets(
+    layer: Layer,
+    faces: [Face],
+    coords: [blender.geom.V3],
+    mut offsets: [u32],
+    allocate: u64,
+    userdata: u64
+) needs { std.Unsafe, Host } {
+    let size_x = (layer.xmax - layer.xmin + std.f32.EPSILON) / layer.buckets_x.to_f32()
+    let size_y = (layer.ymax - layer.ymin + std.f32.EPSILON) / layer.buckets_y.to_f32()
+    let heads = Vec.filled<u32>(offsets.len() - 1, END)
+    let entries = Vec.with_capacity<Entry>(faces.len() * 4)
+
+    for i in 0..faces.len() {
+        let f = faces[i]
+        let is_quad = f.d != NO_VERT
+        let a = flat(coords, f.a)
+        let b = flat(coords, f.b)
+        let c = flat(coords, f.c)
+        let d = if is_quad { flat(coords, f.d) } else { c }
+        let xmin = min(a.x, min(b.x, min(c.x, d.x)))
+        let xmax = max(a.x, max(b.x, max(c.x, d.x)))
+        let ymin = min(a.y, min(b.y, min(c.y, d.y)))
+        let ymax = max(a.y, max(b.y, max(c.y, d.y)))
+        // Not essential but may as well skip any faces outside the view.
+        if xmax < 0.0 || ymax < 0.0 || xmin > 1.0 || ymin > 1.0 {
+            continue
+        }
+        // This should almost never be past the last bucket, but it can in extreme cases.
+        let last_x = layer.buckets_x - 1
+        let last_y = layer.buckets_y - 1
+        let x0 = std.num.min(to_index((clamp01(xmin) - layer.xmin) * layer.scalar_x), last_x)
+        let x1 = std.num.min(to_index((clamp01(xmax) - layer.xmin) * layer.scalar_x), last_x)
+        let y0 = std.num.min(to_index((clamp01(ymin) - layer.ymin) * layer.scalar_y), last_y)
+        let y1 = std.num.min(to_index((clamp01(ymax) - layer.ymin) * layer.scalar_y), last_y)
+        for y in y0..y1 + 1 {
+            let box_y = layer.ymin + size_y * y.to_f32()
+            for x in x0..x1 + 1 {
+                let box_x = layer.xmin + size_x * x.to_f32()
+                let r = Box { xmin: box_x, ymin: box_y, xmax: box_x + size_x, ymax: box_y + size_y }
+                if overlaps(r, a, b, c) || (is_quad && overlaps(r, a, c, d)) {
+                    let bucket = (layer.buckets_x * y + x).to_u64()
+                    let next = heads[bucket]
+                    heads[bucket] = entries.len().to_u32()
+                    entries.push(Entry { face: i.to_u32(), next })
+                }
+            }
+        }
+    }
+
+    let out = std.ffi.MutPtr.from_raw<u32>(Host.allocate(allocate, userdata, entries.len()))
+    let at: u64 = 0
+    for bucket in 0..heads.len() {
+        offsets[bucket] = at.to_u32()
+        let e = heads[bucket]
+        while e != END {
+            let entry = entries[e.to_u64()]
+            out.write_at(at, entry.face)
+            at += 1
+            e = entry.next
+        }
+    }
+    offsets[heads.len()] = at.to_u32()
+}
+
+@inline(always)
+priv fn to_index(v: f32) -> u32 { if v > 0.0 { v.to_u32() } else { 0 } }
+
+// Sampling. This runs for every pixel, keep it fast. The C++ side has the same for single points.
+
+/// The depth in a feather quad: 0 at the inner side, and 1 at the outer.
+///
+/// These are mean value weights. Only the sum of the last two matters, because the first two
+/// vertices have depth 0 and the others have depth 1.
+priv fn quad_depth(
+    p: blender.geom.V2,
+    a: blender.geom.V2,
+    b: blender.geom.V2,
+    c: blender.geom.V2,
+    d: blender.geom.V2
+) -> f32 {
+    let da = a.sub(p)
+    let db = b.sub(p)
+    let dc = c.sub(p)
+    let dd = d.sub(p)
+    let la = da.length()
+    let lb = db.length()
+    let lc = dc.length()
+    let ld = dd.length()
+    // Right at a vertex.
+    if la < std.f32.EPSILON || lb < std.f32.EPSILON {
+        return 0.0
+    }
+    if lc < std.f32.EPSILON || ld < std.f32.EPSILON {
+        return 1.0
+    }
+    let ab = side(da, db, la * lb)
+    let bc = side(db, dc, lb * lc)
+    let cd = side(dc, dd, lc * ld)
+    let ad = side(dd, da, ld * la)
+    // Right at an edge, between its ends.
+    if ab.on_edge {
+        return 0.0
+    }
+    if bc.on_edge {
+        return lb / (lb + lc)
+    }
+    if cd.on_edge {
+        return ld / (lc + ld) + lc / (lc + ld)
+    }
+    if ad.on_edge {
+        return la / (ld + la)
+    }
+    let wa = (ad.half_tan + ab.half_tan) / la
+    let wb = (ab.half_tan + bc.half_tan) / lb
+    let wc = (bc.half_tan + cd.half_tan) / lc
+    let wd = (cd.half_tan + ad.half_tan) / ld
+    let f = 1.0 / (wa + wb + wc + wd)
+    let wa = wa * f
+    let wb = wb * f
+    let wc = wc * f
+    let wd = wd * f
+    if std.f32.is_finite(wa) && std.f32.is_finite(wb) && std.f32.is_finite(wc) && std.f32.is_finite(wd) {
+        wc + wd
+    } else {
+        // A quad without area.
+        0.5
+    }
+}
+
+@derive(Copy)
+priv struct Side {
+    on_edge: bool
+    half_tan: f32
+}
+
+/// One edge of a quad. `a` and `b` are its ends, as seen from the point.
+///
+/// The absolute value is not needed for convex quads. But without it, concave and bow-tie quads
+/// give unreliable results.
+@inline(always)
+priv fn side(a: blender.geom.V2, b: blender.geom.V2, lengths: f32) -> Side {
+    let area = a.cross(b)
+    let dot = a.dot(b)
+    Side {
+        on_edge: area.abs() < 1.0e-12 * lengths && dot <= 0.0,
+        half_tan: if area != 0.0 { ((lengths - dot) / area).abs() } else { 0.0 },
+    }
+}
+
+@inline(always)
+priv fn in_tri(p: blender.geom.V2, a: blender.geom.V2, b: blender.geom.V2, c: blender.geom.V2) -> bool {
+    let ab = blender.geom.line_side(a, b, p)
+    let bc = blender.geom.line_side(b, c, p)
+    let ca = blender.geom.line_side(c, a, p)
+    (ab >= 0.0 && bc >= 0.0 && ca >= 0.0) || (ab <= 0.0 && bc <= 0.0 && ca <= 0.0)
+}
+
+/// How far outside a point is: 0 for inside, and 1 outside of the feather.
+priv fn depth_at(
+    layer: Layer,
+    faces: [Face],
+    coords: [blender.geom.V3],
+    offsets: [u32],
+    bucket_faces: [u32],
+    p: blender.geom.V2
+) -> f32 {
+    let bucket = to_index((p.x - layer.xmin) * layer.scalar_x).to_u64()
+        + to_index((p.y - layer.ymin) * layer.scalar_y).to_u64() * layer.buckets_x.to_u64()
+    if bucket + 1 >= offsets.len() {
+        return 1.0
+    }
+    let best: f32 = 1.0
+    for i in bucket_faces[offsets[bucket].to_u64()..offsets[bucket + 1].to_u64()] {
+        let f = faces[i.to_u64()]
+        let a = flat(coords, f.a)
+        let b = flat(coords, f.b)
+        let c = flat(coords, f.c)
+        if f.d == NO_VERT {
+            // All triangles are at depth 0, and clockwise.
+            if blender.geom.line_side(a, b, p) >= 0.0 && blender.geom.line_side(b, c, p) >= 0.0
+                && blender.geom.line_side(c, a, p) >= 0.0 {
+                return 0.0
+            }
+        } else if coords[0].z < best || coords[1].z < best || coords[2].z < best || coords[3].z < best {
+            // This is about the first vertices of the layer, not those of the quad. It looks like a
+            // mistake, but it changes nothing: there is always a vertex with depth 0.
+            let d = flat(coords, f.d)
+            if in_tri(p, a, b, c) || in_tri(p, a, c, d) {
+                let depth = quad_depth(p, a, b, c, d)
+                if depth < best {
+                    best = depth
+                    if best == 0.0 {
+                        return 0.0
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+// `MaskLayerBlend`.
+const BLEND_ADD: i32 = 0
+const BLEND_SUBTRACT: i32 = 1
+const BLEND_LIGHTEN: i32 = 2
+const BLEND_DARKEN: i32 = 3
+const BLEND_MUL: i32 = 4
+const BLEND_REPLACE: i32 = 5
+const BLEND_DIFFERENCE: i32 = 6
+const BLEND_MERGE_ADD: i32 = 7
+const BLEND_MERGE_SUBTRACT: i32 = 8
+
+// `eProportionalFalloff`.
+const FALLOFF_SMOOTH: i32 = 0
+const FALLOFF_SPHERE: i32 = 1
+const FALLOFF_ROOT: i32 = 2
+const FALLOFF_SHARP: i32 = 3
+const FALLOFF_INVSQUARE: i32 = 7
+
+@inline(always)
+priv fn fall_off(kind: i32, v: f32) -> f32 {
+    match kind {
+        // Ease - gives less hard lines for dilate/erode feather.
+        FALLOFF_SMOOTH => 3.0 * v * v - 2.0 * v * v * v,
+        FALLOFF_SPHERE => (2.0 * v - v * v).sqrt(),
+        FALLOFF_ROOT => v.sqrt(),
+        FALLOFF_SHARP => v * v,
+        FALLOFF_INVSQUARE => v * (2.0 - v),
+        _ => v,
+    }
+}
+
+@inline(always)
+priv fn blend(kind: i32, value: f32, layer: f32, alpha: f32) -> f32 {
+    match kind {
+        BLEND_MERGE_ADD => value + layer * (1.0 - value),
+        BLEND_MERGE_SUBTRACT => value - layer * value,
+        BLEND_SUBTRACT => value - layer,
+        BLEND_LIGHTEN => max(value, layer),
+        BLEND_DARKEN => min(value, layer),
+        BLEND_MUL => value * layer,
+        BLEND_REPLACE => value * (1.0 - alpha) + layer * alpha,
+        BLEND_DIFFERENCE => (value - layer).abs(),
+        _ => value + layer,
+    }
+}
+
+/// Blends a layer into the value of a point.
+@inline(always)
+priv fn blend_point(
+    layer: Layer,
+    faces: [Face],
+    coords: [blender.geom.V3],
+    offsets: [u32],
+    bucket_faces: [u32],
+    p: blender.geom.V2,
+    value: f32
+) -> f32 {
+    let v: f32 = 0.0
+    // Alpha is also used as signal for unused layer (when render is disabled).
+    if layer.alpha != 0.0 && !(p.x < layer.xmin || p.x > layer.xmax || p.y < layer.ymin || p.y > layer.ymax) {
+        v = fall_off(layer.falloff, 1.0 - depth_at(layer, faces, coords, offsets, bucket_faces, p))
+        if layer.blend != BLEND_REPLACE {
+            v *= layer.alpha
+        }
+    }
+    if layer.invert {
+        v = 1.0 - v
+    }
+    // Clamp after applying each layer so we don't get issues subtracting after accumulating over 1.
+    clamp01(blend(layer.blend, value, v, layer.alpha))
+}
+
+/// Blends a layer into a row of values. Point `i` is at `x * x_scale + x_offset` for `x = i`.
+pub fn blend_layer(
+    layer: Layer,
+    faces: [Face],
+    coords: [blender.geom.V3],
+    offsets: [u32],
+    bucket_faces: [u32],
+    x_scale: f32,
+    x_offset: f32,
+    y: f32,
+    mut values: [f32]
+) {
+    for i in 0..values.len() {
+        let p = blender.geom.v2(i.to_u32().to_f32() * x_scale + x_offset, y)
+        values[i] = blend_point(layer, faces, coords, offsets, bucket_faces, p, values[i])
+    }
+}
+
+@export("bld_mask_rasterize_correct_aspect")
+pub fn export_correct_aspect(mut points: [blender.geom.V2], along_y: bool, aspect: f32) {
+    correct_aspect(mut points, along_y, aspect)
+}
+
+@export("bld_mask_rasterize_outset")
+pub fn export_outset(
+    mut feather: [blender.geom.V2],
+    points: [blender.geom.V2],
+    offset: f32,
+    only_close: bool
+) {
+    outset(mut feather, points, offset, only_close)
+}
+
+@export("bld_mask_rasterize_open_spline_faces")
+pub fn export_open_spline_faces(splines: [Spline], mut faces: [Face]) -> u64 {
+    open_spline_faces(splines, mut faces)
+}
+
+@export("bld_mask_rasterize_init_buckets")
+pub fn export_init_buckets(mut layer: Layer, pixel_size: f32) { init_buckets(mut layer, pixel_size) }
+
+@export("bld_mask_rasterize_fill_buckets")
+pub fn export_fill_buckets(
+    layer: Layer,
+    faces: [Face],
+    coords: [blender.geom.V3],
+    mut offsets: [u32],
+    allocate: u64,
+    userdata: u64
+) {
+    provide { std.Unsafe } {
+        provide { Host } { fill_buckets(layer, faces, coords, mut offsets, allocate, userdata) }
+    }
+}
+
+@export("bld_mask_rasterize_blend_layer")
+pub fn export_blend_layer(
+    layer: Layer,
+    faces: [Face],
+    coords: [blender.geom.V3],
+    offsets: [u32],
+    bucket_faces: [u32],
+    x_scale: f32,
+    x_offset: f32,
+    y: f32,
+    mut values: [f32]
+) {
+    blend_layer(layer, faces, coords, offsets, bucket_faces, x_scale, x_offset, y, mut values)
+}
