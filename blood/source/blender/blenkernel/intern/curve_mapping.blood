@@ -1,0 +1,133 @@
+// SPDX-FileCopyrightText: 2005 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-uses: source/blender/blenkernel/intern/colortools.cc@978810b17a746cbb4aaa1beef2b63fa6fdc3fcfb
+// port-uses: source/blender/makesdna/DNA_color_types.h@f29dfa30c9442ee9c5947c8563d0924740eea152
+
+// Evaluates the curves of a `CurveMapping`, for ports that have their own pixel loops. It follows
+// `colortools.cc`, which stays in C++ for its other users.
+
+namespace blender.curve_mapping
+
+/// `CM_TABLE`. Each table has one more value than this.
+const TABLE: u64 = 256
+
+/// One of the curves.
+@repr(C)
+@derive(Copy)
+pub struct Curve {
+    pub range: f32
+    pub start: f32
+    /// The first and last point of the table.
+    pub first: [f32; 2]
+    pub last: [f32; 2]
+    /// Directions for extrapolation.
+    pub before: [f32; 2]
+    pub after: [f32; 2]
+}
+
+@repr(C)
+pub struct Mapping {
+    pub curves: [Curve; 4]
+    pub extrapolates: bool
+    pub clips: bool
+    pub is_film_like: bool
+    pub clip_min: f32
+    pub clip_max: f32
+    pub black: [f32; 3]
+    pub scale: [f32; 3]
+}
+
+/// `BKE_curvemap_evaluateF`. `tables` has the values of the four curves.
+@inline
+pub fn Mapping.evaluate(m: Mapping, tables: [f32], curve: u64, x: f32) -> f32 {
+    let c = m.curves[curve]
+    let position = (x - c.start) * c.range
+    if position < 0.0 || position > 256.0 {
+        return extended(c, m.extrapolates, x)
+    }
+    let table = tables[curve * (TABLE + 1)..curve * (TABLE + 1) + TABLE + 1]
+    let i = blender.imbuf.pixel.to_int(position)
+    if i < 0 {
+        return table[0]
+    }
+    if i >= 256 {
+        return table[TABLE]
+    }
+    let rest = position - i.to_f32()
+    (1.0 - rest) * table[i.to_u64()] + rest * table[i.to_u64() + 1]
+}
+
+/// `curvemap_calc_extend`.
+priv fn extended(c: Curve, extrapolates: bool, x: f32) -> f32 {
+    if x <= c.first[0] {
+        if !extrapolates {
+            return c.first[1]
+        }
+        if c.before[0] == 0.0 {
+            return c.first[1] + c.before[1] * 10000.0
+        }
+        return c.first[1] + c.before[1] * (x - c.first[0]) / c.before[0]
+    }
+    if x >= c.last[0] {
+        if !extrapolates {
+            return c.last[1]
+        }
+        if c.after[0] == 0.0 {
+            return c.last[1] - c.after[1] * 10000.0
+        }
+        return c.last[1] + c.after[1] * (x - c.last[0]) / c.after[0]
+    }
+    0.0
+}
+
+/// `BKE_curvemapping_evaluateF`.
+@inline
+pub fn Mapping.evaluate_clipped(m: Mapping, tables: [f32], curve: u64, x: f32) -> f32 {
+    let value = m.evaluate(tables, curve, x)
+    if m.clips {
+        if value < m.clip_min {
+            return m.clip_min
+        }
+        if value > m.clip_max {
+            return m.clip_max
+        }
+    }
+    value
+}
+
+@inline
+priv fn min(a: f32, b: f32) -> f32 { if b < a { b } else { a } }
+
+@inline
+priv fn max(a: f32, b: f32) -> f32 { if a < b { b } else { a } }
+
+/// `BKE_curvemapping_evaluate_premulRGBF`.
+@inline
+pub fn Mapping.evaluate_color(m: Mapping, tables: [f32], color: [f32; 3]) -> [f32; 3] {
+    let c = [
+        (color[0] - m.black[0]) * m.scale[0],
+        (color[1] - m.black[1]) * m.scale[1],
+        (color[2] - m.black[2]) * m.scale[2]
+    ]
+    if m.is_film_like {
+        return m.evaluate_film_like(tables, c)
+    }
+    [m.evaluate(tables, 0, c[0]), m.evaluate(tables, 1, c[1]), m.evaluate(tables, 2, c[2])]
+}
+
+/// Uses the combined curve for the largest and smallest channel, and keeps the ratio for the other.
+priv fn Mapping.evaluate_film_like(m: Mapping, tables: [f32], c: [f32; 3]) -> [f32; 3] {
+    let least = min(min(c[0], c[1]), c[2])
+    let most = max(max(c[0], c[1]), c[2])
+    let middle = max(min(c[0], c[1]), min(c[2], max(c[0], c[1])))
+    let new_least = m.evaluate(tables, 3, least)
+    let new_most = m.evaluate(tables, 3, most)
+    let new_middle = new_least + (middle - least) * ((new_most - new_least) / (most - least))
+    let result = c
+    for k in 0u64..3 {
+        result[k] = if c[k] == most { new_most } else if c[k] == least { new_least } else { new_middle }
+    }
+    result
+}
