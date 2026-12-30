@@ -1,0 +1,116 @@
+// SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenlib/intern/lasso_2d.cc@3d47bcc0cb7eda401f6b643127f68399d85156d8
+
+namespace blender.lasso_2d
+
+@repr(C)
+@derive(Copy)
+pub struct LassoInt2 {
+    pub x: i32
+    pub y: i32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct LassoRect {
+    pub xmin: i32
+    pub xmax: i32
+    pub ymin: i32
+    pub ymax: i32
+}
+
+pub fn boundbox(mut rect: LassoRect, mcoords: [LassoInt2]) {
+    let first = mcoords[0]
+    let r = LassoRect { xmin: first.x, xmax: first.x, ymin: first.y, ymax: first.y }
+    for co in mcoords {
+        if co.x < r.xmin {
+            r.xmin = co.x
+        } else if co.x > r.xmax {
+            r.xmax = co.x
+        }
+        if co.y < r.ymin {
+            r.ymin = co.y
+        } else if co.y > r.ymax {
+            r.ymax = co.y
+        }
+    }
+    rect = r
+}
+
+/// `isect_point_poly_v2_int` from `math_geom.cc`. Wraps on overflow like the C++ build does.
+@overflow(wrap)
+priv fn point_in_poly(px: i32, py: i32, verts: [LassoInt2]) -> bool {
+    let n = verts.len()
+    if n == 0 {
+        return false
+    }
+    let isect = false
+    let b = verts[n - 1]
+    for a in verts {
+        if (a.y > py) != (b.y > py) && px < (b.x - a.x) * (py - a.y) / (b.y - a.y) + a.x {
+            isect = !isect
+        }
+        b = a
+    }
+    isect
+}
+
+/// `isect_seg_seg_v2_int(..) > 0` from `math_geom.cc`: the segments cross or touch.
+@overflow(wrap)
+priv fn segments_touch(v1: LassoInt2, v2: LassoInt2, v3: LassoInt2, v4: LassoInt2) -> bool {
+    let div = ((v2.x - v1.x) * (v4.y - v3.y) - (v2.y - v1.y) * (v4.x - v3.x)).to_f32()
+    if div == 0.0 {
+        return false
+    }
+    let lambda = ((v1.y - v3.y) * (v4.x - v3.x) - (v1.x - v3.x) * (v4.y - v3.y)).to_f32() / div
+    let mu = ((v1.y - v3.y) * (v2.x - v1.x) - (v1.x - v3.x) * (v2.y - v1.y)).to_f32() / div
+    lambda >= 0.0 && lambda <= 1.0 && mu >= 0.0 && mu <= 1.0
+}
+
+pub fn is_point_inside(mcoords: [LassoInt2], sx: i32, sy: i32, error_value: i32) -> bool {
+    if sx == error_value {
+        return false
+    }
+    point_in_poly(sx, sy, mcoords)
+}
+
+pub fn is_edge_inside(mcoords: [LassoInt2], x0: i32, y0: i32, x1: i32, y1: i32, error_value: i32) -> bool {
+    let n = mcoords.len()
+    if x0 == error_value || x1 == error_value || n == 0 {
+        return false
+    }
+    // Check points in lasso.
+    if point_in_poly(x0, y0, mcoords) || point_in_poly(x1, y1, mcoords) {
+        return true
+    }
+    // No points in lasso, so we have to intersect with lasso edge.
+    let v1 = LassoInt2 { x: x0, y: y0 }
+    let v2 = LassoInt2 { x: x1, y: y1 }
+    if segments_touch(mcoords[0], mcoords[n - 1], v1, v2) {
+        return true
+    }
+    for i in 1..n {
+        if segments_touch(mcoords[i - 1], mcoords[i], v1, v2) {
+            return true
+        }
+    }
+    false
+}
+
+@export("bld_lasso_2d_boundbox")
+pub fn c_boundbox(mut rect: LassoRect, mcoords: [LassoInt2]) {
+    boundbox(mut rect, mcoords)
+}
+
+@export("bld_lasso_2d_is_point_inside")
+pub fn c_is_point_inside(mcoords: [LassoInt2], sx: i32, sy: i32, error_value: i32) -> bool {
+    is_point_inside(mcoords, sx, sy, error_value)
+}
+
+@export("bld_lasso_2d_is_edge_inside")
+pub fn c_is_edge_inside(mcoords: [LassoInt2], x0: i32, y0: i32, x1: i32, y1: i32, error_value: i32) -> bool {
+    is_edge_inside(mcoords, x0, y0, x1, y1, error_value)
+}
