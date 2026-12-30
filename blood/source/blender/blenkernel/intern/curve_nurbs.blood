@@ -1,0 +1,267 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenkernel/intern/curve_nurbs.cc@e4d5a85a119e2c61c70696bcdee85b06e5a45dd5
+
+// The threading, and the mixing of attributes of any type, are in the C++ shim.
+
+namespace blender.curve_nurbs
+
+// `KnotsMode`.
+const ENDPOINT: i8 = 1
+const BEZIER: i8 = 2
+const ENDPOINT_BEZIER: i8 = 3
+const CUSTOM: i8 = 4
+
+@inline
+priv fn is_bezier(mode: i8) -> bool { mode == BEZIER || mode == ENDPOINT_BEZIER }
+
+@inline
+priv fn is_end_point(mode: i8) -> bool { mode == ENDPOINT || mode == ENDPOINT_BEZIER }
+
+/// Whether the span between two knots has a length.
+@inline
+priv fn is_breakpoint(knots: [f32], span: u64) -> bool { knots[span + 1] - knots[span] > 0.0 }
+
+/// How many control points there are, counting the ones that repeat to close the curve.
+@inline
+priv fn wrapped_points(points: i32, order: i32, cyclic: bool) -> i32 {
+    if cyclic { points + order - 1 } else { points }
+}
+
+pub fn is_valid(points: i32, order: i32, cyclic: bool, mode: i8, resolution: i32) -> bool {
+    if points < order || order < 2 || resolution < 1 {
+        return false
+    }
+    if is_bezier(mode) {
+        if mode == BEZIER && points <= order {
+            return false
+        }
+        return !cyclic || points % (order - 1) == 0
+    }
+    true
+}
+
+/// The number of spans with a length, for knots from `fill_knots`.
+priv fn calculated_spans(points: i32, order: i32, cyclic: bool, mode: i8) -> i32 {
+    // Inner knots are only repeated for Bezier.
+    let repeat = if is_bezier(mode) { order - 1 } else { 1 }
+    // The knots are shifted by one for Bezier without end points.
+    let before = if mode == BEZIER && order > 2 { order + 1 } else { order }
+    let after = if cyclic && mode == ENDPOINT { order - 1 + order - 2 } else { order - 1 }
+    let total = wrapped_points(points, order, cyclic) + order
+    // Rounded up.
+    (total - before - after + repeat - 1) / repeat
+}
+
+priv fn counted_spans(points: i32, order: i32, cyclic: bool, knots: [f32]) -> i32 {
+    let count: i32 = 0
+    for span in (order - 1).to_u64()..wrapped_points(points, order, cyclic).to_u64() {
+        if is_breakpoint(knots, span) {
+            count += 1
+        }
+    }
+    count
+}
+
+/// The number of points on the evaluated curve. `knots` is only used for custom ones.
+pub fn evaluated_count(points: i32, order: i32, cyclic: bool, resolution: i32, mode: i8, knots: [f32]) -> i32 {
+    if !is_valid(points, order, cyclic, mode, resolution) {
+        return points
+    }
+    let spans = if mode == CUSTOM && knots.len() != 0 {
+        counted_spans(points, order, cyclic, knots)
+    } else {
+        calculated_spans(points, order, cyclic, mode)
+    }
+    let count = resolution.wrapping_mul(spans)
+    if cyclic { count } else { count.wrapping_add(1) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Knots
+
+pub fn fill_knots(mode: i8, order: i32, cyclic: bool, mut knots: [f32]) {
+    let n = knots.len().to_i64()
+    let end_point = is_end_point(mode)
+    // Inner knots are only repeated for Bezier.
+    let repeat = if is_bezier(mode) { order - 1 } else { 1 }
+    // How many times the first value is repeated.
+    let head = if end_point {
+        if cyclic { order - 1 } else { order }
+    } else if is_bezier(mode) && repeat > 1 {
+        2
+    } else if is_bezier(mode) {
+        repeat
+    } else {
+        1
+    }
+    // The knots at the end that repeat the widths at the start.
+    let tail = if cyclic {
+        2 * order - 1
+    } else if end_point {
+        order
+    } else {
+        0
+    }
+
+    let left = head
+    let current: f32 = 0.0
+    let start: i64 = 0
+    if end_point && cyclic {
+        knots[0] = current
+        current += 1.0
+        start = 1
+    }
+    let tail_start = n - tail.to_i64()
+    for i in start..tail_start {
+        knots[i.to_u64()] = current
+        left -= 1
+        if left == 0 {
+            current += 1.0
+            left = repeat
+        }
+    }
+    for i in 0..tail.to_i64() {
+        knots[(tail_start + i).to_u64()] = current + (knots[i.to_u64()] - knots[0])
+    }
+}
+
+/// Copies custom knots, and repeats the first ones after the end for cyclic curves.
+pub fn copy_knots(order: i32, cyclic: bool, custom: [f32], mut knots: [f32]) {
+    let n = custom.len()
+    for i in 0..n {
+        knots[i] = custom[i]
+    }
+    if cyclic {
+        let degree = (order - 1).to_u64()
+        let shift = custom[n - 1] - knots[degree]
+        let tail = knots.len() - degree
+        for i in 0..degree {
+            knots[tail + i] = knots[degree + 1 + i] + shift
+        }
+    }
+}
+
+/// Writes how often each value is repeated, and returns how many there are.
+pub fn multiplicity(knots: [f32], mut result: [i32]) -> u64 {
+    let count = 0u64
+    let repeats: i32 = 1
+    // Only exact matches count.
+    for i in 1..knots.len() {
+        if knots[i - 1] == knots[i] {
+            repeats += 1
+        } else {
+            result[count] = repeats
+            count += 1
+            repeats = 1
+        }
+    }
+    result[count] = repeats
+    count + 1
+}
+
+// ---------------------------------------------------------------------------------------------
+// Basis
+
+/// Writes the weights of the control points that affect a point on the curve. There are as many
+/// as the order. Based on 'The NURBS Book' p. 70, ISBN: 3540615458.
+@inline
+priv fn point_basis(knots: [f32], parameter: f32, span: u64, mut weights: [f32]) {
+    weights[0] = 1.0
+    for j in 1..weights.len() {
+        let saved: f32 = 0.0
+        for r in 0..j {
+            let right = knots[span + r + 1] - parameter
+            let left = parameter - knots[span + 1 + r - j]
+            let part = weights[r] / (right + left)
+            weights[r] = saved + right * part
+            saved = left * part
+        }
+        weights[j] = saved
+    }
+}
+
+/// Writes the indices of the spans that have a length.
+pub fn find_spans(knots: [f32], degree: u64, wrapped: u64, mut spans: [i32]) {
+    let count = 0u64
+    for span in degree..wrapped {
+        if is_breakpoint(knots, span) {
+            spans[count] = span.to_i32()
+            count += 1
+        }
+    }
+}
+
+/// Samples each span at even steps. Per point there are `order` weights, and the first control
+/// point they are for.
+pub fn basis(knots: [f32], spans: [i32], order: u64, resolution: i32, mut weights: [f32], mut starts: [i32]) {
+    let point = 0u64
+    for index in spans {
+        let span = index.to_u64()
+        let first = knots[span]
+        let step_size = (knots[span + 1] - first) / resolution.to_f32()
+        for step in 0..resolution {
+            let at = point * order
+            point_basis(knots, first + step.to_f32() * step_size, span, mut weights[at..at + order])
+            starts[point] = (span + 1 - order).to_i32()
+            point += 1
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Exports
+
+@export("bld_curve_nurbs_is_valid")
+pub fn export_is_valid(points: i32, order: i32, cyclic: bool, mode: i8, resolution: i32) -> bool {
+    is_valid(points, order, cyclic, mode, resolution)
+}
+
+@export("bld_curve_nurbs_evaluated_count")
+pub fn export_evaluated_count(
+    points: i32,
+    order: i32,
+    cyclic: bool,
+    resolution: i32,
+    mode: i8,
+    knots: [f32]
+) -> i32 {
+    evaluated_count(points, order, cyclic, resolution, mode, knots)
+}
+
+@export("bld_curve_nurbs_fill_knots")
+pub fn export_fill_knots(mode: i8, order: i32, cyclic: bool, mut knots: [f32]) {
+    fill_knots(mode, order, cyclic, mut knots)
+}
+
+@export("bld_curve_nurbs_copy_knots")
+pub fn export_copy_knots(order: i32, cyclic: bool, custom: [f32], mut knots: [f32]) {
+    copy_knots(order, cyclic, custom, mut knots)
+}
+
+@export("bld_curve_nurbs_multiplicity")
+pub fn export_multiplicity(knots: [f32], mut result: [i32]) -> u64 { multiplicity(knots, mut result) }
+
+@export("bld_curve_nurbs_find_spans")
+pub fn export_find_spans(knots: [f32], degree: u64, wrapped: u64, mut spans: [i32]) {
+    find_spans(knots, degree, wrapped, mut spans)
+}
+
+@export("bld_curve_nurbs_basis")
+pub fn export_basis(
+    knots: [f32],
+    spans: [i32],
+    order: u64,
+    resolution: i32,
+    mut weights: [f32],
+    mut starts: [i32]
+) {
+    basis(knots, spans, order, resolution, mut weights, mut starts)
+}
+
+@export("bld_curve_nurbs_point_basis")
+pub fn export_point_basis(knots: [f32], parameter: f32, span: u64, mut weights: [f32]) {
+    point_basis(knots, parameter, span, mut weights)
+}
