@@ -1,0 +1,116 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/compositor/algorithms/intern/symmetric_separable_blur_variable_size.cc@e0404c38edcad2334962d677de38b252c49dec55
+
+namespace blender.compositor.symmetric_separable_blur_variable_size
+
+/// The weights for one radius.
+priv struct Kernel {
+    radius: i32
+    /// That of the center is not in here.
+    weights: Vec<f32>
+    /// Of all weights, with those of the negative half.
+    sum: f32
+}
+
+/// `Result::sample_bilinear_extended` for an image with a single row, in the middle between that
+/// and the next one.
+priv fn sample_weight(weights: [f32], coordinate: f32) -> f32 {
+    let size = weights.len().to_i32()
+    let u = coordinate * size.to_f32() - 0.5
+    let x1 = if u > 0.0 { std.num.min(u.to_i32(), size - 1) } else { 0 }
+    let x2 = if u + 1.0 > 0.0 { std.num.min((u + 1.0).to_i32(), size - 1) } else { 0 }
+    let a = u - u.floor()
+    let left = weights[x1.to_u64()]
+    let right = weights[x2.to_u64()]
+    let f1 = (1.0 - a) * 0.5
+    let f2 = a * 0.5
+    f1 * left + f2 * right + f1 * left + f2 * right
+}
+
+priv fn Kernel.set_radius(mut k: Kernel, weights: [f32], radius: i32) {
+    k.radius = radius
+    k.weights.clear()
+    k.sum = 0.0 + weights[0]
+    for i in 1..radius + 1 {
+        // Add 0.5 to evaluate at the center of the pixels.
+        let weight = sample_weight(weights, (i.to_f32() + 0.5) / (radius + 1).to_f32())
+        k.weights.push(weight)
+        k.sum += weight * 2.0
+    }
+}
+
+@inline(always)
+priv fn add(sum: simd<f32, 4>, row: [f32], x: i64, weight: f32) -> simd<f32, 4> {
+    let color = std.simd.f32x4.load_slice(row, x.to_u64() * 4)
+    std.simd.f32x4.add(sum, std.simd.f32x4.mul(color, std.simd.f32x4.splat(weight)))
+}
+
+/// Like a C++ cast, but 0 for what does not fit. All that is not positive means no blur.
+priv fn to_radius(v: f32) -> i32 {
+    if v > 0.0 && v < 2147483648.0 { v.to_i32() } else { 0 }
+}
+
+/// Blurs the columns of an RGBA image from `first` on along x, and writes them as rows. Every
+/// pixel has its own radius. In the vertical pass the image is transposed, but `radii` is not.
+/// It has `radii_width` pixels per row.
+pub fn blur(
+    input: [f32],
+    width: u64,
+    height: u64,
+    radii: [f32],
+    radii_width: u64,
+    is_vertical: bool,
+    weights: [f32],
+    first: u64,
+    mut out: [f32]
+) {
+    let strip = blender.compositor.transposed.STRIP
+    let columns = out.len() / (height * 4)
+    let last = width.to_i64() - 1
+    let kernel = Kernel { radius: 0, weights: Vec.new<f32>(), sum: 0.0 }
+    kernel.set_radius(weights, 0)
+    let from: u64 = 0
+    while from < columns {
+        let to = std.num.min(from + strip, columns)
+        for y in 0..height {
+            let row = input[y * width * 4..(y + 1) * width * 4]
+            for column in from..to {
+                let x = first + column
+                let radius = to_radius(radii[if is_vertical { x * radii_width + y } else { y * radii_width + x }])
+                if radius != kernel.radius {
+                    kernel.set_radius(weights, radius)
+                }
+                let sum = add(std.simd.f32x4.splat(0.0), row, x.to_i64(), weights[0])
+                let right = x.to_i64()
+                let left = right
+                for weight in kernel.weights.view_of() {
+                    right = std.num.min(right + 1, last)
+                    left = std.num.max(left - 1, 0)
+                    sum = add(sum, row, right, weight)
+                    sum = add(sum, row, left, weight)
+                }
+                let color = std.simd.f32x4.div(sum, std.simd.f32x4.splat(kernel.sum))
+                std.simd.f32x4.store_slice(color, mut out, (column * height + y) * 4)
+            }
+        }
+        from = to
+    }
+}
+
+@export("bld_symmetric_separable_blur_variable_size")
+pub fn export_blur(
+    input: [f32],
+    width: u64,
+    height: u64,
+    radii: [f32],
+    radii_width: u64,
+    is_vertical: bool,
+    weights: [f32],
+    first: u64,
+    mut out: [f32]
+) {
+    blur(input, width, height, radii, radii_width, is_vertical, weights, first, mut out)
+}
