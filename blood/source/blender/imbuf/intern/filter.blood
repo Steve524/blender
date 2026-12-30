@@ -1,0 +1,391 @@
+// SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/imbuf/intern/filter.cc@61cf3113be0ae55f495ccf478c9b27a6e593d8dd
+
+namespace blender.imbuf.filter
+
+/// `FILTER_MASK_MARGIN` in `IMB_filter.hh`.
+const MASK_MARGIN: u8 = 1
+
+/// Smooths one channel of one column with a 1-2-1 kernel, carrying the rounding error down.
+priv fn filter_column_byte(mut pixels: [u8], start: u64, height: u64, skip: u64) {
+    if height < 2 {
+        return
+    }
+    let at = start
+    let next = start
+    let c2 = pixels[at].to_u32()
+    let c1 = c2
+    let error: u32 = 2
+    for _y in 1..height {
+        next += skip
+        let c3 = pixels[next].to_u32()
+        c1 += c2 * 2 + c3 + error
+        error = c1 & 3
+        pixels[at] = (c1 >> 2).to_u8()
+        at = next
+        c1 = c2
+        c2 = c3
+    }
+    pixels[at] = ((c1 + c2 * 2 + c2 + error) >> 2).to_u8()
+}
+
+priv fn filter_column_float(mut pixels: [f32], start: u64, height: u64, skip: u64) {
+    if height < 2 {
+        return
+    }
+    let at = start
+    let next = start
+    let c2 = pixels[at]
+    let c1 = c2
+    for _y in 1..height {
+        next += skip
+        let c3 = pixels[next]
+        c1 += c2 * 2.0 + c3
+        pixels[at] = 0.25 * c1
+        at = next
+        c1 = c2
+        c2 = c3
+    }
+    pixels[at] = 0.25 * (c1 + c2 * 2.0 + c2)
+}
+
+/// `with_first` includes channel 0, which upstream only filters for images with alpha.
+pub fn filter_y_byte(mut pixels: [u8], width: u64, height: u64, with_first: bool) {
+    for i in 0..width * 4 {
+        if with_first || i % 4 != 0 {
+            filter_column_byte(mut pixels, i, height, width * 4)
+        }
+    }
+}
+
+pub fn filter_y_float(mut pixels: [f32], width: u64, height: u64, with_first: bool) {
+    for i in 0..width * 4 {
+        if with_first || i % 4 != 0 {
+            filter_column_float(mut pixels, i, height, width * 4)
+        }
+    }
+}
+
+@inline(always)
+priv fn is_set(mask: [u8], at: u64) -> bool {
+    at < mask.len() && mask[at] != 0
+}
+
+/// Marks unset pixels that touch a set one. `source` is a copy of `mask`, to prevent flooding.
+///
+/// Near the right edge upstream looks past the end of the row, into the next one. That is kept,
+/// except past the end of the mask, which counts as unset.
+pub fn mask_extend(mut mask: [u8], source: [u8], width: u64, height: u64) {
+    for y in 0..height {
+        let row2 = y * width
+        let row1 = if y == 0 { row2 } else { row2 - width }
+        let row3 = if y + 1 == height && y != 0 { row2 } else { row2 + width }
+        for x in 0..width {
+            if mask[row2 + x] != 0 {
+                continue
+            }
+            let left = if x == 0 { 0 } else { x - 1 }
+            if is_set(source, row1 + left)
+                || is_set(source, row2 + left)
+                || is_set(source, row3 + left)
+                || is_set(source, row1 + left + 1)
+                || is_set(source, row3 + left + 1)
+                || (
+                    x + 1 != width
+                        && (
+                            is_set(source, row1 + left + 2)
+                                || is_set(source, row2 + left + 2)
+                                || is_set(source, row3 + left + 2)
+                        )
+                )
+            {
+                mask[row2 + x] = MASK_MARGIN
+            }
+        }
+    }
+}
+
+pub fn mask_clear_float(mut pixels: [f32], mask: [u8], value: i32) {
+    for i in 0..mask.len() {
+        if mask[i].to_i32() == value {
+            for c in 0..4 {
+                pixels[i * 4 + c] = 0.0
+            }
+        }
+    }
+}
+
+pub fn mask_clear_byte(mut pixels: [u8], mask: [u8], width: u64, value: i32) {
+    if width == 0 {
+        return
+    }
+    for i in 0..mask.len() {
+        if mask[i].to_i32() == value {
+            // Upstream does not scale the column by the four channels. Kept as it is.
+            let start = (i / width) * width * 4 + i % width
+            for c in 0..4 {
+                pixels[start + c] = 0
+            }
+        }
+    }
+}
+
+/// A channel value that `extend` can average.
+priv trait Channel {
+    fn load(v: Self) -> f32;
+    fn store(value: f32) -> Self;
+    fn is_filled(v: Self) -> bool;
+}
+
+impl Channel for f32 {
+    fn load(v: f32) -> f32 { v }
+    fn store(value: f32) -> f32 { value }
+    fn is_filled(v: f32) -> bool { v != 0.0 }
+}
+
+impl Channel for u8 {
+    fn load(v: u8) -> f32 { v.to_f32() }
+    fn store(value: f32) -> u8 {
+        if value > 255.0 {
+            255
+        } else if value < 0.0 {
+            0
+        } else {
+            std.f32.round(value).to_u8()
+        }
+    }
+    fn is_filled(v: u8) -> bool { v != 0 }
+}
+
+/// Whether the pixel exists and has a color: by mask if there is one, else by alpha.
+@inline(always)
+priv fn is_assigned<T: Channel + std.Copy>(pixels: [T], mask: [u8], x: i64, y: i64, width: i64, height: i64) -> bool {
+    if x < 0 || x >= width || y < 0 || y >= height {
+        return false
+    }
+    let at = (y * width + x).to_u64()
+    if mask.len() != 0 {
+        return mask[at] != 0
+    }
+    pixels[at * 4 + 3].is_filled()
+}
+
+/// Writes the unassigned pixels that touch an assigned one to `next`, as the average of their
+/// neighbors. Returns whether there were any.
+priv fn extend_once<T: Channel + std.Copy>(
+    pixels: [T],
+    mut next: [T],
+    mask: [u8],
+    mut next_mask: [u8],
+    width: i64,
+    height: i64
+) -> bool {
+    let changed = false
+    for y in 0..height {
+        for x in 0..width {
+            if is_assigned(pixels, mask, x, y, width, height) {
+                continue
+            }
+            if !is_assigned(pixels, mask, x - 1, y, width, height)
+                && !is_assigned(pixels, mask, x + 1, y, width, height)
+                && !is_assigned(pixels, mask, x, y - 1, width, height)
+                && !is_assigned(pixels, mask, x, y + 1, width, height)
+            {
+                continue
+            }
+            let sum: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+            let weight_sum: f32 = 0.0
+            for i in -1i64..2 {
+                for j in -1i64..2 {
+                    if (i == 0 && j == 0) || !is_assigned(pixels, mask, x + i, y + j, width, height) {
+                        continue
+                    }
+                    let weight: f32 = if i == 0 || j == 0 { 2.0 } else { 1.0 }
+                    let from = ((y + j) * width + x + i).to_u64() * 4
+                    weight_sum += weight
+                    for c in 0..4 {
+                        sum[c] += weight * pixels[from + c].load()
+                    }
+                }
+            }
+            let at = (y * width + x).to_u64()
+            for c in 0..4 {
+                next[at * 4 + c] = Channel.store(sum[c] / weight_sum)
+            }
+            if mask.len() != 0 {
+                next_mask[at] = MASK_MARGIN
+            }
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Grows the assigned pixels outwards by up to `passes` pixels. `next` and `next_mask` start as
+/// copies of `pixels` and `mask`. An empty mask means that alpha decides what is assigned.
+///
+/// The byte and float versions are written out: in a generic one, the checker assumes that copied
+/// items still borrow from `next`.
+pub fn extend_byte(
+    mut pixels: [u8],
+    mut next: [u8],
+    mut mask: [u8],
+    mut next_mask: [u8],
+    width: i64,
+    height: i64,
+    passes: i32
+) {
+    for _pass in 0..passes {
+        if !extend_once(pixels, mut next, mask, mut next_mask, width, height) {
+            return
+        }
+        let _ = std.slice.copy_from(mut pixels, next)
+        let _ = std.slice.copy_from(mut mask, next_mask)
+    }
+}
+
+pub fn extend_float(
+    mut pixels: [f32],
+    mut next: [f32],
+    mut mask: [u8],
+    mut next_mask: [u8],
+    width: i64,
+    height: i64,
+    passes: i32
+) {
+    for _pass in 0..passes {
+        if !extend_once(pixels, mut next, mask, mut next_mask, width, height) {
+            return
+        }
+        let _ = std.slice.copy_from(mut pixels, next)
+        let _ = std.slice.copy_from(mut mask, next_mask)
+    }
+}
+
+pub fn set_opaque(mut pixels: [u8]) {
+    for i in 0..pixels.len() / 4 {
+        pixels[i * 4 + 3] = 255
+    }
+}
+
+pub fn premultiply_byte(mut pixels: [u8]) {
+    for i in 0..pixels.len() / 4 {
+        // Two channels at a time: each product fits its 16 bit half.
+        let pixel = std.bytes.load_u32_le(pixels, i * 4)
+        let alpha = pixel >> 24
+        let red_blue = (((pixel & 0xff00ff) * alpha) >> 8) & 0xff00ff
+        let green = ((((pixel >> 8) & 0xff) * alpha) >> 8) << 8
+        std.bytes.store_u32_le_slice(mut pixels, i * 4, (pixel & 0xff000000) | red_blue | green)
+    }
+}
+
+/// Multiplies the color of the pixel at `at` by `scale`, and leaves its alpha.
+@inline(always)
+priv fn scale_color(mut pixels: [f32], at: u64, scale: f32) {
+    let color = std.simd.f32x4.load_slice(pixels, at)
+    let factors = std.simd.f32x4.from_array([scale, scale, scale, 1.0])
+    std.simd.f32x4.store_slice(std.simd.f32x4.mul(color, factors), mut pixels, at)
+}
+
+pub fn premultiply_float(mut pixels: [f32]) {
+    for i in 0..pixels.len() / 4 {
+        scale_color(mut pixels, i * 4, pixels[i * 4 + 3])
+    }
+}
+
+pub fn unpremultiply_byte(mut pixels: [u8]) {
+    for i in 0..pixels.len() / 4 {
+        let pixel = std.bytes.load_u32_le(pixels, i * 4)
+        let alpha = pixel >> 24
+        let scale: f32 = if alpha != 0 { 1.0 / alpha.to_f32() } else { 1.0 }
+        let color = std.simd.f32x4.mul(blender.imbuf.pixel.unpack_bytes(pixel), std.simd.f32x4.splat(scale))
+        let bytes = blender.imbuf.pixel.unit_floats_to_bytes(color)
+        std.bytes.store_u32_le_slice(mut pixels, i * 4, (pixel & 0xff000000) | (bytes & 0xffffff))
+    }
+}
+
+pub fn unpremultiply_float(mut pixels: [f32]) {
+    for i in 0..pixels.len() / 4 {
+        let alpha = pixels[i * 4 + 3]
+        scale_color(mut pixels, i * 4, if alpha != 0.0 { 1.0 / alpha } else { 1.0 })
+    }
+}
+
+@export("bld_filter_y_byte")
+pub fn export_filter_y_byte(mut pixels: [u8], width: u64, height: u64, with_first: bool) {
+    filter_y_byte(mut pixels, width, height, with_first)
+}
+
+@export("bld_filter_y_float")
+pub fn export_filter_y_float(mut pixels: [f32], width: u64, height: u64, with_first: bool) {
+    filter_y_float(mut pixels, width, height, with_first)
+}
+
+@export("bld_filter_mask_extend")
+pub fn export_mask_extend(mut mask: [u8], source: [u8], width: u64, height: u64) {
+    mask_extend(mut mask, source, width, height)
+}
+
+@export("bld_filter_mask_clear_float")
+pub fn export_mask_clear_float(mut pixels: [f32], mask: [u8], value: i32) {
+    mask_clear_float(mut pixels, mask, value)
+}
+
+@export("bld_filter_mask_clear_byte")
+pub fn export_mask_clear_byte(mut pixels: [u8], mask: [u8], width: u64, value: i32) {
+    mask_clear_byte(mut pixels, mask, width, value)
+}
+
+@export("bld_filter_extend_byte")
+pub fn export_extend_byte(
+    mut pixels: [u8],
+    mut next: [u8],
+    mut mask: [u8],
+    mut next_mask: [u8],
+    width: i64,
+    height: i64,
+    passes: i32
+) {
+    extend_byte(mut pixels, mut next, mut mask, mut next_mask, width, height, passes)
+}
+
+@export("bld_filter_extend_float")
+pub fn export_extend_float(
+    mut pixels: [f32],
+    mut next: [f32],
+    mut mask: [u8],
+    mut next_mask: [u8],
+    width: i64,
+    height: i64,
+    passes: i32
+) {
+    extend_float(mut pixels, mut next, mut mask, mut next_mask, width, height, passes)
+}
+
+@export("bld_filter_set_opaque")
+pub fn export_set_opaque(mut pixels: [u8]) {
+    set_opaque(mut pixels)
+}
+
+@export("bld_filter_premultiply_byte")
+pub fn export_premultiply_byte(mut pixels: [u8]) {
+    premultiply_byte(mut pixels)
+}
+
+@export("bld_filter_premultiply_float")
+pub fn export_premultiply_float(mut pixels: [f32]) {
+    premultiply_float(mut pixels)
+}
+
+@export("bld_filter_unpremultiply_byte")
+pub fn export_unpremultiply_byte(mut pixels: [u8]) {
+    unpremultiply_byte(mut pixels)
+}
+
+@export("bld_filter_unpremultiply_float")
+pub fn export_unpremultiply_float(mut pixels: [f32]) {
+    unpremultiply_float(mut pixels)
+}
