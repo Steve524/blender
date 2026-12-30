@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+// port-uses: source/blender/blenlib/BLI_math_base_c.hh@5d6297aaf04364773109743ff7b49e1d4cb7c2c6
+// port-uses: source/blender/blenlib/BLI_math_color_c.hh@20a70572dd36d003cf5936c688b0cb669b0c5b9a
+
 // Pixel conversions shared by the image buffer ports. They follow the inline functions in
 // `BLI_math_base_c.hh` and `BLI_math_color_c.hh`, which stay in C++ for their other users.
 

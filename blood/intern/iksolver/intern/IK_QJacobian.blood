@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-of: intern/iksolver/intern/IK_QJacobian.cpp@33feaa2929139328b115a8729cfa84f12442b7db
+// port-uses: intern/iksolver/intern/IK_QJacobian.h@c55c51ff4e27a1c69b647ed67397acb85d1dbb00
 
 namespace blender.ik
 

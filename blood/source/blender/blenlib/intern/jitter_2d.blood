@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-of: source/blender/blenlib/intern/jitter_2d.cc@185d5b0c45728480d871a8bd6523d7f46cb77b23
+// port-uses: source/blender/blenlib/BLI_rand.hh@a808d209d4f03276b7c724f891ba8fae5c75aa76
 
 namespace blender.jitter_2d
 

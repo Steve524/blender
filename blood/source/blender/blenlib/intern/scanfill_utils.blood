@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-of: source/blender/blenlib/intern/scanfill_utils.cc@8ee5083cf207b4cbe8278a41945c337db77ab9ca
+// port-uses: source/blender/blenlib/intern/math_geom.cc@18e763eadcaa9fb8e9cdccab7c145f61647707d0
 
 // Removes self intersections from the polygons of a scan-fill context.
 // Uses the same arrays as `scanfill.blood`.

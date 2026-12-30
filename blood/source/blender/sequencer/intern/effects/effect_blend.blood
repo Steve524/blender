@@ -3,6 +3,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-of: source/blender/sequencer/intern/effects/effect_blend.cc@408cb6a3bfe663eb6e58971b1757073e211e66e1
+// port-uses: source/blender/makesdna/DNA_sequence_types.h@abf252283350c2d776d7c4f64dab770c04ffe1d1
+// port-uses: source/blender/blenlib/intern/math_color_blend_inline.cc@bf29e750c5220548894691dd1bb196592599ff2c
+// port-uses: source/blender/blenlib/intern/math_color.cc@116e869f64a4ea73f64d4f9585b7040ad3ff2da4
 
 namespace blender.effect_blend
 
