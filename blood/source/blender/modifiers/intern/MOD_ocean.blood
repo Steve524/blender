@@ -1,0 +1,288 @@
+// SPDX-FileCopyrightText: Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/modifiers/intern/MOD_ocean.cc@92e4813c9db788718055066ac7819c34fd0609d9
+
+// The C++ side owns the modifier, its panels and the meshes. It also splits new geometry over
+// threads, one row at a time.
+
+namespace blender.mod_ocean
+
+@repr(C)
+@derive(Copy)
+pub struct Uv {
+    u: f32
+    v: f32
+}
+
+/// `ColorGeometry4b`.
+@repr(C)
+@derive(Copy)
+pub struct Color {
+    r: u8
+    g: u8
+    b: u8
+    a: u8
+}
+
+// Geometry.
+
+pub fn row_positions(mut row: [blender.ocean.V3], y: i32, ox: f32, oy: f32, sx: f32, sy: f32) {
+    let py = oy + y.to_f32() * sy
+    for x in 0..row.len() {
+        row[x] = blender.ocean.V3 { x: ox + x.to_i32().to_f32() * sx, y: py, z: 0.0 }
+    }
+}
+
+@overflow(wrap)
+pub fn row_faces(mut corner_verts: [i32], mut face_offsets: [i32], y: i32, res_x: i32) {
+    let first_face = y * res_x
+    let first_vert = y * (res_x + 1)
+    for x in 0..face_offsets.len() {
+        let vert = first_vert + x.to_i32()
+        let at = x * 4
+        corner_verts[at] = vert
+        corner_verts[at + 1] = vert + 1
+        corner_verts[at + 2] = vert + 1 + res_x + 1
+        corner_verts[at + 3] = vert + res_x + 1
+        face_offsets[x] = (first_face + x.to_i32()) * 4
+    }
+}
+
+pub fn row_uvs(mut uvs: [Uv], y: i32, ix: f32, iy: f32) {
+    let v0 = y.to_f32() * iy
+    let v1 = (y + 1).to_f32() * iy
+    for x in 0..uvs.len() / 4 {
+        let u0 = x.to_i32().to_f32() * ix
+        let u1 = (x.to_i32() + 1).to_f32() * ix
+        let at = x * 4
+        uvs[at] = Uv { u: u0, v: v0 }
+        uvs[at + 1] = Uv { u: u1, v: v0 }
+        uvs[at + 2] = Uv { u: u1, v: v1 }
+        uvs[at + 3] = Uv { u: u0, v: v1 }
+    }
+}
+
+// Sampling.
+
+/// From object space to the 0..1 of the ocean.
+@inline(always)
+priv fn ocean_co(size_inv: f32, v: f32) -> f32 {
+    v * size_inv + 0.5
+}
+
+/// Like a C++ cast: only the lowest byte stays, and what does not fit in an `int` is 0.
+@inline(always)
+priv fn byte(v: f32) -> u8 {
+    let scaled = v * 255.0
+    if scaled.abs() < 2147483648.0 { (scaled.to_i32() & 255).to_u8() } else { 0 }
+}
+
+@inline(always)
+priv fn foam_color(foam: f32) -> Color {
+    let f = byte(foam)
+    Color { r: f, g: f, b: f, a: 255 }
+}
+
+@inline(always)
+priv fn spray_color(r: blender.ocean.Sample, invert_spray: bool) -> Color {
+    let e = if invert_spray { r.e_minus } else { r.e_plus }
+    Color { r: byte(e.x), g: 0, b: byte(e.z), a: 255 }
+}
+
+/// Foam colors for every face corner. `spray` can be empty.
+///
+/// Only the first corner of a face gets a spray color, that of the last corner. That is how it
+/// is in C++ too.
+pub fn foam(
+    g: blender.ocean.Grids,
+    mut r: blender.ocean.Sample,
+    size_inv: f32,
+    coverage: f32,
+    invert_spray: bool,
+    positions: [blender.ocean.V3],
+    face_offsets: [i32],
+    corner_verts: [i32],
+    mut colors: [Color],
+    mut spray: [Color]
+) needs { std.Unsafe } {
+    // Foam only depends on the Jacobian.
+    let grids = g
+    grids.has_height = false
+    grids.has_chop = false
+    grids.has_normals = false
+    let first: u64 = 0
+    for face in 1..face_offsets.len() {
+        let end = face_offsets[face].to_u64()
+        for i in first..end {
+            let co = positions[corner_verts[i].to_u64()]
+            blender.ocean.eval_uv(grids, mut r, ocean_co(size_inv, co.x), ocean_co(size_inv, co.y))
+            colors[i] = foam_color(blender.ocean.jminus_to_foam(r.j_minus, coverage))
+        }
+        if first < end && spray.len() > 0 {
+            spray[first] = spray_color(r, invert_spray)
+        }
+        first = end
+    }
+}
+
+pub fn foam_baked(
+    f: blender.ocean.Frame,
+    mut r: blender.ocean.Sample,
+    res_x: i32,
+    res_y: i32,
+    size_inv: f32,
+    invert_spray: bool,
+    positions: [blender.ocean.V3],
+    face_offsets: [i32],
+    corner_verts: [i32],
+    mut colors: [Color],
+    mut spray: [Color]
+) needs { std.Unsafe } {
+    let none = blender.ocean.Image { data: 0, width: 0, height: 0 }
+    let frame = f
+    frame.disp = none
+    frame.normal = none
+    let first: u64 = 0
+    for face in 1..face_offsets.len() {
+        let end = face_offsets[face].to_u64()
+        for i in first..end {
+            let co = positions[corner_verts[i].to_u64()]
+            let u = ocean_co(size_inv, co.x)
+            blender.ocean.cache_eval_uv(frame, mut r, res_x, res_y, u, ocean_co(size_inv, co.y))
+            colors[i] = foam_color(if r.foam < 0.0 { 0.0 } else if r.foam > 1.0 { 1.0 } else { r.foam })
+        }
+        if first < end && spray.len() > 0 {
+            spray[first] = spray_color(r, invert_spray)
+        }
+        first = end
+    }
+}
+
+@inline(always)
+priv fn moved(co: blender.ocean.V3, disp: blender.ocean.V3, chop: bool) -> blender.ocean.V3 {
+    let z = co.z + disp.y
+    if chop { blender.ocean.V3 { x: co.x + disp.x, y: co.y + disp.z, z } } else { blender.ocean.V3 { x: co.x, y: co.y, z } }
+}
+
+pub fn displace(g: blender.ocean.Grids, mut r: blender.ocean.Sample, size_inv: f32, chop: bool, mut positions: [blender.ocean.V3]) needs { std.Unsafe } {
+    let grids = g
+    grids.has_normals = false
+    grids.has_jacobian = false
+    for i in 0..positions.len() {
+        let co = positions[i]
+        blender.ocean.eval_uv(grids, mut r, ocean_co(size_inv, co.x), ocean_co(size_inv, co.y))
+        positions[i] = moved(co, r.disp, chop)
+    }
+}
+
+pub fn displace_baked(
+    f: blender.ocean.Frame,
+    mut r: blender.ocean.Sample,
+    res_x: i32,
+    res_y: i32,
+    size_inv: f32,
+    chop: bool,
+    mut positions: [blender.ocean.V3]
+) needs { std.Unsafe } {
+    let none = blender.ocean.Image { data: 0, width: 0, height: 0 }
+    let frame = blender.ocean.Frame { disp: f.disp, foam: none, spray: none, spray_inverse: none, normal: none }
+    for i in 0..positions.len() {
+        let co = positions[i]
+        let u = ocean_co(size_inv, co.x)
+        blender.ocean.cache_eval_uv(frame, mut r, res_x, res_y, u, ocean_co(size_inv, co.y))
+        positions[i] = moved(co, r.disp, chop)
+    }
+}
+
+@export("bld_MOD_ocean_row_positions")
+pub fn export_row_positions(mut row: [blender.ocean.V3], y: i32, ox: f32, oy: f32, sx: f32, sy: f32) {
+    row_positions(mut row, y, ox, oy, sx, sy)
+}
+
+@export("bld_MOD_ocean_row_faces")
+pub fn export_row_faces(mut corner_verts: [i32], mut face_offsets: [i32], y: i32, res_x: i32) {
+    row_faces(mut corner_verts, mut face_offsets, y, res_x)
+}
+
+@export("bld_MOD_ocean_row_uvs")
+pub fn export_row_uvs(mut uvs: [Uv], y: i32, ix: f32, iy: f32) { row_uvs(mut uvs, y, ix, iy) }
+
+@export("bld_MOD_ocean_foam")
+pub fn export_foam(
+    g: blender.ocean.Grids,
+    mut r: blender.ocean.Sample,
+    size_inv: f32,
+    coverage: f32,
+    invert_spray: bool,
+    positions: [blender.ocean.V3],
+    face_offsets: [i32],
+    corner_verts: [i32],
+    mut colors: [Color],
+    mut spray: [Color]
+) {
+    provide { std.Unsafe } {
+        foam(
+            g,
+            mut r,
+            size_inv,
+            coverage,
+            invert_spray,
+            positions,
+            face_offsets,
+            corner_verts,
+            mut colors,
+            mut spray
+        )
+    }
+}
+
+@export("bld_MOD_ocean_foam_baked")
+pub fn export_foam_baked(
+    f: blender.ocean.Frame,
+    mut r: blender.ocean.Sample,
+    res_x: i32,
+    res_y: i32,
+    size_inv: f32,
+    invert_spray: bool,
+    positions: [blender.ocean.V3],
+    face_offsets: [i32],
+    corner_verts: [i32],
+    mut colors: [Color],
+    mut spray: [Color]
+) {
+    provide { std.Unsafe } {
+        foam_baked(
+            f,
+            mut r,
+            res_x,
+            res_y,
+            size_inv,
+            invert_spray,
+            positions,
+            face_offsets,
+            corner_verts,
+            mut colors,
+            mut spray
+        )
+    }
+}
+
+@export("bld_MOD_ocean_displace")
+pub fn export_displace(g: blender.ocean.Grids, mut r: blender.ocean.Sample, size_inv: f32, chop: bool, mut positions: [blender.ocean.V3]) {
+    provide { std.Unsafe } { displace(g, mut r, size_inv, chop, mut positions) }
+}
+
+@export("bld_MOD_ocean_displace_baked")
+pub fn export_displace_baked(
+    f: blender.ocean.Frame,
+    mut r: blender.ocean.Sample,
+    res_x: i32,
+    res_y: i32,
+    size_inv: f32,
+    chop: bool,
+    mut positions: [blender.ocean.V3]
+) {
+    provide { std.Unsafe } { displace_baked(f, mut r, res_x, res_y, size_inv, chop, mut positions) }
+}
