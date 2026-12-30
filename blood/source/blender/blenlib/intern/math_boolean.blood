@@ -1,0 +1,1168 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenlib/intern/math_boolean.cc@96740edf548a9c3ecee8b6643d70b0006d1518b1
+
+// Robust geometric predicates, from "predicates.c", May 18, 1996.
+//
+// Placed in the public domain by
+// Jonathan Richard Shewchuk
+// School of Computer Science
+// Carnegie Mellon University
+// 5000 Forbes Avenue
+// Pittsburgh, Pennsylvania  15213-3891
+// <jrs@cs.cmu.edu>
+//
+// The algorithms and underlying theory are described in Jonathan Richard Shewchuk. "Adaptive Precision
+// Floating-Point Arithmetic and Fast Robust Geometric Predicates." Technical Report CMU-CS-96-140, School of
+// Computer Science, Carnegie Mellon University, Pittsburgh, Pennsylvania, May 1996.
+//
+// An "expansion" is an exact number, stored as a sum of doubles from smallest to largest.
+//
+// Every operation here depends on IEEE rounding. Do not reorder, simplify or fuse the arithmetic: an
+// expression that looks like it is always zero is the rounding error of the line above it.
+
+namespace blender.math_boolean
+
+@repr(C)
+@derive(Copy)
+pub struct Vec2 {
+    pub x: f64
+    pub y: f64
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Vec3 {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+// -----------------------------------------------------------------------------
+// Constants. C++ finds these at startup, by halving until `1 + epsilon == 1`.
+
+/// 2^-53, the largest power of two with `1.0 + EPSILON == 1.0`. Bounds the relative round-off error.
+const EPSILON: f64 = 1.1102230246251565e-16
+/// 2^27 + 1. Splits a double into two halves that multiply without rounding.
+const SPLITTER: f64 = 134217729.0
+
+const RESULT_ERR_BOUND: f64 = (3.0 + 8.0 * EPSILON) * EPSILON
+const CCW_ERR_BOUND_B: f64 = (2.0 + 12.0 * EPSILON) * EPSILON
+const CCW_ERR_BOUND_C: f64 = (9.0 + 64.0 * EPSILON) * EPSILON * EPSILON
+const O3D_ERR_BOUND_B: f64 = (3.0 + 28.0 * EPSILON) * EPSILON
+const O3D_ERR_BOUND_C: f64 = (26.0 + 288.0 * EPSILON) * EPSILON * EPSILON
+const ICC_ERR_BOUND_B: f64 = (4.0 + 48.0 * EPSILON) * EPSILON
+const ICC_ERR_BOUND_C: f64 = (44.0 + 576.0 * EPSILON) * EPSILON * EPSILON
+const ISP_ERR_BOUND_B: f64 = (5.0 + 72.0 * EPSILON) * EPSILON
+const ISP_ERR_BOUND_C: f64 = (71.0 + 1408.0 * EPSILON) * EPSILON * EPSILON
+
+// -----------------------------------------------------------------------------
+// Exact arithmetic on one or two doubles.
+
+/// An exact value `hi + lo`, where `lo` is the round-off error of `hi`.
+@derive(Copy)
+priv struct Two {
+    hi: f64
+    lo: f64
+}
+
+@inline
+priv fn absolute(a: f64) -> f64 {
+    if a >= 0.0 { a } else { -a }
+}
+
+@inline(always)
+priv fn fast_two_sum(a: f64, b: f64) -> Two {
+    let x = a + b
+    let bvirt = x - a
+    Two { hi: x, lo: b - bvirt }
+}
+
+@inline(always)
+priv fn two_sum(a: f64, b: f64) -> Two {
+    let x = a + b
+    let bvirt = x - a
+    let avirt = x - bvirt
+    let bround = b - bvirt
+    let around = a - avirt
+    Two { hi: x, lo: around + bround }
+}
+
+/// The round-off error of `x = a - b`.
+@inline(always)
+priv fn two_diff_tail(a: f64, b: f64, x: f64) -> f64 {
+    let bvirt = a - x
+    let avirt = x + bvirt
+    let bround = bvirt - b
+    let around = a - avirt
+    around + bround
+}
+
+@inline(always)
+priv fn two_diff(a: f64, b: f64) -> Two {
+    let x = a - b
+    Two { hi: x, lo: two_diff_tail(a, b, x) }
+}
+
+@inline(always)
+priv fn split(a: f64) -> Two {
+    let c = SPLITTER * a
+    let abig = c - a
+    let hi = c - abig
+    Two { hi, lo: a - hi }
+}
+
+/// `a * b`, where `s` is `split(b)`.
+@inline(always)
+priv fn two_product_presplit(a: f64, b: f64, s: Two) -> Two {
+    let x = a * b
+    let t = split(a)
+    let err1 = x - (t.hi * s.hi)
+    let err2 = err1 - (t.lo * s.hi)
+    let err3 = err2 - (t.hi * s.lo)
+    Two { hi: x, lo: (t.lo * s.lo) - err3 }
+}
+
+@inline(always)
+priv fn two_product(a: f64, b: f64) -> Two {
+    two_product_presplit(a, b, split(b))
+}
+
+@inline(always)
+priv fn square(a: f64) -> Two {
+    let x = a * a
+    let s = split(a)
+    let err1 = x - (s.hi * s.hi)
+    let err3 = err1 - ((s.hi + s.hi) * s.lo)
+    Two { hi: x, lo: (s.lo * s.lo) - err3 }
+}
+
+@inline(always)
+priv fn two_two_sum(a: Two, b: Two) -> [f64; 4] {
+    let i = two_sum(a.lo, b.lo)
+    let j = two_sum(a.hi, i.hi)
+    let k = two_sum(j.lo, b.hi)
+    let l = two_sum(j.hi, k.hi)
+    [i.lo, k.lo, l.lo, l.hi]
+}
+
+@inline(always)
+priv fn two_two_diff(a: Two, b: Two) -> [f64; 4] {
+    let i = two_diff(a.lo, b.lo)
+    let j = two_sum(a.hi, i.hi)
+    let k = two_diff(j.lo, b.hi)
+    let l = two_sum(j.hi, k.hi)
+    [i.lo, k.lo, l.lo, l.hi]
+}
+
+@inline
+priv fn two_one_product(a: Two, b: f64) -> [f64; 4] {
+    let s = split(b)
+    let i = two_product_presplit(a.lo, b, s)
+    let j = two_product_presplit(a.hi, b, s)
+    let k = two_sum(i.hi, j.lo)
+    let l = fast_two_sum(j.hi, k.hi)
+    [i.lo, k.lo, l.lo, l.hi]
+}
+
+/// `ax * by - bx * ay`
+@inline(always)
+priv fn cross(ax: f64, by: f64, bx: f64, ay: f64) -> [f64; 4] {
+    two_two_diff(two_product(ax, by), two_product(bx, ay))
+}
+
+// -----------------------------------------------------------------------------
+// Expansions of any length. Each of these returns the length of its output.
+
+/// Sets `h = e + f`, without zero components.
+priv fn expansion_sum(e: [f64], f: [f64], mut h: [f64]) -> u64 {
+    let elen = e.len()
+    let flen = f.len()
+    let ei: u64 = 0
+    let fi: u64 = 0
+    let n: u64 = 0
+    let enow = e[0]
+    let fnow = f[0]
+    let q: f64 = 0.0
+    if (fnow > enow) == (fnow > -enow) {
+        q = enow
+        ei = 1
+        if ei < elen {
+            enow = e[ei]
+        }
+    } else {
+        q = fnow
+        fi = 1
+        if fi < flen {
+            fnow = f[fi]
+        }
+    }
+    if ei < elen && fi < flen {
+        let first = if (fnow > enow) == (fnow > -enow) {
+            let s = fast_two_sum(enow, q)
+            ei += 1
+            if ei < elen {
+                enow = e[ei]
+            }
+            s
+        } else {
+            let s = fast_two_sum(fnow, q)
+            fi += 1
+            if fi < flen {
+                fnow = f[fi]
+            }
+            s
+        }
+        q = first.hi
+        if first.lo != 0.0 {
+            h[n] = first.lo
+            n += 1
+        }
+        while ei < elen && fi < flen {
+            let s = Two { hi: 0.0, lo: 0.0 }
+            if (fnow > enow) == (fnow > -enow) {
+                s = two_sum(q, enow)
+                ei += 1
+                if ei < elen {
+                    enow = e[ei]
+                }
+            } else {
+                s = two_sum(q, fnow)
+                fi += 1
+                if fi < flen {
+                    fnow = f[fi]
+                }
+            }
+            q = s.hi
+            if s.lo != 0.0 {
+                h[n] = s.lo
+                n += 1
+            }
+        }
+    }
+    while ei < elen {
+        let s = two_sum(q, e[ei])
+        ei += 1
+        q = s.hi
+        if s.lo != 0.0 {
+            h[n] = s.lo
+            n += 1
+        }
+    }
+    while fi < flen {
+        let s = two_sum(q, f[fi])
+        fi += 1
+        q = s.hi
+        if s.lo != 0.0 {
+            h[n] = s.lo
+            n += 1
+        }
+    }
+    if q != 0.0 || n == 0 {
+        h[n] = q
+        n += 1
+    }
+    n
+}
+
+/// Sets `h = e * b`, without zero components.
+priv fn expansion_scale(e: [f64], b: f64, mut h: [f64]) -> u64 {
+    let s = split(b)
+    let first = two_product_presplit(e[0], b, s)
+    let q = first.hi
+    let n: u64 = 0
+    if first.lo != 0.0 {
+        h[n] = first.lo
+        n += 1
+    }
+    for i in 1..e.len() {
+        let product = two_product_presplit(e[i], b, s)
+        let sum = two_sum(q, product.lo)
+        if sum.lo != 0.0 {
+            h[n] = sum.lo
+            n += 1
+        }
+        let top = fast_two_sum(product.hi, sum.hi)
+        q = top.hi
+        if top.lo != 0.0 {
+            h[n] = top.lo
+            n += 1
+        }
+    }
+    if q != 0.0 || n == 0 {
+        h[n] = q
+        n += 1
+    }
+    n
+}
+
+/// A one-double estimate of the value of an expansion.
+priv fn estimate(e: [f64]) -> f64 {
+    let q = e[0]
+    for i in 1..e.len() {
+        q += e[i]
+    }
+    q
+}
+
+/// The running total. It moves between two buffers, because a sum can't be written over its input.
+@derive(Copy)
+priv struct Total {
+    len: u64
+    in_b: bool
+}
+
+/// Adds `x` to the running total.
+priv fn Total.add(mut t: Total, mut a: [f64], mut b: [f64], x: [f64]) {
+    t.len = if t.in_b { expansion_sum(b[..t.len], x, mut a) } else { expansion_sum(a[..t.len], x, mut b) }
+    t.in_b = !t.in_b
+}
+
+/// The largest component, which has the sign of the whole.
+priv fn Total.top(t: Total, a: [f64], b: [f64]) -> f64 {
+    if t.in_b { b[t.len - 1] } else { a[t.len - 1] }
+}
+
+// -----------------------------------------------------------------------------
+// 2D orientation.
+//
+// Positive if `a`, `b` and `c` are in counterclockwise order, negative if clockwise, zero if they are
+// co-linear. Also a rough approximation of twice the signed area of the triangle.
+//
+// The robust versions of all four predicates are adaptive: they use exact arithmetic only as far as it takes
+// to be sure of the sign. The first check, with plain arithmetic, is in the C++ shim. It is enough for most
+// points, and it is cheaper than a call into this library. The `_adapt` functions here do the rest.
+
+priv fn orient2d_fast(a: Vec2, b: Vec2, c: Vec2) -> f64 {
+    let acx = a.x - c.x
+    let bcx = b.x - c.x
+    let acy = a.y - c.y
+    let bcy = b.y - c.y
+    acx * bcy - acy * bcx
+}
+
+@inline(never)
+priv fn orient2d_adapt(a: Vec2, b: Vec2, c: Vec2, detsum: f64) -> f64 {
+    let acx = a.x - c.x
+    let bcx = b.x - c.x
+    let acy = a.y - c.y
+    let bcy = b.y - c.y
+
+    let sum_b = cross(acx, bcy, acy, bcx)
+    let det = estimate(sum_b)
+    let errbound = CCW_ERR_BOUND_B * detsum
+    if det >= errbound || -det >= errbound {
+        return det
+    }
+
+    let acxtail = two_diff_tail(a.x, c.x, acx)
+    let bcxtail = two_diff_tail(b.x, c.x, bcx)
+    let acytail = two_diff_tail(a.y, c.y, acy)
+    let bcytail = two_diff_tail(b.y, c.y, bcy)
+    if acxtail == 0.0 && acytail == 0.0 && bcxtail == 0.0 && bcytail == 0.0 {
+        return det
+    }
+
+    errbound = CCW_ERR_BOUND_C * detsum + RESULT_ERR_BOUND * absolute(det)
+    det += (acx * bcytail + bcy * acxtail) - (acy * bcxtail + bcx * acytail)
+    if det >= errbound || -det >= errbound {
+        return det
+    }
+
+    let c1: [f64; 8] = [0.0; 8]
+    let c1_len = expansion_sum(sum_b, cross(acxtail, bcy, acytail, bcx), mut c1)
+    let c2: [f64; 12] = [0.0; 12]
+    let c2_len = expansion_sum(c1[..c1_len], cross(acx, bcytail, acy, bcxtail), mut c2)
+    let d: [f64; 16] = [0.0; 16]
+    let d_len = expansion_sum(c2[..c2_len], cross(acxtail, bcytail, acytail, bcxtail), mut d)
+    d[d_len - 1]
+}
+
+// -----------------------------------------------------------------------------
+// 3D orientation.
+//
+// Positive if `d` is below the plane through `a`, `b` and `c`, where "below" means that `a`, `b` and `c` look
+// counterclockwise from above the plane. Negative if it is above, zero if the points are co-planar. Also a
+// rough approximation of six times the signed volume of the tetrahedron.
+
+priv fn orient3d_fast(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> f64 {
+    let adx = a.x - d.x
+    let bdx = b.x - d.x
+    let cdx = c.x - d.x
+    let ady = a.y - d.y
+    let bdy = b.y - d.y
+    let cdy = c.y - d.y
+    let adz = a.z - d.z
+    let bdz = b.z - d.z
+    let cdz = c.z - d.z
+    adx * (bdy * cdz - bdz * cdy) + bdx * (cdy * adz - cdz * ady) + cdx * (ady * bdz - adz * bdy)
+}
+
+/// An expansion of up to 4 components.
+@derive(Copy)
+priv struct Small {
+    v: [f64; 4]
+    len: u64
+}
+
+/// `xt * y - yt * x`, where the tails `xt` and `yt` are often zero.
+priv fn tail_cross(xt: f64, yt: f64, x: f64, y: f64) -> Small {
+    if xt == 0.0 {
+        if yt == 0.0 {
+            return Small { v: [0.0; 4], len: 1 }
+        }
+        let p = two_product(-yt, x)
+        return Small { v: [p.lo, p.hi, 0.0, 0.0], len: 2 }
+    }
+    if yt == 0.0 {
+        let p = two_product(xt, y)
+        return Small { v: [p.lo, p.hi, 0.0, 0.0], len: 2 }
+    }
+    Small { v: cross(xt, y, yt, x), len: 4 }
+}
+
+/// `yt * x - xt * y`, where the tails `xt` and `yt` are often zero.
+priv fn tail_cross_neg(xt: f64, yt: f64, x: f64, y: f64) -> Small {
+    if xt == 0.0 {
+        if yt == 0.0 {
+            return Small { v: [0.0; 4], len: 1 }
+        }
+        let p = two_product(yt, x)
+        return Small { v: [p.lo, p.hi, 0.0, 0.0], len: 2 }
+    }
+    if yt == 0.0 {
+        let p = two_product(-xt, y)
+        return Small { v: [p.lo, p.hi, 0.0, 0.0], len: 2 }
+    }
+    Small { v: cross(yt, x, xt, y), len: 4 }
+}
+
+/// Adds `e * z`, with up to 8 components in `e`.
+priv fn Total.add_scaled(mut t: Total, mut fa: [f64], mut fb: [f64], e: [f64], z: f64) {
+    let w: [f64; 16] = [0.0; 16]
+    let len = expansion_scale(e, z, mut w)
+    t.add(mut fa, mut fb, w[..len])
+}
+
+/// Adds `xt * yt * (z + zt)`.
+priv fn Total.add_tails(mut t: Total, mut fa: [f64], mut fb: [f64], xt: f64, yt: f64, z: f64, zt: f64) {
+    let p = two_product(xt, yt)
+    t.add(mut fa, mut fb, two_one_product(p, z))
+    if zt != 0.0 {
+        t.add(mut fa, mut fb, two_one_product(p, zt))
+    }
+}
+
+@inline(never)
+priv fn orient3d_adapt(a: Vec3, b: Vec3, c: Vec3, d: Vec3, permanent: f64) -> f64 {
+    let adx = a.x - d.x
+    let bdx = b.x - d.x
+    let cdx = c.x - d.x
+    let ady = a.y - d.y
+    let bdy = b.y - d.y
+    let cdy = c.y - d.y
+    let adz = a.z - d.z
+    let bdz = b.z - d.z
+    let cdz = c.z - d.z
+
+    let bc = cross(bdx, cdy, cdx, bdy)
+    let adet: [f64; 8] = [0.0; 8]
+    let alen = expansion_scale(bc, adz, mut adet)
+    let ca = cross(cdx, ady, adx, cdy)
+    let bdet: [f64; 8] = [0.0; 8]
+    let blen = expansion_scale(ca, bdz, mut bdet)
+    let ab = cross(adx, bdy, bdx, ady)
+    let cdet: [f64; 8] = [0.0; 8]
+    let clen = expansion_scale(ab, cdz, mut cdet)
+
+    let abdet: [f64; 16] = [0.0; 16]
+    let ablen = expansion_sum(adet[..alen], bdet[..blen], mut abdet)
+    let fin: [f64; 24] = [0.0; 24]
+    let finlen = expansion_sum(abdet[..ablen], cdet[..clen], mut fin)
+
+    let det = estimate(fin[..finlen])
+    let errbound = O3D_ERR_BOUND_B * permanent
+    if det >= errbound || -det >= errbound {
+        return det
+    }
+
+    let adxtail = two_diff_tail(a.x, d.x, adx)
+    let bdxtail = two_diff_tail(b.x, d.x, bdx)
+    let cdxtail = two_diff_tail(c.x, d.x, cdx)
+    let adytail = two_diff_tail(a.y, d.y, ady)
+    let bdytail = two_diff_tail(b.y, d.y, bdy)
+    let cdytail = two_diff_tail(c.y, d.y, cdy)
+    let adztail = two_diff_tail(a.z, d.z, adz)
+    let bdztail = two_diff_tail(b.z, d.z, bdz)
+    let cdztail = two_diff_tail(c.z, d.z, cdz)
+    if adxtail == 0.0 && bdxtail == 0.0 && cdxtail == 0.0 && adytail == 0.0 && bdytail == 0.0
+        && cdytail == 0.0 && adztail == 0.0 && bdztail == 0.0 && cdztail == 0.0 {
+        return det
+    }
+
+    errbound = O3D_ERR_BOUND_C * permanent + RESULT_ERR_BOUND * absolute(det)
+    det += (adz * ((bdx * cdytail + cdy * bdxtail) - (bdy * cdxtail + cdx * bdytail))
+        + adztail * (bdx * cdy - bdy * cdx))
+        + (bdz * ((cdx * adytail + ady * cdxtail) - (cdy * adxtail + adx * cdytail))
+        + bdztail * (cdx * ady - cdy * adx))
+        + (cdz * ((adx * bdytail + bdy * adxtail) - (ady * bdxtail + bdx * adytail))
+        + cdztail * (adx * bdy - ady * bdx))
+    if det >= errbound || -det >= errbound {
+        return det
+    }
+
+    let fa: [f64; 192] = [0.0; 192]
+    let fb: [f64; 192] = [0.0; 192]
+    for i in 0..finlen {
+        fa[i] = fin[i]
+    }
+    let t = Total { len: finlen, in_b: false }
+
+    let at_b = tail_cross(adxtail, adytail, bdx, bdy)
+    let at_c = tail_cross_neg(adxtail, adytail, cdx, cdy)
+    let bt_c = tail_cross(bdxtail, bdytail, cdx, cdy)
+    let bt_a = tail_cross_neg(bdxtail, bdytail, adx, ady)
+    let ct_a = tail_cross(cdxtail, cdytail, adx, ady)
+    let ct_b = tail_cross_neg(cdxtail, cdytail, bdx, bdy)
+
+    let bct: [f64; 8] = [0.0; 8]
+    let bctlen = expansion_sum(bt_c.v[..bt_c.len], ct_b.v[..ct_b.len], mut bct)
+    t.add_scaled(mut fa, mut fb, bct[..bctlen], adz)
+    let cat: [f64; 8] = [0.0; 8]
+    let catlen = expansion_sum(ct_a.v[..ct_a.len], at_c.v[..at_c.len], mut cat)
+    t.add_scaled(mut fa, mut fb, cat[..catlen], bdz)
+    let abt: [f64; 8] = [0.0; 8]
+    let abtlen = expansion_sum(at_b.v[..at_b.len], bt_a.v[..bt_a.len], mut abt)
+    t.add_scaled(mut fa, mut fb, abt[..abtlen], cdz)
+
+    if adztail != 0.0 {
+        t.add_scaled(mut fa, mut fb, bc, adztail)
+    }
+    if bdztail != 0.0 {
+        t.add_scaled(mut fa, mut fb, ca, bdztail)
+    }
+    if cdztail != 0.0 {
+        t.add_scaled(mut fa, mut fb, ab, cdztail)
+    }
+
+    if adxtail != 0.0 {
+        if bdytail != 0.0 {
+            t.add_tails(mut fa, mut fb, adxtail, bdytail, cdz, cdztail)
+        }
+        if cdytail != 0.0 {
+            t.add_tails(mut fa, mut fb, -adxtail, cdytail, bdz, bdztail)
+        }
+    }
+    if bdxtail != 0.0 {
+        if cdytail != 0.0 {
+            t.add_tails(mut fa, mut fb, bdxtail, cdytail, adz, adztail)
+        }
+        if adytail != 0.0 {
+            t.add_tails(mut fa, mut fb, -bdxtail, adytail, cdz, cdztail)
+        }
+    }
+    if cdxtail != 0.0 {
+        if adytail != 0.0 {
+            t.add_tails(mut fa, mut fb, cdxtail, adytail, bdz, bdztail)
+        }
+        if bdytail != 0.0 {
+            t.add_tails(mut fa, mut fb, -cdxtail, bdytail, adz, adztail)
+        }
+    }
+
+    if adztail != 0.0 {
+        t.add_scaled(mut fa, mut fb, bct[..bctlen], adztail)
+    }
+    if bdztail != 0.0 {
+        t.add_scaled(mut fa, mut fb, cat[..catlen], bdztail)
+    }
+    if cdztail != 0.0 {
+        t.add_scaled(mut fa, mut fb, abt[..abtlen], cdztail)
+    }
+    t.top(fa, fb)
+}
+
+// -----------------------------------------------------------------------------
+// 2D in-circle test.
+//
+// Positive if `d` is inside the circle through `a`, `b` and `c`, negative if it is outside, zero if the points
+// are co-circular. `a`, `b` and `c` must be in counterclockwise order, or the sign is reversed.
+
+priv fn incircle_fast(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> f64 {
+    let adx = a.x - d.x
+    let ady = a.y - d.y
+    let bdx = b.x - d.x
+    let bdy = b.y - d.y
+    let cdx = c.x - d.x
+    let cdy = c.y - d.y
+    let abdet = adx * bdy - bdx * ady
+    let bcdet = bdx * cdy - cdx * bdy
+    let cadet = cdx * ady - adx * cdy
+    let alift = adx * adx + ady * ady
+    let blift = bdx * bdx + bdy * bdy
+    let clift = cdx * cdx + cdy * cdy
+    alift * bcdet + blift * cadet + clift * abdet
+}
+
+/// Sets `h = e * (x * x + y * y)`.
+priv fn lift(e: [f64; 4], x: f64, y: f64, mut h: [f64; 32]) -> u64 {
+    let t8: [f64; 8] = [0.0; 8]
+    let xx: [f64; 16] = [0.0; 16]
+    let yy: [f64; 16] = [0.0; 16]
+    let n8 = expansion_scale(e, x, mut t8)
+    let xlen = expansion_scale(t8[..n8], x, mut xx)
+    n8 = expansion_scale(e, y, mut t8)
+    let ylen = expansion_scale(t8[..n8], y, mut yy)
+    expansion_sum(xx[..xlen], yy[..ylen], mut h)
+}
+
+/// An expansion of up to 8 components.
+@derive(Copy)
+priv struct Medium {
+    v: [f64; 8]
+    len: u64
+}
+
+/// A point relative to `d`, with the round-off errors of that.
+@derive(Copy)
+priv struct Rel {
+    x: f64
+    y: f64
+    xt: f64
+    yt: f64
+}
+
+@inline
+priv fn Rel.has_tail(p: Rel) -> bool {
+    p.xt != 0.0 || p.yt != 0.0
+}
+
+/// Memory for short expansions. Shared by all steps, because clearing it for each one is slow.
+priv struct Scratch {
+    t8: [f64; 8]
+    t16a: [f64; 16]
+    t16b: [f64; 16]
+    t16c: [f64; 16]
+    t32a: [f64; 32]
+    t32b: [f64; 32]
+    t48: [f64; 48]
+    t64: [f64; 64]
+}
+
+/// Adds `tail * (2 * twice * e + p * pm + q * qm)`. Returns `e * tail`, which is needed again later.
+priv fn Total.add_first(
+    mut t: Total, mut fa: [f64], mut fb: [f64], mut s: Scratch, tail: f64, e: [f64; 4], twice: f64
+    p: [f64; 4], pm: f64, q: [f64; 4], qm: f64
+) -> Medium {
+    let r = Medium { v: [0.0; 8], len: 0 }
+    r.len = expansion_scale(e, tail, mut r.v)
+    let alen = expansion_scale(r.v[..r.len], 2.0 * twice, mut s.t16a)
+    let n8 = expansion_scale(p, tail, mut s.t8)
+    let blen = expansion_scale(s.t8[..n8], pm, mut s.t16b)
+    n8 = expansion_scale(q, tail, mut s.t8)
+    let clen = expansion_scale(s.t8[..n8], qm, mut s.t16c)
+    let n32 = expansion_sum(s.t16a[..alen], s.t16b[..blen], mut s.t32a)
+    let n48 = expansion_sum(s.t16c[..clen], s.t32a[..n32], mut s.t48)
+    t.add(mut fa, mut fb, s.t48[..n48])
+    r
+}
+
+/// Adds `e * x * y`.
+priv fn Total.add_scaled_twice(
+    mut t: Total, mut fa: [f64], mut fb: [f64], mut s: Scratch, e: [f64; 4], x: f64, y: f64
+) {
+    let n8 = expansion_scale(e, x, mut s.t8)
+    let n16 = expansion_scale(s.t8[..n8], y, mut s.t16a)
+    t.add(mut fa, mut fb, s.t16a[..n16])
+}
+
+/// Adds the terms with two or more tails, for one coordinate `d` of a point and its tail. `first` is the result
+/// of `add_first` for the same coordinate. `cross_t` and `cross_tt` are the cross product of the other two points
+/// with one and two tails.
+///
+/// `extra` is for the x coordinate only.
+priv fn Total.add_second(
+    mut t: Total, mut fa: [f64], mut fb: [f64], mut s: Scratch, d: f64, tail: f64, first: Medium
+    cross_t: Medium, cross_tt: Small, extra: Option<Extra>
+) {
+    let bct: [f64; 16] = [0.0; 16]
+    let bctt: [f64; 8] = [0.0; 8]
+
+    let alen = expansion_scale(first.v[..first.len], tail, mut s.t16a)
+    let bctlen = expansion_scale(cross_t.v[..cross_t.len], tail, mut bct)
+    let n32a = expansion_scale(bct[..bctlen], 2.0 * d, mut s.t32a)
+    let n48 = expansion_sum(s.t16a[..alen], s.t32a[..n32a], mut s.t48)
+    t.add(mut fa, mut fb, s.t48[..n48])
+
+    if extra is .Some(x) {
+        if x.pt != 0.0 {
+            t.add_scaled_twice(mut fa, mut fb, mut s, x.p, tail, x.pt)
+        }
+        if x.qt != 0.0 {
+            t.add_scaled_twice(mut fa, mut fb, mut s, x.q, -tail, x.qt)
+        }
+    }
+
+    n32a = expansion_scale(bct[..bctlen], tail, mut s.t32a)
+    let bcttlen = expansion_scale(cross_tt.v[..cross_tt.len], tail, mut bctt)
+    alen = expansion_scale(bctt[..bcttlen], 2.0 * d, mut s.t16a)
+    let blen = expansion_scale(bctt[..bcttlen], tail, mut s.t16b)
+    let n32b = expansion_sum(s.t16a[..alen], s.t16b[..blen], mut s.t32b)
+    let n64 = expansion_sum(s.t32a[..n32a], s.t32b[..n32b], mut s.t64)
+    t.add(mut fa, mut fb, s.t64[..n64])
+}
+
+/// `tail * (p * pt - q * qt)`, where `pt` and `qt` are tails that may be zero.
+@derive(Copy)
+priv struct Extra {
+    p: [f64; 4]
+    pt: f64
+    q: [f64; 4]
+    qt: f64
+}
+
+/// Adds the terms with two or more tails for the point `a`. `bb` and `cc` are the squared lengths of `b` and `c`.
+priv fn Total.add_point(
+    mut t: Total, mut fa: [f64], mut fb: [f64], mut s: Scratch, a: Rel, b: Rel, c: Rel, bb: [f64; 4]
+    cc: [f64; 4], first_x: Medium, first_y: Medium
+) {
+    if !a.has_tail() {
+        return
+    }
+    let bct = Medium { v: [0.0; 8], len: 1 }
+    let bctt = Small { v: [0.0; 4], len: 1 }
+    if b.has_tail() || c.has_tail() {
+        let u = two_two_sum(two_product(b.xt, c.y), two_product(b.x, c.yt))
+        let v = two_two_sum(two_product(c.xt, -b.y), two_product(c.x, -b.yt))
+        bct.len = expansion_sum(u, v, mut bct.v)
+        bctt = Small { v: cross(b.xt, c.yt, c.xt, b.yt), len: 4 }
+    }
+    if a.xt != 0.0 {
+        let extra = Extra { p: cc, pt: b.yt, q: bb, qt: c.yt }
+        t.add_second(mut fa, mut fb, mut s, a.x, a.xt, first_x, bct, bctt, .Some(extra))
+    }
+    if a.yt != 0.0 {
+        t.add_second(mut fa, mut fb, mut s, a.y, a.yt, first_y, bct, bctt, .None)
+    }
+}
+
+/// The last resort of `incircle_adapt`, which is out of line because it needs far more memory.
+/// `fin` is the determinant without any tails. `fa` and `fb` are memory for 1152 values each.
+@cold
+priv fn incircle_exact(
+    a: Rel, b: Rel, c: Rel, bc: [f64; 4], ca: [f64; 4], ab: [f64; 4], fin: [f64], mut fa: [f64], mut fb: [f64]
+) -> f64 {
+    for i in 0..fin.len() {
+        fa[i] = fin[i]
+    }
+    let t = Total { len: fin.len(), in_b: false }
+
+    let aa: [f64; 4] = [0.0; 4]
+    let bb: [f64; 4] = [0.0; 4]
+    let cc: [f64; 4] = [0.0; 4]
+    if b.has_tail() || c.has_tail() {
+        aa = two_two_sum(square(a.x), square(a.y))
+    }
+    if c.has_tail() || a.has_tail() {
+        bb = two_two_sum(square(b.x), square(b.y))
+    }
+    if a.has_tail() || b.has_tail() {
+        cc = two_two_sum(square(c.x), square(c.y))
+    }
+
+    let s = Scratch {
+        t8: [0.0; 8], t16a: [0.0; 16], t16b: [0.0; 16], t16c: [0.0; 16]
+        t32a: [0.0; 32], t32b: [0.0; 32], t48: [0.0; 48], t64: [0.0; 64]
+    }
+    let none = Medium { v: [0.0; 8], len: 0 }
+    let ax = none
+    let ay = none
+    let bx = none
+    let by = none
+    let cx = none
+    let cy = none
+    if a.xt != 0.0 {
+        ax = t.add_first(mut fa, mut fb, mut s, a.xt, bc, a.x, cc, b.y, bb, -c.y)
+    }
+    if a.yt != 0.0 {
+        ay = t.add_first(mut fa, mut fb, mut s, a.yt, bc, a.y, bb, c.x, cc, -b.x)
+    }
+    if b.xt != 0.0 {
+        bx = t.add_first(mut fa, mut fb, mut s, b.xt, ca, b.x, aa, c.y, cc, -a.y)
+    }
+    if b.yt != 0.0 {
+        by = t.add_first(mut fa, mut fb, mut s, b.yt, ca, b.y, cc, a.x, aa, -c.x)
+    }
+    if c.xt != 0.0 {
+        cx = t.add_first(mut fa, mut fb, mut s, c.xt, ab, c.x, bb, a.y, aa, -b.y)
+    }
+    if c.yt != 0.0 {
+        cy = t.add_first(mut fa, mut fb, mut s, c.yt, ab, c.y, aa, b.x, bb, -a.x)
+    }
+
+    t.add_point(mut fa, mut fb, mut s, a, b, c, bb, cc, ax, ay)
+    t.add_point(mut fa, mut fb, mut s, b, c, a, cc, aa, bx, by)
+    t.add_point(mut fa, mut fb, mut s, c, a, b, aa, bb, cx, cy)
+    t.top(fa, fb)
+}
+
+@inline(never)
+priv fn incircle_adapt(
+    a: Vec2, b: Vec2, c: Vec2, d: Vec2, permanent: f64, mut fa: [f64], mut fb: [f64]
+) -> f64 {
+    let adx = a.x - d.x
+    let bdx = b.x - d.x
+    let cdx = c.x - d.x
+    let ady = a.y - d.y
+    let bdy = b.y - d.y
+    let cdy = c.y - d.y
+
+    let bc = cross(bdx, cdy, cdx, bdy)
+    let adet: [f64; 32] = [0.0; 32]
+    let alen = lift(bc, adx, ady, mut adet)
+    let ca = cross(cdx, ady, adx, cdy)
+    let bdet: [f64; 32] = [0.0; 32]
+    let blen = lift(ca, bdx, bdy, mut bdet)
+    let ab = cross(adx, bdy, bdx, ady)
+    let cdet: [f64; 32] = [0.0; 32]
+    let clen = lift(ab, cdx, cdy, mut cdet)
+
+    let abdet: [f64; 64] = [0.0; 64]
+    let ablen = expansion_sum(adet[..alen], bdet[..blen], mut abdet)
+    let fin: [f64; 96] = [0.0; 96]
+    let finlen = expansion_sum(abdet[..ablen], cdet[..clen], mut fin)
+
+    let det = estimate(fin[..finlen])
+    let errbound = ICC_ERR_BOUND_B * permanent
+    if det >= errbound || -det >= errbound {
+        return det
+    }
+
+    let adxtail = two_diff_tail(a.x, d.x, adx)
+    let adytail = two_diff_tail(a.y, d.y, ady)
+    let bdxtail = two_diff_tail(b.x, d.x, bdx)
+    let bdytail = two_diff_tail(b.y, d.y, bdy)
+    let cdxtail = two_diff_tail(c.x, d.x, cdx)
+    let cdytail = two_diff_tail(c.y, d.y, cdy)
+    if adxtail == 0.0 && bdxtail == 0.0 && cdxtail == 0.0 && adytail == 0.0 && bdytail == 0.0 && cdytail == 0.0 {
+        return det
+    }
+
+    errbound = ICC_ERR_BOUND_C * permanent + RESULT_ERR_BOUND * absolute(det)
+    det += ((adx * adx + ady * ady) * ((bdx * cdytail + cdy * bdxtail) - (bdy * cdxtail + cdx * bdytail))
+        + 2.0 * (adx * adxtail + ady * adytail) * (bdx * cdy - bdy * cdx))
+        + ((bdx * bdx + bdy * bdy) * ((cdx * adytail + ady * cdxtail) - (cdy * adxtail + adx * cdytail))
+        + 2.0 * (bdx * bdxtail + bdy * bdytail) * (cdx * ady - cdy * adx))
+        + ((cdx * cdx + cdy * cdy) * ((adx * bdytail + bdy * adxtail) - (ady * bdxtail + bdx * adytail))
+        + 2.0 * (cdx * cdxtail + cdy * cdytail) * (adx * bdy - ady * bdx))
+    if det >= errbound || -det >= errbound {
+        return det
+    }
+
+    incircle_exact(
+        Rel { x: adx, y: ady, xt: adxtail, yt: adytail }
+        Rel { x: bdx, y: bdy, xt: bdxtail, yt: bdytail }
+        Rel { x: cdx, y: cdy, xt: cdxtail, yt: cdytail }
+        bc, ca, ab, fin[..finlen], mut fa, mut fb
+    )
+}
+
+// -----------------------------------------------------------------------------
+// 3D in-sphere test.
+//
+// Positive if `e` is inside the sphere through `a`, `b`, `c` and `d`, negative if it is outside, zero if the
+// points are co-spherical. `a`, `b`, `c` and `d` must have a positive `orient3d`, or the sign is reversed.
+
+priv fn insphere_fast(a: Vec3, b: Vec3, c: Vec3, d: Vec3, e: Vec3) -> f64 {
+    let aex = a.x - e.x
+    let bex = b.x - e.x
+    let cex = c.x - e.x
+    let dex = d.x - e.x
+    let aey = a.y - e.y
+    let bey = b.y - e.y
+    let cey = c.y - e.y
+    let dey = d.y - e.y
+    let aez = a.z - e.z
+    let bez = b.z - e.z
+    let cez = c.z - e.z
+    let dez = d.z - e.z
+
+    let ab = aex * bey - bex * aey
+    let bc = bex * cey - cex * bey
+    let cd = cex * dey - dex * cey
+    let da = dex * aey - aex * dey
+    let ac = aex * cey - cex * aey
+    let bd = bex * dey - dex * bey
+
+    let abc = aez * bc - bez * ac + cez * ab
+    let bcd = bez * cd - cez * bd + dez * bc
+    let cda = cez * da + dez * ac + aez * cd
+    let dab = dez * ab + aez * bd + bez * da
+
+    let alift = aex * aex + aey * aey + aez * aez
+    let blift = bex * bex + bey * bey + bez * bez
+    let clift = cex * cex + cey * cey + cez * cez
+    let dlift = dex * dex + dey * dey + dez * dez
+    (dlift * abc - clift * dab) + (blift * cda - alift * bcd)
+}
+
+/// An expansion of up to 24 components.
+@derive(Copy)
+priv struct Large {
+    v: [f64; 24]
+    len: u64
+}
+
+/// `p * pz + q * qz + r * rz`
+priv fn plane(p: [f64; 4], pz: f64, q: [f64; 4], qz: f64, r: [f64; 4], rz: f64) -> Large {
+    let t8a: [f64; 8] = [0.0; 8]
+    let t8b: [f64; 8] = [0.0; 8]
+    let t16: [f64; 16] = [0.0; 16]
+    let alen = expansion_scale(p, pz, mut t8a)
+    let blen = expansion_scale(q, qz, mut t8b)
+    let n16 = expansion_sum(t8a[..alen], t8b[..blen], mut t16)
+    alen = expansion_scale(r, rz, mut t8a)
+    let out = Large { v: [0.0; 24], len: 0 }
+    out.len = expansion_sum(t8a[..alen], t16[..n16], mut out.v)
+    out
+}
+
+/// Sets `h = ((p + q) - (r + s)) * (v.x^2 + v.y^2 + v.z^2)`.
+priv fn lift_exact(p: Large, q: Large, r: Large, s: Large, v: Vec3, mut h: [f64; 1152]) -> u64 {
+    let t48a: [f64; 48] = [0.0; 48]
+    let t48b: [f64; 48] = [0.0; 48]
+    let t96: [f64; 96] = [0.0; 96]
+    let alen = expansion_sum(p.v[..p.len], q.v[..q.len], mut t48a)
+    let blen = expansion_sum(r.v[..r.len], s.v[..s.len], mut t48b)
+    for i in 0..blen {
+        t48b[i] = -t48b[i]
+    }
+    let len = expansion_sum(t48a[..alen], t48b[..blen], mut t96)
+
+    let t192: [f64; 192] = [0.0; 192]
+    let x: [f64; 384] = [0.0; 384]
+    let y: [f64; 384] = [0.0; 384]
+    let z: [f64; 384] = [0.0; 384]
+    let n = expansion_scale(t96[..len], v.x, mut t192)
+    let xlen = expansion_scale(t192[..n], v.x, mut x)
+    n = expansion_scale(t96[..len], v.y, mut t192)
+    let ylen = expansion_scale(t192[..n], v.y, mut y)
+    n = expansion_scale(t96[..len], v.z, mut t192)
+    let zlen = expansion_scale(t192[..n], v.z, mut z)
+    let xy: [f64; 768] = [0.0; 768]
+    let xylen = expansion_sum(x[..xlen], y[..ylen], mut xy)
+    expansion_sum(xy[..xylen], z[..zlen], mut h)
+}
+
+@cold
+priv fn insphere_exact(a: Vec3, b: Vec3, c: Vec3, d: Vec3, e: Vec3) -> f64 {
+    let ab = cross(a.x, b.y, b.x, a.y)
+    let bc = cross(b.x, c.y, c.x, b.y)
+    let cd = cross(c.x, d.y, d.x, c.y)
+    let de = cross(d.x, e.y, e.x, d.y)
+    let ea = cross(e.x, a.y, a.x, e.y)
+    let ac = cross(a.x, c.y, c.x, a.y)
+    let bd = cross(b.x, d.y, d.x, b.y)
+    let ce = cross(c.x, e.y, e.x, c.y)
+    let da = cross(d.x, a.y, a.x, d.y)
+    let eb = cross(e.x, b.y, b.x, e.y)
+
+    let abc = plane(bc, a.z, ac, -b.z, ab, c.z)
+    let bcd = plane(cd, b.z, bd, -c.z, bc, d.z)
+    let cde = plane(de, c.z, ce, -d.z, cd, e.z)
+    let dea = plane(ea, d.z, da, -e.z, de, a.z)
+    let eab = plane(ab, e.z, eb, -a.z, ea, b.z)
+    let abd = plane(bd, a.z, da, b.z, ab, d.z)
+    let bce = plane(ce, b.z, eb, c.z, bc, e.z)
+    let cda = plane(da, c.z, ac, d.z, cd, a.z)
+    let deb = plane(eb, d.z, bd, e.z, de, b.z)
+    let eac = plane(ac, e.z, ce, a.z, ea, c.z)
+
+    let adet: [f64; 1152] = [0.0; 1152]
+    let bdet: [f64; 1152] = [0.0; 1152]
+    let cdet: [f64; 1152] = [0.0; 1152]
+    let ddet: [f64; 1152] = [0.0; 1152]
+    let edet: [f64; 1152] = [0.0; 1152]
+    let alen = lift_exact(cde, bce, deb, bcd, a, mut adet)
+    let blen = lift_exact(dea, cda, eac, cde, b, mut bdet)
+    let clen = lift_exact(eab, deb, abd, dea, c, mut cdet)
+    let dlen = lift_exact(abc, eac, bce, eab, d, mut ddet)
+    let elen = lift_exact(bcd, abd, cda, abc, e, mut edet)
+
+    let abdet: [f64; 2304] = [0.0; 2304]
+    let cddet: [f64; 2304] = [0.0; 2304]
+    let cdedet: [f64; 3456] = [0.0; 3456]
+    let deter: [f64; 5760] = [0.0; 5760]
+    let ablen = expansion_sum(adet[..alen], bdet[..blen], mut abdet)
+    let cdlen = expansion_sum(cdet[..clen], ddet[..dlen], mut cddet)
+    let cdelen = expansion_sum(cddet[..cdlen], edet[..elen], mut cdedet)
+    let deterlen = expansion_sum(abdet[..ablen], cdedet[..cdelen], mut deter)
+    deter[deterlen - 1]
+}
+
+/// Sets `h = (p * pz + q * qz + r * rz) * (x * x + y * y + z * z)`, or minus that.
+priv fn lift_adapt(
+    p: [f64; 4], pz: f64, q: [f64; 4], qz: f64, r: [f64; 4], rz: f64, x: f64, y: f64, z: f64
+    negate: bool, mut h: [f64; 288]
+) -> u64 {
+    let t24 = plane(p, pz, q, qz, r, rz)
+    let t48: [f64; 48] = [0.0; 48]
+    let xdet: [f64; 96] = [0.0; 96]
+    let ydet: [f64; 96] = [0.0; 96]
+    let zdet: [f64; 96] = [0.0; 96]
+    let n = expansion_scale(t24.v[..t24.len], x, mut t48)
+    let xlen = expansion_scale(t48[..n], if negate { -x } else { x }, mut xdet)
+    n = expansion_scale(t24.v[..t24.len], y, mut t48)
+    let ylen = expansion_scale(t48[..n], if negate { -y } else { y }, mut ydet)
+    n = expansion_scale(t24.v[..t24.len], z, mut t48)
+    let zlen = expansion_scale(t48[..n], if negate { -z } else { z }, mut zdet)
+    let xy: [f64; 192] = [0.0; 192]
+    let xylen = expansion_sum(xdet[..xlen], ydet[..ylen], mut xy)
+    expansion_sum(xy[..xylen], zdet[..zlen], mut h)
+}
+
+@inline(never)
+priv fn insphere_adapt(a: Vec3, b: Vec3, c: Vec3, d: Vec3, e: Vec3, permanent: f64) -> f64 {
+    let aex = a.x - e.x
+    let bex = b.x - e.x
+    let cex = c.x - e.x
+    let dex = d.x - e.x
+    let aey = a.y - e.y
+    let bey = b.y - e.y
+    let cey = c.y - e.y
+    let dey = d.y - e.y
+    let aez = a.z - e.z
+    let bez = b.z - e.z
+    let cez = c.z - e.z
+    let dez = d.z - e.z
+
+    let ab = cross(aex, bey, bex, aey)
+    let bc = cross(bex, cey, cex, bey)
+    let cd = cross(cex, dey, dex, cey)
+    let da = cross(dex, aey, aex, dey)
+    let ac = cross(aex, cey, cex, aey)
+    let bd = cross(bex, dey, dex, bey)
+
+    let adet: [f64; 288] = [0.0; 288]
+    let bdet: [f64; 288] = [0.0; 288]
+    let cdet: [f64; 288] = [0.0; 288]
+    let ddet: [f64; 288] = [0.0; 288]
+    let alen = lift_adapt(cd, bez, bd, -cez, bc, dez, aex, aey, aez, true, mut adet)
+    let blen = lift_adapt(da, cez, ac, dez, cd, aez, bex, bey, bez, false, mut bdet)
+    let clen = lift_adapt(ab, dez, bd, aez, da, bez, cex, cey, cez, true, mut cdet)
+    let dlen = lift_adapt(bc, aez, ac, -bez, ab, cez, dex, dey, dez, false, mut ddet)
+
+    let abdet: [f64; 576] = [0.0; 576]
+    let cddet: [f64; 576] = [0.0; 576]
+    let fin: [f64; 1152] = [0.0; 1152]
+    let ablen = expansion_sum(adet[..alen], bdet[..blen], mut abdet)
+    let cdlen = expansion_sum(cdet[..clen], ddet[..dlen], mut cddet)
+    let finlen = expansion_sum(abdet[..ablen], cddet[..cdlen], mut fin)
+
+    let det = estimate(fin[..finlen])
+    let errbound = ISP_ERR_BOUND_B * permanent
+    if det >= errbound || -det >= errbound {
+        return det
+    }
+
+    let aextail = two_diff_tail(a.x, e.x, aex)
+    let aeytail = two_diff_tail(a.y, e.y, aey)
+    let aeztail = two_diff_tail(a.z, e.z, aez)
+    let bextail = two_diff_tail(b.x, e.x, bex)
+    let beytail = two_diff_tail(b.y, e.y, bey)
+    let beztail = two_diff_tail(b.z, e.z, bez)
+    let cextail = two_diff_tail(c.x, e.x, cex)
+    let ceytail = two_diff_tail(c.y, e.y, cey)
+    let ceztail = two_diff_tail(c.z, e.z, cez)
+    let dextail = two_diff_tail(d.x, e.x, dex)
+    let deytail = two_diff_tail(d.y, e.y, dey)
+    let deztail = two_diff_tail(d.z, e.z, dez)
+    if aextail == 0.0 && aeytail == 0.0 && aeztail == 0.0 && bextail == 0.0 && beytail == 0.0 && beztail == 0.0
+        && cextail == 0.0 && ceytail == 0.0 && ceztail == 0.0 && dextail == 0.0 && deytail == 0.0
+        && deztail == 0.0 {
+        return det
+    }
+
+    errbound = ISP_ERR_BOUND_C * permanent + RESULT_ERR_BOUND * absolute(det)
+    let abeps = (aex * beytail + bey * aextail) - (aey * bextail + bex * aeytail)
+    let bceps = (bex * ceytail + cey * bextail) - (bey * cextail + cex * beytail)
+    let cdeps = (cex * deytail + dey * cextail) - (cey * dextail + dex * ceytail)
+    let daeps = (dex * aeytail + aey * dextail) - (dey * aextail + aex * deytail)
+    let aceps = (aex * ceytail + cey * aextail) - (aey * cextail + cex * aeytail)
+    let bdeps = (bex * deytail + dey * bextail) - (bey * dextail + dex * beytail)
+    let ab3 = ab[3]
+    let bc3 = bc[3]
+    let cd3 = cd[3]
+    let da3 = da[3]
+    let ac3 = ac[3]
+    let bd3 = bd[3]
+    det += (((bex * bex + bey * bey + bez * bez)
+        * ((cez * daeps + dez * aceps + aez * cdeps) + (ceztail * da3 + deztail * ac3 + aeztail * cd3))
+        + (dex * dex + dey * dey + dez * dez)
+        * ((aez * bceps - bez * aceps + cez * abeps) + (aeztail * bc3 - beztail * ac3 + ceztail * ab3)))
+        - ((aex * aex + aey * aey + aez * aez)
+        * ((bez * cdeps - cez * bdeps + dez * bceps) + (beztail * cd3 - ceztail * bd3 + deztail * bc3))
+        + (cex * cex + cey * cey + cez * cez)
+        * ((dez * abeps + aez * bdeps + bez * daeps) + (deztail * ab3 + aeztail * bd3 + beztail * da3))))
+        + 2.0 * (((bex * bextail + bey * beytail + bez * beztail) * (cez * da3 + dez * ac3 + aez * cd3)
+        + (dex * dextail + dey * deytail + dez * deztail) * (aez * bc3 - bez * ac3 + cez * ab3))
+        - ((aex * aextail + aey * aeytail + aez * aeztail) * (bez * cd3 - cez * bd3 + dez * bc3)
+        + (cex * cextail + cey * ceytail + cez * ceztail) * (dez * ab3 + aez * bd3 + bez * da3)))
+    if det >= errbound || -det >= errbound {
+        return det
+    }
+    insphere_exact(a, b, c, d, e)
+}
+
+// -----------------------------------------------------------------------------
+// Exports. These return the sign of the determinant.
+
+@inline
+priv fn sgn(x: f64) -> i32 {
+    if x > 0.0 { 1 } else if x < 0.0 { -1 } else { 0 }
+}
+
+@export("bld_math_boolean_orient2d_adapt")
+pub fn export_orient2d_adapt(a: Vec2, b: Vec2, c: Vec2, detsum: f64) -> i32 {
+    sgn(orient2d_adapt(a, b, c, detsum))
+}
+
+@export("bld_math_boolean_orient2d_fast")
+pub fn export_orient2d_fast(a: Vec2, b: Vec2, c: Vec2) -> i32 {
+    sgn(orient2d_fast(a, b, c))
+}
+
+/// `fa` and `fb` are memory for 1152 values each. Blood would have to clear it, which is slow.
+@export("bld_math_boolean_incircle_adapt")
+pub fn export_incircle_adapt(
+    a: Vec2, b: Vec2, c: Vec2, d: Vec2, permanent: f64, mut fa: [f64], mut fb: [f64]
+) -> i32 {
+    sgn(incircle_adapt(a, b, c, d, permanent, mut fa, mut fb))
+}
+
+@export("bld_math_boolean_incircle_fast")
+pub fn export_incircle_fast(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> i32 {
+    sgn(incircle_fast(a, b, c, d))
+}
+
+@export("bld_math_boolean_orient3d_adapt")
+pub fn export_orient3d_adapt(a: Vec3, b: Vec3, c: Vec3, d: Vec3, permanent: f64) -> i32 {
+    sgn(orient3d_adapt(a, b, c, d, permanent))
+}
+
+@export("bld_math_boolean_orient3d_fast")
+pub fn export_orient3d_fast(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> i32 {
+    sgn(orient3d_fast(a, b, c, d))
+}
+
+@export("bld_math_boolean_insphere_adapt")
+pub fn export_insphere_adapt(a: Vec3, b: Vec3, c: Vec3, d: Vec3, e: Vec3, permanent: f64) -> i32 {
+    sgn(insphere_adapt(a, b, c, d, e, permanent))
+}
+
+@export("bld_math_boolean_insphere_fast")
+pub fn export_insphere_fast(a: Vec3, b: Vec3, c: Vec3, d: Vec3, e: Vec3) -> i32 {
+    sgn(insphere_fast(a, b, c, d, e))
+}
