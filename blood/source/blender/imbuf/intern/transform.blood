@@ -20,7 +20,6 @@ const MODE_WRAP_REPEAT: i32 = 2
 
 /// Where the source lands in the destination, and how to sample it.
 @repr(C)
-@derive(Copy)
 pub struct Transform {
     /// Source position of the destination origin, and the steps for one pixel in X and in Y.
     pub start_u: f32
@@ -124,13 +123,14 @@ priv fn wrap_position(value: f32, size: i32) -> f32 {
 @inline(always)
 @overflow(wrap)
 priv fn nearest_pixel(t: Transform, u: f32, v: f32) -> i64 {
-    if u > -1.0 && u < t.src_width.to_f32() && v > -1.0 && v < t.src_height.to_f32() {
-        let at = std.simd.f32x4.to_i32(std.simd.f32x4.from_array([u, v, 0.0, 0.0]))
-        let x = std.simd.i32x4.lane(at, 0).to_i64()
-        let y = std.simd.i32x4.lane(at, 1).to_i64()
-        return y * t.src_width.to_i64() + x
+    let at = std.simd.f32x4.to_i32(std.simd.f32x4.from_array([u, v, 0.0, 0.0]))
+    // As unsigned numbers, negative positions are past the end too.
+    let x = std.simd.i32x4.lane(at, 0).to_u32()
+    let y = std.simd.i32x4.lane(at, 1).to_u32()
+    if x >= t.src_width.to_u32() || y >= t.src_height.to_u32() || u.is_nan() || v.is_nan() {
+        return -1
     }
-    -1
+    (y.to_u64() * t.src_width.to_u32().to_u64() + x.to_u64()).to_i64()
 }
 
 /// How to sample and write byte or float pixels.
@@ -361,7 +361,7 @@ priv fn fill_rows<T: Pixels + std.Copy>(
     channels: u64
 ) {
     // A local copy can stay in registers, while `transform` is read again after every write to `dst`.
-    let t = transform
+    let t = transform.clone()
     if t.dst_width <= 0 {
         return
     }
