@@ -477,7 +477,7 @@ function(blender_add_lib__impl
   unset(_all_headers)
 
   if(_has_blood)
-    target_link_libraries(${name} PUBLIC blender_blood)
+    target_link_libraries(${name} PRIVATE blender_blood)
   endif()
 
   # On windows vcpkg goes out of its way to make its libs the preferred
