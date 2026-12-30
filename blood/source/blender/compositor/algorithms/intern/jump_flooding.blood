@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-of: source/blender/compositor/algorithms/intern/jump_flooding.cc@cd4fed34523636773a3df3bc6ab14a9645dde99a
+// port-uses: source/blender/compositor/algorithms/COM_algorithm_jump_flooding.hh@64060e6201141359da3a1547f644ffbd5be5d9b2
 
 namespace blender.compositor.jump_flooding
 

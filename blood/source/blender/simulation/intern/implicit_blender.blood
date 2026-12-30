@@ -3,6 +3,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-of: source/blender/simulation/intern/implicit_blender.cc@1a61fffbbc0b39c76868eb1e7d174db52c1b24dc
+// port-uses: source/blender/blenkernel/BKE_cloth.hh@f20263c225ecf104565d403a6973f795fbf547de
+// port-uses: source/blender/simulation/SIM_mass_spring.h@67e15353bad28bcb62500ac4e75375e2dc678927
+// port-uses: source/blender/simulation/intern/implicit.h@bd4f03fa9d6bec5b8557192a4d5915d2df7f96bf
 
 // Implicit mass-spring solver for cloth and hair.
 //

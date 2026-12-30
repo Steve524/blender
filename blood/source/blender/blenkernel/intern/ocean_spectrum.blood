@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-of: source/blender/blenkernel/intern/ocean_spectrum.cc@3fa337617d50f374c1d916212ce74b14992e8cdc
+// port-uses: source/blender/blenkernel/intern/ocean_intern.h@fdfe4bd397043ddfcf8d09031214e667842d9935
 
 // Original code from EncinoWaves project Copyright (c) 2015 Christopher Jon Horvath
 // Modifications made to work within blender.
