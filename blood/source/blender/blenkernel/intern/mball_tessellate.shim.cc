@@ -121,7 +121,7 @@ static Vector<BloodElement> collect_elements(Depsgraph *depsgraph, Scene *scene,
       }
       float pos[4][4], rot[4][4];
 
-      BloodElement element;
+      BloodElement element = {};
       float (*mat)[4] = reinterpret_cast<float (*)[4]>(&element.mat);
       float (*imat)[4] = reinterpret_cast<float (*)[4]>(&element.imat);
 

@@ -115,7 +115,7 @@ void Octree::scanConvert()
     delete triangle;
   }
 
-  blender_dualcon_Settings settings;
+  blender_dualcon_Settings settings = {};
   std::copy_n(origin, 3, settings.origin);
   settings.range = range;
   settings.mode = mode;
