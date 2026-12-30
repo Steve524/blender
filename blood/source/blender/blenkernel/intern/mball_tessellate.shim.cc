@@ -211,7 +211,7 @@ Mesh *BKE_mball_polygonize(Depsgraph *depsgraph, Scene *scene, Object *ob)
   const Vector<BloodElement> elements = collect_elements(depsgraph, scene, ob);
 
   const float4x4 &object_to_world = ob->object_to_world();
-  BloodV3 axis_length_squared;
+  BloodV3 axis_length_squared = {};
   axis_length_squared.x = math::length_squared(object_to_world[0].xyz());
   axis_length_squared.y = math::length_squared(object_to_world[1].xyz());
   axis_length_squared.z = math::length_squared(object_to_world[2].xyz());
