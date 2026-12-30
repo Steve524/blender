@@ -1,0 +1,294 @@
+// SPDX-FileCopyrightText: 2024 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/geometry/intern/smooth_curves.cc@f8463711b61428a402e19ae8fc33304b8a1ea703
+
+// The smoothing. Reading the curves, and the threading, are in the C++ shim.
+
+namespace blender.smooth_curves
+
+const SQRT3: f64 = 1.73205080756887729352744634151
+
+/// How to smooth the points of one curve.
+@repr(C)
+@derive(Copy)
+pub struct Options {
+    pub iterations: i32
+    /// Also move the end points.
+    pub smooth_ends: bool
+    /// Stops the points from severely deforming.
+    pub keep_shape: bool
+    pub cyclic: bool
+    /// The C function `exp`, so that results are the same to the last bit.
+    pub exp: u64
+}
+
+extern service Host {
+    @indirect fn call_f64(fp: u64, x: f64) -> f64
+}
+
+/// Weights of the points that are `iterations` away, then of the ones that are closer.
+///
+/// This is a binomial kernel, the discrete version of a Gaussian blur. The weight at relative
+/// index `j` is `nCr(n, j + n/2) / 2^n`, and all of them add up to 1. That is the same as `n / 2`
+/// iterations of averaging neighbors.
+///
+/// For `n > 500` that is hard to calculate, even with doubles. A good approximation for `n > 20`
+/// is `sqrt(2/(pi*n)) * exp(-2*j*j/n)`.
+///
+/// `keep_shape` uses weights that are partially negative:
+/// `2 * (nCr(n, j + n/2) / 2^n) - (nCr(3*n, j + n) / 2^(3*n))`. These also add up to 1. They only
+/// work because the averaging is done in relative coordinates.
+@derive(Copy)
+priv struct Kernel {
+    n_half: i64
+    w: f64
+    w2: f64
+}
+
+priv fn Kernel.new(o: Options) -> Kernel needs { Host } {
+    let i = o.iterations.to_i64()
+    if !o.keep_shape {
+        return Kernel { n_half: i * i / 4 + 2 * i + 12, w: 1.0, w2: 0.0 }
+    }
+    let n_half = i * i / 8 + i
+    let exponent = (2 * i * i).to_f64() / (n_half * 3).to_f64()
+    Kernel { n_half: n_half, w: 2.0, w2: 1.0 / SQRT3 * Host.call_f64(o.exp, exponent) }
+}
+
+/// Goes from the weight at `offset` to the one a point closer.
+priv fn Kernel.advance(mut k: Kernel, offset: i64) {
+    let n = k.n_half
+    k.w *= (n + offset).to_f64() / (n + 1 - offset).to_f64()
+    k.w2 *= (n * 3 + offset).to_f64() / (n * 3 + 1 - offset).to_f64()
+}
+
+@derive(Copy)
+priv struct Neighbors {
+    before: u64
+    after: u64
+    weight_before: f64
+    weight_after: f64
+}
+
+/// The two points that are `offset` away, and their weights.
+@inline(always)
+priv fn neighbors(index: i64, offset: i64, count: i64, weight: f64, o: Options) -> Neighbors {
+    let before = index - offset
+    let after = index + offset
+    let weight_before = weight
+    let weight_after = weight
+    let last = count - 1
+    if o.cyclic {
+        // Mostly in range already, so avoid the slow divisions.
+        if before < 0 {
+            before = (before % count + count) % count
+        }
+        if after >= count {
+            after = after % count
+        }
+    } else {
+        if before < 0 {
+            if !o.smooth_ends {
+                weight_before *= ((-before).to_f32() / index.to_f32()).to_f64()
+            }
+            before = 0
+        }
+        if after > last {
+            if !o.smooth_ends {
+                weight_after *= ((after - last).to_f32() / (last - index).to_f32()).to_f64()
+            }
+            after = last
+        }
+    }
+    Neighbors {
+        before: before.to_u64(),
+        after: after.to_u64(),
+        weight_before: weight_before,
+        weight_after: weight_after
+    }
+}
+
+/// The parts of the curve that a call works on.
+@derive(Copy)
+priv struct Part {
+    /// Index of the first point.
+    start: u64
+    /// The points to change, relative to `start`. The ends of open curves can be fixed.
+    from: u64
+    to: u64
+    /// Number of points on the curve.
+    total: u64
+}
+
+priv fn Part.new(start: u64, count: u64, total: u64, o: Options) -> Part {
+    let p = Part { start: start, from: 0, to: count, total: total }
+    if !o.smooth_ends && !o.cyclic {
+        if start == 0 {
+            p.from = 1
+        }
+        if start + count == total {
+            p.to -= 1
+        }
+    }
+    p
+}
+
+/// The points of a part that have both neighbors at `offset`, so that they have the same weights.
+@inline
+priv fn Part.inner(p: Part, offset: u64) -> Part {
+    let q = p
+    if p.start + p.from < offset {
+        q.from = offset - p.start
+    }
+    let end = if p.total > offset { p.total - offset } else { 0 }
+    if p.start + p.to > end {
+        q.to = if end > p.start { end - p.start } else { 0 }
+    }
+    if q.from >= q.to {
+        // Nothing, so that the points before it are all of them.
+        q.from = p.to
+        q.to = p.to
+    }
+    q
+}
+
+/// Adds up the differences to the neighbors, and divides by the sum of the weights.
+///
+/// `influence` has one value per point of the curve, or one for all. `sums` is temporary.
+///
+/// `size` is the number of floats per point. C++ rounds the sums of single floats less often than
+/// those of vectors.
+@inline(always)
+priv fn blur(
+    src: [f32],
+    size: u64,
+    start: u64,
+    influence: [f32],
+    o: Options,
+    mut sums: [f64],
+    mut result: [f32]
+) needs { Host } {
+    let p = Part.new(start, sums.len(), src.len() / size, o)
+    for at in p.from..p.to {
+        for k in 0..size {
+            result[at * size + k] = 0.0
+        }
+        sums[at] = 0.0
+    }
+    let kernel = Kernel.new(o)
+    for step in 0..o.iterations {
+        let offset = (o.iterations - step).to_u64()
+        let weight = kernel.w - kernel.w2
+        let inner = p.inner(offset)
+        let near = Part { start: p.start, from: p.from, to: inner.from, total: p.total }
+        add_outer(src, size, near, offset, weight, o, mut sums, mut result)
+        if inner.from < inner.to {
+            let first = (p.start + inner.from) * size
+            let n = (inner.to - inner.from) * size
+            let away = offset * size
+            add_inner(
+                src[first - away..first - away + n],
+                src[first + away..first + away + n],
+                src[first..first + n],
+                weight,
+                size == 1,
+                mut result[inner.from * size..inner.to * size]
+            )
+            for i in inner.from..inner.to {
+                sums[i] = sums[i] + weight + weight
+            }
+            let far = Part { start: p.start, from: inner.to, to: p.to, total: p.total }
+            add_outer(src, size, far, offset, weight, o, mut sums, mut result)
+        }
+        kernel.advance(offset.to_i64())
+    }
+    for at in p.from..p.to {
+        let index = p.start + at
+        let sum = sums[at] + (kernel.w - kernel.w2)
+        let factor = if influence.len() == 1 { influence[0] } else { influence[index] }
+        for k in 0..size {
+            let center = src[index * size + k]
+            let change = factor * result[at * size + k]
+            result[at * size + k] = if size == 1 {
+                (center.to_f64() + change.to_f64() / sum).to_f32()
+            } else {
+                center + change / sum.to_f32()
+            }
+        }
+    }
+}
+
+@inline(always)
+priv fn add_both(value: f32, before: f64, after: f64, single: bool) -> f32 {
+    if single {
+        ((value.to_f64() + before).to_f32().to_f64() + after).to_f32()
+    } else {
+        value + before.to_f32() + after.to_f32()
+    }
+}
+
+/// Adds the differences of points close to the ends, where neighbors can be missing.
+@inline(always)
+priv fn add_outer(
+    src: [f32],
+    size: u64,
+    p: Part,
+    offset: u64,
+    weight: f64,
+    o: Options,
+    mut sums: [f64],
+    mut result: [f32]
+) {
+    let away = offset.to_i64()
+    let count = p.total.to_i64()
+    for at in p.from..p.to {
+        let index = p.start + at
+        let n = neighbors(index.to_i64(), away, count, weight, o)
+        for k in 0..size {
+            let center = src[index * size + k]
+            let before = (src[n.before * size + k] - center).to_f64() * n.weight_before
+            let after = (src[n.after * size + k] - center).to_f64() * n.weight_after
+            result[at * size + k] = add_both(result[at * size + k], before, after, size == 1)
+        }
+        sums[at] = sums[at] + n.weight_before + n.weight_after
+    }
+}
+
+/// Adds the differences of points that all have the same weight.
+@inline(always)
+priv fn add_inner(before: [f32], after: [f32], center: [f32], weight: f64, single: bool, mut result: [f32]) {
+    for i in 0..result.len() {
+        let c = center[i]
+        let b = (before[i] - c).to_f64() * weight
+        let a = (after[i] - c).to_f64() * weight
+        result[i] = add_both(result[i], b, a, single)
+    }
+}
+
+/// Smooths the points from `start`, for as many as there are in `sums`. `size` is the number of
+/// floats per point, from 1 to 3.
+@export("bld_smooth_curves_blur")
+pub fn export_blur(
+    src: [f32],
+    size: u64,
+    start: u64,
+    influence: [f32],
+    o: Options,
+    mut sums: [f64],
+    mut result: [f32]
+) {
+    provide { std.Unsafe } {
+        provide { Host } {
+            // Constant sizes, so that the loops over them get unrolled.
+            if size == 1 {
+                blur(src, 1, start, influence, o, mut sums, mut result)
+            } else if size == 2 {
+                blur(src, 2, start, influence, o, mut sums, mut result)
+            } else {
+                blur(src, 3, start, influence, o, mut sums, mut result)
+            }
+        }
+    }
+}
