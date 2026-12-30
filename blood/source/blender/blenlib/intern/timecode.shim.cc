@@ -8,9 +8,16 @@
 
 #include "BLI_timecode.hh"
 
+#include "DNA_userdef_types.h" /* For #eTimecodeStyles only. */
+
 #include "blender_blood.h"
 
 namespace blender {
+
+/* The values used in `timecode.blood`. */
+static_assert(USER_TIMECODE_MINIMAL == 0 && USER_TIMECODE_SMPTE_MSF == 1 &&
+              USER_TIMECODE_MILLISECONDS == 3 && USER_TIMECODE_SECONDS_ONLY == 4 &&
+              USER_TIMECODE_SUBRIP == 100);
 
 size_t BLI_timecode_string_from_time(MutableCStr str,
                                      const int brevity_level,

@@ -16,6 +16,10 @@
 
 #  include "blender_blood.h"
 
+/* The values used in `fnmatch.blood`. */
+static_assert(FNM_FILE_NAME == 1 && FNM_NOESCAPE == 2 && FNM_PERIOD == 4 && FNM_LEADING_DIR == 8 &&
+              FNM_CASEFOLD == 16 && FNM_NOMATCH == 1);
+
 int fnmatch(const char *pattern, const char *string, int flags)
 {
   return bld_fnmatch_fnmatch(reinterpret_cast<const uint8_t *>(pattern),

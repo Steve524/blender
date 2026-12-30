@@ -16,6 +16,10 @@
 
 namespace blender {
 
+/* The values used in `expr_pylike_eval.blood`. */
+static_assert(EXPR_PYLIKE_SUCCESS == 0 && EXPR_PYLIKE_DIV_BY_ZERO == 1 &&
+              EXPR_PYLIKE_MATH_ERROR == 2 && EXPR_PYLIKE_FATAL_ERROR == 4);
+
 struct ExprPyLike_Parsed {
   Vector<blender_expr_pylike_Op> ops;
   int max_stack = 0;
