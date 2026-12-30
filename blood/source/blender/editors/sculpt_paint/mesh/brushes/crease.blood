@@ -1,0 +1,39 @@
+// SPDX-FileCopyrightText: 2024 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/editors/sculpt_paint/mesh/brushes/crease.cc@b07c585da17bd5d672ce4846d4aa0bd9672eb6b3
+// port-uses: source/blender/editors/sculpt_paint/mesh/sculpt.cc@09097240a2bfeed3c45fbc1997541c9067569cf2
+
+/// Pinches towards a line, and moves along it.
+namespace blender.sculpt_crease
+
+@repr(C)
+@derive(Copy)
+pub struct Settings {
+    location: blender.geom.V3
+    view_normal: blender.geom.V3
+    normal: blender.geom.V3
+    offset: blender.geom.V3
+    strength: f32
+    use_tube: bool
+}
+
+@export("bld_crease_translations")
+pub fn export_translations(s: Settings, limits: blender.sculpt.Limits, positions: [blender.geom.V3], factors: [f32], mut translations: [blender.geom.V3]) {
+    for i in 0..translations.len() {
+        translations[i] = s.location.sub(positions[i])
+    }
+    if s.use_tube {
+        blender.sculpt.project_all(mut translations, s.view_normal)
+    }
+    for i in 0..translations.len() {
+        translations[i] = translations[i].scale(factors[i]).scale(s.strength)
+    }
+    // Without this the surface around it goes flat.
+    blender.sculpt.project_all(mut translations, s.normal)
+    for i in 0..translations.len() {
+        translations[i] = translations[i].add(s.offset.scale(factors[i]))
+    }
+    blender.sculpt.limit(limits, positions, mut translations)
+}
