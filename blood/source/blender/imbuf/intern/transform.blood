@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-of: source/blender/imbuf/intern/transform.cc@396509cfabd3c2b8b68794c6c573b96b68fd4fba
+// port-uses: source/blender/imbuf/IMB_imbuf.hh@b049750a5961d357d3c0c17b07cbb7115cf754ae
 
 namespace blender.imbuf.transform
 

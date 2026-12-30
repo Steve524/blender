@@ -1,0 +1,445 @@
+// SPDX-FileCopyrightText: 2012 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenlib/intern/scanfill_utils.cc@8ee5083cf207b4cbe8278a41945c337db77ab9ca
+// port-uses: source/blender/blenlib/intern/math_geom.cc@18e763eadcaa9fb8e9cdccab7c145f61647707d0
+
+// Removes self intersections from the polygons of a scan-fill context.
+// Uses the same arrays as `scanfill.blood`.
+
+namespace blender.scanfill_utils
+
+const NONE: u32 = 0xffffffff
+
+const VERT_ISISECT: u32 = 1
+const EDGE_ISISECT: u8 = 1
+const EDGE_ISDELETE: u8 = 2
+
+@repr(C)
+@derive(Copy)
+pub struct IsectResult {
+    pub verts: blender.scanfill.FillList
+    pub edges: blender.scanfill.FillList
+    /// The vertices and edges to take out of the context.
+    pub verts_removed: blender.scanfill.FillList
+    pub edges_removed: blender.scanfill.FillList
+}
+
+pub extern service IsectCallbacks {
+    /// Applies the result. New vertices and edges are at the end.
+    @indirect fn finish(
+        fp: u64,
+        user_data: u64,
+        verts: [blender.scanfill.FillVert],
+        edges: [blender.scanfill.FillEdge],
+        result: IsectResult
+    );
+}
+
+@derive(Copy)
+priv struct PolyInfo {
+    first: u32
+    last: u32
+}
+
+/// An intersection on an edge.
+@derive(Copy)
+priv struct EdgeIsect {
+    vert: u32
+    dist_sq: f32
+}
+
+@derive(Copy)
+priv struct Vec2 {
+    x: f32
+    y: f32
+}
+
+@inline
+priv fn xy(v: blender.scanfill.FillVert) -> Vec2 {
+    Vec2 { x: v.co[0], y: v.co[1] }
+}
+
+@inline
+priv fn sub(a: Vec2, b: Vec2) -> Vec2 {
+    Vec2 { x: a.x - b.x, y: a.y - b.y }
+}
+
+@inline
+priv fn cross(a: Vec2, b: Vec2) -> f32 {
+    a.x * b.y - a.y * b.x
+}
+
+@inline
+priv fn dot(a: Vec2, b: Vec2) -> f32 {
+    a.x * b.x + a.y * b.y
+}
+
+/// `isect_seg_seg_v2_point` from `math_geom.cc`: where two segments cross or touch.
+priv fn segments_isect(a0: Vec2, a1: Vec2, b0: Vec2, b1: Vec2) -> Option<Vec2> {
+    let eps: f32 = 1.0e-6
+    let endpoint_min: f32 = -1.0e-6
+    let endpoint_max = eps + 1.0
+    let v0 = a0
+    let v1 = a1
+    let v2 = b0
+    let v3 = b1
+    let s10 = sub(v1, v0)
+    let s32 = sub(v3, v2)
+    let s30 = sub(v3, v0)
+
+    let d = cross(s10, s32)
+    if d != 0.0 {
+        let u = cross(s30, s32) / d
+        let v = cross(s10, s30) / d
+        if u >= endpoint_min && u <= endpoint_max && v >= endpoint_min && v <= endpoint_max {
+            let p = Vec2 { x: v0.x + s10.x * u, y: v0.y + s10.y * u }
+            // When `d` approaches zero, float precision lets non-overlapping co-linear segments
+            // detect as an intersection. So re-calculate `v` to ensure the point overlaps both, see #45123.
+            v = dot(s32, sub(p, v2)) / dot(s32, s32)
+            if v >= endpoint_min && v <= endpoint_max {
+                return .Some(p)
+            }
+        }
+        return .None
+    }
+    if !(cross(s10, s30) == 0.0 && cross(s32, s30) == 0.0) {
+        return .None
+    }
+
+    // Equal lines.
+    if v0.x == v1.x && v0.y == v1.y {
+        let len = sub(v3, v2)
+        if dot(len, len) > eps * eps {
+            // Use the segment that isn't a point as basis.
+            v0 = b0
+            v1 = b1
+            v2 = a0
+            v3 = a1
+            s10 = sub(v1, v0)
+            s30 = sub(v3, v0)
+        } else {
+            // Both segments are points.
+            return if v0.x == v2.x && v0.y == v2.y { .Some(v0) } else { .None }
+        }
+    }
+    let s20 = sub(v2, v0)
+    let u_a = dot(s20, s10) / dot(s10, s10)
+    let u_b = dot(s30, s10) / dot(s10, s10)
+    if u_a > u_b {
+        let t = u_a
+        u_a = u_b
+        u_b = t
+    }
+    if u_a > endpoint_max || u_b < endpoint_min {
+        return .None
+    }
+    let start: f32 = if 0.0 > u_a { 0.0 } else { u_a }
+    let end: f32 = if 1.0 < u_b { 1.0 } else { u_b }
+    if start == end {
+        // One common point.
+        return .Some(Vec2 { x: v0.x + s10.x * start, y: v0.y + s10.y * start })
+    }
+    .None
+}
+
+@inline
+priv fn has_vert(e: blender.scanfill.FillEdge, v: u32) -> bool {
+    e.v1 == v || e.v2 == v
+}
+
+priv fn edge_step(edges: Vec<blender.scanfill.FillEdge>, pi: PolyInfo, v_prev: u32, v_curr: u32, e_curr: u32) -> u32 {
+    let curr = edges[e_curr.to_u64()]
+    let e = if curr.next != NONE && e_curr != pi.last { curr.next } else { pi.first }
+    if has_vert(edges[e.to_u64()], v_curr) && !has_vert(edges[e.to_u64()], v_prev) {
+        return e
+    }
+    e = if curr.prev != NONE && e_curr != pi.first { curr.prev } else { pi.last }
+    if has_vert(edges[e.to_u64()], v_curr) && !has_vert(edges[e.to_u64()], v_prev) {
+        return e
+    }
+    NONE
+}
+
+priv fn add_isect(mut edges: Vec<blender.scanfill.FillEdge>, mut isects: Map<u32, Vec<u32>>, e: u32, vert: u32) {
+    edges[e.to_u64()].user_flag = edges[e.to_u64()].user_flag | EDGE_ISISECT
+    isects.push_entry(e, vert)
+}
+
+/// Finds where the edges of a polygon cross. Warning, O(n2) check here, should use spatial lookup.
+priv fn find_isects(
+    mut verts: Vec<blender.scanfill.FillVert>,
+    mut edges: Vec<blender.scanfill.FillEdge>,
+    mut vert_list: blender.scanfill.FillList,
+    pi: PolyInfo
+) -> Map<u32, Vec<u32>> {
+    // The intersected edges, for each the new vertices in the order they were found.
+    let isects: Map<u32, Vec<u32>> = Map.new()
+    let e = pi.first
+    while e != NONE {
+        let edge = edges[e.to_u64()]
+        let a0 = verts[edge.v1.to_u64()]
+        let a1 = xy(verts[edge.v2.to_u64()])
+        // For the last edge this goes on into the next polygons, like it does upstream.
+        let other = edge.next
+        while other != NONE {
+            let edge_b = edges[other.to_u64()]
+            if !has_vert(edge_b, edge.v1) && !has_vert(edge_b, edge.v2) {
+                let hit = segments_isect(xy(a0), a1, xy(verts[edge_b.v1.to_u64()]), xy(verts[edge_b.v2.to_u64()]))
+                if hit is .Some(p) {
+                    let v = verts.len().to_u32()
+                    verts.push(blender.scanfill.FillVert {
+                        co: [p.x, p.y, a0.co[2]],
+                        x: 0.0,
+                        y: 0.0,
+                        merge: NONE,
+                        next: NONE,
+                        prev: NONE,
+                        // The vertex may belong to 2 polygons now.
+                        poly_nr: a0.poly_nr,
+                        edge_count: 0,
+                        f: blender.scanfill.VERT_NEW,
+                        user_flag: VERT_ISISECT,
+                    })
+                    blender.scanfill.verts_append(mut verts.items.view_of_mut(), mut vert_list, v)
+                    add_isect(mut edges, mut isects, e, v)
+                    add_isect(mut edges, mut isects, other, v)
+                }
+            }
+            other = if other == pi.last { NONE } else { edges[other.to_u64()].next }
+        }
+        e = if e == pi.last { NONE } else { edges[e.to_u64()].next }
+    }
+    isects
+}
+
+/// The new vertices on an edge, from the first vertex to the second.
+priv fn sorted_isects(verts: Vec<blender.scanfill.FillVert>, found: Vec<u32>, end: u32) -> Vec<EdgeIsect> {
+    let co = xy(verts[end.to_u64()])
+    let items: Vec<EdgeIsect> = Vec.with_capacity(found.len())
+    for vert in found {
+        let d = sub(xy(verts[vert.to_u64()]), co)
+        items.push(EdgeIsect { vert, dist_sq: dot(d, d) })
+    }
+    // Furthest from the end first, and in the order they were found when equal.
+    items.sort_by { a, b => if a.dist_sq > b.dist_sq { .Less } else if a.dist_sq < b.dist_sq { .Greater } else { .Equal } }
+    items
+}
+
+/// Replaces an intersected edge with one for each part. Returns the last one.
+priv fn split_edge(
+    mut verts: Vec<blender.scanfill.FillVert>,
+    mut edges: Vec<blender.scanfill.FillEdge>,
+    mut result: IsectResult,
+    mut pi: PolyInfo,
+    e: u32,
+    isects: Vec<EdgeIsect>,
+    poly_nr: u16,
+    ctx_poly_nr: u16
+) -> u32 {
+    // Maintain the correct terminating edge.
+    let is_last = pi.last == e
+
+    // Remove the original edge and add a replacement, which gets subdivided next.
+    let edge = edges[e.to_u64()]
+    let curr = blender.scanfill.edge_new(mut edges, edge.v1, edge.v2, ctx_poly_nr)
+    blender.scanfill.edges_insert_after(mut edges, mut result.edges, e, curr)
+    blender.scanfill.edges_remove(mut edges, mut result.edges, e)
+    blender.scanfill.edges_append(mut edges, mut result.edges_removed, e)
+    if pi.first == e {
+        pi.first = curr
+    }
+    for isect in isects {
+        let part = blender.scanfill.edge_new(mut edges, isect.vert, edge.v2, poly_nr)
+        edges[curr.to_u64()].v2 = isect.vert
+        blender.scanfill.edges_insert_after(mut edges, mut result.edges, curr, part)
+        curr = part
+    }
+    if is_last {
+        pi.last = curr
+    }
+    curr
+}
+
+/// Walks around the outline and tags the edges that are inside of it.
+priv fn tag_inside(verts: Vec<blender.scanfill.FillVert>, mut edges: Vec<blender.scanfill.FillEdge>, pi: PolyInfo) {
+    // Find an outside vertex.
+    let min_x = std.f32.MAX
+    let e_curr = pi.last
+    let e_next = pi.first
+    let prev = pi.last
+    let e = pi.first
+    while e != NONE {
+        let x = verts[edges[e.to_u64()].v2.to_u64()].co[0]
+        if x < min_x {
+            min_x = x
+            e_curr = prev
+            e_next = e
+        }
+        prev = e
+        e = if e == pi.last { NONE } else { edges[e.to_u64()].next }
+    }
+
+    let e_init = e_curr
+    let v_curr = edges[e_curr.to_u64()].v2
+    let inside = false
+    loop {
+        let next = edges[e_next.to_u64()]
+        let v_next = if next.v1 == v_curr { next.v2 } else { next.v1 }
+        // Track intersections.
+        if inside {
+            edges[e_next.to_u64()].user_flag = next.user_flag | EDGE_ISDELETE
+        }
+        if verts[v_next.to_u64()].user_flag & VERT_ISISECT != 0 {
+            inside = !inside
+        }
+        // Now step.
+        let v_prev = v_curr
+        v_curr = v_next
+        e_curr = e_next
+        e_next = edge_step(edges, pi, v_prev, v_curr, e_curr)
+        if e_curr == e_init {
+            break
+        }
+    }
+}
+
+/// Returns true if the polygon has intersections.
+priv fn process_poly(
+    mut verts: Vec<blender.scanfill.FillVert>,
+    mut edges: Vec<blender.scanfill.FillEdge>,
+    mut result: IsectResult,
+    poly: PolyInfo,
+    poly_nr: u16,
+    ctx_poly_nr: u16
+) -> bool {
+    let pi = poly
+    let isects = find_isects(mut verts, mut edges, mut result.verts, pi)
+    if isects.len() == 0 {
+        return false
+    }
+
+    // Now subdivide the edges.
+    let e = pi.first
+    while e != NONE {
+        if edges[e.to_u64()].user_flag & EDGE_ISISECT != 0 {
+            // An intersection with an earlier polygon isn't in the map (entirely overlapping splines).
+            // In this case we can't do much useful, but at least don't crash.
+            if isects.get_view(e) is .Some(found) {
+                let items = sorted_isects(verts, found, edges[e.to_u64()].v2)
+                e = split_edge(mut verts, mut edges, mut result, mut pi, e, items, poly_nr, ctx_poly_nr)
+            }
+        }
+        e = if e == pi.last { NONE } else { edges[e.to_u64()].next }
+    }
+    tag_inside(verts, mut edges, pi)
+    true
+}
+
+/// The first and last edge of each polygon.
+priv fn find_polys(edges: Vec<blender.scanfill.FillEdge>, list: blender.scanfill.FillList, ctx_poly_nr: u16) -> Vec<PolyInfo> {
+    let polys: Vec<PolyInfo> = Vec.filled(ctx_poly_nr.to_u64() + 1, PolyInfo { first: NONE, last: NONE })
+    if ctx_poly_nr == 0 {
+        polys[0] = PolyInfo { first: list.first, last: list.last }
+        return polys
+    }
+    let i: u64 = 0
+    let e = list.first
+    while e != NONE {
+        let nr = edges[e.to_u64()].poly_nr
+        if polys[i].last != NONE && edges[polys[i].last.to_u64()].poly_nr != nr {
+            i += 1
+        }
+        if polys[i].first == NONE {
+            polys[i] = PolyInfo { first: e, last: e }
+        } else {
+            polys[i].last = e
+        }
+        e = edges[e.to_u64()].next
+    }
+    polys
+}
+
+/// Returns true if anything changed.
+pub fn calc_self_isect(
+    mut verts: Vec<blender.scanfill.FillVert>,
+    mut edges: Vec<blender.scanfill.FillEdge>,
+    mut result: IsectResult,
+    ctx_poly_nr: u16
+) -> bool {
+    // Self-intersect each polygon.
+    let polys = find_polys(edges, result.edges, ctx_poly_nr)
+    let changed = false
+    for i in 0..polys.len() {
+        if process_poly(mut verts, mut edges, mut result, polys[i], i.to_u16(), ctx_poly_nr) {
+            changed = true
+        }
+    }
+    if !changed {
+        return false
+    }
+
+    // Move free edges into their own list.
+    let e = result.edges.first
+    while e != NONE {
+        let edge = edges[e.to_u64()]
+        if edge.user_flag & EDGE_ISDELETE != 0 {
+            blender.scanfill.edges_remove(mut edges, mut result.edges, e)
+            blender.scanfill.edges_append(mut edges, mut result.edges_removed, e)
+        }
+        e = edge.next
+    }
+
+    // Move free vertices into their own list. Polygon numbers are no longer meaningful,
+    // when removing self intersections we may have created new isolated polygons.
+    let v = result.verts.first
+    while v != NONE {
+        verts[v.to_u64()].user_flag = 0
+        verts[v.to_u64()].poly_nr = blender.scanfill.POLY_UNSET
+        v = verts[v.to_u64()].next
+    }
+    e = result.edges.first
+    while e != NONE {
+        let edge = edges[e.to_u64()]
+        verts[edge.v1.to_u64()].user_flag = 1
+        verts[edge.v2.to_u64()].user_flag = 1
+        edges[e.to_u64()].poly_nr = blender.scanfill.POLY_UNSET
+        e = edge.next
+    }
+    v = result.verts.first
+    while v != NONE {
+        let vert = verts[v.to_u64()]
+        if vert.user_flag != 1 {
+            blender.scanfill.verts_remove(mut verts.items.view_of_mut(), mut result.verts, v)
+            blender.scanfill.verts_append(mut verts.items.view_of_mut(), mut result.verts_removed, v)
+        } else {
+            verts[v.to_u64()].user_flag = 0
+        }
+        v = vert.next
+    }
+    true
+}
+
+/// `result` has the lists of the caller. Calls `finish` if anything changed.
+@export("bld_scanfill_utils_calc_self_isect")
+pub fn c_calc_self_isect(
+    verts: [blender.scanfill.FillVert],
+    edges: [blender.scanfill.FillEdge],
+    mut result: IsectResult,
+    poly_nr: u16,
+    finish_fn: u64,
+    user_data: u64
+) -> bool {
+    let all_verts = verts.to_vec()
+    let all_edges = edges.to_vec()
+    if !calc_self_isect(mut all_verts, mut all_edges, mut result, poly_nr) {
+        return false
+    }
+    provide { std.Unsafe } {
+        provide { IsectCallbacks } {
+            IsectCallbacks.finish(finish_fn, user_data, all_verts.view_of(), all_edges.view_of(), result)
+        }
+    }
+    true
+}

@@ -1,0 +1,228 @@
+// SPDX-FileCopyrightText: 2024 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/sequencer/intern/effects/effect_gaussian_blur.cc@4e3121c7217f479205d7383a8c4a03ac51394dc1
+
+namespace blender.effect_gaussian_blur
+
+// Both directions add up whole strips of pixels, one kernel weight at a time. Every pixel still
+// gets its samples in the same order as in a loop per pixel, so the result is the same.
+
+/// Pixels per strip, so that a strip stays in the fastest cache.
+const STRIP: i32 = 256
+
+@inline(always)
+priv fn add_float(mut sum: [f32], src: [f32], weight: f32) {
+    let s = src[..sum.len()]
+    for i in 0..sum.len() {
+        sum[i] += s[i] * weight
+    }
+}
+
+@inline(always)
+priv fn add_byte(mut sum: [f32], src: [u8], weight: f32) {
+    let s = src[..sum.len()]
+    for i in 0..sum.len() {
+        sum[i] += s[i].to_f32() * weight
+    }
+}
+
+@inline(always)
+priv fn store_float(mut dst: [f32], sum: [f32], factor: f32) {
+    let s = sum[..dst.len()]
+    for i in 0..dst.len() {
+        dst[i] = s[i] * factor
+    }
+}
+
+@inline(always)
+priv fn store_byte(mut dst: [u8], sum: [f32], factor: f32) {
+    let s = sum[..dst.len()]
+    for i in 0..dst.len() {
+        dst[i] = (s[i] * factor + 0.5).to_i32().to_u8()
+    }
+}
+
+priv fn clear(mut sum: [f32]) {
+    for i in 0..sum.len() {
+        sum[i] = 0.0
+    }
+}
+
+priv fn index(pixel: i32) -> u64 { pixel.to_u64() * 4 }
+
+priv fn at(x: i32, y: i32, width: i32) -> u64 { (y.to_u64() * width.to_u64() + x.to_u64()) * 4 }
+
+/// `1 / sum of the weights` that fall inside `0..size` around `at`.
+priv fn normalize_factor(kernel: [f32], half: i32, at: i32, size: i32) -> f32 {
+    let from = std.num.max(at - half, 0)
+    let to = std.num.min(at + half, size - 1)
+    let sum: f32 = 0.0
+    for i in from..to + 1 {
+        sum += kernel[(i - at + half).to_u64()]
+    }
+    1.0 / sum
+}
+
+priv fn factors(kernel: [f32], half: i32, size: i32) -> Vec<f32> {
+    let r = Vec.with_capacity<f32>(size.to_u64())
+    for x in 0..size {
+        r.push(normalize_factor(kernel, half, x, size))
+    }
+    r
+}
+
+/// Blurs `rows` along x. `src` and `dst` hold only those rows.
+pub fn blur_x_float(kernel: [f32], half: i32, width: i32, rows: i32, src: [f32], mut dst: [f32]) {
+    let factor = factors(kernel, half, width)
+    let strip = Vec.filled<f32>(index(STRIP), 0.0)
+    for y in 0..rows {
+        let line = src[at(0, y, width)..at(0, y + 1, width)]
+        let x0: i32 = 0
+        while x0 < width {
+            let x1 = std.num.min(x0 + STRIP, width)
+            let sum = strip.slice_mut(0, index(x1 - x0))
+            clear(mut sum)
+            for shift in -half..half + 1 {
+                let from = std.num.max(x0, -shift)
+                let to = std.num.min(x1, width - shift)
+                if from < to {
+                    let weight = kernel[(shift + half).to_u64()]
+                    add_float(mut sum[index(from - x0)..index(to - x0)], line[index(from + shift)..index(to + shift)], weight)
+                }
+            }
+            for x in x0..x1 {
+                let from = index(x - x0)
+                store_float(mut dst[at(x, y, width)..at(x + 1, y, width)], sum[from..from + 4], factor[x.to_u64()])
+            }
+            x0 = x1
+        }
+    }
+}
+
+/// Blurs `rows` along y, from row `first` on. `src` is the whole image, `dst` only those rows.
+pub fn blur_y_float(
+    kernel: [f32],
+    half: i32,
+    width: i32,
+    height: i32,
+    first: i32,
+    rows: i32,
+    src: [f32],
+    mut dst: [f32]
+) {
+    let strip = Vec.filled<f32>(index(STRIP), 0.0)
+    for row in 0..rows {
+        let y = first + row
+        let f = normalize_factor(kernel, half, y, height)
+        let x0: i32 = 0
+        while x0 < width {
+            let x1 = std.num.min(x0 + STRIP, width)
+            let sum = strip.slice_mut(0, index(x1 - x0))
+            clear(mut sum)
+            for ny in std.num.max(y - half, 0)..std.num.min(y + half, height - 1) + 1 {
+                let weight = kernel[(ny - y + half).to_u64()]
+                add_float(mut sum, src[at(x0, ny, width)..at(x1, ny, width)], weight)
+            }
+            store_float(mut dst[at(x0, row, width)..at(x1, row, width)], sum, f)
+            x0 = x1
+        }
+    }
+}
+
+/// Blurs `rows` along x. `src` and `dst` hold only those rows.
+pub fn blur_x_byte(kernel: [f32], half: i32, width: i32, rows: i32, src: [u8], mut dst: [u8]) {
+    let factor = factors(kernel, half, width)
+    let strip = Vec.filled<f32>(index(STRIP), 0.0)
+    for y in 0..rows {
+        let line = src[at(0, y, width)..at(0, y + 1, width)]
+        let x0: i32 = 0
+        while x0 < width {
+            let x1 = std.num.min(x0 + STRIP, width)
+            let sum = strip.slice_mut(0, index(x1 - x0))
+            clear(mut sum)
+            for shift in -half..half + 1 {
+                let from = std.num.max(x0, -shift)
+                let to = std.num.min(x1, width - shift)
+                if from < to {
+                    let weight = kernel[(shift + half).to_u64()]
+                    add_byte(mut sum[index(from - x0)..index(to - x0)], line[index(from + shift)..index(to + shift)], weight)
+                }
+            }
+            for x in x0..x1 {
+                let from = index(x - x0)
+                store_byte(mut dst[at(x, y, width)..at(x + 1, y, width)], sum[from..from + 4], factor[x.to_u64()])
+            }
+            x0 = x1
+        }
+    }
+}
+
+/// Blurs `rows` along y, from row `first` on. `src` is the whole image, `dst` only those rows.
+pub fn blur_y_byte(
+    kernel: [f32],
+    half: i32,
+    width: i32,
+    height: i32,
+    first: i32,
+    rows: i32,
+    src: [u8],
+    mut dst: [u8]
+) {
+    let strip = Vec.filled<f32>(index(STRIP), 0.0)
+    for row in 0..rows {
+        let y = first + row
+        let f = normalize_factor(kernel, half, y, height)
+        let x0: i32 = 0
+        while x0 < width {
+            let x1 = std.num.min(x0 + STRIP, width)
+            let sum = strip.slice_mut(0, index(x1 - x0))
+            clear(mut sum)
+            for ny in std.num.max(y - half, 0)..std.num.min(y + half, height - 1) + 1 {
+                let weight = kernel[(ny - y + half).to_u64()]
+                add_byte(mut sum, src[at(x0, ny, width)..at(x1, ny, width)], weight)
+            }
+            store_byte(mut dst[at(x0, row, width)..at(x1, row, width)], sum, f)
+            x0 = x1
+        }
+    }
+}
+
+@export("bld_effect_gaussian_blur_x_float")
+pub fn export_blur_x_float(kernel: [f32], half: i32, width: i32, rows: i32, src: [f32], mut dst: [f32]) {
+    blur_x_float(kernel, half, width, rows, src, mut dst)
+}
+
+@export("bld_effect_gaussian_blur_y_float")
+pub fn export_blur_y_float(
+    kernel: [f32],
+    half: i32,
+    width: i32,
+    height: i32,
+    first: i32,
+    rows: i32,
+    src: [f32],
+    mut dst: [f32]
+) {
+    blur_y_float(kernel, half, width, height, first, rows, src, mut dst)
+}
+
+@export("bld_effect_gaussian_blur_x_byte")
+pub fn export_blur_x_byte(kernel: [f32], half: i32, width: i32, rows: i32, src: [u8], mut dst: [u8]) {
+    blur_x_byte(kernel, half, width, rows, src, mut dst)
+}
+
+@export("bld_effect_gaussian_blur_y_byte")
+pub fn export_blur_y_byte(
+    kernel: [f32],
+    half: i32,
+    width: i32,
+    height: i32,
+    first: i32,
+    rows: i32,
+    src: [u8],
+    mut dst: [u8]
+) {
+    blur_y_byte(kernel, half, width, height, first, rows, src, mut dst)
+}

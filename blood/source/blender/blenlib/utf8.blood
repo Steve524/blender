@@ -1,0 +1,143 @@
+// SPDX-FileCopyrightText: 2026 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-uses: source/blender/blenlib/intern/string_utf8.cc@06dd4df8da132f8741a80ac3eed45ac28439bb03
+// port-uses: source/blender/blenlib/BLI_string_utf8.hh@502bbfa62e4122d96a1273fe7e619b41630dd6de
+
+/// UTF-8 decoding for the other ports, with the same results as `string_utf8.cc`, which is still
+/// C++. Text may be invalid. A byte past the end of the slice counts as the terminating zero.
+namespace blender.utf8
+
+/// `BLI_UTF8_ERR`.
+pub const ERR: u32 = 0xffffffff
+/// The longest sequence, `BLI_UTF8_MAX`.
+pub const MAX: u64 = 4
+
+@inline(always)
+pub fn at(text: [u8], i: u64) -> u8 { if i < text.len() { text[i] } else { 0 } }
+
+@inline(always)
+pub fn is_continuation(c: u8) -> bool { (c & 0xc0) == 0x80 }
+
+/// Bytes in the sequence that starts with `c`, or zero when no sequence can.
+@inline(always)
+priv fn sequence_size(c: u8) -> u64 {
+    if c < 128 {
+        1
+    } else if (c & 0xe0) == 0xc0 {
+        2
+    } else if (c & 0xf0) == 0xe0 {
+        3
+    } else if (c & 0xf8) == 0xf0 {
+        4
+    } else {
+        0
+    }
+}
+
+priv fn decode_long(text: [u8], i: u64, size: u64) -> u32 {
+    let mask: u8 = match size {
+        2 => 0x1f
+        3 => 0x0f
+        _ => 0x07
+    }
+    let result = (at(text, i) & mask).to_u32()
+    for k in 1..size {
+        let next = at(text, i + k)
+        if !is_continuation(next) {
+            return ERR
+        }
+        result = (result << 6) | (next & 0x3f).to_u32()
+    }
+    // Reject overlong forms, UTF-16 surrogates and code-points above U+10FFFF.
+    let ok = match size {
+        2 => result >= 0x80
+        3 => result >= 0x800 && (result < 0xd800 || result > 0xdfff)
+        _ => result >= 0x10000 && result <= 0x10ffff
+    }
+    if ok { result } else { ERR }
+}
+
+/// Decodes the character at `i`, or gives `ERR`. It may use at most `limit` bytes, at least one.
+@inline
+pub fn decode(text: [u8], i: u64, limit: u64) -> u32 {
+    let c = at(text, i)
+    if c < 128 {
+        return c.to_u32()
+    }
+    let size = sequence_size(c)
+    if size == 0 || size > limit { ERR } else { decode_long(text, i, size) }
+}
+
+/// Decodes the character at `i` and moves past it. An invalid byte is a character by itself.
+@inline
+pub fn step(text: [u8], end: u64, mut i: u64) -> u32 {
+    let c = decode(text, i, end - i)
+    if c == ERR {
+        let byte = at(text, i)
+        i += 1
+        return byte.to_u32()
+    }
+    i += sequence_size(at(text, i))
+    c
+}
+
+/// Size of the character at `i`, one for an invalid byte.
+pub fn size_safe(text: [u8], i: u64) -> u64 {
+    if decode(text, i, MAX) == ERR { 1 } else { sequence_size(at(text, i)) }
+}
+
+/// Whether the sequence at `i` is fine so far, but cut off by `end`.
+priv fn is_cut_off(text: [u8], i: u64, end: u64) -> bool {
+    let c = at(text, i)
+    let size = sequence_size(c)
+    if c < 0xc2 || c > 0xf4 || size <= end - i {
+        return false
+    }
+    if end - i >= 2 {
+        // The second byte rules out overlong forms, surrogates and values that are too large.
+        let second = text[i + 1]
+        let low: u8 = if c == 0xe0 { 0xa0 } else if c == 0xf0 { 0x90 } else { 0x80 }
+        let high: u8 = if c == 0xed { 0x9f } else if c == 0xf4 { 0x8f } else { 0xbf }
+        if second < low || second > high {
+            return false
+        }
+    }
+    end - i < 3 || is_continuation(text[i + 2])
+}
+
+/// The end of the last whole character in `text[start..end]`, where `end` may cut one off.
+pub fn trim_cut_off(text: [u8], start: u64, end: u64) -> u64 {
+    if end == start {
+        return end
+    }
+    let last = end - 1
+    while last > start && is_continuation(text[last]) {
+        last -= 1
+    }
+    if is_cut_off(text, last, end) { last } else { end }
+}
+
+/// Number of characters in `text[start..end]`, without one that is cut off by the end.
+pub fn count(text: [u8], start: u64, end: u64) -> u64 {
+    let stop = trim_cut_off(text, start, end)
+    let i = start
+    let n: u64 = 0
+    while i < stop {
+        let _ = step(text, stop, mut i)
+        n += 1
+    }
+    n
+}
+
+test "decodes" {
+    let text: [u8; 6] = b"a\xc3\xa9\xe2\x96\xb8"
+    let i: u64 = 0
+    assert step(text, 6, mut i) == 'a'
+    assert step(text, 6, mut i) == 0xe9
+    assert step(text, 6, mut i) == 0x25b8
+    assert i == 6
+    assert count(text, 0, 6) == 3
+    assert count(text, 0, 5) == 2
+}

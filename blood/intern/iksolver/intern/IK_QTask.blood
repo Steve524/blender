@@ -1,0 +1,83 @@
+// SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: intern/iksolver/intern/IK_QTask.cpp@aab110b55238ee82aee550df867b24b5aab5ee7b
+// port-uses: intern/iksolver/intern/IK_QTask.h@0d8c5f86bd5e9a38ab0a3786732627c69cbc52c3
+
+namespace blender.ik
+
+/// A goal for the end of one segment.
+@repr(C)
+@derive(Copy)
+pub struct Task {
+    /// The index of the segment.
+    segment: i32
+    /// Set when only `rotation` counts, else only `location` does.
+    is_orientation: bool
+    location: V3
+    rotation: M3
+    /// The square root of the influence.
+    weight: f64
+    /// Goals that are further away than this are moved closer.
+    clamp_length: f64
+    /// The first row in the Jacobian. Every task has three.
+    row: i32
+}
+
+/// Half of the average length on the way to the root.
+pub fn Task.init_clamp_length(mut t: Task, segments: [Segment]) {
+    let sum: f64 = 0.0
+    let count: i32 = 0
+    let i = t.segment
+    while i != NO_PARENT {
+        let s = segments[i.to_u64()]
+        sum += s.max_extension
+        count += 1
+        i = s.parent
+    }
+    t.clamp_length = sum / (2 * count).to_f64()
+}
+
+pub fn Task.scale(mut t: Task, f: f64) {
+    if !t.is_orientation {
+        t.location = t.location.scale(f)
+        t.clamp_length *= f
+    }
+}
+
+/// How much a degree of freedom that moves counts for convergence, compared to a rotation.
+const TRANSLATION_NORM: f64 = 100.0
+
+pub fn Task.compute_jacobian(t: Task, segments: [Segment], mut j: Jacobian) {
+    let row = t.row.to_u64()
+    let tip = segments[t.segment.to_u64()].global
+    if t.is_orientation {
+        let d = tip.linear.mul(t.rotation.transposed())
+        let r = v3(d.y.z - d.z.y, d.z.x - d.x.z, d.x.y - d.y.x).scale(-0.5)
+        j.set_beta(row, r.scale(t.weight))
+    } else {
+        let d = t.location.sub(tip.location)
+        let length = d.length()
+        if length > t.clamp_length {
+            d = d.scale(t.clamp_length / length)
+        }
+        j.set_beta(row, d.scale(t.weight))
+    }
+
+    let i = t.segment
+    while i != NO_PARENT {
+        let at = i.to_u64()
+        let arm = segments[at].global_start.sub(tip.location)
+        for n in 0..segments[at].dof_count {
+            let dof = (segments[at].dof + n).to_u64()
+            let axis = segments[at].global_axis(n).scale(t.weight)
+            if segments[at].is_translational() {
+                j.set_derivative(row, dof, if t.is_orientation { v3(0.0, 0.0, 0.0) } else { axis }, TRANSLATION_NORM)
+            } else {
+                j.set_derivative(row, dof, if t.is_orientation { axis } else { arm.cross(axis) }, 1.0)
+            }
+        }
+        i = segments[at].parent
+    }
+}

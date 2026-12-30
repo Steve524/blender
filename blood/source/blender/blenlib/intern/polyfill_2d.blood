@@ -1,0 +1,670 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenlib/intern/polyfill_2d.cc@949ea7243ef452b083e11d94698e2d05215476ad
+
+// An ear clipping algorithm to triangulate single boundary polygons.
+//
+// - The algorithm guarantees all triangles are assigned (number of coords - 2)
+//   and that triangles will have non-overlapping indices (even for degenerate geometry).
+// - Self-intersections are considered degenerate (resulting triangles will overlap).
+// - While multiple polygons aren't supported, holes can still be defined using *key-holes*
+//   (where the polygon doubles back on itself with *exactly* matching coordinates).
+//
+// Changes made for Blender:
+// - Loop the array to clip last verts first (less array resizing).
+// - Advance the ear to clip each iteration to avoid fan-filling convex shapes,
+//   and sweep back-and-forth about convex ears (avoids lop-sided fans).
+// - Avoid intersection tests when there are no convex points.
+//
+// Based on LIBGDX 2013-11-28, APACHE 2.0 licensed.
+
+namespace blender.polyfill_2d
+
+const UNSET: u32 = 0xffffffff
+
+const CONCAVE: i8 = -1
+const TANGENTIAL: i8 = 0
+const CONVEX: i8 = 1
+
+@repr(C)
+@derive(Copy)
+pub struct FillPoint {
+    pub x: f32
+    pub y: f32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct FillTri {
+    pub a: u32
+    pub b: u32
+    pub c: u32
+}
+
+/// Circular double linked-list, linked by position in the array.
+@repr(C)
+@derive(Copy)
+pub struct FillIndex {
+    pub next: u32
+    pub prev: u32
+    pub index: u32
+    /// The vertex that blocked this ear, to avoid repeated tree lookups.
+    pub last_hit: u32
+    pub sign: i8
+    /// The triangle changed since `last_hit` was set. The cached vertex can still be tried,
+    /// but if it no longer hits a full lookup is necessary.
+    ///
+    /// Zero or one. Not a `bool` since Blood checks those on entry, and this memory isn't initialized.
+    pub dirty: u8
+}
+
+/// A node of a small single purpose KD-tree over the vertices that aren't convex.
+/// It only answers whether any of them is in a triangle.
+@repr(C)
+@derive(Copy)
+pub struct FillNode {
+    pub neg: u32
+    pub pos: u32
+    pub index: u32
+    pub parent: u32
+    /// The node of the vertex numbered like this slot. Unrelated to the rest of this node:
+    /// one array instead of two makes calls for small polygons cheaper.
+    pub lookup: u32
+    pub axis: u8
+    pub removed: u8
+}
+
+priv struct Fill {
+    /// The first item of the list.
+    first: u32
+    coords_num: u32
+    concave_num: u32
+    tris_num: u64
+    root: u32
+    node_num: u32
+}
+
+// -----------------------------------------------------------------------------
+// Triangle tests.
+
+@inline
+priv fn signum(a: f32) -> i8 {
+    if a > 0.0 {
+        CONVEX
+    } else if a == 0.0 {
+        TANGENTIAL
+    } else {
+        CONCAVE
+    }
+}
+
+/// The sign of the area of `(v3, v2, v1)`. No division by 2 since only the sign is needed.
+@inline
+priv fn tri_sign(v1: FillPoint, v2: FillPoint, v3: FillPoint) -> i8 {
+    let d2x = v2.x - v3.x
+    let d2y = v2.y - v3.y
+    let d3x = v1.x - v3.x
+    let d3y = v1.y - v3.y
+    signum((d2x * d3y) - (d3x * d2y))
+}
+
+/// Precomputed edge vectors and constants for repeated point-in-triangle tests.
+@derive(Copy)
+priv struct TriTest {
+    e0: FillPoint
+    e1: FillPoint
+    e2: FillPoint
+    c0: f32
+    c1: f32
+    c2: f32
+}
+
+@inline
+priv fn sub(a: FillPoint, b: FillPoint) -> FillPoint {
+    FillPoint { x: a.x - b.x, y: a.y - b.y }
+}
+
+@inline
+priv fn TriTest.from_points(v0: FillPoint, v1: FillPoint, v2: FillPoint) -> TriTest {
+    let e0 = sub(v1, v0)
+    let e1 = sub(v2, v1)
+    let e2 = sub(v0, v2)
+    TriTest {
+        e0,
+        e1,
+        e2,
+        c0: (e0.x * v0.y) - (v0.x * e0.y),
+        c1: (e1.x * v1.y) - (v1.x * e1.y),
+        c2: (e2.x * v2.y) - (v2.x * e2.y),
+    }
+}
+
+/// Checks the edge opposite the ear first as it fails most often.
+@inline
+priv fn TriTest.has(t: TriTest, co: FillPoint) -> bool {
+    (t.e1.y * co.x) - (t.e1.x * co.y) + t.c1 >= 0.0 && (t.e2.y * co.x) - (t.e2.x * co.y) + t.c2 >= 0.0
+        && (t.e0.y * co.x) - (t.e0.x * co.y) + t.c0 >= 0.0
+}
+
+// -----------------------------------------------------------------------------
+// Median selection.
+//
+// Follows the steps of MSVC's `std::nth_element`, so the tree comes out the same as upstream's on Windows.
+
+/// The coordinate a node is sorted by.
+@inline
+priv fn key(coords: [FillPoint], n: FillNode, axis: u8) -> f32 {
+    let co = coords[n.index.to_u64()]
+    if axis == 0 { co.x } else { co.y }
+}
+
+@inline
+priv fn swap(mut nodes: [FillNode], a: u64, b: u64) {
+    let t = nodes[a]
+    nodes[a] = nodes[b]
+    nodes[b] = t
+}
+
+@inline
+priv fn less(nodes: [FillNode], coords: [FillPoint], axis: u8, a: u64, b: u64) -> bool {
+    key(coords, nodes[a], axis) < key(coords, nodes[b], axis)
+}
+
+/// Sorts three elements to put the median in the middle.
+priv fn med3(mut nodes: [FillNode], coords: [FillPoint], axis: u8, a: u64, b: u64, c: u64) {
+    if less(nodes, coords, axis, b, a) {
+        swap(mut nodes, b, a)
+    }
+    if less(nodes, coords, axis, c, b) {
+        swap(mut nodes, c, b)
+        if less(nodes, coords, axis, b, a) {
+            swap(mut nodes, b, a)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Span {
+    start: u64
+    end: u64
+}
+
+/// Splits `first..last` around a guessed median. Returns the span of elements equal to it.
+priv fn partition(mut nodes: [FillNode], coords: [FillPoint], axis: u8, first: u64, last: u64) -> Span {
+    let mid = first + (last - first) / 2
+    let back = last - 1
+    let count = back - first
+    if count > 40 {
+        // Tukey's ninther.
+        let step = (count + 1) / 8
+        med3(mut nodes, coords, axis, first, first + step, first + 2 * step)
+        med3(mut nodes, coords, axis, mid - step, mid, mid + step)
+        med3(mut nodes, coords, axis, back - 2 * step, back - step, back)
+        med3(mut nodes, coords, axis, first + step, mid, back - step)
+    } else {
+        med3(mut nodes, coords, axis, first, mid, back)
+    }
+
+    let pivot = key(coords, nodes[mid], axis)
+    let pfirst = mid
+    let plast = mid + 1
+    while first < pfirst {
+        let k = key(coords, nodes[pfirst - 1], axis)
+        if k < pivot || pivot < k {
+            break
+        }
+        pfirst -= 1
+    }
+    while plast < last {
+        let k = key(coords, nodes[plast], axis)
+        if k < pivot || pivot < k {
+            break
+        }
+        plast += 1
+    }
+
+    let gfirst = plast
+    let glast = pfirst
+    loop {
+        while gfirst < last {
+            let k = key(coords, nodes[gfirst], axis)
+            if !(pivot < k) {
+                if k < pivot {
+                    break
+                }
+                if plast != gfirst {
+                    swap(mut nodes, plast, gfirst)
+                }
+                plast += 1
+            }
+            gfirst += 1
+        }
+        while first < glast {
+            let k = key(coords, nodes[glast - 1], axis)
+            if !(k < pivot) {
+                if pivot < k {
+                    break
+                }
+                pfirst -= 1
+                if pfirst != glast - 1 {
+                    swap(mut nodes, pfirst, glast - 1)
+                }
+            }
+            glast -= 1
+        }
+        if glast == first && gfirst == last {
+            return Span { start: pfirst, end: plast }
+        }
+        if glast == first {
+            // No room at the bottom, rotate the pivot upward.
+            if plast != gfirst {
+                swap(mut nodes, pfirst, plast)
+            }
+            plast += 1
+            swap(mut nodes, pfirst, gfirst)
+            pfirst += 1
+            gfirst += 1
+        } else if gfirst == last {
+            // No room at the top, rotate the pivot downward.
+            glast -= 1
+            pfirst -= 1
+            if glast != pfirst {
+                swap(mut nodes, glast, pfirst)
+            }
+            plast -= 1
+            swap(mut nodes, pfirst, plast)
+        } else {
+            glast -= 1
+            swap(mut nodes, gfirst, glast)
+            gfirst += 1
+        }
+    }
+}
+
+priv fn nth_element(mut nodes: [FillNode], coords: [FillPoint], axis: u8, start: u64, nth: u64, end: u64) {
+    let first = start
+    let last = end
+    while last - first > 32 {
+        let mid = partition(mut nodes, coords, axis, first, last)
+        if mid.end <= nth {
+            first = mid.end
+        } else if mid.start <= nth {
+            return
+        } else {
+            last = mid.start
+        }
+    }
+    // Insertion sort the remainder.
+    for i in first + 1..last {
+        let node = nodes[i]
+        let k = key(coords, node, axis)
+        let hole = i
+        if k < key(coords, nodes[first], axis) {
+            while hole > first {
+                nodes[hole] = nodes[hole - 1]
+                hole -= 1
+            }
+        } else {
+            while hole > first && k < key(coords, nodes[hole - 1], axis) {
+                nodes[hole] = nodes[hole - 1]
+                hole -= 1
+            }
+        }
+        nodes[hole] = node
+    }
+}
+
+// -----------------------------------------------------------------------------
+// KD-tree, only built when the polygon isn't convex.
+
+/// Returns the root of the sub-tree for `start..end`.
+priv fn tree_balance(mut nodes: [FillNode], coords: [FillPoint], axis: u8, start: u64, end: u64) -> u32 {
+    if start == end {
+        return UNSET
+    }
+    if end - start == 1 {
+        return start.to_u32()
+    }
+    let median = start + (end - start) / 2
+    nth_element(mut nodes, coords, axis, start, median, end)
+    let neg = tree_balance(mut nodes, coords, 1 - axis, start, median)
+    let pos = tree_balance(mut nodes, coords, 1 - axis, median + 1, end)
+    nodes[median].axis = axis
+    nodes[median].neg = neg
+    nodes[median].pos = pos
+    median.to_u32()
+}
+
+priv fn tree_build(mut pf: Fill, coords: [FillPoint], items: [FillIndex], mut nodes: [FillNode]) {
+    let num: u64 = 0
+    for pi in items {
+        if pi.sign != CONVEX {
+            nodes[num] = FillNode { neg: UNSET, pos: UNSET, index: pi.index, parent: UNSET, lookup: UNSET, axis: 0, removed: 0 }
+            num += 1
+        }
+    }
+    pf.node_num = num.to_u32()
+    pf.root = tree_balance(mut nodes, coords, 0, 0, num)
+    for i in 0..nodes.len() {
+        nodes[i].lookup = UNSET
+    }
+    for i in 0..num {
+        let node = nodes[i]
+        if node.neg != UNSET {
+            nodes[node.neg.to_u64()].parent = i.to_u32()
+        }
+        if node.pos != UNSET {
+            nodes[node.pos.to_u64()].parent = i.to_u32()
+        }
+        nodes[node.index.to_u64()].lookup = i.to_u32()
+    }
+}
+
+priv fn tree_remove(mut pf: Fill, mut nodes: [FillNode], index: u32) {
+    let node_index = nodes[index.to_u64()].lookup
+    if node_index == UNSET {
+        return
+    }
+    nodes[index.to_u64()].lookup = UNSET
+    nodes[node_index.to_u64()].removed = 1
+    pf.node_num -= 1
+
+    // Walk up the tree to keep it compact: disconnect removed nodes without children,
+    // and connect an only child directly to the grandparent.
+    //
+    // This isn't a replacement for re-balancing, but the overhead of that can't be justified here.
+    loop {
+        let node = nodes[node_index.to_u64()]
+        if node.parent == UNSET {
+            break
+        }
+        let child = if node.neg == UNSET {
+            node.pos
+        } else if node.pos == UNSET {
+            node.neg
+        } else {
+            break
+        }
+        let parent = node.parent.to_u64()
+        if nodes[parent].neg == node_index {
+            nodes[parent].neg = child
+        } else {
+            nodes[parent].pos = child
+        }
+        if child != UNSET {
+            nodes[child.to_u64()].parent = node.parent
+        }
+        if nodes[parent].removed == 0 {
+            break
+        }
+        node_index = node.parent
+    }
+}
+
+@derive(Copy)
+priv struct TriQuery {
+    i0: u32
+    i1: u32
+    i2: u32
+    isect: TriTest
+    center: FillPoint
+    min: FillPoint
+    max: FillPoint
+}
+
+/// Returns the index of a vertex in the triangle, or `UNSET` if there are none.
+priv fn tree_isect(nodes: [FillNode], coords: [FillPoint], q: TriQuery, at: u32) -> u32 {
+    let node = nodes[at.to_u64()]
+    let co = coords[node.index.to_u64()]
+    if node.removed == 0 && q.isect.has(co) && node.index != q.i0 && node.index != q.i1 && node.index != q.i2 {
+        return node.index
+    }
+    let x = node.axis == 0
+    let k = if x { co.x } else { co.y }
+    let try_neg = node.neg != UNSET && k >= (if x { q.min.x } else { q.min.y })
+    let try_pos = node.pos != UNSET && k <= (if x { q.max.x } else { q.max.y })
+    if (if x { q.center.x } else { q.center.y }) > k {
+        if try_pos {
+            let hit = tree_isect(nodes, coords, q, node.pos)
+            if hit != UNSET {
+                return hit
+            }
+        }
+        if try_neg { tree_isect(nodes, coords, q, node.neg) } else { UNSET }
+    } else {
+        if try_neg {
+            let hit = tree_isect(nodes, coords, q, node.neg)
+            if hit != UNSET {
+                return hit
+            }
+        }
+        if try_pos { tree_isect(nodes, coords, q, node.pos) } else { UNSET }
+    }
+}
+
+@inline
+priv fn min3(a: f32, b: f32, c: f32) -> f32 {
+    let m = if b < a { b } else { a }
+    if c < m { c } else { m }
+}
+
+@inline
+priv fn max3(a: f32, b: f32, c: f32) -> f32 {
+    let m = if a < b { b } else { a }
+    if m < c { c } else { m }
+}
+
+// -----------------------------------------------------------------------------
+// Ear clipping.
+
+priv fn sign_calc(coords: [FillPoint], mut items: [FillIndex], at: u32) {
+    let pi = items[at.to_u64()]
+    items[at.to_u64()].sign = tri_sign(
+        coords[items[pi.prev.to_u64()].index.to_u64()],
+        coords[pi.index.to_u64()],
+        coords[items[pi.next.to_u64()].index.to_u64()]
+    )
+}
+
+priv fn ear_check(pf: Fill, coords: [FillPoint], mut items: [FillIndex], nodes: [FillNode], at: u32, accept: i8) -> bool {
+    // Fast-path for circles.
+    if pf.concave_num == 0 {
+        return true
+    }
+    let pi = items[at.to_u64()]
+    if pi.sign != accept {
+        return false
+    }
+    let i0 = pi.index
+    let i1 = items[pi.next.to_u64()].index
+    let i2 = items[pi.prev.to_u64()].index
+    let v0 = coords[i0.to_u64()]
+    let v1 = coords[i1.to_u64()]
+    let v2 = coords[i2.to_u64()]
+    let isect = TriTest.from_points(v0, v1, v2)
+
+    let cached = pi.last_hit
+    if cached != UNSET && nodes[cached.to_u64()].lookup != UNSET {
+        // An unchanged triangle still has the last hit in it.
+        if pi.dirty == 0 {
+            return false
+        }
+        if cached != i0 && cached != i1 && cached != i2 && isect.has(coords[cached.to_u64()]) {
+            items[at.to_u64()].dirty = 0
+            return false
+        }
+    }
+
+    let q = TriQuery {
+        i0,
+        i1,
+        i2,
+        isect,
+        center: FillPoint { x: (v0.x + v1.x + v2.x) * (1.0 / 3.0), y: (v0.y + v1.y + v2.y) * (1.0 / 3.0) },
+        min: FillPoint { x: min3(v0.x, v1.x, v2.x), y: min3(v0.y, v1.y, v2.y) },
+        max: FillPoint { x: max3(v0.x, v1.x, v2.x), y: max3(v0.y, v1.y, v2.y) },
+    }
+    let hit = tree_isect(nodes, coords, q, pf.root)
+    if hit != UNSET {
+        items[at.to_u64()].last_hit = hit
+        items[at.to_u64()].dirty = 0
+        return false
+    }
+    true
+}
+
+@inline
+priv fn step(items: [FillIndex], at: u32, reverse: bool) -> u32 {
+    if reverse { items[at.to_u64()].prev } else { items[at.to_u64()].next }
+}
+
+priv fn ear_find(pf: Fill, coords: [FillPoint], mut items: [FillIndex], nodes: [FillNode], init: u32, reverse: bool) -> u32 {
+    // The first pass only picks *good* choices. For polygons which aren't degenerate this works well
+    // since it avoids creating any zero area faces.
+    //
+    // The second pass is only met for degenerate polygons.
+    // In this case accept zero area faces as better alternatives aren't available. See #103913.
+    //
+    // Both are susceptible to minor differences in float precision, since `TANGENTIAL` compares with 0.0.
+    // Higher quality tessellation can be achieved using `BLI_polyfill_beautify`.
+    let accept = CONVEX
+    while accept >= TANGENTIAL {
+        let at = init
+        for _ in 0..pf.coords_num {
+            if ear_check(pf, coords, mut items, nodes, at, accept) {
+                return at
+            }
+            at = step(items, at, reverse)
+        }
+        accept -= 1
+    }
+
+    // Desperate mode: if no vertex is an ear tip, we are dealing with a degenerate polygon
+    // (e.g. nearly collinear). Note that the input was not necessarily degenerate,
+    // but we could have made it so by clipping some valid ears.
+    //
+    // Idea taken from Martin Held, "FIST: Fast industrial-strength triangulation of polygons",
+    // Algorithmica (1998), http://citeseerx.ist.psu.edu/viewdoc/summary?doi=10.1.1.115.291
+    //
+    // Return a convex or tangential vertex if one exists.
+    let at = init
+    for _ in 0..pf.coords_num {
+        if items[at.to_u64()].sign != CONCAVE {
+            return at
+        }
+        at = items[at.to_u64()].next
+    }
+    at
+}
+
+/// The vertex next to a clipped ear may have become convex.
+priv fn neighbor_update(mut pf: Fill, coords: [FillPoint], mut items: [FillIndex], mut nodes: [FillNode], at: u32) {
+    items[at.to_u64()].dirty = 1
+    if items[at.to_u64()].sign != CONVEX {
+        sign_calc(coords, mut items, at)
+        if items[at.to_u64()].sign == CONVEX {
+            pf.concave_num -= 1
+            tree_remove(mut pf, mut nodes, items[at.to_u64()].index)
+        }
+    }
+}
+
+priv fn triangulate(mut pf: Fill, coords: [FillPoint], mut tris: [FillTri], mut items: [FillIndex], mut nodes: [FillNode]) {
+    let init = pf.first
+    let reverse = false
+
+    while pf.coords_num > 3 {
+        let ear = ear_find(pf, coords, mut items, nodes, init, reverse)
+        let pi = items[ear.to_u64()]
+        let prev = pi.prev
+        let next = pi.next
+        if pi.sign != CONVEX {
+            pf.concave_num -= 1
+        }
+
+        // Cut the ear.
+        tris[pf.tris_num] = FillTri { a: items[prev.to_u64()].index, b: pi.index, c: items[next.to_u64()].index }
+        pf.tris_num += 1
+        if pf.node_num != 0 {
+            tree_remove(mut pf, mut nodes, pi.index)
+        }
+        items[next.to_u64()].prev = prev
+        items[prev.to_u64()].next = next
+        if pf.first == ear {
+            pf.first = next
+        }
+        pf.coords_num -= 1
+
+        neighbor_update(mut pf, coords, mut items, mut nodes, prev)
+        neighbor_update(mut pf, coords, mut items, mut nodes, next)
+
+        init = if reverse { items[prev.to_u64()].prev } else { items[next.to_u64()].next }
+        if items[init.to_u64()].sign != CONVEX {
+            // Take the extra step since this ear isn't a good candidate.
+            init = step(items, init, reverse)
+            reverse = !reverse
+        }
+    }
+
+    let a = items[pf.first.to_u64()]
+    let b = items[a.next.to_u64()]
+    let c = items[b.next.to_u64()]
+    tris[pf.tris_num] = FillTri { a: a.index, b: b.index, c: c.index }
+}
+
+/// Positive or zero area according to "the trapezium area rule".
+priv fn cross_poly(coords: [FillPoint]) -> f32 {
+    let cross: f32 = 0.0
+    let prev = coords[coords.len() - 1]
+    for co in coords {
+        cross += (prev.x - co.x) * (co.y + prev.y)
+        prev = co
+    }
+    cross
+}
+
+/// Fills `tris`, which has 2 fewer items than `coords`. `items` and `nodes` are scratch space, one item per
+/// coordinate, and don't need to be initialized.
+pub fn polyfill(coords: [FillPoint], coords_sign: i32, mut tris: [FillTri], mut items: [FillIndex], mut nodes: [FillNode]) {
+    let n = coords.len()
+    if n < 3 {
+        return
+    }
+    let forward = if coords_sign == 0 { cross_poly(coords) <= 0.0 } else { coords_sign == 1 }
+    let num = n.to_u32()
+    for i in 0..num {
+        items[i.to_u64()] = FillIndex {
+            next: if i + 1 == num { 0 } else { i + 1 },
+            prev: if i == 0 { num - 1 } else { i - 1 },
+            index: if forward { i } else { num - 1 - i },
+            last_hit: UNSET,
+            sign: CONVEX,
+            dirty: 0,
+        }
+    }
+    let concave: u32 = 0
+    for i in 0..num {
+        sign_calc(coords, mut items, i)
+        if items[i.to_u64()].sign != CONVEX {
+            concave += 1
+        }
+    }
+    let pf = Fill { first: 0, coords_num: num, concave_num: concave, tris_num: 0, root: UNSET, node_num: 0 }
+    if concave != 0 {
+        tree_build(mut pf, coords, items, mut nodes)
+    }
+    triangulate(mut pf, coords, mut tris, mut items, mut nodes)
+}
+
+@export("bld_polyfill_2d_calc")
+pub fn c_calc(
+    coords: [FillPoint],
+    coords_sign: i32,
+    mut tris: [FillTri],
+    mut items: [FillIndex],
+    mut nodes: [FillNode]
+) {
+    polyfill(coords, coords_sign, mut tris, mut items, mut nodes)
+}

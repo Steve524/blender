@@ -1,0 +1,183 @@
+// SPDX-FileCopyrightText: 2024 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/sequencer/intern/effects/effect_add_sub_mul.cc@b92ea1f3aa3d0458148125ceb72ef8622d9fe34b
+
+namespace blender.effect_add_sub_mul
+
+@inline(always)
+@overflow(wrap)
+priv fn add_channel(a: u8, f: i32, b: u8) -> u8 {
+    let v = a.to_i32() + ((f * b.to_i32()) >> 16)
+    let w: i32 = if v > 255 { 255 } else { v }
+    w.to_u8()
+}
+
+/// Works on channels, four per pixel.
+@overflow(wrap)
+pub fn add_byte(fac: f32, src1: [u8], src2: [u8], mut dst: [u8]) {
+    let ifac = (256.0 * fac).to_i32()
+    let f: [i32; 256] = [0; 256]
+    let from: u64 = 0
+    while from < dst.len() {
+        let to = std.num.min(from + blender.seq.BLOCK * 4, dst.len())
+        let a = src1[from..to]
+        let b = src2[from..to]
+        for i in 0..b.len() / 4 {
+            blender.seq.spread(mut f, i, ifac * b[i * 4 + 3].to_i32())
+        }
+        add_block(a, b, f[..a.len()], mut dst[from..to])
+        from = to
+    }
+}
+
+priv fn add_block(a: [u8], b: [u8], f: [i32], mut dst: [u8]) {
+    let n = dst.len()
+    let ca = a[..n]
+    let cb = b[..n]
+    let cf = f[..n]
+    for i in 0..n {
+        dst[i] = add_channel(ca[i], cf[i], cb[i])
+    }
+}
+
+pub fn add_float(fac: f32, src1: [blender.seq.F4], src2: [blender.seq.F4], mut dst: [blender.seq.F4]) {
+    let n = dst.len()
+    let s1 = src1[..n]
+    let s2 = src2[..n]
+    for i in 0..n {
+        let a = s1[i]
+        let b = s2[i]
+        let f = (1.0 - (a.a * (1.0 - fac))) * b.a
+        dst[i] = blender.seq.F4 { r: a.r + f * b.r, g: a.g + f * b.g, b: a.b + f * b.b, a: a.a }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sub_channel(a: u8, f: i32, b: u8) -> u8 {
+    let v = a.to_i32() - ((f * b.to_i32()) >> 16)
+    let w: i32 = if v < 0 { 0 } else { v }
+    w.to_u8()
+}
+
+/// Works on channels, four per pixel.
+@overflow(wrap)
+pub fn sub_byte(fac: f32, src1: [u8], src2: [u8], mut dst: [u8]) {
+    let ifac = (256.0 * fac).to_i32()
+    let f: [i32; 256] = [0; 256]
+    let from: u64 = 0
+    while from < dst.len() {
+        let to = std.num.min(from + blender.seq.BLOCK * 4, dst.len())
+        let a = src1[from..to]
+        let b = src2[from..to]
+        for i in 0..b.len() / 4 {
+            blender.seq.spread(mut f, i, ifac * b[i * 4 + 3].to_i32())
+        }
+        sub_block(a, b, f[..a.len()], mut dst[from..to])
+        from = to
+    }
+}
+
+priv fn sub_block(a: [u8], b: [u8], f: [i32], mut dst: [u8]) {
+    let n = dst.len()
+    let ca = a[..n]
+    let cb = b[..n]
+    let cf = f[..n]
+    for i in 0..n {
+        dst[i] = sub_channel(ca[i], cf[i], cb[i])
+    }
+}
+
+@inline(always)
+priv fn positive(v: f32) -> f32 {
+    if v > 0.0 { v } else { 0.0 }
+}
+
+pub fn sub_float(fac: f32, src1: [blender.seq.F4], src2: [blender.seq.F4], mut dst: [blender.seq.F4]) {
+    let n = dst.len()
+    let s1 = src1[..n]
+    let s2 = src2[..n]
+    for i in 0..n {
+        let a = s1[i]
+        let b = s2[i]
+        let f = (1.0 - (a.a * (1.0 - fac))) * b.a
+        dst[i] = blender.seq.F4 {
+            r: positive(a.r - f * b.r),
+            g: positive(a.g - f * b.g),
+            b: positive(a.b - f * b.b),
+            a: a.a,
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mul_channel(ifac: i32, a: u8, b: u8) -> u8 {
+    (a.to_i32() + ((ifac * a.to_i32() * (b.to_i32() - 255)) >> 16)).to_u8()
+}
+
+/// `fac * (a * b) + (1 - fac) * a`, written as `fac * a * (b - 1) + a`.
+pub fn mul_byte(fac: f32, src1: [blender.seq.B4], src2: [blender.seq.B4], mut dst: [blender.seq.B4]) {
+    let ifac = (256.0 * fac).to_i32()
+    let n = dst.len()
+    let s1 = src1[..n]
+    let s2 = src2[..n]
+    for i in 0..n {
+        let a = s1[i]
+        let b = s2[i]
+        dst[i] = blender.seq.B4 {
+            r: mul_channel(ifac, a.r, b.r),
+            g: mul_channel(ifac, a.g, b.g),
+            b: mul_channel(ifac, a.b, b.b),
+            a: mul_channel(ifac, a.a, b.a),
+        }
+    }
+}
+
+pub fn mul_float(fac: f32, src1: [blender.seq.F4], src2: [blender.seq.F4], mut dst: [blender.seq.F4]) {
+    let n = dst.len()
+    let s1 = src1[..n]
+    let s2 = src2[..n]
+    for i in 0..n {
+        let a = s1[i]
+        let b = s2[i]
+        dst[i] = blender.seq.F4 {
+            r: a.r + fac * a.r * (b.r - 1.0),
+            g: a.g + fac * a.g * (b.g - 1.0),
+            b: a.b + fac * a.b * (b.b - 1.0),
+            a: a.a + fac * a.a * (b.a - 1.0),
+        }
+    }
+}
+
+@export("bld_effect_add_sub_mul_add_byte")
+pub fn export_add_byte(fac: f32, src1: [u8], src2: [u8], mut dst: [u8]) {
+    add_byte(fac, src1, src2, mut dst)
+}
+
+@export("bld_effect_add_sub_mul_add_float")
+pub fn export_add_float(fac: f32, src1: [blender.seq.F4], src2: [blender.seq.F4], mut dst: [blender.seq.F4]) {
+    add_float(fac, src1, src2, mut dst)
+}
+
+@export("bld_effect_add_sub_mul_sub_byte")
+pub fn export_sub_byte(fac: f32, src1: [u8], src2: [u8], mut dst: [u8]) {
+    sub_byte(fac, src1, src2, mut dst)
+}
+
+@export("bld_effect_add_sub_mul_sub_float")
+pub fn export_sub_float(fac: f32, src1: [blender.seq.F4], src2: [blender.seq.F4], mut dst: [blender.seq.F4]) {
+    sub_float(fac, src1, src2, mut dst)
+}
+
+@export("bld_effect_add_sub_mul_mul_byte")
+pub fn export_mul_byte(fac: f32, src1: [blender.seq.B4], src2: [blender.seq.B4], mut dst: [blender.seq.B4]) {
+    mul_byte(fac, src1, src2, mut dst)
+}
+
+@export("bld_effect_add_sub_mul_mul_float")
+pub fn export_mul_float(fac: f32, src1: [blender.seq.F4], src2: [blender.seq.F4], mut dst: [blender.seq.F4]) {
+    mul_float(fac, src1, src2, mut dst)
+}

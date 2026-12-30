@@ -1,0 +1,241 @@
+// SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: intern/iksolver/intern/IK_QJacobianSolver.cpp@71eb919ed85a680876ad5598787a9e12c8743606
+// port-uses: intern/iksolver/intern/IK_QJacobianSolver.h@c4923171e8c38b0314c03dfd36d2d54126aa2037
+
+namespace blender.ik
+
+/// The settings and state of a solver that are not in a segment or a task.
+@repr(C)
+@derive(Copy)
+pub struct Solver {
+    root: Transform
+    /// Rotates the whole chain so that it points towards `pole_goal`.
+    has_pole: bool
+    /// Compute the pole angle instead of using it.
+    get_pole_angle: bool
+    pole_angle: f32
+    /// The index of the segment at the end of the chain.
+    pole_tip: i32
+    goal: V3
+    pole_goal: V3
+}
+
+priv fn scale_all(mut s: Solver, mut segments: [Segment], mut tasks: [Task], f: f64) {
+    for i in 0..tasks.len() {
+        tasks[i].scale(f)
+    }
+    for i in 0..segments.len() {
+        segments[i].scale(f)
+    }
+    s.root.location = s.root.location.scale(f)
+    s.goal = s.goal.scale(f)
+    s.pole_goal = s.pole_goal.scale(f)
+}
+
+/// Parents come before their children.
+priv fn update_transforms(root: Transform, mut segments: [Segment]) {
+    for i in 0..segments.len() {
+        let parent = segments[i].parent
+        let t = if parent == NO_PARENT { root } else { segments[parent.to_u64()].global }
+        segments[i].update_transform(t)
+    }
+}
+
+/// Numbers the degrees of freedom and the rows of the tasks. Returns `.None` when there is
+/// nothing to solve.
+priv fn setup(svd: u64, mut segments: [Segment], mut tasks: [Task]) -> Option<Jacobian> {
+    let dof: i32 = 0
+    for i in 0..segments.len() {
+        segments[i].dof = dof
+        dof += segments[i].dof_count
+    }
+    let weight: f64 = 0.0
+    for i in 0..tasks.len() {
+        tasks[i].row = (i * 3).to_i32()
+        weight += tasks[i].weight * tasks[i].weight
+    }
+    if dof == 0 || tasks.is_empty() || is_zero(weight) {
+        return .None
+    }
+    // The weights add up to 1.
+    let f = 1.0 / weight
+    for i in 0..tasks.len() {
+        tasks[i].weight = (tasks[i].weight * tasks[i].weight * f).sqrt()
+    }
+    let j = Jacobian.new(svd, dof.to_u64(), tasks.len() * 3)
+    for s in segments {
+        for i in 0..s.dof_count {
+            j.set_dof_weight((s.dof + i).to_u64(), s.weight[i.to_u64()])
+        }
+    }
+    .Some(j)
+}
+
+/// Rows of a matrix that looks along `dir`, like `gluLookAt`.
+priv fn look_at(dir: V3, up: V3) -> M3 {
+    let a = dir.cross(up).normalized()
+    m3_rows(a, a.cross(dir), dir.scale(-1.0))
+}
+
+/// This is called before and after solving. Before, it rotates towards the solution, which gives
+/// predictable results. After, it makes sure that the solution is exact.
+priv fn constrain_pole(mut s: Solver, mut segments: [Segment], tasks: [Task]) {
+    if !s.has_pole {
+        return
+    }
+    // Not with multiple goals for a location.
+    let locations: i32 = 0
+    for t in tasks {
+        if !t.is_orientation {
+            locations += 1
+        }
+    }
+    if locations >= 2 {
+        s.has_pole = false
+        return
+    }
+
+    update_transforms(s.root, mut segments)
+    let from = segments[0].global_start
+    let to = segments[s.pole_tip.to_u64()].global.location
+    let basis = segments[0].global.linear
+
+    // One matrix looks from the root to the tip, the other one from the root to the goal, with
+    // the pole up.
+    let dir = to.sub(from).normalized()
+    let pole_up = s.pole_goal.sub(from).normalized()
+    if s.get_pole_angle {
+        // The angle that rotates towards the pole.
+        let m = look_at(dir, basis.x)
+        let p = look_at(dir, pole_up)
+        let m_right = v3(m.x.x, m.y.x, m.z.x)
+        let m_up = v3(m.x.y, m.y.y, m.z.y)
+        let p_up = v3(p.x.y, p.y.y, p.z.y)
+        let angle = safe_acos(m_up.dot(p_up)).to_f32()
+        if basis.z.dot(m_up.scale(cos_f(angle)).add(m_right.scale(sin_f(angle)))) > 0.0 {
+            angle = -angle
+        }
+        s.pole_angle = angle
+        s.get_pole_angle = false
+    }
+    let up = basis.x.scale(cos_f(s.pole_angle)).add(basis.z.scale(sin_f(s.pole_angle)))
+    let m = look_at(dir, up)
+    let p = look_at(s.goal.sub(from).normalized(), pole_up)
+
+    // The transposed matrix is the inverse here, and doesn't give `nan` for a singular one.
+    let rotate = Transform { linear: p.transposed().mul(m), location: v3(0.0, 0.0, 0.0) }
+    s.root = rotate.mul(s.root)
+}
+
+/// Rounded to single precision.
+priv fn cos_f(a: f32) -> f64 { std.f64.cos(a.to_f64()).to_f32().to_f64() }
+
+priv fn sin_f(a: f32) -> f64 { std.f64.sin(a.to_f64()).to_f32().to_f64() }
+
+/// Applies the angles, unless they hit a limit. Then this locks some joints at their limits, and
+/// returns true: the other joints have to be solved again.
+priv fn update_angles(mut segments: [Segment], mut j: Jacobian, mut norm: f64) -> bool {
+    let locked = false
+    let worst: Option<u64> = .None
+    let worst_dof: i32 = 0
+    let worst_size: f64 = 1e10
+    let worst_delta = v3(0.0, 0.0, 0.0)
+    let delta = v3(0.0, 0.0, 0.0)
+    for i in 0..segments.len() {
+        let hit: [bool; 3] = [false, false, false]
+        if !segments[i].update_angle(j, mut delta, mut hit) {
+            continue
+        }
+        for n in 0..segments[i].dof_count {
+            if hit[n.to_u64()] && !segments[i].locked[n.to_u64()] {
+                let size = delta.get(n).abs()
+                if size < EPSILON {
+                    // It was at the limit already.
+                    segments[i].lock(n, mut j, delta)
+                    locked = true
+                } else if size < worst_size {
+                    worst_size = size
+                    worst_delta = delta
+                    worst = .Some(i)
+                    worst_dof = n
+                }
+            }
+        }
+    }
+    if worst is .Some(i) {
+        segments[i].lock(worst_dof, mut j, worst_delta)
+        locked = true
+        if worst_size > norm {
+            norm = worst_size
+        }
+    }
+    if !locked {
+        for i in 0..segments.len() {
+            segments[i].unlock()
+            segments[i].apply_angle()
+        }
+    }
+    locked
+}
+
+/// Moves the segments so that they reach the goals. The first segment is the root. Returns true
+/// when it found a solution, and false when it ran out of iterations.
+pub fn solve(
+    svd: u64,
+    mut s: Solver,
+    mut segments: [Segment],
+    mut tasks: [Task],
+    max_iterations: i32
+) -> bool needs { Eigen } {
+    for i in 0..tasks.len() {
+        tasks[i].init_clamp_length(segments)
+    }
+    let .Some(j) = setup(svd, mut segments, mut tasks) else { return false }
+
+    // Solve with a total length of 1.
+    let length: f64 = 0.0
+    for seg in segments {
+        length += seg.max_extension
+    }
+    let scale: f32 = if length == 0.0 { 1.0 } else { (1.0 / length).to_f32() }
+    scale_all(mut s, mut segments, mut tasks, scale.to_f64())
+
+    constrain_pole(mut s, mut segments, tasks)
+
+    let solved = false
+    for iteration in 0..max_iterations {
+        update_transforms(s.root, mut segments)
+        for t in tasks {
+            t.compute_jacobian(segments, mut j)
+        }
+        let norm: f64 = 0.0
+        loop {
+            if !j.invert() {
+                return false
+            }
+            if !update_angles(mut segments, mut j, mut norm) {
+                break
+            }
+        }
+        for i in 0..segments.len() {
+            segments[i].unlock()
+        }
+        let change = j.angles_norm()
+        if change > norm {
+            norm = change
+        }
+        if norm < 1e-3 && iteration > 10 {
+            solved = true
+            break
+        }
+    }
+
+    if s.has_pole {
+        segments[0].prepend_basis(s.root.linear)
+    }
+    scale_all(mut s, mut segments, mut tasks, (1.0 / scale).to_f64())
+    solved
+}

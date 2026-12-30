@@ -1,0 +1,546 @@
+// SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: intern/iksolver/intern/IK_QSegment.cpp@49ad4b97ef1add7a237335eb587bd71e09c848b0
+// port-uses: intern/iksolver/intern/IK_QSegment.h@580d3ad1327296ae94ab9345d4250a34ca101ebe
+
+namespace blender.ik
+
+// Kinds of joints.
+/// Does not move.
+const FIXED: i32 = 0
+/// Rotates around one axis.
+const REVOLUTE: i32 = 1
+/// Rotates around X and Z, with one direct rotation.
+const SWING: i32 = 2
+/// Rotates around X or Z, then twists around Y.
+const ELBOW: i32 = 3
+/// Rotates around all axes.
+const SPHERICAL: i32 = 4
+/// Moves along one, two or three axes.
+const TRANSLATE: i32 = 5
+
+pub const NO_PARENT: i32 = -1
+
+/// A bone, or one half of it when it can both rotate and move.
+///
+/// Its full transform is `start * rest_basis * basis * translation`.
+@repr(C)
+@derive(Copy)
+pub struct Segment {
+    kind: i32
+    dof_count: i32
+    /// The first degree of freedom in the Jacobian.
+    dof: i32
+    /// Index of the parent while solving, always smaller than the own index.
+    parent: i32
+    /// The axis of each degree of freedom, for `REVOLUTE`, `ELBOW` and `TRANSLATE`.
+    axis: [i32; 3]
+    /// Set while the angle limits are enforced, by degree of freedom.
+    locked: [bool; 3]
+    /// By axis for `TRANSLATE`. For `ELBOW` the bend, then the twist. Else X, Y and Z.
+    has_limit: [bool; 3]
+    weight: [f64; 3]
+    min: [f64; 3]
+    max: [f64; 3]
+
+    start: V3
+    rest_basis: M3
+    basis: M3
+    translation: V3
+    original_basis: M3
+    original_translation: V3
+    /// How far the end can be from the local origin.
+    max_extension: f64
+
+    global_start: V3
+    /// At the end of the segment.
+    global: Transform
+
+    new_basis: M3
+    new_translation: V3
+    /// For `REVOLUTE` and `ELBOW`.
+    angle: f64
+    new_angle: f64
+    /// For `ELBOW`.
+    twist: f64
+    new_twist: f64
+    sin_twist: f64
+    cos_twist: f64
+    /// The parameters of a `SPHERICAL` joint when it got locked.
+    locked_at: V3
+}
+
+priv fn Segment.new(kind: i32, dof_count: i32) -> Segment {
+    let zero = v3(0.0, 0.0, 0.0)
+    let one = identity()
+    Segment {
+        kind,
+        dof_count,
+        dof: 0,
+        parent: NO_PARENT,
+        axis: [0, 1, 2],
+        locked: [false, false, false],
+        has_limit: [false, false, false],
+        weight: [1.0, 1.0, 1.0],
+        min: [0.0, 0.0, 0.0],
+        max: [0.0, 0.0, 0.0],
+        start: zero,
+        rest_basis: one,
+        basis: one,
+        translation: zero,
+        original_basis: one,
+        original_translation: zero,
+        max_extension: 0.0,
+        global_start: zero,
+        global: Transform { linear: one, location: zero },
+        new_basis: one,
+        new_translation: zero,
+        angle: 0.0,
+        new_angle: 0.0,
+        twist: 0.0,
+        new_twist: 0.0,
+        sin_twist: 0.0,
+        cos_twist: 1.0,
+        locked_at: zero,
+    }
+}
+
+/// The joint that can use the axes in `flag`: 1 for X, 2 for Y and 4 for Z.
+pub fn Segment.with_axes(flag: i32, translate: bool) -> Segment {
+    let x = flag & 1 != 0
+    let y = flag & 2 != 0
+    let z = flag & 4 != 0
+    let axes: [i32; 3] = [0, 1, 2]
+    let count: i32 = 0
+    if x {
+        axes[0] = 0
+        count = 1
+    }
+    if y {
+        axes[count.to_u64()] = 1
+        count += 1
+    }
+    if z {
+        axes[count.to_u64()] = 2
+        count += 1
+    }
+    let kind = if count == 0 {
+        FIXED
+    } else if translate {
+        TRANSLATE
+    } else if count == 1 {
+        REVOLUTE
+    } else if count == 3 {
+        SPHERICAL
+    } else if !y {
+        SWING
+    } else {
+        ELBOW
+    }
+    let s = Segment.new(kind, count)
+    s.axis = axes
+    if kind == ELBOW {
+        s.axis = [if x { 0 } else { 2 }, 1, 2]
+    }
+    s
+}
+
+pub fn Segment.is_translational(s: Segment) -> bool { s.kind == TRANSLATE }
+
+priv fn Segment.set_basis(mut s: Segment, basis: M3) {
+    match s.kind {
+        FIXED => {
+            s.basis = identity()
+        }
+        REVOLUTE => {
+            let axis = s.axis[0]
+            s.angle = if axis == 1 { twist_of(basis) } else { euler_angle(basis, axis) }
+            s.basis = rotation(s.angle, axis)
+        }
+        SWING => {
+            s.basis = basis.without_twist()
+        }
+        ELBOW => {
+            s.twist = twist_of(basis)
+            s.angle = euler_angle(basis, s.axis[0])
+            s.basis = rotation(s.angle, s.axis[0]).mul(rotation(s.twist, 1))
+        }
+        _ => {
+            s.basis = basis
+        }
+    }
+}
+
+pub fn Segment.set_transform(mut s: Segment, start: V3, rest_basis: M3, basis: M3, length: f64) {
+    s.max_extension = start.length() + length
+    s.start = start
+    s.rest_basis = rest_basis
+    s.original_basis = basis
+    s.set_basis(basis)
+    s.translation = v3(0.0, length, 0.0)
+    s.original_translation = s.translation
+}
+
+pub fn Segment.basis_change(s: Segment) -> M3 { s.original_basis.transposed().mul(s.basis) }
+
+pub fn Segment.translation_change(s: Segment) -> V3 { s.translation.sub(s.original_translation) }
+
+pub fn Segment.set_limit(mut s: Segment, axis: i32, from: f64, to: f64) {
+    if from > to {
+        return
+    }
+    let i = axis.to_u64()
+    if s.kind == TRANSLATE {
+        s.min[i] = from
+        s.max[i] = to
+        s.has_limit[i] = true
+        return
+    }
+    let min = clamp(from, -std.f64.PI, std.f64.PI)
+    let max = clamp(to, -std.f64.PI, std.f64.PI)
+    match s.kind {
+        REVOLUTE => {
+            if axis != s.axis[0] {
+                return
+            }
+            s.min[0] = min
+            s.max[0] = max
+            s.has_limit[0] = true
+        }
+        ELBOW => {
+            let part: u64 = if axis == 1 { 1 } else { 0 }
+            if part == 0 && axis != s.axis[0] {
+                return
+            }
+            s.min[part] = min
+            s.max[part] = max
+            s.has_limit[part] = true
+        }
+        SPHERICAL | SWING => {
+            if axis == 1 {
+                if s.kind == SPHERICAL {
+                    s.min[1] = min
+                    s.max[1] = max
+                    s.has_limit[1] = true
+                }
+                return
+            }
+            // As axis angle parameters.
+            s.min[i] = -std.f64.sin(max * 0.5)
+            s.max[i] = -std.f64.sin(min * 0.5)
+            s.has_limit[i] = true
+        }
+        _ => {}
+    }
+}
+
+pub fn Segment.set_weight(mut s: Segment, axis: i32, weight: f64) {
+    match s.kind {
+        FIXED => {}
+        SPHERICAL => {
+            s.weight[axis.to_u64()] = weight
+        }
+        SWING => {
+            if axis == 0 {
+                s.weight[0] = weight
+            } else if axis == 2 {
+                s.weight[1] = weight
+            }
+        }
+        _ => {
+            for i in 0..s.dof_count {
+                if s.axis[i.to_u64()] == axis {
+                    s.weight[i.to_u64()] = weight
+                }
+            }
+        }
+    }
+}
+
+/// Moves the segment to where its parent ends.
+pub fn Segment.update_transform(mut s: Segment, parent: Transform) {
+    s.global_start = parent.location.add(parent.linear.apply(s.start))
+    let linear = parent.linear.mul(s.rest_basis).mul(s.basis)
+    s.global = Transform { linear, location: s.global_start.add(linear.apply(s.translation)) }
+}
+
+pub fn Segment.prepend_basis(mut s: Segment, m: M3) {
+    s.basis = s.rest_basis.inverse().mul(m).mul(s.rest_basis).mul(s.basis)
+}
+
+pub fn Segment.scale(mut s: Segment, f: f64) {
+    s.start = s.start.scale(f)
+    s.translation = s.translation.scale(f)
+    s.original_translation = s.original_translation.scale(f)
+    s.global_start = s.global_start.scale(f)
+    s.global.location = s.global.location.scale(f)
+    s.max_extension *= f
+    if s.kind == TRANSLATE {
+        // It should scale all limits once. But this is how it always was, and fixing it would
+        // change how stretching bones behave.
+        s.min[0] = s.min[0] * f * f * f
+        s.max[1] = s.max[1] * f * f * f
+        s.new_translation = s.new_translation.scale(f)
+    }
+}
+
+/// The global axis of a degree of freedom.
+pub fn Segment.global_axis(s: Segment, i: i32) -> V3 {
+    let m = s.global.linear
+    match s.kind {
+        FIXED => v3(0.0, 0.0, 0.0),
+        SPHERICAL => m.column(i),
+        SWING => m.column(if i == 0 { 0 } else { 2 }),
+        ELBOW => {
+            if i != 0 {
+                return m.y
+            }
+            m.apply(if s.axis[0] == 0 { v3(s.cos_twist, 0.0, s.sin_twist) } else { v3(-s.sin_twist, 0.0, s.cos_twist) })
+        }
+        _ => m.column(s.axis[i.to_u64()]),
+    }
+}
+
+/// What a limit does to `value`. The change from `old` is in `delta`.
+@derive(Copy)
+priv struct Limited {
+    value: f64
+    delta: f64
+    hit: bool
+}
+
+priv fn Segment.limit(s: Segment, i: u64, old: f64, value: f64) -> Limited {
+    if s.has_limit[i] {
+        if value > s.max[i] {
+            return Limited { value: s.max[i], delta: s.max[i] - old, hit: true }
+        }
+        if value < s.min[i] {
+            return Limited { value: s.min[i], delta: s.min[i] - old, hit: true }
+        }
+    }
+    Limited { value, delta: 0.0, hit: false }
+}
+
+/// Computes where the changes in the Jacobian move this joint. Returns true when that hits a
+/// limit. Then `hit` tells for which degrees of freedom, and `delta` the changes up to the limit.
+pub fn Segment.update_angle(mut s: Segment, j: Jacobian, mut delta: V3, mut hit: [bool; 3]) -> bool {
+    let dof = s.dof.to_u64()
+    match s.kind {
+        REVOLUTE => {
+            if s.locked[0] {
+                return false
+            }
+            let l = s.limit(0, s.angle, s.angle + j.angles[dof])
+            s.new_angle = l.value
+            hit[0] = l.hit
+            if l.hit {
+                delta.x = l.delta
+                s.new_angle = s.angle + l.delta
+            }
+            l.hit
+        }
+        ELBOW => {
+            if s.locked[0] && s.locked[1] {
+                return false
+            }
+            hit[0] = false
+            hit[1] = false
+            if !s.locked[0] {
+                let l = s.limit(0, s.angle, s.angle + j.angles[dof])
+                s.new_angle = l.value
+                if l.hit {
+                    delta.x = l.delta
+                    hit[0] = true
+                }
+            }
+            if !s.locked[1] {
+                let l = s.limit(1, s.twist, s.twist + j.angles[dof + 1])
+                s.new_twist = l.value
+                if l.hit {
+                    delta.y = l.delta
+                    hit[1] = true
+                }
+            }
+            hit[0] || hit[1]
+        }
+        TRANSLATE => {
+            let any = false
+            s.new_translation = s.translation
+            for i in 0..s.dof_count {
+                let at = i.to_u64()
+                let axis = s.axis[at]
+                hit[at] = false
+                if !s.locked[at] {
+                    let old = s.translation.get(axis)
+                    let l = s.limit(axis.to_u64(), old, old + j.angles[dof + at])
+                    s.new_translation.set(axis, l.value)
+                    if l.hit {
+                        delta.set(i, l.delta)
+                        hit[at] = true
+                        any = true
+                    }
+                } else {
+                    s.new_translation.set(axis, s.locked_at.get(axis))
+                }
+            }
+            any
+        }
+        SWING => s.update_swing(j, mut delta, mut hit),
+        SPHERICAL => s.update_spherical(j, mut delta, mut hit),
+        _ => false,
+    }
+}
+
+/// Clamps the swing part of a rotation to the limits.
+priv fn Segment.limit_swing(s: Segment, mut ax: f64, mut az: f64, mut hit_x: bool, mut hit_z: bool) {
+    if s.has_limit[0] && s.has_limit[2] {
+        if ellipse_clamp(mut ax, mut az, s.min[0], s.min[2], s.max[0], s.max[2]) {
+            hit_x = true
+            hit_z = true
+        }
+    } else if s.has_limit[0] {
+        let l = s.limit(0, 0.0, ax)
+        ax = l.value
+        hit_x = l.hit
+    } else if s.has_limit[2] {
+        let l = s.limit(2, 0.0, az)
+        az = l.value
+        hit_z = l.hit
+    }
+}
+
+priv fn Segment.update_swing(mut s: Segment, j: Jacobian, mut delta: V3, mut hit: [bool; 3]) -> bool {
+    if s.locked[0] && s.locked[1] {
+        return false
+    }
+    let dof = s.dof.to_u64()
+    let d = v3(j.angles[dof], 0.0, j.angles[dof + 1])
+    let theta = d.length()
+    s.new_basis = if is_zero(theta) { s.basis } else { s.basis.mul(rotation_vector(d, theta)).without_twist() }
+    if !s.has_limit[0] && !s.has_limit[2] {
+        return false
+    }
+
+    // With a single limit this tests 0 instead of the angle. It looks like a mistake, but it is
+    // how these joints always behaved.
+    let both = s.has_limit[0] && s.has_limit[2]
+    let a = spherical_parameters(s.new_basis)
+    let ax: f64 = if both { a.x } else { 0.0 }
+    let az: f64 = if both { a.z } else { 0.0 }
+    let hit_x = false
+    let hit_z = false
+    s.limit_swing(mut ax, mut az, mut hit_x, mut hit_z)
+    hit[0] = hit_x
+    hit[1] = hit_z
+    if !hit_x && !hit_z {
+        return false
+    }
+    s.new_basis = swing_matrix(ax, az)
+    let r = axis_angle(s.basis.transposed().mul(s.new_basis))
+    delta = v3(r.x, r.z, 0.0)
+    true
+}
+
+priv fn Segment.update_spherical(mut s: Segment, j: Jacobian, mut delta: V3, mut hit: [bool; 3]) -> bool {
+    if s.locked[0] && s.locked[1] && s.locked[2] {
+        return false
+    }
+    let dof = s.dof.to_u64()
+    let d = v3(j.angles[dof], j.angles[dof + 1], j.angles[dof + 2])
+    let theta = d.length()
+    s.new_basis = if is_zero(theta) { s.basis } else { s.basis.mul(rotation_vector(d, theta)) }
+    if !s.has_limit[0] && !s.has_limit[1] && !s.has_limit[2] {
+        return false
+    }
+
+    let a = spherical_parameters(s.new_basis)
+    let ax: f64 = if s.locked[0] { s.locked_at.x } else { a.x }
+    let ay: f64 = if s.locked[1] { s.locked_at.y } else { a.y }
+    let az: f64 = if s.locked[2] { s.locked_at.z } else { a.z }
+
+    let twist = s.limit(1, 0.0, ay)
+    ay = twist.value
+    let hit_x = false
+    let hit_z = false
+    s.limit_swing(mut ax, mut az, mut hit_x, mut hit_z)
+    hit = [hit_x, twist.hit, hit_z]
+
+    let any = hit_x || twist.hit || hit_z
+    if any || s.locked[0] || s.locked[1] || s.locked[2] {
+        s.new_basis = swing_matrix(ax, az).mul(rotation(ay, 1))
+    }
+    if !any {
+        return false
+    }
+    delta = axis_angle(s.basis.transposed().mul(s.new_basis))
+    if !(s.locked[0] || s.locked[2]) && (hit_x || hit_z) {
+        s.locked_at.x = ax
+        s.locked_at.z = az
+    }
+    if !s.locked[1] && twist.hit {
+        s.locked_at.y = ay
+    }
+    true
+}
+
+/// Keeps a degree of freedom at its limit for the rest of this step.
+pub fn Segment.lock(mut s: Segment, i: i32, mut j: Jacobian, delta: V3) {
+    let dof = s.dof.to_u64()
+    match s.kind {
+        SWING => {
+            s.locked[0] = true
+            s.locked[1] = true
+            j.lock(dof, delta.x)
+            j.lock(dof + 1, delta.y)
+        }
+        SPHERICAL => {
+            if i == 1 {
+                s.locked[1] = true
+                j.lock(dof + 1, delta.y)
+            } else {
+                s.locked[0] = true
+                s.locked[2] = true
+                j.lock(dof, delta.x)
+                j.lock(dof + 2, delta.z)
+            }
+        }
+        FIXED => {}
+        _ => {
+            s.locked[i.to_u64()] = true
+            j.lock(dof + i.to_u64(), delta.get(i))
+            if s.kind == TRANSLATE {
+                let axis = s.axis[i.to_u64()]
+                s.locked_at.set(axis, s.new_translation.get(axis))
+            }
+        }
+    }
+}
+
+pub fn Segment.unlock(mut s: Segment) {
+    s.locked = [false, false, false]
+}
+
+pub fn Segment.apply_angle(mut s: Segment) {
+    match s.kind {
+        REVOLUTE => {
+            s.angle = s.new_angle
+            s.basis = rotation(s.angle, s.axis[0])
+        }
+        ELBOW => {
+            s.angle = s.new_angle
+            s.twist = s.new_twist
+            s.sin_twist = std.f64.sin(s.twist)
+            s.cos_twist = std.f64.cos(s.twist)
+            s.basis = rotation(s.angle, s.axis[0]).mul(rotation_sin_cos(s.sin_twist, s.cos_twist, 1))
+        }
+        TRANSLATE => {
+            s.translation = s.new_translation
+        }
+        FIXED => {}
+        _ => {
+            s.basis = s.new_basis
+        }
+    }
+}

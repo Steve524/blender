@@ -1,0 +1,57 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/compositor/algorithms/intern/morphological_distance.cc@f05a6643dd8a9567caa87e8f724882d2eb9709a7
+
+namespace blender.compositor.morphological_distance
+
+@inline(always)
+priv fn take_max(mut out: [f32], values: [f32]) {
+    let v = values[..out.len()]
+    for i in 0..out.len() {
+        out[i] = if out[i] < v[i] { v[i] } else { out[i] }
+    }
+}
+
+@inline(always)
+priv fn take_min(mut out: [f32], values: [f32]) {
+    let v = values[..out.len()]
+    for i in 0..out.len() {
+        out[i] = if v[i] < out[i] { v[i] } else { out[i] }
+    }
+}
+
+/// Fills row `y` with the minimum/maximum value in the circular window of the given radius around
+/// each pixel. By circular window, we mean that pixels in the window whose distance to the center
+/// of window is larger than the given radius are skipped and not considered. Consequently, the
+/// dilation or erosion that take place produces round results as opposed to squarish ones. This is
+/// essentially a morphological operator with a circular structuring element.
+pub fn filter_row(input: [f32], height: i32, y: i32, radius: i32, dilate: bool, mut out: [f32]) {
+    let width = out.len().to_i64()
+    for x in 0..out.len() {
+        out[x] = if dilate { -std.f32.MAX } else { std.f32.MAX }
+    }
+    let r = radius.to_i64()
+    for dy in std.num.max(-r, -y.to_i64())..std.num.min(r, (height - 1 - y).to_i64()) + 1 {
+        let at = (y.to_i64() + dy).to_u64() * out.len()
+        let row = input[at..at + out.len()]
+        // How far the circle goes in this row.
+        let half = (r * r - dy * dy).to_f64().sqrt().to_i64()
+        for dx in std.num.max(-half, 1 - width)..std.num.min(half, width - 1) + 1 {
+            let from = std.num.max(-dx, 0)
+            let to = std.num.min(width - dx, width)
+            let values = row[(from + dx).to_u64()..(to + dx).to_u64()]
+            if dilate {
+                take_max(mut out[from.to_u64()..to.to_u64()], values)
+            } else {
+                take_min(mut out[from.to_u64()..to.to_u64()], values)
+            }
+        }
+    }
+}
+
+@export("bld_morphological_distance_filter_row")
+pub fn export_filter_row(input: [f32], height: i32, y: i32, radius: i32, dilate: bool, mut out: [f32]) {
+    filter_row(input, height, y, radius, dilate, mut out)
+}

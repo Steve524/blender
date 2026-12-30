@@ -1,0 +1,254 @@
+// SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-uses: intern/iksolver/intern/IK_Math.h@ff8b2d614bee519db57855670728c84a90294870
+
+namespace blender.ik
+
+// Vectors, matrices and rotations for the IK solver. Same as `IK_Math.h`.
+
+@repr(C)
+@derive(Copy)
+pub struct V3 {
+    x: f64
+    y: f64
+    z: f64
+}
+
+/// Three columns.
+@repr(C)
+@derive(Copy)
+pub struct M3 {
+    x: V3
+    y: V3
+    z: V3
+}
+
+/// A rotation and a location.
+@repr(C)
+@derive(Copy)
+pub struct Transform {
+    linear: M3
+    location: V3
+}
+
+const EPSILON: f64 = 1e-20
+
+pub fn is_zero(x: f64) -> bool { x.abs() < EPSILON }
+
+pub fn clamp(x: f64, min: f64, max: f64) -> f64 {
+    if x < min { min } else if x > max { max } else { x }
+}
+
+pub fn v3(x: f64, y: f64, z: f64) -> V3 { V3 { x, y, z } }
+
+pub fn V3.add(a: V3, b: V3) -> V3 { v3(a.x + b.x, a.y + b.y, a.z + b.z) }
+
+pub fn V3.sub(a: V3, b: V3) -> V3 { v3(a.x - b.x, a.y - b.y, a.z - b.z) }
+
+pub fn V3.scale(a: V3, f: f64) -> V3 { v3(a.x * f, a.y * f, a.z * f) }
+
+pub fn V3.dot(a: V3, b: V3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+pub fn V3.length(a: V3) -> f64 { a.dot(a).sqrt() }
+
+pub fn V3.cross(a: V3, b: V3) -> V3 {
+    v3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+}
+
+/// Zero for a vector without length.
+pub fn V3.normalized(a: V3) -> V3 {
+    let l = a.length()
+    if is_zero(l) { v3(0.0, 0.0, 0.0) } else { v3(a.x / l, a.y / l, a.z / l) }
+}
+
+pub fn V3.get(a: V3, i: i32) -> f64 {
+    match i {
+        0 => a.x,
+        1 => a.y,
+        _ => a.z,
+    }
+}
+
+pub fn V3.set(mut a: V3, i: i32, value: f64) {
+    match i {
+        0 => {
+            a.x = value
+        }
+        1 => {
+            a.y = value
+        }
+        _ => {
+            a.z = value
+        }
+    }
+}
+
+pub fn identity() -> M3 { M3 { x: v3(1.0, 0.0, 0.0), y: v3(0.0, 1.0, 0.0), z: v3(0.0, 0.0, 1.0) } }
+
+/// From rows.
+pub fn m3_rows(a: V3, b: V3, c: V3) -> M3 {
+    M3 { x: v3(a.x, b.x, c.x), y: v3(a.y, b.y, c.y), z: v3(a.z, b.z, c.z) }
+}
+
+pub fn M3.transposed(m: M3) -> M3 { m3_rows(m.x, m.y, m.z) }
+
+pub fn M3.apply(m: M3, v: V3) -> V3 {
+    v3(
+        m.x.x * v.x + m.y.x * v.y + m.z.x * v.z,
+        m.x.y * v.x + m.y.y * v.y + m.z.y * v.z,
+        m.x.z * v.x + m.y.z * v.y + m.z.z * v.z
+    )
+}
+
+pub fn M3.mul(a: M3, b: M3) -> M3 { M3 { x: a.apply(b.x), y: a.apply(b.y), z: a.apply(b.z) } }
+
+pub fn M3.column(m: M3, i: i32) -> V3 {
+    match i {
+        0 => m.x,
+        1 => m.y,
+        _ => m.z,
+    }
+}
+
+pub fn M3.inverse(m: M3) -> M3 {
+    let a = m.y.cross(m.z)
+    let b = m.z.cross(m.x)
+    let c = m.x.cross(m.y)
+    let f = 1.0 / m.x.dot(a)
+    m3_rows(a.scale(f), b.scale(f), c.scale(f))
+}
+
+pub fn Transform.mul(a: Transform, b: Transform) -> Transform {
+    Transform { linear: a.linear.mul(b.linear), location: a.location.add(a.linear.apply(b.location)) }
+}
+
+pub fn rotation_sin_cos(sine: f64, cosine: f64, axis: i32) -> M3 {
+    match axis {
+        0 => m3_rows(v3(1.0, 0.0, 0.0), v3(0.0, cosine, -sine), v3(0.0, sine, cosine)),
+        1 => m3_rows(v3(cosine, 0.0, sine), v3(0.0, 1.0, 0.0), v3(-sine, 0.0, cosine)),
+        _ => m3_rows(v3(cosine, -sine, 0.0), v3(sine, cosine, 0.0), v3(0.0, 0.0, 1.0)),
+    }
+}
+
+pub fn rotation(angle: f64, axis: i32) -> M3 { rotation_sin_cos(std.f64.sin(angle), std.f64.cos(angle), axis) }
+
+/// Rotation around the vector `d` by its length (Rodrigues' formula). `length` is not zero.
+pub fn rotation_vector(d: V3, length: f64) -> M3 {
+    let w = d.scale(1.0 / length)
+    let s = std.f64.sin(length)
+    let c = std.f64.cos(length)
+    let t = 1.0 - c
+    let sx = w.x * s
+    let sy = w.y * s
+    let sz = w.z * s
+    let xx = w.x * w.x * t
+    let xy = w.x * w.y * t
+    let xz = w.x * w.z * t
+    let yy = w.y * w.y * t
+    let yz = w.y * w.z * t
+    let zz = w.z * w.z * t
+    m3_rows(v3(c + xx, -sz + xy, sy + xz), v3(sz + xy, c + yy, -sx + yz), v3(-sy + xz, sx + yz, c + zz))
+}
+
+pub fn euler_angle(m: M3, axis: i32) -> f64 {
+    let t = (m.x.x * m.x.x + m.y.x * m.y.x).sqrt()
+    if t > 16.0 * EPSILON {
+        return match axis {
+            0 => -std.f64.atan2(m.z.y, m.z.z),
+            1 => std.f64.atan2(-m.z.x, t),
+            _ => -std.f64.atan2(m.y.x, m.x.x),
+        }
+    }
+    match axis {
+        0 => -std.f64.atan2(-m.y.z, m.y.y),
+        1 => std.f64.atan2(-m.z.x, t),
+        _ => 0.0,
+    }
+}
+
+pub fn safe_acos(f: f64) -> f64 {
+    if f <= -1.0 { std.f64.PI } else if f >= 1.0 { 0.0 } else { std.f64.acos(f) }
+}
+
+/// The rotation around the Y axis.
+pub fn twist_of(m: M3) -> f64 {
+    // The y and w components of the quaternion.
+    let qy = m.z.x - m.x.z
+    let qw = m.x.x + m.y.y + m.z.z + 1.0
+    2.0 * std.f64.atan2(qy, qw)
+}
+
+pub fn M3.without_twist(m: M3) -> M3 { m.mul(rotation(twist_of(m), 1).transposed()) }
+
+/// Swing in `x` and `z`, twist in `y`.
+pub fn spherical_parameters(m: M3) -> V3 {
+    let tau = twist_of(m)
+    let num = 2.0 * (1.0 + m.y.y)
+    // Singularity at pi. This rotates by pi over the z axis, but it could be any axis.
+    if num.abs() < EPSILON {
+        return v3(0.0, tau, 1.0)
+    }
+    let f = 1.0 / num.sqrt()
+    v3(-m.y.z * f, tau, m.y.x * f)
+}
+
+pub fn swing_matrix(ax: f64, az: f64) -> M3 {
+    // The length of (ax, 0, az) is `sin(theta / 2)`.
+    let sine2 = ax * ax + az * az
+    let w = -(if sine2 >= 1.0 { 0.0 } else { 1.0 - sine2 }).sqrt()
+    // The matrix of the quaternion (w, ax, 0, az).
+    let tx = 2.0 * ax
+    let tz = 2.0 * az
+    let twx = tx * w
+    let twz = tz * w
+    let txx = tx * ax
+    let txz = tz * ax
+    let tzz = tz * az
+    m3_rows(v3(1.0 - tzz, -twz, txz), v3(twz, 1.0 - (txx + tzz), -twx), v3(txz, twx, 1.0 - txx))
+}
+
+/// The axis, as long as the angle.
+pub fn axis_angle(m: M3) -> V3 {
+    let d = v3(m.y.z - m.z.y, m.z.x - m.x.z, m.x.y - m.y.x)
+    let c = safe_acos((m.x.x + m.y.y + m.z.z - 1.0) / 2.0)
+    let l = d.length()
+    if is_zero(l) { d } else { d.scale(c / l) }
+}
+
+/// Moves `ax` and `az` into the ellipse of the limits. Returns false when they are inside already.
+pub fn ellipse_clamp(mut ax: f64, mut az: f64, min_x: f64, min_z: f64, max_x: f64, max_z: f64) -> bool {
+    let x = ax.abs()
+    let z = az.abs()
+    let limit_x: f64 = if ax < 0.0 { -min_x } else { max_x }
+    let limit_z: f64 = if az < 0.0 { -min_z } else { max_z }
+    if is_zero(limit_x) || is_zero(limit_z) {
+        if x <= limit_x && z <= limit_z {
+            return false
+        }
+        if limit_x < x {
+            x = limit_x
+        }
+        if limit_z < z {
+            z = limit_z
+        }
+    } else {
+        let inv_x = 1.0 / (limit_x * limit_x)
+        let inv_z = 1.0 / (limit_z * limit_z)
+        if x * x * inv_x + z * z * inv_z <= 1.0 {
+            return false
+        }
+        if is_zero(x) {
+            x = 0.0
+            z = limit_z
+        } else {
+            let slope = z / x
+            x = (1.0 / (inv_x + inv_z * slope * slope)).sqrt()
+            z = slope * x
+        }
+    }
+    ax = if ax < 0.0 { -x } else { x }
+    az = if az < 0.0 { -z } else { z }
+    true
+}

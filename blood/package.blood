@@ -2,4 +2,16 @@
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-Package { name: "blender", ffi: Ffi { symbols: ["bld_*", "@indirect"] } }
+Package {
+    name: "blender"
+    ffi: Ffi {
+        symbols: [
+            "bld_*", "@indirect"
+            // The C math library, see `libm.blood`.
+            "sin", "sinf", "cos", "cosf", "tan", "tanf", "asin", "asinf"
+            "acos", "acosf", "atan", "atanf", "sinh", "sinhf", "cosh", "coshf"
+            "tanh", "tanhf", "exp", "expf", "log", "logf", "log10", "log10f"
+            "log2", "log2f", "pow", "powf", "atan2", "atan2f"
+        ]
+    }
+}

@@ -1,0 +1,60 @@
+// SPDX-FileCopyrightText: 2020-2022 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// Vectors for the sky models. Same as `sky_math.h`.
+namespace blender.sky
+
+@derive(Copy)
+pub struct V3 {
+    x: f32
+    y: f32
+    z: f32
+}
+
+pub const M_PI: f32 = 3.1415926535897932
+pub const M_PI_2: f32 = 1.5707963267948966
+pub const M_2PI: f32 = 6.2831853071795864
+pub const M_1_PI: f32 = 0.3183098861837067
+pub const M_1_4PI: f32 = 0.0795774715459476
+
+@inline(always)
+pub fn v3(x: f32, y: f32, z: f32) -> V3 { V3 { x, y, z } }
+
+@inline(always)
+pub fn V3.add(a: V3, b: V3) -> V3 { v3(a.x + b.x, a.y + b.y, a.z + b.z) }
+
+@inline(always)
+pub fn V3.sub(a: V3, b: V3) -> V3 { v3(a.x - b.x, a.y - b.y, a.z - b.z) }
+
+@inline(always)
+pub fn V3.mul(a: V3, b: V3) -> V3 { v3(a.x * b.x, a.y * b.y, a.z * b.z) }
+
+@inline(always)
+pub fn V3.scale(a: V3, f: f32) -> V3 { v3(a.x * f, a.y * f, a.z * f) }
+
+@inline(always)
+pub fn V3.dot(a: V3, b: V3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+@inline(always)
+pub fn V3.length(a: V3) -> f32 { a.dot(a).sqrt() }
+
+@inline(always)
+pub fn sqr(x: f32) -> f32 { x * x }
+
+pub fn clamp(x: f32, min: f32, max: f32) -> f32 {
+    if x < min { min } else if x > max { max } else { x }
+}
+
+/// Writes a pixel and its mirror image. The sky is the same left and right of the sun.
+@inline(always)
+pub fn put_mirrored(mut row: [f32], stride: u64, width: u64, x: u64, color: V3) {
+    let at = x * stride
+    row[at] = color.x
+    row[at + 1] = color.y
+    row[at + 2] = color.z
+    let mirror = (width - x - 1) * stride
+    row[mirror] = color.x
+    row[mirror + 1] = color.y
+    row[mirror + 2] = color.z
+}

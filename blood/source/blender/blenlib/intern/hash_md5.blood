@@ -1,0 +1,208 @@
+// SPDX-FileCopyrightText: 1995 Free Software Foundation, Inc.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Written by Ulrich Drepper <drepper@gnu.ai.mit.edu>.
+
+// port-of: source/blender/blenlib/intern/hash_md5.cc@922424589fc72c57be9207fd86bb1fdd8785df50
+
+/// MD5 message digest, as defined in RFC 1321.
+namespace blender.hash_md5
+
+/// The state between blocks. C++ owns it while it reads a stream.
+@repr(C)
+@derive(Copy)
+pub struct Ctx {
+    a: u32
+    b: u32
+    c: u32
+    d: u32
+}
+
+@inline(always)
+priv fn ff(b: u32, c: u32, d: u32) -> u32 { d ^ (b & (c ^ d)) }
+
+@inline(always)
+priv fn fg(b: u32, c: u32, d: u32) -> u32 { ff(d, b, c) }
+
+@inline(always)
+priv fn fh(b: u32, c: u32, d: u32) -> u32 { b ^ c ^ d }
+
+@inline(always)
+priv fn fi(b: u32, c: u32, d: u32) -> u32 { c ^ (b | ~d) }
+
+priv fn init() -> Ctx {
+    Ctx { a: 0x67452301, b: 0xefcdab89, c: 0x98badcfe, d: 0x10325476 }
+}
+
+/// Adds every whole 64-byte block of `data` to the state.
+@overflow(wrap)
+priv fn process(ctx: Ctx, data: [u8]) -> Ctx {
+    let a = ctx.a
+    let b = ctx.b
+    let c = ctx.c
+    let d = ctx.d
+    let at: u64 = 0
+    while at + 64 <= data.len() {
+        let block = data[at..at + 64]
+        let w0 = std.bytes.load_u32_le(block, 0)
+        let w1 = std.bytes.load_u32_le(block, 4)
+        let w2 = std.bytes.load_u32_le(block, 8)
+        let w3 = std.bytes.load_u32_le(block, 12)
+        let w4 = std.bytes.load_u32_le(block, 16)
+        let w5 = std.bytes.load_u32_le(block, 20)
+        let w6 = std.bytes.load_u32_le(block, 24)
+        let w7 = std.bytes.load_u32_le(block, 28)
+        let w8 = std.bytes.load_u32_le(block, 32)
+        let w9 = std.bytes.load_u32_le(block, 36)
+        let w10 = std.bytes.load_u32_le(block, 40)
+        let w11 = std.bytes.load_u32_le(block, 44)
+        let w12 = std.bytes.load_u32_le(block, 48)
+        let w13 = std.bytes.load_u32_le(block, 52)
+        let w14 = std.bytes.load_u32_le(block, 56)
+        let w15 = std.bytes.load_u32_le(block, 60)
+        let a_save = a
+        let b_save = b
+        let c_save = c
+        let d_save = d
+        // Round 1.
+        a = b + (a + ff(b, c, d) + w0 + 0xd76aa478).rotate_left(7)
+        d = a + (d + ff(a, b, c) + w1 + 0xe8c7b756).rotate_left(12)
+        c = d + (c + ff(d, a, b) + w2 + 0x242070db).rotate_left(17)
+        b = c + (b + ff(c, d, a) + w3 + 0xc1bdceee).rotate_left(22)
+        a = b + (a + ff(b, c, d) + w4 + 0xf57c0faf).rotate_left(7)
+        d = a + (d + ff(a, b, c) + w5 + 0x4787c62a).rotate_left(12)
+        c = d + (c + ff(d, a, b) + w6 + 0xa8304613).rotate_left(17)
+        b = c + (b + ff(c, d, a) + w7 + 0xfd469501).rotate_left(22)
+        a = b + (a + ff(b, c, d) + w8 + 0x698098d8).rotate_left(7)
+        d = a + (d + ff(a, b, c) + w9 + 0x8b44f7af).rotate_left(12)
+        c = d + (c + ff(d, a, b) + w10 + 0xffff5bb1).rotate_left(17)
+        b = c + (b + ff(c, d, a) + w11 + 0x895cd7be).rotate_left(22)
+        a = b + (a + ff(b, c, d) + w12 + 0x6b901122).rotate_left(7)
+        d = a + (d + ff(a, b, c) + w13 + 0xfd987193).rotate_left(12)
+        c = d + (c + ff(d, a, b) + w14 + 0xa679438e).rotate_left(17)
+        b = c + (b + ff(c, d, a) + w15 + 0x49b40821).rotate_left(22)
+        // Round 2.
+        a = b + (a + fg(b, c, d) + w1 + 0xf61e2562).rotate_left(5)
+        d = a + (d + fg(a, b, c) + w6 + 0xc040b340).rotate_left(9)
+        c = d + (c + fg(d, a, b) + w11 + 0x265e5a51).rotate_left(14)
+        b = c + (b + fg(c, d, a) + w0 + 0xe9b6c7aa).rotate_left(20)
+        a = b + (a + fg(b, c, d) + w5 + 0xd62f105d).rotate_left(5)
+        d = a + (d + fg(a, b, c) + w10 + 0x02441453).rotate_left(9)
+        c = d + (c + fg(d, a, b) + w15 + 0xd8a1e681).rotate_left(14)
+        b = c + (b + fg(c, d, a) + w4 + 0xe7d3fbc8).rotate_left(20)
+        a = b + (a + fg(b, c, d) + w9 + 0x21e1cde6).rotate_left(5)
+        d = a + (d + fg(a, b, c) + w14 + 0xc33707d6).rotate_left(9)
+        c = d + (c + fg(d, a, b) + w3 + 0xf4d50d87).rotate_left(14)
+        b = c + (b + fg(c, d, a) + w8 + 0x455a14ed).rotate_left(20)
+        a = b + (a + fg(b, c, d) + w13 + 0xa9e3e905).rotate_left(5)
+        d = a + (d + fg(a, b, c) + w2 + 0xfcefa3f8).rotate_left(9)
+        c = d + (c + fg(d, a, b) + w7 + 0x676f02d9).rotate_left(14)
+        b = c + (b + fg(c, d, a) + w12 + 0x8d2a4c8a).rotate_left(20)
+        // Round 3.
+        a = b + (a + fh(b, c, d) + w5 + 0xfffa3942).rotate_left(4)
+        d = a + (d + fh(a, b, c) + w8 + 0x8771f681).rotate_left(11)
+        c = d + (c + fh(d, a, b) + w11 + 0x6d9d6122).rotate_left(16)
+        b = c + (b + fh(c, d, a) + w14 + 0xfde5380c).rotate_left(23)
+        a = b + (a + fh(b, c, d) + w1 + 0xa4beea44).rotate_left(4)
+        d = a + (d + fh(a, b, c) + w4 + 0x4bdecfa9).rotate_left(11)
+        c = d + (c + fh(d, a, b) + w7 + 0xf6bb4b60).rotate_left(16)
+        b = c + (b + fh(c, d, a) + w10 + 0xbebfbc70).rotate_left(23)
+        a = b + (a + fh(b, c, d) + w13 + 0x289b7ec6).rotate_left(4)
+        d = a + (d + fh(a, b, c) + w0 + 0xeaa127fa).rotate_left(11)
+        c = d + (c + fh(d, a, b) + w3 + 0xd4ef3085).rotate_left(16)
+        b = c + (b + fh(c, d, a) + w6 + 0x04881d05).rotate_left(23)
+        a = b + (a + fh(b, c, d) + w9 + 0xd9d4d039).rotate_left(4)
+        d = a + (d + fh(a, b, c) + w12 + 0xe6db99e5).rotate_left(11)
+        c = d + (c + fh(d, a, b) + w15 + 0x1fa27cf8).rotate_left(16)
+        b = c + (b + fh(c, d, a) + w2 + 0xc4ac5665).rotate_left(23)
+        // Round 4.
+        a = b + (a + fi(b, c, d) + w0 + 0xf4292244).rotate_left(6)
+        d = a + (d + fi(a, b, c) + w7 + 0x432aff97).rotate_left(10)
+        c = d + (c + fi(d, a, b) + w14 + 0xab9423a7).rotate_left(15)
+        b = c + (b + fi(c, d, a) + w5 + 0xfc93a039).rotate_left(21)
+        a = b + (a + fi(b, c, d) + w12 + 0x655b59c3).rotate_left(6)
+        d = a + (d + fi(a, b, c) + w3 + 0x8f0ccc92).rotate_left(10)
+        c = d + (c + fi(d, a, b) + w10 + 0xffeff47d).rotate_left(15)
+        b = c + (b + fi(c, d, a) + w1 + 0x85845dd1).rotate_left(21)
+        a = b + (a + fi(b, c, d) + w8 + 0x6fa87e4f).rotate_left(6)
+        d = a + (d + fi(a, b, c) + w15 + 0xfe2ce6e0).rotate_left(10)
+        c = d + (c + fi(d, a, b) + w6 + 0xa3014314).rotate_left(15)
+        b = c + (b + fi(c, d, a) + w13 + 0x4e0811a1).rotate_left(21)
+        a = b + (a + fi(b, c, d) + w4 + 0xf7537e82).rotate_left(6)
+        d = a + (d + fi(a, b, c) + w11 + 0xbd3af235).rotate_left(10)
+        c = d + (c + fi(d, a, b) + w2 + 0x2ad7d2bb).rotate_left(15)
+        b = c + (b + fi(c, d, a) + w9 + 0xeb86d391).rotate_left(21)
+        a += a_save
+        b += b_save
+        c += c_save
+        d += d_save
+        at += 64
+    }
+    Ctx { a, b, c, d }
+}
+
+/// Adds the last `rest` bytes, the padding and the length, then writes the digest.
+@overflow(wrap)
+priv fn finish(ctx: Ctx, rest: [u8], bits_low: u32, bits_high: u32, mut digest: [u8]) {
+    let last: [u8; 128] = [0; 128]
+    for i in 0..rest.len() {
+        last[i] = rest[i]
+    }
+    last[rest.len()] = 0x80
+    // At least one byte of padding is always added.
+    let end: u64 = if rest.len() < 56 { 64 } else { 128 }
+    std.bytes.store_u32_le_slice(mut last, end - 8, bits_low)
+    std.bytes.store_u32_le_slice(mut last, end - 4, bits_high)
+    let r = process(ctx, last[0..end])
+    std.bytes.store_u32_le_slice(mut digest, 0, r.a)
+    std.bytes.store_u32_le_slice(mut digest, 4, r.b)
+    std.bytes.store_u32_le_slice(mut digest, 8, r.c)
+    std.bytes.store_u32_le_slice(mut digest, 12, r.d)
+}
+
+@export("bld_hash_md5_buffer")
+@overflow(wrap)
+pub fn buffer(data: [u8], mut digest: [u8]) {
+    let len = data.len()
+    let whole = len & ~63
+    finish(process(init(), data), data[whole..], (len << 3).to_u32(), (len >> 29).to_u32(), mut digest)
+}
+
+@export("bld_hash_md5_stream_begin")
+pub fn stream_begin(mut ctx: Ctx) {
+    ctx = init()
+}
+
+/// `data` has to be a multiple of 64 bytes.
+@export("bld_hash_md5_stream_update")
+pub fn stream_update(mut ctx: Ctx, data: [u8]) {
+    ctx = process(ctx, data)
+}
+
+/// `rest` is the data after the last update, `total` the size of the whole stream.
+@export("bld_hash_md5_stream_end")
+@overflow(wrap)
+pub fn stream_end(ctx: Ctx, rest: [u8], total: u64, mut digest: [u8]) {
+    let whole = rest.len() & ~63
+    finish(process(ctx, rest), rest[whole..], (total << 3).to_u32(), (total >> 29).to_u32(), mut digest)
+}
+
+/// Writes 32 hexadecimal digits and a terminating zero.
+@export("bld_hash_md5_to_hexdigest")
+pub fn to_hexdigest(digest: [u8], mut hex: [u8]) {
+    let digits: [u8; 16] = b"0123456789abcdef"
+    for i in 0..16 {
+        let c = digest[i]
+        hex[i * 2] = digits[(c >> 4).to_u64()]
+        hex[i * 2 + 1] = digits[(c & 15).to_u64()]
+    }
+    hex[32] = 0
+}
+
+test "digest of abc" {
+    let digest: [u8; 16] = [0; 16]
+    let hex: [u8; 33] = [0; 33]
+    buffer(b"abc", mut digest)
+    to_hexdigest(digest, mut hex)
+    assert std.bytes.eq(hex[0..32], b"900150983cd24fb0d6963f7d28e17f72")
+}

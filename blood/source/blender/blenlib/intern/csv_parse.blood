@@ -1,0 +1,283 @@
+// SPDX-FileCopyrightText: 2025 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenlib/intern/csv_parse.cc@41d8f4349ca0c43149d5efb550e909fe7afe0c3f
+
+/// Splits CSV text into records and fields. C++ runs the chunks in parallel and calls the user back.
+namespace blender.csv_parse
+
+/// Same layout as `Span<char>`.
+@repr(C)
+@derive(Copy)
+pub struct Field {
+    data: u64
+    size: i64
+}
+
+/// How a file is written. `base` is the address of the first byte of the buffer.
+@derive(Copy)
+priv struct Format {
+    base: u64
+    delimiter: u8
+    quote: u8
+}
+
+const DONE: i32 = 0
+/// A quoted field is not closed.
+const MALFORMED: i32 = 1
+/// `fields` or `offsets` is full. Call again with more space.
+const NEEDS_SPACE: i32 = 2
+
+/// Where to continue, kept by the caller between calls.
+@repr(C)
+@derive(Copy)
+pub struct Progress {
+    /// Start of the next record.
+    start: u64
+    fields_num: u64
+    offsets_num: u64
+}
+
+priv fn is_line_end(c: u8) -> bool { c == '\n' || c == '\r' }
+
+priv fn contains(chars: [u8], c: u8) -> bool {
+    for x in chars {
+        if x == c {
+            return true
+        }
+    }
+    false
+}
+
+/// Index of the next delimiter, newline character or the end of the buffer.
+priv fn simple_field_end(buffer: [u8], start: u64, delimiter: u8) -> u64 {
+    let i = start
+    while i < buffer.len() {
+        let c = buffer[i]
+        if c == delimiter || c == '\n' || c == '\r' {
+            break
+        }
+        i += 1
+    }
+    i
+}
+
+@export("bld_csv_parse_find_end_of_simple_field")
+pub fn find_end_of_simple_field(buffer: [u8], start: u64, delimiter: u8) -> u64 {
+    simple_field_end(buffer, start, delimiter)
+}
+
+/// Index of the quote that ends the field, or -1 when there is none.
+priv fn quoted_field_end(buffer: [u8], start: u64, quote: u8, escape_chars: [u8]) -> i64 {
+    let i = start
+    while i < buffer.len() {
+        let c = buffer[i]
+        // Look at the next character first, it is rarely a quote.
+        if i + 1 < buffer.len() && buffer[i + 1] == quote && contains(escape_chars, c) {
+            i += 2
+            continue
+        }
+        if c == quote {
+            return i.to_i64()
+        }
+        i += 1
+    }
+    -1
+}
+
+@export("bld_csv_parse_find_end_of_quoted_field")
+pub fn find_end_of_quoted_field(buffer: [u8], start: u64, quote: u8, escape_chars: [u8]) -> i64 {
+    quoted_field_end(buffer, start, quote, escape_chars)
+}
+
+/// Appends a field. The count goes on past the end of `fields`, so the caller can tell it was full.
+@inline(always)
+priv fn push(mut fields: [Field], mut num: u64, field: Field) {
+    if num < fields.len() {
+        fields[num] = field
+    }
+    num += 1
+}
+
+/// A delimiter at the end of a line or the buffer is followed by one more, empty field.
+@inline(always)
+priv fn push_trailing(buffer: [u8], i: u64, mut fields: [Field], mut num: u64) {
+    if i >= buffer.len() || is_line_end(buffer[i]) {
+        push(mut fields, mut num, Field { data: 0, size: 0 })
+    }
+}
+
+/// Adds the fields of the record at `start`. Returns the start of the next one, or -1 if malformed.
+priv fn record_fields(
+    buffer: [u8],
+    start: u64,
+    format: Format,
+    escape_chars: [u8],
+    mut fields: [Field],
+    mut num: u64
+) -> i64 {
+    let i = start
+    while i < buffer.len() {
+        let c = buffer[i]
+        if c == '\n' {
+            return (i + 1).to_i64()
+        }
+        if c == '\r' {
+            i += 1
+            continue
+        }
+        if c == format.delimiter {
+            push(mut fields, mut num, Field { data: 0, size: 0 })
+            i += 1
+            push_trailing(buffer, i, mut fields, mut num)
+            continue
+        }
+        let end = i
+        if c == format.quote {
+            i += 1
+            let found = quoted_field_end(buffer, i, format.quote, escape_chars)
+            if found < 0 {
+                return -1
+            }
+            end = found.to_u64()
+        } else {
+            end = simple_field_end(buffer, i, format.delimiter)
+        }
+        push(mut fields, mut num, Field { data: format.base + i, size: (end - i).to_i64() })
+        i = end
+        // Anything between a closing quote and the delimiter is ignored.
+        while i < buffer.len() && !is_line_end(buffer[i]) {
+            let is_delimiter = buffer[i] == format.delimiter && buffer[i] != format.quote
+            i += 1
+            if is_delimiter {
+                push_trailing(buffer, i, mut fields, mut num)
+                break
+            }
+        }
+    }
+    buffer.len().to_i64()
+}
+
+/// Parses one record. Returns like `record_fields`, with the number of fields in `fields_num`.
+/// If that is more than fit in `fields`, call again with more space.
+@export("bld_csv_parse_record_fields")
+pub fn parse_record_fields(
+    buffer: [u8],
+    base: u64,
+    start: u64,
+    delimiter: u8,
+    quote: u8,
+    escape_chars: [u8],
+    mut fields: [Field],
+    mut fields_num: u64
+) -> i64 {
+    let num: u64 = 0
+    let next = record_fields(buffer, start, Format { base, delimiter, quote }, escape_chars, mut fields, mut num)
+    fields_num = num
+    next
+}
+
+/// Parses all records. Record `i` has the fields from `offsets[i]` to `offsets[i + 1]`.
+@export("bld_csv_parse_records")
+pub fn parse_records(
+    buffer: [u8],
+    base: u64,
+    delimiter: u8,
+    quote: u8,
+    escape_chars: [u8],
+    mut fields: [Field],
+    mut offsets: [i64],
+    mut progress: Progress
+) -> i32 {
+    let format = Format { base, delimiter, quote }
+    let start = progress.start
+    let fields_num = progress.fields_num
+    let offsets_num = progress.offsets_num
+    let status = DONE
+    if offsets_num == 0 {
+        if offsets.len() == 0 {
+            return NEEDS_SPACE
+        }
+        offsets[0] = 0
+        offsets_num = 1
+    }
+    while start < buffer.len() {
+        if offsets_num >= offsets.len() {
+            status = NEEDS_SPACE
+            break
+        }
+        let num = fields_num
+        let next = record_fields(buffer, start, format, escape_chars, mut fields, mut num)
+        if next < 0 {
+            status = MALFORMED
+            break
+        }
+        if num > fields.len() {
+            status = NEEDS_SPACE
+            break
+        }
+        // Empty lines are ignored.
+        if num > fields_num {
+            offsets[offsets_num] = num.to_i64()
+            offsets_num += 1
+        }
+        fields_num = num
+        start = next.to_u64()
+    }
+    progress = Progress { start, fields_num, offsets_num }
+    status
+}
+
+/// End of the chunk that begins at `start`, with about `approximate_size` bytes. It ends after a
+/// newline, which may be inside a quoted field. That has to be detected later.
+@export("bld_csv_parse_chunk_end")
+pub fn chunk_end(buffer: [u8], start: u64, approximate_size: u64) -> u64 {
+    let size = std.num.max(approximate_size, 1)
+    if size >= buffer.len() - start {
+        return buffer.len()
+    }
+    let i = std.bytes.find_byte(buffer, start + size, buffer.len(), '\n')
+    std.num.min(i + 1, buffer.len())
+}
+
+@export("bld_csv_parse_has_escape")
+pub fn has_escape(text: [u8], escape_chars: [u8]) -> bool {
+    for c in text {
+        if contains(escape_chars, c) {
+            return true
+        }
+    }
+    false
+}
+
+/// Replaces escaped quotes with just the quote. `out` is at least as long as `text`.
+/// Returns the new length.
+@export("bld_csv_parse_unescape")
+pub fn unescape(text: [u8], quote: u8, escape_chars: [u8], mut out: [u8]) -> u64 {
+    let size: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text[i]
+        if contains(escape_chars, c) && i + 1 < text.len() && text[i + 1] == quote {
+            c = quote
+            i += 1
+        }
+        out[size] = c
+        size += 1
+        i += 1
+    }
+    size
+}
+
+test "records" {
+    let fields: [Field; 16] = [Field { data: 0, size: 0 }; 16]
+    let offsets: [i64; 8] = [0; 8]
+    let progress = Progress { start: 0, fields_num: 0, offsets_num: 0 }
+    let status = parse_records(b"a,\"b,\"\"\"\n\n1,\n", 100, ',', '"', b"\"\\", mut fields, mut offsets, mut progress)
+    assert status == DONE
+    assert progress.offsets_num == 3 && progress.fields_num == 4
+    assert offsets[1] == 2 && offsets[2] == 4
+    assert fields[1].data == 103 && fields[1].size == 4
+    assert fields[3].data == 0 && fields[3].size == 0
+}
