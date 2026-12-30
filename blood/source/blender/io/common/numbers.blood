@@ -317,7 +317,7 @@ pub fn write_f32(mut out: std.bytes.Bytes, x: f32) {
         i += 1
     }
     if i < text.len() {
-        exponent += std.num.parse_i64_bytes(text[i + 1..]) catch { _ => 0 }
+        exponent += std.num.parse_i64_bytes(text[i + 1..]) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
     }
     while n > 1 && digits[n - 1] == '0' {
         n -= 1
