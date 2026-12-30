@@ -1,0 +1,3480 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/geometry/intern/uv_parametrizer.cc@ed02645711178eeb4d51d48d8c069ffe1f349ecd
+
+// A `Param` owns the mesh and charts of one unwrap. C++ holds it as an opaque handle.
+//
+// Where upstream links structs with pointers, this uses indices into the arrays of `Mesh`, and
+// `NIL` for null. UV pointers stay in C++, which passes the UVs as one array and copies it back.
+// `Host` has what still comes from C++: the Eigen solver, the 2D polygon fill and hull, and the C
+// math functions, so that results are the same to the last bit.
+//
+// Left out, since nothing calls it upstream: edge collapsing (`p_chart_collapse_doubles`).
+
+namespace blender.uv_parametrizer
+
+const NIL: u64 = 0xffffffffffffffff
+
+const PI: f64 = 3.14159265358979323846
+const PI_F: f32 = 3.14159265358979323846
+
+const VERT_PIN: u32 = 1
+const VERT_SELECT: u32 = 2
+const VERT_INTERIOR: u32 = 4
+const VERT_SPLIT: u32 = 16
+
+const EDGE_SEAM: u32 = 1
+const EDGE_VERTEX_SPLIT: u32 = 2
+const EDGE_PIN: u32 = 4
+const EDGE_SELECT: u32 = 8
+const EDGE_DONE: u32 = 16
+const EDGE_FILLED: u32 = 32
+
+const FACE_CONNECTED: u32 = 1
+const FACE_FILLED: u32 = 2
+const FACE_DONE: u32 = 8
+
+// ---------------------------------------------------------------------------------------------
+// C++ side
+
+/// Function pointers for `Host`.
+@repr(C)
+@derive(Copy)
+pub struct Hooks {
+    pub fill_data: u64
+    pub fill: u64
+    pub fit_box: u64
+    pub asin_f32: u64
+    pub sin_f32: u64
+    pub cos_f32: u64
+    pub sin_f64: u64
+    pub cos_f64: u64
+    pub sin_cos_all: u64
+    pub solver_new: u64
+    pub solver_delete: u64
+    pub solver_lock: u64
+    pub solver_add: u64
+    pub solver_add_rhs: u64
+    pub solver_solve: u64
+    pub solver_get: u64
+}
+
+extern service Host {
+    /// Triangulates a simple polygon. `data` has buffers to reuse.
+    @indirect fn fill(fp: u64, data: u64, points: [f32], mut triangles: [u32])
+    /// Sine and cosine of the rotation that makes the bounds of the points smallest.
+    @indirect fn fit_box(fp: u64, points: [f32], mut sin_cos: [f32])
+    @indirect fn call_f32(fp: u64, x: f32) -> f32
+    @indirect fn call_f64(fp: u64, x: f64) -> f64
+    @indirect fn sin_cos_all(fp: u64, angles: [f32], mut sines: [f32], mut cosines: [f32])
+    @indirect fn solver_new(fp: u64, rows: i32, columns: i32, least_squares: bool) -> u64
+    @indirect fn solver_delete(fp: u64, solver: u64)
+    @indirect fn solver_lock(fp: u64, solver: u64, index: i32, value: f64)
+    @indirect fn solver_add(fp: u64, solver: u64, rows: [i32], columns: [i32], values: [f64])
+    @indirect fn solver_add_rhs(fp: u64, solver: u64, rows: [i32], values: [f64])
+    @indirect fn solver_solve(fp: u64, solver: u64) -> bool
+    @indirect fn solver_get(fp: u64, solver: u64, mut values: [f64])
+}
+
+// ---------------------------------------------------------------------------------------------
+// Data
+
+@derive(Copy)
+priv struct Vert {
+    next_in_list: u64
+    /// Half-edge that starts here. On a boundary, the one without a pair.
+    edge: u64
+    co: [f32; 3]
+    uv: [f32; 2]
+    flag: u32
+    weight: f32
+    /// Index in the matrix that is being solved, or in the hole that is being filled.
+    id: i32
+    slim_id: i32
+    on_boundary: bool
+}
+
+@derive(Copy)
+priv struct Edge {
+    next_in_list: u64
+    vert: u64
+    pair: u64
+    next: u64
+    face: u64
+    /// Index of the UV in the C++ array, or `NIL`.
+    uv_slot: u64
+    old_uv: [f32; 2]
+    flag: u32
+    /// Index of the angle at `vert`.
+    id: i32
+}
+
+@derive(Copy)
+priv struct Face {
+    next_in_list: u64
+    edge: u64
+    /// Chart while splitting, matrix index after.
+    id: i32
+    flag: u32
+}
+
+priv struct Mesh {
+    verts: Vec<Vert>
+    edges: Vec<Edge>
+    faces: Vec<Face>
+}
+
+/// State for the unwrap "Original Bounds" option.
+@derive(Copy)
+priv struct OrigBounds {
+    min: [f32; 2]
+    max: [f32; 2]
+    angle: f32
+}
+
+/// The `verts`, `edges` and `faces` start linked lists.
+priv struct Chart {
+    verts: u64 = 0xffffffffffffffff
+    edges: u64 = 0xffffffffffffffff
+    faces: u64 = 0xffffffffffffffff
+    vert_count: i32 = 0
+    edge_count: i32 = 0
+    face_count: i32 = 0
+    boundary_count: i32 = 0
+    area_uv: f32 = 0.0
+    area_3d: f32 = 0.0
+    origin: [f32; 2] = [0.0, 0.0]
+    orig_bounds: Option<OrigBounds> = .None
+    /// C++ solver, or 0.
+    solver: u64 = 0
+    /// The solver has its matrix, and only needs new positions of the pins.
+    has_matrix: bool = false
+    /// Angles from angle based flattening, or empty.
+    abf_alpha: Vec<f32> = []
+    pin1: u64 = 0xffffffffffffffff
+    pin2: u64 = 0xffffffffffffffff
+    single_pin: u64 = 0xffffffffffffffff
+    has_pins: bool = false
+    skip_flush: bool = false
+}
+
+@derive(Copy)
+priv struct Pin {
+    uv: [f32; 2]
+    key: u64
+}
+
+priv struct Param {
+    mesh: Mesh
+    charts: Vec<Chart>
+    /// Pinned UVs per vertex.
+    pins: Map<i32, Vec<Pin>>
+    pin_count: u64
+    random: u64
+}
+
+/// One corner of a face to add.
+@repr(C)
+@derive(Copy)
+pub struct Corner {
+    /// Identifies the vertex.
+    pub key: u64
+    pub co: [f32; 3]
+    pub weight: f32
+    pub pin: bool
+    pub select: bool
+    pub has_uv: bool
+}
+
+/// Adds a face with `count` corners, or marks the edge between two corners as a seam.
+@repr(C)
+@derive(Copy)
+pub struct Command {
+    pub key: u64
+    pub count: u32
+    pub is_seam: bool
+}
+
+// ---------------------------------------------------------------------------------------------
+// Vector math, with the same order of operations as `BLI_math_vector_c.hh`
+
+@inline
+priv fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+
+@inline
+priv fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0] + b[0], a[1] + b[1], a[2] + b[2]] }
+
+@inline
+priv fn scale3(a: [f32; 3], f: f32) -> [f32; 3] { [a[0] * f, a[1] * f, a[2] * f] }
+
+@inline
+priv fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+
+@inline
+priv fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+@inline
+priv fn length3(a: [f32; 3]) -> f32 { dot3(a, a).sqrt() }
+
+@inline
+priv fn distance3(a: [f32; 3], b: [f32; 3]) -> f32 { length3(sub3(b, a)) }
+
+/// Tiny vectors become zero.
+@inline
+priv fn normalized3(a: [f32; 3]) -> [f32; 3] {
+    let d = dot3(a, a)
+    if d > 1.0e-35 { scale3(a, 1.0 / d.sqrt()) } else { [0.0, 0.0, 0.0] }
+}
+
+@inline
+priv fn sub2(a: [f32; 2], b: [f32; 2]) -> [f32; 2] { [a[0] - b[0], a[1] - b[1]] }
+
+@inline
+priv fn dot2(a: [f32; 2], b: [f32; 2]) -> f32 { a[0] * b[0] + a[1] * b[1] }
+
+@inline
+priv fn distance2(a: [f32; 2], b: [f32; 2]) -> f32 {
+    let d = sub2(a, b)
+    dot2(d, d).sqrt()
+}
+
+@inline
+priv fn normalized2(a: [f32; 2]) -> [f32; 2] {
+    let d = dot2(a, a)
+    if d > 1.0e-35 {
+        let f = 1.0 / d.sqrt()
+        [a[0] * f, a[1] * f]
+    } else {
+        [0.0, 0.0]
+    }
+}
+
+@inline
+priv fn middle(a: [f32; 2], b: [f32; 2]) -> [f32; 2] { [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])] }
+
+/// `std::max`.
+@inline
+priv fn larger(a: f32, b: f32) -> f32 { if a < b { b } else { a } }
+
+/// `std::min`.
+@inline
+priv fn smaller(a: f32, b: f32) -> f32 { if b < a { b } else { a } }
+
+@inline
+priv fn clamped(x: f32, low: f32, high: f32) -> f32 {
+    if x > high {
+        high
+    } else if x < low {
+        low
+    } else {
+        x
+    }
+}
+
+@inline
+priv fn triangle_area(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f32 {
+    length3(cross3(sub3(a, b), sub3(b, c))) * 0.5
+}
+
+/// Angle between unit vectors, from the distance between them. More accurate than `acos`.
+@inline
+priv fn angle_from_chord(chord: f32, h: Hooks) -> f32 needs { Host } {
+    2.0 * Host.call_f32(h.asin_f32, clamped(chord / 2.0, -1.0, 1.0))
+}
+
+/// Angle at `b`.
+priv fn angle3(a: [f32; 3], b: [f32; 3], c: [f32; 3], h: Hooks) -> f32 needs { Host } {
+    let v1 = normalized3(sub3(b, a))
+    let v2 = normalized3(sub3(b, c))
+    if dot3(v1, v2) >= 0.0 {
+        return angle_from_chord(distance3(v1, v2), h)
+    }
+    PI_F - angle_from_chord(distance3(v1, [-v2[0], -v2[1], -v2[2]]), h)
+}
+
+/// Angle at `b`.
+priv fn angle2(a: [f32; 2], b: [f32; 2], c: [f32; 2], h: Hooks) -> f32 needs { Host } {
+    let v1 = normalized2(sub2(b, a))
+    let v2 = normalized2(sub2(b, c))
+    if dot2(v1, v2) >= 0.0 {
+        return angle_from_chord(distance2(v1, v2), h)
+    }
+    PI_F - angle_from_chord(distance2(v1, [-v2[0], -v2[1]]), h)
+}
+
+/// Cosine of the angle at `b`.
+@inline
+priv fn cosine3(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f32 {
+    dot3(normalized3(sub3(b, a)), normalized3(sub3(b, c)))
+}
+
+@derive(Copy)
+priv struct Angles {
+    a: f64
+    b: f64
+    c: f64
+}
+
+/// Angles close to 0 or 180 degrees cause rows filled with zeros in the solver. The matrix will
+/// then be rank deficient and / or have poor conditioning. So this reduces the first angle to 179
+/// degrees at most, and spreads the remainder to the other angles.
+///
+/// A triangle like that is almost flat, with a height `s` over the point that is fixed. The other
+/// angles are then about `s / x1` and `s / x2`, where `x1` and `x2` are the lengths of the sides.
+priv fn fix_large_angle(fix: [f32; 3], co1: [f32; 3], co2: [f32; 3], angles: Angles) -> Angles {
+    let amount = angles.a - 179.0 * (PI / 180.0)
+    if amount < 0.0 {
+        return angles
+    }
+    let distance1 = distance3(fix, co1).to_f64()
+    let distance2 = distance3(fix, co2).to_f64()
+    let sum = distance1 + distance2
+    let tiny: f32 = 1.0e-20
+    let weight: f64 = if sum > tiny.to_f64() { distance2 / sum } else { 0.5 }
+    Angles {
+        a: angles.a - amount,
+        b: angles.b + amount * weight,
+        c: angles.c + amount * (1.0 - weight)
+    }
+}
+
+priv fn triangle_angles(v1: [f32; 3], v2: [f32; 3], v3: [f32; 3], h: Hooks) -> Angles needs { Host } {
+    let t = Angles {
+        a: angle3(v3, v1, v2, h).to_f64(),
+        b: angle3(v1, v2, v3, h).to_f64(),
+        c: angle3(v2, v3, v1, h).to_f64()
+    }
+    // Fix for degenerate geometry e.g. v1 = sum(v2 + v3). See #100874
+    t = fix_large_angle(v1, v2, v3, t)
+    let u = fix_large_angle(v2, v3, v1, Angles { a: t.b, b: t.c, c: t.a })
+    let w = fix_large_angle(v3, v1, v2, Angles { a: u.b, b: u.c, c: u.a })
+    // Workaround for degenerate geometry, e.g. v1 == v2 == v3.
+    let least_f: f32 = 0.001
+    let least = least_f.to_f64()
+    Angles {
+        a: if w.b > least { w.b } else { least },
+        b: if w.c > least { w.c } else { least },
+        c: if w.a > least { w.a } else { least }
+    }
+}
+
+@inline
+priv fn signed_area(a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> f32 {
+    0.5 * (((b[0] - a[0]) * (c[1] - a[1])) - ((c[0] - a[0]) * (b[1] - a[1])))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Walking the mesh
+
+@derive(Copy)
+priv struct Three {
+    a: u64
+    b: u64
+    c: u64
+}
+
+@inline
+priv fn Mesh.face_edges(m: Mesh, f: u64) -> Three {
+    let a = m.faces[f].edge
+    let b = m.edges[a].next
+    Three { a, b, c: m.edges[b].next }
+}
+
+@inline
+priv fn Mesh.face_verts(m: Mesh, f: u64) -> Three {
+    let e = m.face_edges(f)
+    Three { a: m.edges[e.a].vert, b: m.edges[e.b].vert, c: m.edges[e.c].vert }
+}
+
+@inline
+priv fn Mesh.next_vert(m: Mesh, e: u64) -> u64 { m.edges[m.edges[e].next].vert }
+
+@inline
+priv fn Mesh.previous(m: Mesh, e: u64) -> u64 { m.edges[m.edges[e].next].next }
+
+/// Next edge around the vertex that `e` starts at, or `NIL` at a boundary.
+@inline
+priv fn Mesh.wheel_next(m: Mesh, e: u64) -> u64 { m.edges[m.previous(e)].pair }
+
+@inline
+priv fn Mesh.wheel_previous(m: Mesh, e: u64) -> u64 {
+    let pair = m.edges[e].pair
+    if pair == NIL { NIL } else { m.edges[pair].next }
+}
+
+@inline
+priv fn Mesh.boundary_next(m: Mesh, e: u64) -> u64 { m.verts[m.next_vert(e)].edge }
+
+priv fn Mesh.boundary_previous(m: Mesh, e: u64) -> u64 {
+    let wheel = e
+    let last = e
+    while true {
+        last = wheel
+        wheel = m.wheel_next(wheel)
+        if wheel == NIL || wheel == e {
+            break
+        }
+    }
+    m.previous(last)
+}
+
+@inline
+priv fn Mesh.is_interior(m: Mesh, v: u64) -> bool { m.edges[m.verts[v].edge].pair != NIL }
+
+@inline
+priv fn Mesh.edge_length(m: Mesh, e: u64) -> f32 {
+    distance3(m.verts[m.edges[e].vert].co, m.verts[m.next_vert(e)].co)
+}
+
+@inline
+priv fn Mesh.edge_uv_length(m: Mesh, e: u64) -> f32 {
+    distance2(m.verts[m.edges[e].vert].uv, m.verts[m.next_vert(e)].uv)
+}
+
+priv fn Mesh.face_area(m: Mesh, f: u64) -> f32 {
+    let v = m.face_verts(f)
+    triangle_area(m.verts[v.a].co, m.verts[v.b].co, m.verts[v.c].co)
+}
+
+@inline
+priv fn Mesh.face_uv_area(m: Mesh, f: u64) -> f32 {
+    let v = m.face_verts(f)
+    signed_area(m.verts[v.a].uv, m.verts[v.b].uv, m.verts[v.c].uv)
+}
+
+priv fn Mesh.face_angles(m: Mesh, f: u64, h: Hooks) -> Angles needs { Host } {
+    let v = m.face_verts(f)
+    triangle_angles(m.verts[v.a].co, m.verts[v.b].co, m.verts[v.c].co, h)
+}
+
+/// Turns a face around. The pin flag belongs to the start of an edge, so it moves along.
+priv fn Mesh.flip_face(mut m: Mesh, f: u64) {
+    let e = m.face_edges(f)
+    let v = m.face_verts(f)
+    let flag1 = m.edges[e.a].flag
+    let flag2 = m.edges[e.b].flag
+    let flag3 = m.edges[e.c].flag
+    let slot1 = m.edges[e.a].uv_slot
+    let slot2 = m.edges[e.b].uv_slot
+    let slot3 = m.edges[e.c].uv_slot
+
+    m.edges[e.a].vert = v.b
+    m.edges[e.a].next = e.c
+    m.edges[e.a].uv_slot = slot2
+    m.edges[e.a].flag = (flag1 & ~EDGE_PIN) | (flag2 & EDGE_PIN)
+
+    m.edges[e.b].vert = v.c
+    m.edges[e.b].next = e.a
+    m.edges[e.b].uv_slot = slot3
+    m.edges[e.b].flag = (flag2 & ~EDGE_PIN) | (flag3 & EDGE_PIN)
+
+    m.edges[e.c].vert = v.a
+    m.edges[e.c].next = e.b
+    m.edges[e.c].uv_slot = slot1
+    m.edges[e.c].flag = (flag3 & ~EDGE_PIN) | (flag1 & EDGE_PIN)
+}
+
+/// Adds three linked edges and their face.
+priv fn Mesh.add_triangle(mut m: Mesh, verts: Three, slots: Three, flags: [u32; 3]) -> u64 {
+    let f = m.faces.len()
+    let e = m.edges.len()
+    let vert = [verts.a, verts.b, verts.c]
+    let slot = [slots.a, slots.b, slots.c]
+    for i in 0..3 {
+        m.edges.push(Edge {
+            next_in_list: NIL,
+            vert: vert[i],
+            pair: NIL,
+            next: e + (i + 1) % 3,
+            face: f,
+            uv_slot: slot[i],
+            old_uv: [0.0, 0.0],
+            flag: flags[i],
+            id: 0
+        })
+    }
+    m.faces.push(Face { next_in_list: NIL, edge: e, id: 0, flag: 0 })
+    f
+}
+
+// ---------------------------------------------------------------------------------------------
+// Hash, only used during construction
+
+const HASH_SIZES: [u64; 29] = [
+    1, 3, 5, 11, 17, 37, 67, 131, 257, 521, 1031, 2053, 4099, 8209, 16411, 32771, 65537, 131101,
+    262147, 524309, 1048583, 2097169, 4194319, 8388617, 16777259, 33554467, 67108879, 134217757,
+    268435459
+]
+
+/// Hash that keeps its elements in one linked list, in which equal hashes are neighbors. The order
+/// of that list decides the order of everything that is built later, so it must match upstream.
+/// Elements are numbered from 0.
+priv struct Hash {
+    first: u64
+    buckets: Vec<u64>
+    size_index: u64
+    count: u64
+    keys: Vec<u64>
+    next: Vec<u64>
+}
+
+priv fn Hash.new() -> Hash {
+    Hash { first: NIL, buckets: [NIL], size_index: 0, count: 0, keys: [], next: [] }
+}
+
+priv fn Hash.link(mut t: Hash, item: u64) {
+    let bucket = t.keys[item] % t.buckets.len()
+    let head = t.buckets[bucket]
+    if head == NIL {
+        t.buckets[bucket] = item
+        t.next[item] = t.first
+        t.first = item
+    } else {
+        t.next[item] = t.next[head]
+        t.next[head] = item
+    }
+    t.count += 1
+}
+
+/// Adds the element with the next number.
+priv fn Hash.insert(mut t: Hash, key: u64) {
+    let item = t.keys.len()
+    t.keys.push(key)
+    t.next.push(NIL)
+    t.link(item)
+    if t.count <= t.buckets.len() * 3 {
+        return
+    }
+    let link = t.first
+    t.size_index += 1
+    t.buckets = Vec.filled(HASH_SIZES[t.size_index], NIL)
+    t.count = 0
+    t.first = NIL
+    while link != NIL {
+        let next = t.next[link]
+        t.link(link)
+        link = next
+    }
+}
+
+/// Finds `key` in the list from `start` on.
+@inline
+priv fn Hash.find_from(t: Hash, start: u64, key: u64) -> u64 {
+    let size = t.buckets.len()
+    let bucket = key % size
+    let link = start
+    while link != NIL {
+        let other = t.keys[link]
+        if other == key {
+            return link
+        }
+        if other % size != bucket {
+            return NIL
+        }
+        link = t.next[link]
+    }
+    NIL
+}
+
+priv fn Hash.lookup(t: Hash, key: u64) -> u64 { t.find_from(t.buckets[key % t.buckets.len()], key) }
+
+priv fn Hash.lookup_next(t: Hash, key: u64, item: u64) -> u64 { t.find_from(t.next[item], key) }
+
+/// Key of an edge, which is the same in both directions.
+priv fn edge_key(v1: u64, v2: u64) -> u64 {
+    if v1 < v2 {
+        v1.wrapping_mul(39) ^ v2.wrapping_mul(31)
+    } else {
+        v1.wrapping_mul(31) ^ v2.wrapping_mul(39)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Construction
+
+/// The faces so far, before they are split into charts.
+priv struct Builder {
+    mesh: Mesh
+    vert_hash: Hash
+    edge_hash: Hash
+    face_hash: Hash
+}
+
+@inline
+priv fn finite_or_zero(x: f32) -> f32 { if x.is_finite() { x } else { 0.0 } }
+
+/// Finds the vertex of a corner, or adds it with `edge` as its edge.
+priv fn Builder.vert(mut b: Builder, corner: Corner, edge: u64) -> u64 {
+    let found = b.vert_hash.lookup(corner.key)
+    if found != NIL {
+        return found
+    }
+    // A single nan/inf point causes the entire result to be invalid. Values may still become
+    // non-finite later, so the rest of the code has to take that into account.
+    let co = [finite_or_zero(corner.co[0]), finite_or_zero(corner.co[1]), finite_or_zero(corner.co[2])]
+    b.mesh.verts.push(Vert {
+        next_in_list: NIL,
+        edge,
+        co,
+        uv: [0.0, 0.0],
+        flag: 0,
+        weight: corner.weight,
+        id: 0,
+        slim_id: 0,
+        on_boundary: false
+    })
+    b.vert_hash.insert(corner.key)
+    b.mesh.verts.len() - 1
+}
+
+@inline
+priv fn Builder.vert_key(b: Builder, v: u64) -> u64 { b.vert_hash.keys[v] }
+
+/// Whether a triangle with these vertices exists, in any orientation.
+priv fn Builder.has_face(b: Builder, k1: u64, k2: u64, k3: u64) -> bool {
+    let key = edge_key(k1, k2)
+    let e = b.edge_hash.lookup(key)
+    while e != NIL {
+        let from = b.vert_key(b.mesh.edges[e].vert)
+        let to = b.vert_key(b.mesh.next_vert(e))
+        if (from == k1 && to == k2) || (from == k2 && to == k1) {
+            if b.vert_key(b.mesh.edges[b.mesh.previous(e)].vert) == k3 {
+                return true
+            }
+        }
+        e = b.edge_hash.lookup_next(key, e)
+    }
+    false
+}
+
+@inline
+priv fn corner_flag(corner: Corner) -> u32 {
+    (if corner.pin { EDGE_PIN } else { 0 }) | (if corner.select { EDGE_SELECT } else { 0 })
+}
+
+/// `corners[first..]` are the corners of the face, and `i1`, `i2` and `i3` are three of those.
+priv fn Builder.add_triangle(
+    mut b: Builder,
+    key: u64,
+    corners: [Corner],
+    first: u64,
+    i1: u64,
+    i2: u64,
+    i3: u64
+) {
+    let c1 = corners[first + i1]
+    let c2 = corners[first + i2]
+    let c3 = corners[first + i3]
+    let e = b.mesh.edges.len()
+    let v1 = b.vert(c1, e)
+    let v2 = b.vert(c2, e + 1)
+    let v3 = b.vert(c3, e + 2)
+    let slots = Three {
+        a: if c1.has_uv { first + i1 } else { NIL },
+        b: if c2.has_uv { first + i2 } else { NIL },
+        c: if c3.has_uv { first + i3 } else { NIL }
+    }
+    let flags = [corner_flag(c1), corner_flag(c2), corner_flag(c3)]
+    let _ = b.mesh.add_triangle(Three { a: v1, b: v2, c: v3 }, slots, flags)
+    b.face_hash.insert(key)
+    b.edge_hash.insert(edge_key(c1.key, c2.key))
+    b.edge_hash.insert(edge_key(c2.key, c3.key))
+    b.edge_hash.insert(edge_key(c3.key, c1.key))
+}
+
+/// Triangulates a polygon in 3D: three indices per triangle.
+priv fn fill_polygon(co: Vec<[f32; 3]>, h: Hooks) -> Vec<u32> needs { Host } {
+    let count = co.len()
+    // The normal is flipped: to get a positive 2d cross product.
+    let normal: [f32; 3] = [0.0, 0.0, 0.0]
+    let previous = co[count - 1]
+    for i in 0..count {
+        let current = co[i]
+        normal[0] += (previous[1] - current[1]) * (previous[2] + current[2])
+        normal[1] += (previous[2] - current[2]) * (previous[0] + current[0])
+        normal[2] += (previous[0] - current[0]) * (previous[1] + current[1])
+        previous = current
+    }
+    if dot3(normal, normal) > 1.0e-35 {
+        normal = normalized3(normal)
+    } else {
+        normal = [0.0, 0.0, 1.0]
+    }
+
+    // Two axes for the plane, as `axis_dominant_v3_to_m3_negate`.
+    let n = [-normal[0], -normal[1], -normal[2]]
+    let axis_x: [f32; 3] = [if n[2] < 0.0 { -1.0 } else { 1.0 }, 0.0, 0.0]
+    let axis_y: [f32; 3] = [0.0, 1.0, 0.0]
+    let f = n[0] * n[0] + n[1] * n[1]
+    if f > 1.1920928955078125e-7 {
+        let d = 1.0 / f.sqrt()
+        axis_x = [n[1] * d, -n[0] * d, 0.0]
+        axis_y = [-n[2] * axis_x[1], n[2] * axis_x[0], n[0] * axis_x[1] - n[1] * axis_x[0]]
+    }
+    let points: Vec<f32> = Vec.with_capacity(count * 2)
+    for i in 0..count {
+        points.push(dot3(axis_x, co[i]))
+        points.push(dot3(axis_y, co[i]))
+    }
+    let triangles: Vec<u32> = Vec.filled((count - 2) * 3, 0)
+    Host.fill(h.fill, h.fill_data, points, mut triangles)
+    triangles
+}
+
+/// `polygon` has indices into the corners of the face.
+priv fn Builder.add_polygon(
+    mut b: Builder,
+    key: u64,
+    corners: [Corner],
+    first: u64,
+    polygon: Vec<u64>,
+    h: Hooks
+) needs { Host } {
+    let co: Vec<[f32; 3]> = Vec.with_capacity(polygon.len())
+    for i in polygon {
+        co.push(corners[first + i].co)
+    }
+    let triangles = fill_polygon(co, h)
+    for t in 0..triangles.len() / 3 {
+        let i1 = polygon[triangles[t * 3].to_u64()]
+        let i2 = polygon[triangles[t * 3 + 1].to_u64()]
+        let i3 = polygon[triangles[t * 3 + 2].to_u64()]
+        b.add_new_triangle(key, corners, first, i1, i2, i3)
+    }
+}
+
+/// Adds a triangle unless it exists.
+priv fn Builder.add_new_triangle(
+    mut b: Builder,
+    key: u64,
+    corners: [Corner],
+    first: u64,
+    i1: u64,
+    i2: u64,
+    i3: u64
+) {
+    if !b.has_face(corners[first + i1].key, corners[first + i2].key, corners[first + i3].key) {
+        b.add_triangle(key, corners, first, i1, i2, i3)
+    }
+}
+
+priv fn Builder.add_face(
+    mut b: Builder,
+    key: u64,
+    corners: [Corner],
+    first: u64,
+    count: u64,
+    h: Hooks
+) needs { Host } {
+    if count == 3 {
+        b.add_new_triangle(key, corners, first, 0, 1, 2)
+        return
+    }
+    let polygon: Vec<u64> = Vec.with_capacity(count)
+    for i in 0..count {
+        polygon.push(i)
+    }
+    // Protect against (manifold) geometry which has a non-manifold triangulation. See #102543.
+    //
+    // This only checks the "ears" of the polygon. For quads that is enough. For pentagons and
+    // higher it might miss duplicate triangles inside, but those are rare if the geometry is
+    // manifold and does not intersect itself.
+    let i = count
+    while i > 0 {
+        i -= 1
+        let size = polygon.len()
+        let i0 = polygon[i]
+        let i1 = polygon[(i + 1) % size]
+        let i2 = polygon[(i + 2) % size]
+        if !b.has_face(corners[first + i0].key, corners[first + i1].key, corners[first + i2].key) {
+            continue
+        }
+        // This triangle exists. As a heuristic, add the previous one instead.
+        let before = polygon[(i + size - 1) % size]
+        b.add_triangle(key, corners, first, before, i0, i1)
+        for k in i + 1..size {
+            polygon[k - 1] = polygon[k]
+        }
+        polygon.truncate(size - 1)
+        if polygon.len() == 3 {
+            break
+        }
+    }
+    b.add_polygon(key, corners, first, polygon, h)
+}
+
+priv fn Builder.mark_seam(mut b: Builder, k1: u64, k2: u64) {
+    let key = edge_key(k1, k2)
+    let e = b.edge_hash.lookup(key)
+    while e != NIL {
+        let from = b.vert_key(b.mesh.edges[e].vert)
+        let to = b.vert_key(b.mesh.next_vert(e))
+        if (from == k1 && to == k2) || (from == k2 && to == k1) {
+            b.mesh.edges[e].flag |= EDGE_SEAM
+            return
+        }
+        e = b.edge_hash.lookup_next(key, e)
+    }
+}
+
+@inline
+priv fn uv_differs(uvs: [f32], a: u64, b: u64) -> bool {
+    let limit_64: f64 = 0.00001
+    let limit = limit_64.to_f32()
+    (uvs[a * 2] - uvs[b * 2]).abs() > limit || (uvs[a * 2 + 1] - uvs[b * 2 + 1]).abs() > limit
+}
+
+/// Whether the UVs at the ends of two edges are apart. If so, this marks both as seams.
+priv fn Builder.is_implicit_seam(mut b: Builder, e: u64, other: u64, uvs: [f32]) -> bool {
+    let start = b.mesh.edges[e].uv_slot
+    let end = b.mesh.edges[b.mesh.edges[e].next].uv_slot
+    let other_start = b.mesh.edges[other].uv_slot
+    let other_end = b.mesh.edges[b.mesh.edges[other].next].uv_slot
+    if b.mesh.edges[e].vert != b.mesh.edges[other].vert {
+        std.mem.swap(mut other_start, mut other_end)
+    }
+    if uv_differs(uvs, start, other_start) || uv_differs(uvs, end, other_end) {
+        b.mesh.edges[e].flag |= EDGE_SEAM
+        b.mesh.edges[other].flag |= EDGE_SEAM
+        return true
+    }
+    false
+}
+
+/// The edge on the other side of `e`, or `NIL` at seams and where more than two faces meet.
+priv fn Builder.find_pair(mut b: Builder, e: u64, topology_from_uvs: bool, uvs: [f32]) -> u64 {
+    if b.mesh.edges[e].flag & EDGE_SEAM != 0 {
+        return NIL
+    }
+    let v1 = b.mesh.edges[e].vert
+    let v2 = b.mesh.next_vert(e)
+    let key = edge_key(b.vert_key(v1), b.vert_key(v2))
+    let pair = NIL
+    let other = b.edge_hash.lookup(key)
+    while other != NIL {
+        if other != e {
+            let o1 = b.mesh.edges[other].vert
+            let o2 = b.mesh.next_vert(other)
+            if (o1 == v1 && o2 == v2) || (o1 == v2 && o2 == v1) {
+                // Don't connect seams and t-junctions.
+                if b.mesh.edges[other].flag & EDGE_SEAM != 0 || pair != NIL {
+                    return NIL
+                }
+                if topology_from_uvs && b.is_implicit_seam(e, other, uvs) {
+                    return NIL
+                }
+                pair = other
+            }
+        }
+        other = b.edge_hash.lookup_next(key, other)
+    }
+    if pair != NIL && b.mesh.edges[pair].vert == v1 {
+        let next = b.mesh.edges[pair].next
+        if b.mesh.edges[next].pair != NIL || b.mesh.edges[b.mesh.edges[next].next].pair != NIL {
+            // Non unfoldable, maybe mobius ring or klein bottle.
+            return NIL
+        }
+    }
+    pair
+}
+
+/// Connects an edge to its pair, and puts the pair on the stack if its face is new. Returns
+/// whether the edge has a pair.
+priv fn Builder.connect_pair(
+    mut b: Builder,
+    e: u64,
+    topology_from_uvs: bool,
+    uvs: [f32],
+    mut stack: Vec<u64>
+) -> bool {
+    if b.mesh.edges[e].pair != NIL {
+        return true
+    }
+    let pair = b.find_pair(e, topology_from_uvs, uvs)
+    if pair == NIL {
+        return false
+    }
+    let face = b.mesh.edges[pair].face
+    if b.mesh.edges[e].vert == b.mesh.edges[pair].vert {
+        b.mesh.flip_face(face)
+    }
+    b.mesh.edges[e].pair = pair
+    b.mesh.edges[pair].pair = e
+    if b.mesh.faces[face].flag & FACE_CONNECTED == 0 {
+        stack.push(pair)
+    }
+    true
+}
+
+/// Connects pairs, and numbers the connected parts of the mesh. Points each vertex to an edge
+/// without a pair if it has one. Returns the number of parts.
+priv fn Builder.connect_pairs(mut b: Builder, topology_from_uvs: bool, uvs: [f32]) -> u64 {
+    let stack: Vec<u64> = []
+    let chart_count: u64 = 0
+    let first = b.face_hash.first
+    while first != NIL {
+        if b.mesh.faces[first].flag & FACE_CONNECTED == 0 {
+            stack.push(b.mesh.faces[first].edge)
+            while !stack.is_empty() {
+                let e1 = stack[stack.len() - 1]
+                stack.truncate(stack.len() - 1)
+                let e2 = b.mesh.edges[e1].next
+                let e3 = b.mesh.edges[e2].next
+                let f = b.mesh.edges[e1].face
+                b.mesh.faces[f].flag |= FACE_CONNECTED
+                b.mesh.faces[f].id = chart_count.to_i32()
+                for e in [e1, e2, e3] {
+                    if !b.connect_pair(e, topology_from_uvs, uvs, mut stack) {
+                        let v = b.mesh.edges[e].vert
+                        b.mesh.verts[v].edge = e
+                    }
+                }
+            }
+            chart_count += 1
+        }
+        first = b.face_hash.next[first]
+    }
+    chart_count
+}
+
+priv fn Chart.add_vert(mut c: Chart, mut m: Mesh, v: u64) {
+    m.verts[v].next_in_list = c.verts
+    c.verts = v
+    c.vert_count += 1
+}
+
+/// Puts a face and its edges at the start of the lists.
+priv fn Chart.add_face(mut c: Chart, mut m: Mesh, f: u64) {
+    m.faces[f].next_in_list = c.faces
+    c.faces = f
+    let edges = m.face_edges(f)
+    for e in [edges.a, edges.b, edges.c] {
+        m.edges[e].next_in_list = c.edges
+        c.edges = e
+    }
+    c.face_count += 1
+    c.edge_count += 3
+}
+
+/// Adds the vertex of an edge to the chart. If that vertex belongs to another part of the mesh
+/// too, this part gets a copy.
+priv fn Chart.split_vert(mut c: Chart, mut m: Mesh, e: u64) {
+    if m.edges[e].flag & EDGE_PIN != 0 {
+        c.has_pins = true
+    }
+    if m.edges[e].flag & EDGE_VERTEX_SPLIT != 0 {
+        return
+    }
+    // Rewind to the start.
+    let first = e
+    let wheel = m.wheel_previous(e)
+    while wheel != NIL && wheel != e {
+        first = wheel
+        wheel = m.wheel_previous(wheel)
+    }
+
+    let v = m.edges[e].vert
+    let is_copy = true
+    wheel = first
+    while wheel != NIL {
+        if m.edges[wheel].flag & EDGE_VERTEX_SPLIT != 0 {
+            break
+        }
+        m.edges[wheel].flag |= EDGE_VERTEX_SPLIT
+        if wheel == m.verts[v].edge {
+            is_copy = false
+            c.add_vert(mut m, v)
+        }
+        wheel = m.wheel_next(wheel)
+    }
+    if !is_copy {
+        return
+    }
+
+    m.verts[v].flag |= VERT_SPLIT
+    let copy = m.verts[v]
+    copy.edge = first
+    let new_vert = m.verts.len()
+    m.verts.push(move copy)
+    c.add_vert(mut m, new_vert)
+    wheel = first
+    while true {
+        m.edges[wheel].vert = new_vert
+        wheel = m.wheel_next(wheel)
+        if wheel == NIL || wheel == first {
+            break
+        }
+    }
+}
+
+/// Counts the boundaries, and returns an edge of the longest one, or `NIL`.
+priv fn Chart.find_boundaries(mut c: Chart, mut m: Mesh) -> u64 {
+    let outer = NIL
+    let longest: f32 = -1.0
+    c.boundary_count = 0
+    let e = c.edges
+    while e != NIL {
+        if m.edges[e].pair == NIL && m.edges[e].flag & EDGE_DONE == 0 {
+            c.boundary_count += 1
+            let length: f32 = 0.0
+            let boundary = e
+            while true {
+                m.edges[boundary].flag |= EDGE_DONE
+                length += m.edge_length(boundary)
+                boundary = m.boundary_next(boundary)
+                if boundary == e {
+                    break
+                }
+            }
+            if length > longest {
+                outer = e
+                longest = length
+            }
+        }
+        e = m.edges[e].next_in_list
+    }
+    e = c.edges
+    while e != NIL {
+        m.edges[e].flag &= ~EDGE_DONE
+        e = m.edges[e].next_in_list
+    }
+    outer
+}
+
+/// Fills one hole with triangles. The `id` of each vertex is its index in `border`.
+priv fn Chart.fill_hole(mut c: Chart, mut m: Mesh, mut border: Vec<u64>, triangles: Vec<u32>) {
+    let left = border.len()
+    let is_filled: Vec<bool> = Vec.filled(triangles.len() / 3, false)
+    while left >= 3 {
+        for t in 0..is_filled.len() {
+            if is_filled[t] {
+                continue
+            }
+            let i1 = triangles[t * 3]
+            let i2 = triangles[t * 3 + 1]
+            let i3 = triangles[t * 3 + 2]
+            for _corner in 0..3 {
+                // Fill the triangle if it is an ear: if two of its edges are on the border.
+                let inner = border[i2.to_u64()]
+                let before = m.boundary_previous(inner)
+                let after = m.boundary_next(inner)
+                let v_inner = m.edges[inner].vert
+                let v_before = m.edges[before].vert
+                let v_after = m.edges[after].vert
+                if m.verts[v_before].id != i1.to_i32() || m.verts[v_after].id != i3.to_i32() {
+                    let old_i3 = i3
+                    i3 = i2
+                    i2 = i1
+                    i1 = old_i3
+                    continue
+                }
+                m.edges[inner].flag |= EDGE_FILLED
+                m.edges[before].flag |= EDGE_FILLED
+
+                let f = m.add_triangle(
+                    Three { a: v_inner, b: v_before, c: v_after },
+                    Three { a: NIL, b: NIL, c: NIL },
+                    [EDGE_FILLED, EDGE_FILLED, EDGE_FILLED]
+                )
+                m.faces[f].flag |= FACE_FILLED
+                c.add_face(mut m, f)
+
+                let new_edges = m.face_edges(f)
+                let new_after = new_edges.a
+                let new_before = new_edges.b
+                let new_inner = new_edges.c
+                m.edges[inner].pair = new_inner
+                m.edges[new_inner].pair = inner
+                m.edges[before].pair = new_after
+                m.edges[new_after].pair = before
+
+                if left == 3 {
+                    m.edges[after].pair = new_before
+                    m.edges[new_before].pair = after
+                } else {
+                    is_filled[t] = true
+                    m.verts[v_before].edge = new_before
+                    border[m.verts[v_before].id.to_u64()] = new_before
+                    border[m.verts[v_after].id.to_u64()] = after
+                }
+                left -= 1
+                break
+            }
+        }
+    }
+}
+
+/// Fills all holes, but not the `outer` boundary.
+priv fn Chart.fill_holes(mut c: Chart, mut m: Mesh, outer: u64, h: Hooks) needs { Host } {
+    let e = c.edges
+    while e != NIL {
+        if m.edges[e].pair != NIL || m.edges[e].flag & EDGE_FILLED != 0 {
+            e = m.edges[e].next_in_list
+            continue
+        }
+        let border: Vec<u64> = []
+        let boundary = e
+        while true {
+            border.push(boundary)
+            m.edges[boundary].flag |= EDGE_FILLED
+            boundary = m.boundary_next(boundary)
+            if boundary == e {
+                break
+            }
+        }
+        if e != outer && border.len() == 2 {
+            // No real boundary, but an isolated seam.
+            let other = border[1]
+            m.edges[e].pair = other
+            m.edges[other].pair = e
+        } else if e != outer {
+            let co: Vec<[f32; 3]> = Vec.with_capacity(border.len())
+            for i in 0..border.len() {
+                let v = m.edges[border[i]].vert
+                co.push(m.verts[v].co)
+                m.verts[v].id = i.to_i32()
+            }
+            c.fill_hole(mut m, mut border, fill_polygon(co, h))
+        }
+        e = m.edges[e].next_in_list
+    }
+}
+
+/// Loads the UV of a vertex: the average of its pinned UVs, or else of all of them.
+priv fn Mesh.load_vert_uv(mut m: Mesh, v: u64, uvs: [f32], aspect_y: f32) {
+    let start = m.verts[v].edge
+    let uv: [f32; 2] = [0.0, 0.0]
+    let pin_uv: [f32; 2] = [0.0, 0.0]
+    let count: i32 = 0
+    let pin_count: i32 = 0
+    let e = start
+    while true {
+        let slot = m.edges[e].uv_slot
+        if slot != NIL {
+            let flag = m.edges[e].flag
+            if flag & EDGE_SELECT != 0 {
+                m.verts[v].flag |= VERT_SELECT
+            }
+            if flag & EDGE_PIN != 0 {
+                pin_uv[0] += uvs[slot * 2] * aspect_y
+                pin_uv[1] += uvs[slot * 2 + 1]
+                pin_count += 1
+            } else {
+                uv[0] += uvs[slot * 2] * aspect_y
+                uv[1] += uvs[slot * 2 + 1]
+            }
+            count += 1
+        }
+        e = m.wheel_next(e)
+        if e == NIL || e == start {
+            break
+        }
+    }
+    if pin_count > 0 {
+        uv = [pin_uv[0] / pin_count.to_f32(), pin_uv[1] / pin_count.to_f32()]
+        m.verts[v].flag |= VERT_PIN
+    } else if count > 0 {
+        uv = [uv[0] / count.to_f32(), uv[1] / count.to_f32()]
+    }
+    m.verts[v].uv = uv
+}
+
+/// Builds the charts. Returns how many failed because they have no boundary.
+priv fn Param.construct(
+    mut p: Param,
+    commands: [Command],
+    corners: [Corner],
+    uvs: [f32],
+    aspect_y: f32,
+    fill_holes: bool,
+    topology_from_uvs: bool,
+    h: Hooks
+) -> i32 needs { Host } {
+    let b = Builder {
+        mesh: Mesh { verts: [], edges: [], faces: [] },
+        vert_hash: Hash.new(),
+        edge_hash: Hash.new(),
+        face_hash: Hash.new()
+    }
+    let first: u64 = 0
+    for command in commands {
+        if command.is_seam {
+            b.mark_seam(corners[first].key, corners[first + 1].key)
+        } else {
+            b.add_face(command.key, corners, first, command.count.to_u64(), h)
+        }
+        first += command.count.to_u64()
+    }
+
+    let chart_count = b.connect_pairs(topology_from_uvs, uvs)
+    let charts: Vec<Chart> = Vec.with_capacity(chart_count)
+    for _i in 0..chart_count {
+        charts.push(Chart {})
+    }
+    let Builder { mesh, face_hash, .. } = move b
+    let f = face_hash.first
+    while f != NIL {
+        let i = mesh.faces[f].id.to_u64()
+        let edges = mesh.face_edges(f)
+        charts[i].add_face(mut mesh, f)
+        charts[i].split_vert(mut mesh, edges.a)
+        charts[i].split_vert(mut mesh, edges.b)
+        charts[i].split_vert(mut mesh, edges.c)
+        f = face_hash.next[f]
+    }
+
+    let failed: i32 = 0
+    p.charts = Vec.with_capacity(chart_count)
+    for chart in move charts {
+        let c = move chart
+        let outer = c.find_boundaries(mut mesh)
+        if !topology_from_uvs && c.boundary_count == 0 {
+            failed += 1
+            continue
+        }
+        if fill_holes && c.boundary_count > 1 {
+            c.fill_holes(mut mesh, outer, h)
+        }
+        let v = c.verts
+        while v != NIL {
+            mesh.load_vert_uv(v, uvs, aspect_y)
+            v = mesh.verts[v].next_in_list
+        }
+        p.charts.push(move c)
+    }
+    p.mesh = move mesh
+    failed
+}
+
+// ---------------------------------------------------------------------------------------------
+// UVs of a chart
+
+@derive(Copy)
+priv struct Box {
+    min: [f32; 2]
+    max: [f32; 2]
+}
+
+priv fn Chart.uv_box(c: Chart, m: Mesh) -> Box {
+    let r = Box { min: [1.0e30, 1.0e30], max: [-1.0e30, -1.0e30] }
+    let v = c.verts
+    while v != NIL {
+        let uv = m.verts[v].uv
+        r.min = [smaller(r.min[0], uv[0]), smaller(r.min[1], uv[1])]
+        r.max = [larger(r.max[0], uv[0]), larger(r.max[1], uv[1])]
+        v = m.verts[v].next_in_list
+    }
+    r
+}
+
+priv fn Chart.sum_uv_area(c: Chart, m: Mesh) -> f32 {
+    let area: f32 = 0.0
+    let f = c.faces
+    while f != NIL {
+        area += m.face_uv_area(f).abs()
+        f = m.faces[f].next_in_list
+    }
+    area
+}
+
+priv fn Chart.scale_uvs(c: Chart, mut m: Mesh, scale_x: f32, scale_y: f32) {
+    if scale_x == 1.0 && scale_y == 1.0 {
+        return
+    }
+    let v = c.verts
+    while v != NIL {
+        let uv = m.verts[v].uv
+        m.verts[v].uv = [uv[0] * scale_x, uv[1] * scale_y]
+        v = m.verts[v].next_in_list
+    }
+}
+
+priv fn Chart.move_uvs(c: Chart, mut m: Mesh, offset: [f32; 2]) {
+    let v = c.verts
+    while v != NIL {
+        let uv = m.verts[v].uv
+        m.verts[v].uv = [uv[0] + offset[0], uv[1] + offset[1]]
+        v = m.verts[v].next_in_list
+    }
+}
+
+/// `x` and `y` are the columns of the matrix: where the axes end up.
+priv fn Chart.transform_uvs(c: Chart, mut m: Mesh, x: [f32; 2], y: [f32; 2]) {
+    let v = c.verts
+    while v != NIL {
+        let uv = m.verts[v].uv
+        m.verts[v].uv = [x[0] * uv[0] + y[0] * uv[1], x[1] * uv[0] + y[1] * uv[1]]
+        v = m.verts[v].next_in_list
+    }
+}
+
+/// Rotates around the origin of the chart.
+priv fn Chart.rotate_uvs(c: Chart, mut m: Mesh, angle: f32, h: Hooks) needs { Host } {
+    if angle == 0.0 {
+        return
+    }
+    let cosine = Host.call_f32(h.cos_f32, angle)
+    let sine = Host.call_f32(h.sin_f32, angle)
+    let v = c.verts
+    while v != NIL {
+        let x = m.verts[v].uv[0] - c.origin[0]
+        let y = m.verts[v].uv[1] - c.origin[1]
+        m.verts[v].uv = [
+            (cosine * x - sine * y) + c.origin[0],
+            (sine * x + cosine * y) + c.origin[1]
+        ]
+        v = m.verts[v].next_in_list
+    }
+}
+
+/// Remembers the UVs of all faces.
+priv fn Chart.backup_uvs(c: Chart, mut m: Mesh, uvs: [f32]) {
+    let f = c.faces
+    while f != NIL {
+        let edges = m.face_edges(f)
+        for e in [edges.a, edges.b, edges.c] {
+            let slot = m.edges[e].uv_slot
+            if slot != NIL {
+                m.edges[e].old_uv = [uvs[slot * 2], uvs[slot * 2 + 1]]
+            }
+        }
+        f = m.faces[f].next_in_list
+    }
+}
+
+priv fn Chart.restore_uvs(c: Chart, m: Mesh, mut uvs: [f32]) {
+    let f = c.faces
+    while f != NIL {
+        let edges = m.face_edges(f)
+        for e in [edges.a, edges.b, edges.c] {
+            let slot = m.edges[e].uv_slot
+            if slot != NIL {
+                uvs[slot * 2] = m.edges[e].old_uv[0]
+                uvs[slot * 2 + 1] = m.edges[e].old_uv[1]
+            }
+        }
+        f = m.faces[f].next_in_list
+    }
+}
+
+priv fn Chart.flush_uvs(c: Chart, m: Mesh, mut uvs: [f32], aspect_y: f32, blend: f32) {
+    let keep = 1.0 - blend
+    let keep_x = keep / aspect_y
+    let e = c.edges
+    while e != NIL {
+        let slot = m.edges[e].uv_slot
+        if slot != NIL {
+            let uv = m.verts[m.edges[e].vert].uv
+            uvs[slot * 2] = blend * m.edges[e].old_uv[0] + keep_x * uv[0]
+            uvs[slot * 2 + 1] = blend * m.edges[e].old_uv[1] + keep * uv[1]
+        }
+        e = m.edges[e].next_in_list
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Smallest box around a chart
+
+priv struct Hull {
+    points: Vec<[f32; 2]>
+    /// Index of the rightmost point.
+    right: u64
+}
+
+/// Graham algorithm, taken from:
+/// http://aspn.activestate.com/ASPN/Cookbook/Python/Recipe/117225
+priv fn Chart.convex_hull(mut c: Chart, mut m: Mesh) -> Option<Hull> {
+    let start = c.find_boundaries(mut m)
+    if start == NIL {
+        return .None
+    }
+    let points: Vec<[f32; 2]> = []
+    let e = start
+    while true {
+        points.push(m.verts[m.edges[e].vert].uv)
+        e = m.boundary_next(e)
+        if e == start {
+            break
+        }
+    }
+    points.sort_by { a, b =>
+        if a[0] < b[0] {
+            .Less
+        } else if a[0] == b[0] {
+            if a[1] < b[1] {
+                .Less
+            } else if a[1] == b[1] {
+                .Equal
+            } else {
+                .Greater
+            }
+        } else {
+            .Greater
+        }
+    }
+
+    let upper: Vec<[f32; 2]> = Vec.with_capacity(points.len() * 2)
+    let lower: Vec<[f32; 2]> = Vec.with_capacity(points.len())
+    for p in points {
+        while upper.len() > 1 && signed_area(upper[upper.len() - 2], p, upper[upper.len() - 1]) <= 0.0 {
+            upper.truncate(upper.len() - 1)
+        }
+        while lower.len() > 1 && signed_area(lower[lower.len() - 2], p, lower[lower.len() - 1]) >= 0.0 {
+            lower.truncate(lower.len() - 1)
+        }
+        upper.push(p)
+        lower.push(p)
+    }
+    let right = upper.len() - 1
+    // The first and last point of the lower half are in the upper half too.
+    let i = lower.len()
+    while i > 2 {
+        i -= 1
+        upper.push(lower[i - 1])
+    }
+    .Some(Hull { points: move upper, right })
+}
+
+/// Where a line through `v1` crosses a line through `v2`.
+priv fn cross_lines(v1: [f32; 2], dir1: [f32; 2], v2: [f32; 2], dir2: [f32; 2]) -> Option<[f32; 2]> {
+    let div = dir2[0] * dir1[1] - dir2[1] * dir1[0]
+    if div == 0.0 {
+        return .None
+    }
+    let t = ((v1[1] - v2[1]) * dir1[0] - (v1[0] - v2[0]) * dir1[1]) / div
+    .Some([v1[0] + t * dir2[0], v1[1] + t * dir2[1]])
+}
+
+/// Area of a rectangle, from a point on each side and the direction of the first side.
+priv fn rectangle_area(p1: [f32; 2], dir: [f32; 2], p2: [f32; 2], p3: [f32; 2], p4: [f32; 2]) -> f32 {
+    let across = [dir[1], -dir[0]]
+    let .Some(corner1) = cross_lines(p1, dir, p2, across) else { return 1.0e10 }
+    let .Some(corner2) = cross_lines(p1, dir, p4, across) else { return 1.0e10 }
+    let .Some(corner3) = cross_lines(p3, dir, p4, across) else { return 1.0e10 }
+    distance2(corner1, corner2) * distance2(corner2, corner3)
+}
+
+/// Rotation that gives the enclosing rectangle with the smallest area, with rotating calipers:
+/// http://cgm.cs.mcgill.ca/~orm/maer.html
+priv fn Chart.smallest_box_angle(mut c: Chart, mut m: Mesh, h: Hooks) -> f32 needs { Host } {
+    let .Some(hull) = c.convex_hull(mut m) else { return 0.0 }
+    let points = hull.points.view_of()
+    let count = points.len()
+
+    let angles: Vec<f32> = Vec.with_capacity(count)
+    let lowest: u64 = 0
+    let highest: u64 = 0
+    let min_y: f32 = 1.0e10
+    let max_y: f32 = -1.0e10
+    for i in 0..count {
+        let p = points[i]
+        let before = points[(i + count - 1) % count]
+        angles.push(PI_F - angle2(before, p, points[(i + 1) % count], h))
+        if p[1] < min_y {
+            min_y = p[1]
+            lowest = i
+        }
+        if p[1] > max_y {
+            max_y = p[1]
+            highest = i
+        }
+    }
+
+    // Left, top, right, bottom.
+    let sides: [u64; 4] = [0, highest, hull.right, lowest]
+    let directions: [[f32; 2]; 4] = [[0.0, 1.0], [1.0, 0.0], [0.0, -1.0], [-1.0, 0.0]]
+    let turns: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for i in 0..4 {
+        let p = points[sides[i]]
+        let along = [p[0] + directions[i][0], p[1] + directions[i][1]]
+        turns[i] = angle2(points[(sides[i] + 1) % count], p, along, h)
+    }
+
+    let rotated: f32 = 0.0
+    let best_area: f32 = 1.0e10
+    let best_angle: f32 = 0.0
+    while rotated <= PI_F / 2.0 {
+        // Rotate with the smallest angle.
+        let side: u64 = 0
+        let turn: f32 = 1.0e10
+        for i in 0..4 {
+            if turns[i] < turn {
+                turn = turns[i]
+                side = i
+            }
+        }
+        rotated += turn
+        let next = (sides[side] + 1) % count
+        for i in 1..4 {
+            turns[(side + i) % 4] = turns[(side + i) % 4] - turn
+        }
+        turns[side] = angles[next]
+
+        let p1 = points[sides[side]]
+        let p1_next = points[next]
+        let length = distance2(p1, p1_next)
+        if length > 0.0 {
+            let f = 1.0 / length
+            let dir = [(p1_next[0] - p1[0]) * f, (p1_next[1] - p1[1]) * f]
+            let p2 = points[sides[(side + 1) % 4]]
+            let p3 = points[sides[(side + 2) % 4]]
+            let p4 = points[sides[(side + 3) % 4]]
+            let area = rectangle_area(p1, dir, p2, p3, p4)
+            if area < best_area {
+                best_area = area
+                best_angle = rotated
+            }
+        }
+        sides[side] = next
+    }
+
+    // Try keeping the rotation as small as possible.
+    if best_angle > PI_F / 4.0 { best_angle - PI_F / 2.0 } else { best_angle }
+}
+
+priv fn Chart.rotate_to_smallest_box(mut c: Chart, mut m: Mesh, h: Hooks) needs { Host } {
+    let angle = c.smallest_box_angle(mut m, h)
+    let sine = Host.call_f32(h.sin_f32, angle)
+    let cosine = Host.call_f32(h.cos_f32, angle)
+    let v = c.verts
+    while v != NIL {
+        let uv = m.verts[v].uv
+        m.verts[v].uv = [cosine * uv[0] - sine * uv[1], sine * uv[0] + cosine * uv[1]]
+        v = m.verts[v].next_in_list
+    }
+}
+
+priv fn Chart.rotate_to_fit_box(c: Chart, mut m: Mesh, h: Hooks) needs { Host } {
+    let points: Vec<f32> = Vec.with_capacity(c.vert_count.to_u64() * 2)
+    let v = c.verts
+    while v != NIL {
+        points.push(m.verts[v].uv[0])
+        points.push(m.verts[v].uv[1])
+        v = m.verts[v].next_in_list
+    }
+    let sin_cos: [f32; 2] = [0.0, 1.0]
+    Host.fit_box(h.fit_box, points, mut sin_cos)
+    if sin_cos[0] != 0.0 || sin_cos[1] != 1.0 {
+        c.transform_uvs(mut m, [sin_cos[1], sin_cos[0]], [-sin_cos[0], sin_cos[1]])
+    }
+}
+
+/// Stores the current orientation and bounds, so that the result can be fit back into them.
+priv fn Chart.store_bounds(mut c: Chart, mut m: Mesh, h: Hooks) needs { Host } {
+    let angle = c.smallest_box_angle(mut m, h)
+    let r = c.uv_box(m)
+    c.orig_bounds = .Some(OrigBounds { min: r.min, max: r.max, angle })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Angle based flattening
+
+const ABF_MAX_ITERATIONS: i32 = 20
+
+priv struct Abf {
+    interior_count: i32
+    alpha: Vec<f32>
+    beta: Vec<f32>
+    sine: Vec<f32>
+    cosine: Vec<f32>
+    weight: Vec<f32>
+    b_alpha: Vec<f32>
+    b_triangle: Vec<f32>
+    b_interior: Vec<f32>
+    lambda_triangle: Vec<f32>
+    lambda_planar: Vec<f32>
+    lambda_length: Vec<f32>
+    j2dt: Vec<[f32; 3]>
+    b_star: Vec<f32>
+    d_star: Vec<f32>
+}
+
+/// Entries to add to the matrix of a solver.
+priv struct Entries {
+    rows: Vec<i32>
+    columns: Vec<i32>
+    values: Vec<f64>
+}
+
+@inline
+priv fn Entries.add(mut t: Entries, row: i32, column: i32, value: f64) {
+    t.rows.push(row)
+    t.columns.push(column)
+    t.values.push(value)
+}
+
+priv fn Entries.new(capacity: u64) -> Entries {
+    Entries {
+        rows: Vec.with_capacity(capacity),
+        columns: Vec.with_capacity(capacity),
+        values: Vec.with_capacity(capacity)
+    }
+}
+
+/// Product of the sines around a vertex. For the derivative by the angle `by`, that angle uses its
+/// cosine, and the half without it drops out. Use -1 for the plain product.
+priv fn Abf.sine_product(s: Abf, m: Mesh, v: u64, by: i32) -> f32 {
+    let sin1: f32 = 1.0
+    let sin2: f32 = 1.0
+    let start = m.verts[v].edge
+    let e = start
+    while true {
+        let e1 = m.edges[e].next
+        let e2 = m.edges[e1].next
+        let id1 = m.edges[e1].id
+        let id2 = m.edges[e2].id
+        if by == id1 {
+            sin1 *= s.cosine[id1.to_u64()]
+            sin2 = 0.0
+        } else {
+            sin1 *= s.sine[id1.to_u64()]
+        }
+        if by == id2 {
+            sin1 = 0.0
+            sin2 *= s.cosine[id2.to_u64()]
+        } else {
+            sin2 *= s.sine[id2.to_u64()]
+        }
+        e = m.edges[e2].pair
+        if e == NIL || e == start {
+            break
+        }
+    }
+    sin1 - sin2
+}
+
+@inline
+priv fn Mesh.has_vert_flag(m: Mesh, v: u64, flag: u32) -> bool { m.verts[v].flag & flag != 0 }
+
+/// Derivative of the energy by the angle at the start of `e`.
+priv fn Abf.angle_gradient(s: Abf, m: Mesh, f: u64, e: u64) -> f32 {
+    let v = m.edges[e].vert
+    let v1 = m.next_vert(e)
+    let v2 = m.edges[m.previous(e)].vert
+    let id = m.edges[e].id
+    let i = id.to_u64()
+    let result = (s.alpha[i] - s.beta[i]) * s.weight[i]
+    result += s.lambda_triangle[m.faces[f].id.to_u64()]
+    if m.has_vert_flag(v, VERT_INTERIOR) {
+        result += s.lambda_planar[m.verts[v].id.to_u64()]
+    }
+    if m.has_vert_flag(v1, VERT_INTERIOR) {
+        result += s.lambda_length[m.verts[v1].id.to_u64()] * s.sine_product(m, v1, id)
+    }
+    if m.has_vert_flag(v2, VERT_INTERIOR) {
+        result += s.lambda_length[m.verts[v2].id.to_u64()] * s.sine_product(m, v2, id)
+    }
+    result
+}
+
+/// Computes the gradient, and returns its squared length.
+priv fn Abf.gradient(mut s: Abf, m: Mesh, c: Chart) -> f32 {
+    let norm: f32 = 0.0
+    let f = c.faces
+    while f != NIL {
+        let e = m.face_edges(f)
+        let g1 = s.angle_gradient(m, f, e.a)
+        let g2 = s.angle_gradient(m, f, e.b)
+        let g3 = s.angle_gradient(m, f, e.c)
+        let i1 = m.edges[e.a].id.to_u64()
+        let i2 = m.edges[e.b].id.to_u64()
+        let i3 = m.edges[e.c].id.to_u64()
+        s.b_alpha[i1] = -g1
+        s.b_alpha[i2] = -g2
+        s.b_alpha[i3] = -g3
+        norm += g1 * g1 + g2 * g2 + g3 * g3
+        let triangle = s.alpha[i1] + s.alpha[i2] + s.alpha[i3] - PI_F
+        s.b_triangle[m.faces[f].id.to_u64()] = -triangle
+        norm += triangle * triangle
+        f = m.faces[f].next_in_list
+    }
+    let v = c.verts
+    while v != NIL {
+        if m.has_vert_flag(v, VERT_INTERIOR) {
+            let planar = (-2.0 * PI).to_f32()
+            let start = m.verts[v].edge
+            let e = start
+            while true {
+                planar += s.alpha[m.edges[e].id.to_u64()]
+                e = m.wheel_next(e)
+                if e == NIL || e == start {
+                    break
+                }
+            }
+            let id = m.verts[v].id.to_u64()
+            s.b_interior[id] = -planar
+            norm += planar * planar
+            let length = s.sine_product(m, v, -1)
+            s.b_interior[s.interior_count.to_u64() + id] = -length
+            norm += length * length
+        }
+        v = m.verts[v].next_in_list
+    }
+    norm
+}
+
+/// Adds the matrix entries and right hand side of one face.
+priv fn Abf.add_face(mut s: Abf, m: Mesh, f: u64, mut entries: Entries, mut rhs: Entries) {
+    let edges = m.face_edges(f)
+    let verts = m.face_verts(f)
+    let face_id = m.faces[f].id.to_u64()
+    let interior = s.interior_count
+    let edge_ids = [m.edges[edges.a].id, m.edges[edges.b].id, m.edges[edges.c].id]
+    let vert_ids = [verts.a, verts.b, verts.c]
+    let weight: [f32; 3] = [0.0, 0.0, 0.0]
+    let wi: [f32; 3] = [0.0, 0.0, 0.0]
+    for i in 0..3 {
+        weight[i] = s.weight[edge_ids[i].to_u64()]
+        wi[i] = 1.0 / weight[i]
+    }
+
+    // bstar1 = (J1*dInv*bAlpha - bTriangle)
+    let b = s.b_alpha[edge_ids[0].to_u64()] * wi[0]
+    b += s.b_alpha[edge_ids[1].to_u64()] * wi[1]
+    b += s.b_alpha[edge_ids[2].to_u64()] * wi[2]
+    b -= s.b_triangle[face_id]
+
+    // si = J1*d*J1t
+    let si = 1.0 / (wi[0] + wi[1] + wi[2])
+
+    // J1t*si*bstar1 - bAlpha
+    let beta: [f32; 3] = [0.0, 0.0, 0.0]
+    for i in 0..3 {
+        beta[i] = b * si - s.b_alpha[edge_ids[i].to_u64()]
+    }
+
+    // Used later for the other lambdas.
+    s.b_star[face_id] = b
+    s.d_star[face_id] = si
+
+    let w: [[f32; 3]; 3] = [[si, si, si], [si, si, si], [si, si, si]]
+    for i in 0..3 {
+        w[i][i] = si - weight[i]
+    }
+
+    // Columns 0 to 2 are the planar constraints of the vertices, and 3 to 5 the length ones.
+    let ids: [i32; 6] = [-1, -1, -1, -1, -1, -1]
+    let j2: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+    let rows: [[f32; 6]; 3] = [
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    ]
+    for i in 0..3 {
+        let v = vert_ids[i]
+        if !m.has_vert_flag(v, VERT_INTERIOR) {
+            continue
+        }
+        let id = m.verts[v].id
+        ids[i] = id
+        ids[i + 3] = interior + id
+        for k in 0..3 {
+            let value: f32 = if k == i { 1.0 * wi[k] } else { s.sine_product(m, v, edge_ids[k]) * wi[k] }
+            j2[k][i] = value
+            s.j2dt[edge_ids[k].to_u64()][i] = value
+        }
+        // The two other corners, in order.
+        let k1: u64 = if i == 0 { 1 } else { 0 }
+        let k2: u64 = if i == 2 { 1 } else { 2 }
+        rhs.add(id, 0, (j2[i][i] * beta[i]).to_f64())
+        rhs.add(interior + id, 0, (j2[k1][i] * beta[k1] + j2[k2][i] * beta[k2]).to_f64())
+        for r in 0..3 {
+            rows[r][i] = j2[i][i] * w[r][i]
+            rows[r][i + 3] = j2[k1][i] * w[r][k1] + j2[k2][i] * w[r][k2]
+        }
+    }
+
+    for i in 0..3 {
+        if ids[i] == -1 {
+            continue
+        }
+        for j in 0..6 {
+            if ids[j] == -1 {
+                continue
+            }
+            for k in 0..3 {
+                let row = if i == k { ids[i] } else { ids[i] + interior }
+                entries.add(row, ids[j], (j2[k][i] * rows[k][j]).to_f64())
+            }
+        }
+    }
+}
+
+priv fn Abf.adjust_alpha(mut s: Abf, i: u64, dlambda: f32, pre: f32) {
+    let alpha = s.alpha[i] + ((s.b_alpha[i] - dlambda) / s.weight[i] - pre)
+    s.alpha[i] = clamped(alpha, 0.0, PI_F)
+}
+
+/// Solves for a step, and takes it. Returns false if the matrix can't be inverted.
+priv fn Abf.step(mut s: Abf, m: Mesh, c: Chart, h: Hooks) -> bool needs { Host } {
+    let interior = s.interior_count.to_u64()
+    let solver = Host.solver_new(h.solver_new, 0, 2 * s.interior_count, false)
+    let rhs = Entries.new(interior * 14)
+    for i in 0..2 * interior {
+        rhs.add(i.to_i32(), 0, s.b_interior[i].to_f64())
+    }
+    let entries = Entries.new(c.face_count.to_u64() * 54)
+    let f = c.faces
+    while f != NIL {
+        s.add_face(m, f, mut entries, mut rhs)
+        f = m.faces[f].next_in_list
+    }
+    Host.solver_add_rhs(h.solver_add_rhs, solver, rhs.rows, rhs.values)
+    Host.solver_add(h.solver_add, solver, entries.rows, entries.columns, entries.values)
+    let ok = Host.solver_solve(h.solver_solve, solver)
+    if ok {
+        let x: Vec<f64> = Vec.filled(2 * interior, 0.0)
+        Host.solver_get(h.solver_get, solver, mut x)
+        f = c.faces
+        while f != NIL {
+            s.apply_step(m, f, x)
+            f = m.faces[f].next_in_list
+        }
+        for i in 0..interior {
+            s.lambda_planar[i] += x[i].to_f32()
+            s.lambda_length[i] += x[interior + i].to_f32()
+        }
+    }
+    Host.solver_delete(h.solver_delete, solver)
+    ok
+}
+
+priv fn Abf.apply_step(mut s: Abf, m: Mesh, f: u64, x: Vec<f64>) {
+    let edges = m.face_edges(f)
+    let verts = m.face_verts(f)
+    let edge_ids = [m.edges[edges.a].id.to_u64(), m.edges[edges.b].id.to_u64(), m.edges[edges.c].id.to_u64()]
+    let vert_ids = [verts.a, verts.b, verts.c]
+    let pre: [f32; 3] = [0.0, 0.0, 0.0]
+    for i in 0..3 {
+        if !m.has_vert_flag(vert_ids[i], VERT_INTERIOR) {
+            continue
+        }
+        let id = m.verts[vert_ids[i]].id.to_u64()
+        let planar = x[id].to_f32()
+        let length = x[s.interior_count.to_u64() + id].to_f32()
+        for k in 0..3 {
+            pre[k] += s.j2dt[edge_ids[k]][i] * (if k == i { planar } else { length })
+        }
+    }
+    let face_id = m.faces[f].id.to_u64()
+    let dlambda = s.d_star[face_id] * (s.b_star[face_id] - (pre[0] + pre[1] + pre[2]))
+    s.lambda_triangle[face_id] += dlambda
+    for k in 0..3 {
+        s.adjust_alpha(edge_ids[k], dlambda, pre[k])
+    }
+}
+
+/// Finds angles that can be laid out flat, for `abf_alpha`. Leaves that empty if it can't.
+priv fn Chart.solve_abf(mut c: Chart, mut m: Mesh, h: Hooks) needs { Host } {
+    let interior: i32 = 0
+    let v = c.verts
+    while v != NIL {
+        if m.is_interior(v) {
+            m.verts[v].flag |= VERT_INTERIOR
+            m.verts[v].id = interior
+            interior += 1
+        } else {
+            m.verts[v].flag &= ~VERT_INTERIOR
+        }
+        v = m.verts[v].next_in_list
+    }
+
+    let faces = c.face_count.to_u64()
+    let angles = faces * 3
+    let inside = interior.to_u64()
+    let s = Abf {
+        interior_count: interior,
+        alpha: Vec.filled(angles, 0.0),
+        beta: Vec.filled(angles, 0.0),
+        sine: Vec.filled(angles, 0.0),
+        cosine: Vec.filled(angles, 0.0),
+        weight: Vec.filled(angles, 0.0),
+        b_alpha: Vec.filled(angles, 0.0),
+        b_triangle: Vec.filled(faces, 0.0),
+        b_interior: Vec.filled(2 * inside, 0.0),
+        lambda_triangle: Vec.filled(faces, 0.0),
+        lambda_planar: Vec.filled(inside, 0.0),
+        lambda_length: Vec.filled(inside, 1.0),
+        j2dt: Vec.filled(angles, [0.0, 0.0, 0.0]),
+        b_star: Vec.filled(faces, 0.0),
+        d_star: Vec.filled(faces, 0.0)
+    }
+
+    let face_id: i32 = 0
+    let f = c.faces
+    while f != NIL {
+        let edges = m.face_edges(f)
+        let t = m.face_angles(f, h)
+        let e = [edges.a, edges.b, edges.c]
+        let a = [t.a, t.b, t.c]
+        m.faces[f].id = face_id
+        for i in 0..3 {
+            let id = face_id * 3 + i.to_i32()
+            m.edges[e[i]].id = id
+            s.alpha[id.to_u64()] = a[i].to_f32()
+            s.beta[id.to_u64()] = a[i].to_f32()
+            s.weight[id.to_u64()] = (2.0 / (a[i] * a[i])).to_f32()
+        }
+        face_id += 1
+        f = m.faces[f].next_in_list
+    }
+
+    // Scale the angles around each inner vertex to a full turn.
+    v = c.verts
+    while v != NIL {
+        if m.has_vert_flag(v, VERT_INTERIOR) {
+            let sum: f32 = 0.0
+            let start = m.verts[v].edge
+            let e = start
+            while true {
+                sum += s.beta[m.edges[e].id.to_u64()]
+                e = m.wheel_next(e)
+                if e == NIL || e == start {
+                    break
+                }
+            }
+            let scale: f32 = if sum == 0.0 { 0.0 } else { 2.0 * PI_F / sum }
+            e = start
+            while true {
+                let i = m.edges[e].id.to_u64()
+                let value = s.beta[i] * scale
+                s.alpha[i] = value
+                s.beta[i] = value
+                e = m.wheel_next(e)
+                if e == NIL || e == start {
+                    break
+                }
+            }
+        }
+        v = m.verts[v].next_in_list
+    }
+
+    if interior > 0 {
+        let limit: f32 = if c.face_count > 100 { 1.0 } else { 0.001 }
+        Host.sin_cos_all(h.sin_cos_all, s.alpha, mut s.sine, mut s.cosine)
+        let i: i32 = 0
+        while i < ABF_MAX_ITERATIONS {
+            if s.gradient(m, c) < limit {
+                break
+            }
+            if !s.step(m, c, h) {
+                return
+            }
+            Host.sin_cos_all(h.sin_cos_all, s.alpha, mut s.sine, mut s.cosine)
+            i += 1
+        }
+        if i == ABF_MAX_ITERATIONS {
+            return
+        }
+    }
+    c.abf_alpha = move s.alpha
+}
+
+// ---------------------------------------------------------------------------------------------
+// Least squares conformal maps
+
+/// Places the two pins: from their two dimensions with the most distance.
+priv fn Chart.place_pins(mut c: Chart, mut m: Mesh) {
+    if c.pin1 == NIL || c.pin2 == NIL || c.pin1 == c.pin2 {
+        // Degenerate case.
+        let e = m.faces[c.faces].edge
+        c.pin1 = m.edges[e].vert
+        c.pin2 = m.next_vert(e)
+        m.verts[c.pin1].uv = [0.0, 0.5]
+        m.verts[c.pin2].uv = [1.0, 0.5]
+        return
+    }
+    let co1 = m.verts[c.pin1].co
+    let co2 = m.verts[c.pin2].co
+    let d = [(co1[0] - co2[0]).abs(), (co1[1] - co2[1]).abs(), (co1[2] - co2[2]).abs()]
+    let x: u64 = 2
+    let y: u64 = 1
+    if d[0] > d[1] && d[0] > d[2] {
+        x = 0
+        y = if d[1] > d[2] { 1 } else { 2 }
+    } else if d[1] > d[0] && d[1] > d[2] {
+        x = 1
+        y = if d[0] > d[2] { 0 } else { 2 }
+    } else if d[0] > d[1] {
+        y = 0
+    }
+    if x == 2 {
+        m.verts[c.pin1].uv = [co1[y], co1[x]]
+        m.verts[c.pin2].uv = [co2[y], co2[x]]
+    } else {
+        m.verts[c.pin1].uv = [co1[x], co1[y]]
+        m.verts[c.pin2].uv = [co2[x], co2[y]]
+    }
+}
+
+/// Finds pins on a line of symmetry, if at least half of the boundary is a seam within the chart.
+priv fn Chart.find_symmetry_pins(mut c: Chart, mut m: Mesh, outer: u64) -> bool {
+    // Find the longest series of verts split in the chart itself, these are marked during
+    // construction.
+    let longest: f32 = 0.0
+    let longest1 = NIL
+    let longest2 = NIL
+    let current: f32 = 0.0
+    let current_start = NIL
+    let first: f32 = 0.0
+    let first1 = NIL
+    let first2 = NIL
+    let total: f32 = 0.0
+    let e = outer
+    let last = m.boundary_previous(e)
+    while true {
+        total += m.edge_length(e)
+        let next = m.boundary_next(e)
+        let is_split = m.has_vert_flag(m.edges[e].vert, VERT_SPLIT)
+        let is_between = m.has_vert_flag(m.edges[last].vert, VERT_SPLIT)
+            && m.has_vert_flag(m.edges[next].vert, VERT_SPLIT)
+        if is_split || is_between {
+            if current_start == NIL {
+                if e == outer {
+                    first1 = e
+                }
+                current_start = e
+            } else {
+                current += m.edge_length(last)
+            }
+        } else if current_start != NIL {
+            if current > longest {
+                longest = current
+                longest1 = current_start
+                longest2 = last
+            }
+            if first1 == current_start {
+                first = current
+                first2 = last
+            }
+            current = 0.0
+            current_start = NIL
+        }
+        last = e
+        e = next
+        if e == outer {
+            break
+        }
+    }
+
+    // Make sure we also count a series of splits over the starting point.
+    if current_start != NIL && current_start != outer {
+        first += current + m.edge_length(e)
+        if first > longest {
+            longest = first
+            longest1 = current_start
+            longest2 = first2
+        }
+    }
+    if longest1 == NIL || longest2 == NIL || longest < 0.5 * total {
+        return false
+    }
+
+    // Find pin 1 in the middle of the split vertices.
+    let e1 = longest1
+    let e2 = longest2
+    let length1: f32 = 0.0
+    let length2: f32 = 0.0
+    while true {
+        if length1 < length2 {
+            length1 += m.edge_length(e1)
+            e1 = m.boundary_next(e1)
+        } else {
+            e2 = m.boundary_previous(e2)
+            length2 += m.edge_length(e2)
+        }
+        if e1 == e2 {
+            break
+        }
+    }
+    c.pin1 = m.edges[e1].vert
+
+    // Find pin 2 in the middle of the others.
+    e1 = longest1
+    e2 = longest2
+    length1 = 0.0
+    length2 = 0.0
+    while true {
+        if length1 < length2 {
+            e1 = m.boundary_previous(e1)
+            length1 += m.edge_length(e1)
+        } else {
+            length2 += m.edge_length(e2)
+            e2 = m.boundary_next(e2)
+        }
+        if e1 == e2 {
+            break
+        }
+    }
+    c.pin2 = m.edges[e1].vert
+
+    c.place_pins(mut m)
+    let co1 = m.verts[c.pin1].co
+    let co2 = m.verts[c.pin2].co
+    !(co1[0] == co2[0] && co1[1] == co2[1] && co1[2] == co2[2])
+}
+
+/// Pins the first and last vertex along the longest axis.
+priv fn Chart.find_extreme_pins(mut c: Chart, mut m: Mesh) {
+    let min: [f32; 3] = [1.0e20, 1.0e20, 1.0e20]
+    let max: [f32; 3] = [-1.0e20, -1.0e20, -1.0e20]
+    let min_vert = [NIL, NIL, NIL]
+    let max_vert = [NIL, NIL, NIL]
+    let v = c.verts
+    while v != NIL {
+        for i in 0..3 {
+            let x = m.verts[v].co[i]
+            if x < min[i] {
+                min[i] = x
+                min_vert[i] = v
+            }
+            if x > max[i] {
+                max[i] = x
+                max_vert[i] = v
+            }
+        }
+        v = m.verts[v].next_in_list
+    }
+    let axis: u64 = 0
+    let size: f32 = -1.0
+    for i in 0..3 {
+        if max[i] - min[i] > size {
+            axis = i
+            size = max[i] - min[i]
+        }
+    }
+    c.pin1 = min_vert[axis]
+    c.pin2 = max_vert[axis]
+    c.place_pins(mut m)
+}
+
+/// Whether the chart has a selected pin, and a vertex that isn't selected. Without both, a live
+/// unwrap has nothing to change.
+priv fn Chart.can_move_live(c: Chart, m: Mesh) -> bool {
+    let has_selected_pin = false
+    let has_unselected = false
+    let v = c.verts
+    while v != NIL {
+        if !m.has_vert_flag(v, VERT_SELECT) {
+            has_unselected = true
+        } else if m.has_vert_flag(v, VERT_PIN) {
+            has_selected_pin = true
+        }
+        v = m.verts[v].next_in_list
+    }
+    has_selected_pin && has_unselected
+}
+
+priv fn Chart.begin_lscm(
+    mut c: Chart,
+    mut m: Mesh,
+    live: bool,
+    abf: bool,
+    use_original_bounds: bool,
+    h: Hooks
+) needs { Host } {
+    if use_original_bounds {
+        c.store_bounds(mut m, h)
+    }
+    if live && !c.can_move_live(m) {
+        c.skip_flush = true
+        return
+    }
+    let pin_count: i32 = 0
+    let last_pin = NIL
+    let v = c.verts
+    while v != NIL {
+        if m.has_vert_flag(v, VERT_PIN) {
+            pin_count += 1
+            last_pin = v
+        }
+        v = m.verts[v].next_in_list
+    }
+    if pin_count == 1 {
+        c.area_uv = c.sum_uv_area(m)
+        c.single_pin = last_pin
+    }
+    if abf {
+        c.solve_abf(mut m, h)
+    }
+
+    // Flattening uses the indices too, so set them after it.
+    let id: i32 = 0
+    v = c.verts
+    while v != NIL {
+        m.verts[v].id = id
+        id += 1
+        v = m.verts[v].next_in_list
+    }
+
+    if pin_count <= 1 {
+        // No pins, let's find some ourselves. There is no outer boundary with non-finite
+        // coordinates.
+        let outer = c.find_boundaries(mut m)
+        if outer == NIL || !c.find_symmetry_pins(mut m, outer) {
+            c.find_extreme_pins(mut m)
+        }
+    }
+    c.solver = Host.solver_new(h.solver_new, 2 * c.face_count, 2 * c.vert_count, true)
+}
+
+priv fn lock_vert(m: Mesh, v: u64, solver: u64, h: Hooks) needs { Host } {
+    let id = m.verts[v].id
+    Host.solver_lock(h.solver_lock, solver, 2 * id, m.verts[v].uv[0].to_f64())
+    Host.solver_lock(h.solver_lock, solver, 2 * id + 1, m.verts[v].uv[1].to_f64())
+}
+
+/// Whether most of the area with pinned corners is upside down.
+priv fn Chart.is_pinned_upside_down(c: Chart, m: Mesh) -> bool {
+    let up: f32 = 0.0
+    let down: f32 = 0.0
+    let f = c.faces
+    while f != NIL {
+        let v = m.face_verts(f)
+        if m.verts[v.a].flag & m.verts[v.b].flag & m.verts[v.c].flag & VERT_PIN != 0 {
+            let area = m.face_uv_area(f)
+            if area > 0.0 {
+                up += area
+            } else {
+                down -= area
+            }
+        }
+        f = m.faces[f].next_in_list
+    }
+    down > up
+}
+
+priv fn Chart.lscm_entries(c: Chart, m: Mesh, flip: bool, h: Hooks) -> Entries needs { Host } {
+    let entries = Entries.new(c.face_count.to_u64() * 10)
+    let row: i32 = 0
+    let f = c.faces
+    while f != NIL {
+        let verts = m.face_verts(f)
+        let v = [m.verts[verts.a].id, m.verts[verts.b].id, m.verts[verts.c].id]
+        let a: [f64; 3] = [0.0, 0.0, 0.0]
+        if c.abf_alpha.is_empty() {
+            let t = m.face_angles(f, h)
+            a = [t.a, t.b, t.c]
+        } else {
+            let first = row.to_u64() / 2 * 3
+            a = [
+                c.abf_alpha[first].to_f64(),
+                c.abf_alpha[first + 1].to_f64(),
+                c.abf_alpha[first + 2].to_f64()
+            ]
+        }
+        if flip {
+            a = [a[0], a[2], a[1]]
+            v = [v[0], v[2], v[1]]
+        }
+        let s = [
+            Host.call_f64(h.sin_f64, a[0]),
+            Host.call_f64(h.sin_f64, a[1]),
+            Host.call_f64(h.sin_f64, a[2])
+        ]
+        let most = s[0]
+        if most < s[1] {
+            most = s[1]
+        }
+        if most < s[2] {
+            most = s[2]
+        }
+
+        // Shift vertices to find the most stable order.
+        if s[2] != most {
+            // When the first two are equal, the first one goes last.
+            let shifts: u64 = if s[0] == most { 2 } else { 1 }
+            for _i in 0..shifts {
+                v = [v[2], v[0], v[1]]
+                a = [a[2], a[0], a[1]]
+                s = [s[2], s[0], s[1]]
+            }
+        }
+
+        // Angle based lscm formulation.
+        let ratio: f64 = if s[2] == 0.0 { 1.0 } else { s[1] / s[2] }
+        let cosine = Host.call_f64(h.cos_f64, a[0]) * ratio
+        let sine = s[0] * ratio
+
+        entries.add(row, 2 * v[0], cosine - 1.0)
+        entries.add(row, 2 * v[0] + 1, -sine)
+        entries.add(row, 2 * v[1], -cosine)
+        entries.add(row, 2 * v[1] + 1, sine)
+        entries.add(row, 2 * v[2], 1.0)
+        row += 1
+
+        entries.add(row, 2 * v[0], sine)
+        entries.add(row, 2 * v[0] + 1, cosine - 1.0)
+        entries.add(row, 2 * v[1], -sine)
+        entries.add(row, 2 * v[1] + 1, -cosine)
+        entries.add(row, 2 * v[2] + 1, 1.0)
+        row += 1
+        f = m.faces[f].next_in_list
+    }
+    entries
+}
+
+priv fn Chart.solve_lscm(mut c: Chart, mut m: Mesh, uvs: [f32], aspect_y: f32, h: Hooks) -> bool needs { Host } {
+    let v = c.verts
+    while v != NIL {
+        if m.has_vert_flag(v, VERT_PIN) {
+            // Reload for live unwrap.
+            m.load_vert_uv(v, uvs, aspect_y)
+        }
+        v = m.verts[v].next_in_list
+    }
+    if c.single_pin != NIL {
+        c.origin = m.verts[c.single_pin].uv
+    }
+
+    if c.pin1 != NIL {
+        lock_vert(m, c.pin1, c.solver, h)
+        lock_vert(m, c.pin2, c.solver, h)
+    } else {
+        v = c.verts
+        while v != NIL {
+            if m.has_vert_flag(v, VERT_PIN) {
+                lock_vert(m, v, c.solver, h)
+            }
+            v = m.verts[v].next_in_list
+        }
+    }
+
+    if !c.has_matrix {
+        let entries = c.lscm_entries(m, c.is_pinned_upside_down(m), h)
+        Host.solver_add(h.solver_add, c.solver, entries.rows, entries.columns, entries.values)
+        c.has_matrix = true
+    }
+    let ok = Host.solver_solve(h.solver_solve, c.solver)
+    let x: Vec<f64> = Vec.filled(c.vert_count.to_u64() * 2, 0.0)
+    if ok {
+        Host.solver_get(h.solver_get, c.solver, mut x)
+    }
+    v = c.verts
+    while v != NIL {
+        let id = m.verts[v].id.to_u64()
+        m.verts[v].uv = [x[id * 2].to_f32(), x[id * 2 + 1].to_f32()]
+        v = m.verts[v].next_in_list
+    }
+    ok
+}
+
+/// With a single pin, keeps the UV area the same and the pin in place.
+priv fn Chart.fit_to_single_pin(c: Chart, mut m: Mesh) {
+    let area = c.sum_uv_area(m)
+    if area > 0.0 {
+        let scale = c.area_uv / area
+        if scale > 0.0 {
+            let f = scale.sqrt()
+            c.scale_uvs(mut m, f, f)
+        }
+    }
+    c.move_uvs(mut m, sub2(c.origin, m.verts[c.single_pin].uv))
+}
+
+priv fn Chart.end_lscm(mut c: Chart, h: Hooks) needs { Host } {
+    if c.solver != 0 {
+        Host.solver_delete(h.solver_delete, c.solver)
+    }
+    c.solver = 0
+    c.has_matrix = false
+    c.abf_alpha = []
+    c.pin1 = NIL
+    c.pin2 = NIL
+    c.single_pin = NIL
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Counts {
+    pub changed: i32
+    pub failed: i32
+}
+
+priv fn Param.solve_lscm(mut p: Param, uvs: [f32], aspect_y: f32, h: Hooks) -> Counts needs { Host } {
+    let counts = Counts { changed: 0, failed: 0 }
+    for i in 0..p.charts.len() {
+        if p.charts[i].solver == 0 {
+            continue
+        }
+        let ok = p.charts[i].solve_lscm(mut p.mesh, uvs, aspect_y, h)
+        let has_pins = p.charts[i].has_pins
+        if ok && !has_pins {
+            // Packing rotates too, so this might be redundant.
+            p.charts[i].rotate_to_smallest_box(mut p.mesh, h)
+        } else if ok && p.charts[i].single_pin != NIL {
+            p.charts[i].rotate_to_fit_box(mut p.mesh, h)
+            p.charts[i].fit_to_single_pin(mut p.mesh)
+        }
+        if !ok || !has_pins {
+            p.charts[i].end_lscm(h)
+        }
+        if ok {
+            counts.changed += 1
+        } else {
+            counts.failed += 1
+        }
+    }
+    counts
+}
+
+// ---------------------------------------------------------------------------------------------
+// Minimize stretch
+
+const STRETCH_ITERATIONS: i32 = 20
+
+/// A face around the vertex that is being moved. Kept together, since moving one vertex looks at
+/// the same faces over and over.
+priv struct FanFace {
+    co1: [f32; 3]
+    co2: [f32; 3]
+    co3: [f32; 3]
+    uv1: [f32; 2]
+    uv2: [f32; 2]
+    uv3: [f32; 2]
+    /// Which of the vertices is moving: 1, 2 or 3.
+    moving: u32
+    is_filled: bool
+}
+
+/// Stretch of a face with the moving vertex at `uv`, from the Sander tensor.
+@inline
+priv fn FanFace.stretch(f: FanFace, uv: [f32; 2]) -> f32 {
+    let uv1 = if f.moving == 1 { uv } else { f.uv1 }
+    let uv2 = if f.moving == 2 { uv } else { f.uv2 }
+    let uv3 = if f.moving == 3 { uv } else { f.uv3 }
+    let area = signed_area(uv1, uv2, uv3)
+    if area <= 0.0 {
+        // When a face is flipped, provide a large penalty.
+        // Add on a slight gradient to unflip the face, see also: #99781.
+        return 1.0e8 * (1.0 + distance2(uv1, uv2) + distance2(uv2, uv3) + distance2(uv3, uv1))
+    }
+    let w = 1.0 / (2.0 * area)
+    // Derivatives of the position by U and by V.
+    let s1 = uv2[1] - uv3[1]
+    let s2 = uv3[1] - uv1[1]
+    let s3 = uv1[1] - uv2[1]
+    let t1 = uv3[0] - uv2[0]
+    let t2 = uv1[0] - uv3[0]
+    let t3 = uv2[0] - uv1[0]
+    let co1 = f.co1
+    let co2 = f.co2
+    let co3 = f.co3
+    let ps: [f32; 3] = [
+        (co1[0] * s1 + co2[0] * s2 + co3[0] * s3) * w,
+        (co1[1] * s1 + co2[1] * s2 + co3[1] * s3) * w,
+        (co1[2] * s1 + co2[2] * s2 + co3[2] * s3) * w
+    ]
+    let pt: [f32; 3] = [
+        (co1[0] * t1 + co2[0] * t2 + co3[0] * t3) * w,
+        (co1[1] * t1 + co2[1] * t2 + co3[1] * t3) * w,
+        (co1[2] * t1 + co2[2] * t2 + co3[2] * t3) * w
+    ]
+    let stretch = (0.5 * (dot3(ps, ps) + dot3(pt, pt))).sqrt()
+    if f.is_filled { stretch * 0.2 } else { stretch }
+}
+
+/// Sum over the faces with the moving vertex at `uv`.
+priv fn fan_stretch(fan: [FanFace], uv: [f32; 2]) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0..fan.len() {
+        sum += fan[i].stretch(uv)
+    }
+    sum
+}
+
+/// `RandomNumberGenerator::get_float` in `BLI_rand.hh`.
+priv fn next_random(mut state: u64) -> f32 {
+    state = (state.wrapping_mul(0x5DEECE66D) + 0xB) & 0xFFFFFFFFFFFF
+    (state >> 17).to_i32().to_f32() / 2147483648.0
+}
+
+/// Moves each vertex in a random direction, as far as that lowers the stretch.
+priv fn Chart.minimize_stretch(c: Chart, mut m: Mesh, mut random: u64, h: Hooks) needs { Host } {
+    let fan: Vec<FanFace> = []
+    let v = c.verts
+    while v != NIL {
+        let current = v
+        v = m.verts[v].next_in_list
+        if m.has_vert_flag(current, VERT_PIN) || !m.has_vert_flag(current, VERT_SELECT) {
+            continue
+        }
+
+        fan.clear()
+        let radius: f32 = 0.0
+        let start = m.verts[current].edge
+        let e = start
+        while true {
+            let f = m.edges[e].face
+            let t = m.face_verts(f)
+            fan.push(FanFace {
+                co1: m.verts[t.a].co,
+                co2: m.verts[t.b].co,
+                co3: m.verts[t.c].co,
+                uv1: m.verts[t.a].uv,
+                uv2: m.verts[t.b].uv,
+                uv3: m.verts[t.c].uv,
+                moving: if t.a == current { 1 } else if t.b == current { 2 } else { 3 },
+                is_filled: m.faces[f].flag & FACE_FILLED != 0
+            })
+            radius += m.edge_uv_length(e)
+            e = m.wheel_next(e)
+            if e == NIL || e == start {
+                break
+            }
+        }
+        radius = radius / (2 * fan.len()).to_f32()
+
+        let old_uv = m.verts[current].uv
+        let old_stretch = fan_stretch(fan, old_uv)
+        let angle = next_random(mut random) * 2.0 * PI_F
+        let dir = [radius * Host.call_f32(h.cos_f32, angle), radius * Host.call_f32(h.sin_f32, angle)]
+
+        // Binary search for the position with the lowest stretch.
+        let low: f32 = 0.0
+        let low_stretch = old_stretch
+        let high: f32 = 1.0
+        let uv = [old_uv[0] + dir[0], old_uv[1] + dir[1]]
+        let stretch = fan_stretch(fan, uv)
+        let high_stretch = stretch
+        for _i in 0..STRETCH_ITERATIONS {
+            let mid = 0.5 * (low + high)
+            uv = [old_uv[0] + mid * dir[0], old_uv[1] + mid * dir[1]]
+            stretch = fan_stretch(fan, uv)
+            if low_stretch < high_stretch {
+                high = mid
+                high_stretch = stretch
+            } else {
+                low = mid
+                low_stretch = stretch
+            }
+        }
+
+        // Without luck, the stretch has increased, and the vertex stays. As upstream, a NaN stretch
+        // counts as luck, so don't turn this into `<`.
+        if !(stretch >= old_stretch) {
+            m.verts[current].uv = uv
+        }
+    }
+}
+
+priv fn Param.begin_stretch(mut p: Param, uvs: [f32]) {
+    p.random = (31415926 << 16) | 0x330E
+    for i in 0..p.charts.len() {
+        // Pin the boundary, and nothing else.
+        let v = p.charts[i].verts
+        while v != NIL {
+            if p.mesh.is_interior(v) {
+                p.mesh.verts[v].flag &= ~VERT_PIN
+            } else {
+                p.mesh.verts[v].flag |= VERT_PIN
+            }
+            v = p.mesh.verts[v].next_in_list
+        }
+        p.charts[i].backup_uvs(mut p.mesh, uvs)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bounds and scale of charts
+
+priv fn Param.fit_original_bounds(mut p: Param, h: Hooks) needs { Host } {
+    for i in 0..p.charts.len() {
+        let all_selected = true
+        let v = p.charts[i].verts
+        while v != NIL {
+            if !p.mesh.has_vert_flag(v, VERT_SELECT) {
+                all_selected = false
+                break
+            }
+            v = p.mesh.verts[v].next_in_list
+        }
+        if !all_selected {
+            continue
+        }
+        let .Some(old) = p.charts[i].orig_bounds else { continue }
+        let angle = p.charts[i].smallest_box_angle(mut p.mesh, h)
+        p.charts[i].rotate_uvs(mut p.mesh, old.angle - angle, h)
+
+        let r = p.charts[i].uv_box(p.mesh)
+        let size = larger(old.max[0] - old.min[0], old.max[1] - old.min[1])
+        let new_size = larger(r.max[0] - r.min[0], r.max[1] - r.min[1])
+        let scale = if new_size != 0.0 { size / new_size } else { 0.0 }
+        p.charts[i].scale_uvs(mut p.mesh, scale, scale)
+
+        r = p.charts[i].uv_box(p.mesh)
+        let old_center = [(old.min[0] + old.max[0]) * 0.5, (old.min[1] + old.max[1]) * 0.5]
+        p.charts[i].move_uvs(mut p.mesh, sub2(old_center, middle(r.min, r.max)))
+    }
+}
+
+/// How the U and V axes of a chart compare in 3D, summed over its faces. These are doubles, since
+/// a chart could have millions of faces.
+@derive(Copy)
+priv struct AxisScales {
+    u: f64
+    v: f64
+    cross: f64
+    weight: f64
+}
+
+priv fn Chart.axis_scales(c: Chart, m: Mesh, shear: bool) -> AxisScales {
+    let r = AxisScales { u: 0.0, v: 0.0, cross: 0.0, weight: 0.0 }
+    let f = c.faces
+    while f != NIL {
+        let current = f
+        f = m.faces[f].next_in_list
+        let v = m.face_verts(current)
+        let a = sub2(m.verts[v.a].uv, m.verts[v.c].uv)
+        let b = sub2(m.verts[v.b].uv, m.verts[v.c].uv)
+        // Find the "U" axis and "V" axis in triangle coordinates. Normally this would require SVD,
+        // but in 2D we can use a cheaper matrix inversion instead.
+        let det = a[0] * b[1] - b[0] * a[1]
+        if det == 0.0 {
+            continue
+        }
+        let m00 = b[1] / det
+        let m01 = -a[1] / det
+        let m10 = -b[0] / det
+        let m11 = a[0] / det
+        let ca = sub3(m.verts[v.a].co, m.verts[v.c].co)
+        let cb = sub3(m.verts[v.b].co, m.verts[v.c].co)
+        let axis_u = add3(scale3(ca, m00), scale3(cb, m01))
+        let axis_v = add3(scale3(ca, m10), scale3(cb, m11))
+        let weight = m.face_area(current)
+        r.u += (length3(axis_u) * weight).to_f64()
+        r.v += (length3(axis_v) * weight).to_f64()
+        if shear {
+            // Both axes are orthogonal to the normal of the face, which has unit length. So this
+            // is `length(cross(cross(axis_u, normal), axis_v))`.
+            r.cross += (dot3(normalized3(axis_u), normalized3(axis_v)) * weight).to_f64()
+        }
+        r.weight += weight.to_f64()
+    }
+    r
+}
+
+/// Scales and shears the UVs until both axes match the 3D shape.
+priv fn Chart.even_out_axes(c: Chart, mut m: Mesh, scale_uv: bool, shear: bool) {
+    // For some "bad" inputs this converges slowly or perhaps even diverges, so limit it.
+    for _i in 0..10 {
+        let s = c.axis_scales(m, shear)
+        let tiny: f32 = 1.0e-10
+        if s.u * s.v < tiny.to_f64() {
+            return
+        }
+        let scale: f32 = if scale_uv { (s.u / s.v).to_f32().sqrt() } else { 1.0 }
+        let slant = clamped((s.cross / s.weight).to_f32(), -0.5, 0.5)
+        let scale_v = 1.0 / scale
+        c.transform_uvs(mut m, [scale, 0.0], [slant, scale_v])
+        // How far from the identity transform are we?
+        let zero: f32 = 0.0
+        if (scale - 1.0).abs() + slant.abs() + zero.abs() + (scale_v - 1.0).abs() < 1.0e-6 {
+            return
+        }
+    }
+}
+
+priv fn Param.average_scales(mut p: Param, ignore_pinned: bool, scale_uv: bool, shear: bool) {
+    let total_3d: f32 = 0.0
+    let total_uv: f32 = 0.0
+    for i in 0..p.charts.len() {
+        if ignore_pinned && p.charts[i].has_pins {
+            continue
+        }
+        let r = p.charts[i].uv_box(p.mesh)
+        p.charts[i].origin = middle(r.min, r.max)
+        if scale_uv || shear {
+            p.charts[i].even_out_axes(mut p.mesh, scale_uv, shear)
+        }
+        let area_3d: f32 = 0.0
+        let area_uv: f32 = 0.0
+        let f = p.charts[i].faces
+        while f != NIL {
+            area_3d += p.mesh.face_area(f)
+            area_uv += p.mesh.face_uv_area(f).abs()
+            f = p.mesh.faces[f].next_in_list
+        }
+        p.charts[i].area_3d = area_3d
+        p.charts[i].area_uv = area_uv
+        total_3d += area_3d
+        total_uv += area_uv
+    }
+    if total_3d == 0.0 || total_uv == 0.0 {
+        return
+    }
+    let total_factor = total_3d / total_uv
+    for i in 0..p.charts.len() {
+        if ignore_pinned && p.charts[i].has_pins {
+            continue
+        }
+        if p.charts[i].area_3d == 0.0 || p.charts[i].area_uv == 0.0 {
+            continue
+        }
+        let factor = p.charts[i].area_3d / p.charts[i].area_uv
+        let scale = (factor / total_factor).sqrt()
+        p.charts[i].scale_uvs(mut p.mesh, scale, scale)
+        // Move back to the original midpoint.
+        let r = p.charts[i].uv_box(p.mesh)
+        p.charts[i].move_uvs(mut p.mesh, sub2(p.charts[i].origin, middle(r.min, r.max)))
+    }
+}
+
+/// `mul_v2_m2_add_v2v2` in `uv_pack.cc`, then a second offset. `matrix` has two columns.
+priv fn Chart.place(c: Chart, mut m: Mesh, matrix: [f32], before: [f32], after: [f32]) {
+    let v = c.verts
+    while v != NIL {
+        let uv = m.verts[v].uv
+        let x = uv[0].to_f64() + before[0].to_f64()
+        let y = uv[1].to_f64() + before[1].to_f64()
+        m.verts[v].uv = [
+            (matrix[0].to_f64() * x + matrix[2].to_f64() * y).to_f32() + after[0],
+            (matrix[1].to_f64() * x + matrix[3].to_f64() * y).to_f32() + after[1]
+        ]
+        v = m.verts[v].next_in_list
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fixing degenerate triangles, for SLIM
+
+const ZERO_AREA: f32 = 1.0e-10
+
+/// Rows of a matrix that turns the X axis to an edge.
+priv fn edge_basis(dir: [f32; 3]) -> Option<[[f32; 3]; 3]> {
+    let length = length3(dir)
+    if length < 1.0e-5 {
+        return .None
+    }
+    let along = scale3(dir, 1.0 / length)
+    let normal = cross3(along, [0.0, 0.0, 1.0])
+    let normal_length = length3(normal)
+    if normal_length < 1.0e-5 {
+        normal = cross3(along, [0.0, 1.0, 0.0])
+        normal_length = length3(normal)
+        if normal_length < 1.0e-5 {
+            return .None
+        }
+    }
+    normal = scale3(normal, 1.0 / normal_length)
+    let tangent = cross3(along, normal)
+    .Some([[along[0], normal[0], tangent[0]], [along[1], normal[1], tangent[1]], [along[2], normal[2], tangent[2]]])
+}
+
+/// Upstream multiplies with the matrix the other way around: by its columns.
+priv fn basis_mul(b: [[f32; 3]; 3], a: [f32; 3]) -> [f32; 3] {
+    [
+        b[0][0] * a[0] + b[1][0] * a[1] + b[2][0] * a[2],
+        b[0][1] * a[0] + b[1][1] * a[1] + b[2][1] * a[2],
+        b[0][2] * a[0] + b[1][2] * a[1] + b[2][2] * a[2]
+    ]
+}
+
+/// Whether a triangle has enough area, and no angle below the limit.
+priv fn is_good_triangle(a: [f32; 3], b: [f32; 3], c: [f32; 3], min_area: f32, min_angle_cos: f32) -> bool {
+    if triangle_area(a, b, c) < min_area {
+        return false
+    }
+    !(cosine3(c, a, b) > min_angle_cos || cosine3(a, b, c) > min_angle_cos || cosine3(b, c, a) > min_angle_cos)
+}
+
+/// Whether the finished faces around the start of `e` stay good if that vertex moves to `co`.
+/// The face of `e` itself counts if `next_co` is `.None`. Otherwise its next vertex moves too.
+priv fn Mesh.can_move_vert(
+    m: Mesh,
+    e: u64,
+    co: [f32; 3],
+    next_co: Option<[f32; 3]>,
+    min_area: f32,
+    min_angle_cos: f32
+) -> bool {
+    let start = m.verts[m.edges[e].vert].edge
+    let wheel = start
+    while true {
+        let is_done = m.faces[m.edges[wheel].face].flag & FACE_DONE != 0
+        let is_checked = if next_co is .None { is_done || wheel == e } else { is_done && wheel != e }
+        if is_checked {
+            let previous = m.previous(wheel)
+            let co1 = m.verts[m.next_vert(wheel)].co
+            let co2 = m.verts[m.edges[previous].vert].co
+            if next_co is .Some(moved) {
+                if previous == m.edges[e].pair {
+                    co1 = moved
+                }
+            }
+            if !is_good_triangle(co, co1, co2, min_area, min_angle_cos) {
+                return false
+            }
+        }
+        wheel = m.wheel_next(wheel)
+        if wheel == NIL || wheel == start {
+            return true
+        }
+    }
+    true
+}
+
+const REFERENCE_EDGE: [f32; 3] = [1.0, 0.0, 0.0]
+
+/// Replaces a triangle without any size by a small equilateral one.
+///
+/// Upstream has a list of directions to try, but gives up or succeeds with the first. So this only
+/// has that one.
+priv fn Mesh.fix_point_triangle(mut m: Mesh, f: u64, min_area: f32, min_angle_cos: f32, h: Hooks) needs { Host } {
+    let three: f32 = 3.0
+    let length = 2.0 * ((min_area + ZERO_AREA) / 3.0 / three.sqrt()).sqrt()
+    let .Some(basis) = edge_basis(REFERENCE_EDGE) else { return }
+    let edges = m.face_edges(f)
+    let e = [edges.a, edges.b, edges.c]
+    let co: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+    for i in 0..3 {
+        let angle = i.to_f32() / 3.0 * (2.0 * PI).to_f32()
+        let dir: [f32; 3] = [0.0, Host.call_f32(h.cos_f32, angle), Host.call_f32(h.sin_f32, angle)]
+        co[i] = add3(m.verts[m.edges[e[i]].vert].co, scale3(basis_mul(basis, dir), length))
+    }
+    for i in 0..3 {
+        if !m.can_move_vert(e[i], co[i], .Some(co[(i + 1) % 3]), min_area, min_angle_cos) {
+            return
+        }
+    }
+    for i in 0..3 {
+        let v = m.edges[e[i]].vert
+        m.verts[v].co = co[i]
+    }
+    m.faces[f].flag |= FACE_DONE
+}
+
+/// Moves vertices of a face that is too thin or too small.
+priv fn Mesh.fix_triangle(
+    mut m: Mesh,
+    f: u64,
+    min_area: f32,
+    min_angle_cos: f32,
+    min_angle_sin: f32,
+    h: Hooks
+) needs { Host } {
+    let area = m.face_area(f)
+    let longest = NIL
+    let longest_length = std.f32.NEG_INFINITY
+    let shortest = NIL
+    let shortest_length = std.f32.INFINITY
+    let middle_edge = NIL
+    let edges = m.face_edges(f)
+    for e in [edges.a, edges.b, edges.c] {
+        let length = m.edge_length(e)
+        if length > longest_length {
+            longest = e
+            longest_length = length
+            let next = m.edges[e].next
+            middle_edge = if next == shortest { m.edges[shortest].next } else { next }
+        }
+        if length < shortest_length {
+            shortest = e
+            shortest_length = length
+            let next = m.edges[e].next
+            middle_edge = if next == longest { m.edges[longest].next } else { next }
+        }
+    }
+
+    if longest_length < 1.0e-6 || (area <= min_area && shortest == longest) {
+        m.fix_point_triangle(f, min_area, min_angle_cos, h)
+        return
+    }
+    if shortest == longest {
+        m.faces[f].flag |= FACE_DONE
+        return
+    }
+
+    let longest_vert = m.edges[longest].vert
+    let direction = sub3(m.verts[m.next_vert(longest)].co, m.verts[longest_vert].co)
+    let .Some(basis) = edge_basis(direction) else { return }
+
+    let co_longest = m.verts[longest_vert].co
+    let co_middle = m.verts[m.edges[middle_edge].vert].co
+    let co_shortest = m.verts[m.edges[shortest].vert].co
+    let largest_cos = if m.edges[middle_edge].next == longest {
+        cosine3(co_middle, co_longest, co_shortest)
+    } else {
+        cosine3(co_longest, co_middle, co_shortest)
+    }
+    let length_for_angle: f32 = if largest_cos > min_angle_cos {
+        m.edge_length(middle_edge) * min_angle_sin
+    } else {
+        0.0
+    }
+    if area > min_area && length_for_angle == 0.0 {
+        m.faces[f].flag |= FACE_DONE
+        return
+    }
+    let length = larger((min_area + ZERO_AREA) * 2.0 / longest_length, length_for_angle)
+
+    // Try 16 directions away from the longest edge, at two distances.
+    let moved = m.previous(longest)
+    let v = m.edges[moved].vert
+    for step in 1i32..3 {
+        for d in 0i32..16 {
+            let angle = d.to_f32() / 16.0 * (2.0 * PI).to_f32()
+            let dir: [f32; 3] = [0.0, Host.call_f32(h.cos_f32, angle), Host.call_f32(h.sin_f32, angle)]
+            let co = add3(m.verts[v].co, scale3(basis_mul(basis, dir), length * step.to_f32()))
+            if m.can_move_vert(moved, co, .None, min_area, min_angle_cos) {
+                m.faces[f].flag |= FACE_DONE
+                m.verts[v].co = co
+                return
+            }
+        }
+    }
+}
+
+priv fn Chart.fix_degenerate_triangles(c: Chart, mut m: Mesh, h: Hooks) needs { Host } {
+    let min_area: f32 = 1.0e-8
+    let min_angle = 1.0 * (PI / 180.0).to_f32()
+    let min_angle_cos = Host.call_f32(h.cos_f32, min_angle)
+    let min_angle_sin = Host.call_f32(h.sin_f32, min_angle + ZERO_AREA)
+    let f = c.faces
+    while f != NIL {
+        if m.faces[f].flag & FACE_DONE == 0 {
+            m.fix_triangle(f, min_area, min_angle_cos, min_angle_sin, h)
+        }
+        f = m.faces[f].next_in_list
+    }
+    f = c.faces
+    while f != NIL {
+        m.faces[f].flag &= ~FACE_DONE
+        f = m.faces[f].next_in_list
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Data for SLIM, which stays in C++
+
+@repr(C)
+@derive(Copy)
+pub struct SlimSizes {
+    pub verts: i32
+    pub faces: i32
+    pub edges: i32
+    pub boundary: i32
+    pub pins: i32
+}
+
+/// Fixes the triangles of a chart, and numbers its vertices: first those on the boundary.
+priv fn Chart.prepare_slim(mut c: Chart, mut m: Mesh, use_original_bounds: bool, h: Hooks) -> SlimSizes needs { Host } {
+    if use_original_bounds {
+        c.store_bounds(mut m, h)
+    }
+    c.fix_degenerate_triangles(mut m, h)
+
+    let v = c.verts
+    while v != NIL {
+        m.verts[v].on_boundary = false
+        v = m.verts[v].next_in_list
+    }
+    let id: i32 = 0
+    let outer = c.find_boundaries(mut m)
+    let e = outer
+    while e != NIL {
+        let boundary_vert = m.edges[e].vert
+        m.verts[boundary_vert].slim_id = id
+        m.verts[boundary_vert].on_boundary = true
+        id += 1
+        e = m.boundary_next(e)
+        if e == outer {
+            break
+        }
+    }
+    let boundary = id
+    let pins: i32 = 0
+    v = c.verts
+    while v != NIL {
+        if !m.verts[v].on_boundary {
+            m.verts[v].slim_id = id
+            id += 1
+        }
+        if m.has_vert_flag(v, VERT_PIN) {
+            pins += 1
+        }
+        v = m.verts[v].next_in_list
+    }
+    SlimSizes { verts: c.vert_count, faces: c.face_count, edges: c.edge_count, boundary, pins }
+}
+
+/// Fills the vertex data. Matrices are column by column, except `pin_positions`.
+priv fn Chart.slim_verts(
+    c: Chart,
+    m: Mesh,
+    mut positions: [f64],
+    mut uvs: [f64],
+    mut weights: [f32],
+    mut pins: [i32],
+    mut pin_positions: [f64]
+) {
+    let count = c.vert_count.to_u64()
+    let pin: u64 = 0
+    let v = c.verts
+    while v != NIL {
+        let id = m.verts[v].slim_id
+        let i = id.to_u64()
+        if weights.len() != 0 {
+            weights[i] = m.verts[v].weight
+        }
+        for k in 0..3 {
+            positions[count * k + i] = m.verts[v].co[k].to_f64()
+        }
+        let u = m.verts[v].uv[0].to_f64()
+        let w = m.verts[v].uv[1].to_f64()
+        uvs[i] = u
+        uvs[count + i] = w
+        if m.has_vert_flag(v, VERT_PIN) {
+            pins[pin] = id
+            pin_positions[pin * 2] = u
+            pin_positions[pin * 2 + 1] = w
+            pin += 1
+        }
+        v = m.verts[v].next_in_list
+    }
+}
+
+/// Fills the edges, first those of the boundary, and the faces. Returns false if there are
+/// vertices in the same place, which SLIM doesn't support for now.
+priv fn Chart.slim_topology(mut c: Chart, mut m: Mesh, mut edges: [i32], mut lengths: [f64], mut faces: [i32]) -> bool {
+    let limit: f32 = 1.0e-5
+    let ok = true
+    let half = edges.len() / 2
+    let at: u64 = 0
+    let outer = c.find_boundaries(mut m)
+    let is_boundary = outer != NIL
+    let e = if is_boundary { outer } else { c.edges }
+    while e != NIL {
+        let length = m.edge_length(e)
+        lengths[at] = length.to_f64()
+        if length < limit {
+            ok = false
+        }
+        edges[at] = m.verts[m.edges[e].vert].slim_id
+        edges[half + at] = m.verts[m.next_vert(e)].slim_id
+        at += 1
+        if !is_boundary {
+            e = m.edges[e].next_in_list
+            continue
+        }
+        e = m.boundary_next(e)
+        if e == outer {
+            is_boundary = false
+            e = c.edges
+        }
+    }
+
+    let count = c.face_count.to_u64()
+    let i: u64 = 0
+    let f = c.faces
+    while f != NIL {
+        let v = m.face_verts(f)
+        faces[i] = m.verts[v.a].slim_id
+        faces[count + i] = m.verts[v.b].slim_id
+        faces[2 * count + i] = m.verts[v.c].slim_id
+        i += 1
+        f = m.faces[f].next_in_list
+    }
+    ok
+}
+
+/// Reloads the pins of a chart, sorted by index. Returns how many there are.
+priv fn Chart.slim_pins(
+    mut c: Chart,
+    mut m: Mesh,
+    uvs: [f32],
+    aspect_y: f32,
+    mut ids: [i32],
+    mut positions: [f64],
+    mut is_selected: [bool]
+) -> i32 {
+    let count: u64 = 0
+    let outer = c.find_boundaries(mut m)
+    // Boundary vertices have lower ids, so those go first.
+    let on_boundary: Vec<u64> = []
+    let e = outer
+    while e != NIL {
+        on_boundary.push(m.edges[e].vert)
+        e = m.boundary_next(e)
+        if e == outer {
+            break
+        }
+    }
+    let v = c.verts
+    let i: u64 = 0
+    while i < on_boundary.len() || v != NIL {
+        let current = v
+        if i < on_boundary.len() {
+            current = on_boundary[i]
+            i += 1
+        } else {
+            v = m.verts[v].next_in_list
+            if m.verts[current].on_boundary {
+                continue
+            }
+        }
+        if !m.has_vert_flag(current, VERT_PIN) {
+            continue
+        }
+        m.load_vert_uv(current, uvs, aspect_y)
+        ids[count] = m.verts[current].slim_id
+        positions[count * 2] = m.verts[current].uv[0].to_f64()
+        positions[count * 2 + 1] = m.verts[current].uv[1].to_f64()
+        is_selected[count] = m.has_vert_flag(current, VERT_SELECT)
+        count += 1
+    }
+    count.to_i32()
+}
+
+/// Stores the result, except for pins. An empty result moves all vertices to zero.
+priv fn Chart.store_slim(c: Chart, mut m: Mesh, uvs: [f64]) {
+    let count = c.vert_count.to_u64()
+    let v = c.verts
+    while v != NIL {
+        if uvs.len() == 0 {
+            m.verts[v].uv = [0.0, 0.0]
+        } else if !m.has_vert_flag(v, VERT_PIN) {
+            let i = m.verts[v].slim_id.to_u64()
+            m.verts[v].uv = [uvs[i].to_f32(), uvs[count + i].to_f32()]
+        }
+        v = m.verts[v].next_in_list
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pins, which tell vertices with several UVs apart
+
+/// Remembers a pinned UV of a vertex. Returns the number of different ones so far.
+priv fn Param.add_pin(mut p: Param, vert: i32, uv: [f32; 2]) -> u64 {
+    if p.pins.get_view(vert) is .Some(list) {
+        for pin in list {
+            if pin.uv[0] == uv[0] && pin.uv[1] == uv[1] {
+                return p.pin_count
+            }
+        }
+    }
+    let pin = Pin { uv, key: NIL - p.pin_count }
+    p.pins.push_entry(vert, pin)
+    p.pin_count += 1
+    p.pin_count
+}
+
+/// Key for a corner: that of the nearest pinned UV, or the vertex index if there is none.
+priv fn Param.find_pin(p: Param, vert: i32, uv: [f32; 2]) -> u64 {
+    let .Some(list) = p.pins.get_view(vert) else { return vert.to_i64().to_u64() }
+    let best = list[0].key
+    let best_distance = squared_distance(list[0].uv, uv)
+    for i in 1..list.len() {
+        let distance = squared_distance(list[i].uv, uv)
+        if best_distance > distance {
+            best_distance = distance
+            best = list[i].key
+        }
+    }
+    best
+}
+
+@inline
+priv fn squared_distance(a: [f32; 2], b: [f32; 2]) -> f32 {
+    let d = sub2(b, a)
+    dot2(d, d)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Exports. Most take the state out of its box: code inside of `with_box` can't call `Host`, or write
+// to the slices of the caller.
+
+@export("bld_uv_parametrizer_new")
+pub fn export_new() -> u64 {
+    let p = Param {
+        mesh: Mesh { verts: [], edges: [], faces: [] },
+        charts: [],
+        pins: Map.new(),
+        pin_count: 0,
+        random: 0
+    }
+    std.hot.try_box_new_shared(move p).ok() ?? 0
+}
+
+@export("bld_uv_parametrizer_free")
+pub fn export_free(param: u64) -> bool { std.hot.try_box_drop<Param>(param) }
+
+@export("bld_uv_parametrizer_add_pin")
+pub fn export_add_pin(param: u64, vert: i32, u: f32, v: f32) -> u64 {
+    std.hot.try_with_box_mut<Param, u64>(param) { mut p => p.add_pin(vert, [u, v]) } ?? 0
+}
+
+@export("bld_uv_parametrizer_find_pin")
+pub fn export_find_pin(param: u64, vert: i32, u: f32, v: f32) -> u64 {
+    std.hot.try_with_box<Param, u64>(param) { p => p.find_pin(vert, [u, v]) } ?? 0
+}
+
+@export("bld_uv_parametrizer_construct")
+pub fn export_construct(
+    param: u64,
+    commands: [Command],
+    corners: [Corner],
+    uvs: [f32],
+    aspect_y: f32,
+    fill_holes: bool,
+    topology_from_uvs: bool,
+    h: Hooks
+) -> Counts {
+    let .Some(p) = std.hot.try_box_take<Param>(param) else { return Counts { changed: 0, failed: 0 } }
+    let failed: i32 = 0
+    provide { std.Unsafe } {
+        provide { Host } {
+            failed = p.construct(commands, corners, uvs, aspect_y, fill_holes, topology_from_uvs, h)
+        }
+    }
+    let changed = p.charts.len().to_i32()
+    let _ = std.hot.try_box_put(param, move p)
+    Counts { changed, failed }
+}
+
+@export("bld_uv_parametrizer_lscm_begin")
+pub fn export_lscm_begin(
+    param: u64,
+    uvs: [f32],
+    live: bool,
+    abf: bool,
+    use_original_bounds: bool,
+    h: Hooks
+) {
+    let .Some(p) = std.hot.try_box_take<Param>(param) else { return }
+    provide { std.Unsafe } {
+        provide { Host } {
+            for i in 0..p.charts.len() {
+                p.charts[i].backup_uvs(mut p.mesh, uvs)
+                p.charts[i].begin_lscm(mut p.mesh, live, abf, use_original_bounds, h)
+            }
+        }
+    }
+    let _ = std.hot.try_box_put(param, move p)
+}
+
+@export("bld_uv_parametrizer_lscm_solve")
+pub fn export_lscm_solve(param: u64, uvs: [f32], aspect_y: f32, h: Hooks) -> Counts {
+    let counts = Counts { changed: 0, failed: 0 }
+    let .Some(p) = std.hot.try_box_take<Param>(param) else { return counts }
+    provide { std.Unsafe } {
+        provide { Host } {
+            counts = p.solve_lscm(uvs, aspect_y, h)
+        }
+    }
+    let _ = std.hot.try_box_put(param, move p)
+    counts
+}
+
+@export("bld_uv_parametrizer_lscm_end")
+pub fn export_lscm_end(param: u64, h: Hooks) {
+    let .Some(p) = std.hot.try_box_take<Param>(param) else { return }
+    provide { std.Unsafe } {
+        provide { Host } {
+            for i in 0..p.charts.len() {
+                p.charts[i].end_lscm(h)
+            }
+        }
+    }
+    let _ = std.hot.try_box_put(param, move p)
+}
+
+@export("bld_uv_parametrizer_stretch_begin")
+pub fn export_stretch_begin(param: u64, uvs: [f32]) {
+    let _ = std.hot.try_with_box_mut<Param, ()>(param) { mut p => p.begin_stretch(uvs) }
+}
+
+@export("bld_uv_parametrizer_stretch_iter")
+pub fn export_stretch_iter(param: u64, h: Hooks) {
+    let .Some(p) = std.hot.try_box_take<Param>(param) else { return }
+    provide { std.Unsafe } {
+        provide { Host } {
+            for i in 0..p.charts.len() {
+                p.charts[i].minimize_stretch(mut p.mesh, mut p.random, h)
+            }
+        }
+    }
+    let _ = std.hot.try_box_put(param, move p)
+}
+
+@export("bld_uv_parametrizer_original_bounds")
+pub fn export_original_bounds(param: u64, h: Hooks) {
+    let .Some(p) = std.hot.try_box_take<Param>(param) else { return }
+    provide { std.Unsafe } {
+        provide { Host } {
+            p.fit_original_bounds(h)
+        }
+    }
+    let _ = std.hot.try_box_put(param, move p)
+}
+
+@export("bld_uv_parametrizer_average")
+pub fn export_average(param: u64, ignore_pinned: bool, scale_uv: bool, shear: bool) {
+    let _ = std.hot.try_with_box_mut<Param, ()>(param) { mut p =>
+        p.average_scales(ignore_pinned, scale_uv, shear)
+    }
+}
+
+@export("bld_uv_parametrizer_backup")
+pub fn export_backup(param: u64, uvs: [f32]) {
+    let _ = std.hot.try_with_box_mut<Param, ()>(param) { mut p =>
+        for i in 0..p.charts.len() {
+            p.charts[i].backup_uvs(mut p.mesh, uvs)
+        }
+    }
+}
+
+@export("bld_uv_parametrizer_flush")
+pub fn export_flush(param: u64, mut uvs: [f32], aspect_y: f32, blend: f32) {
+    let .Some(p) = std.hot.try_box_take<Param>(param) else { return }
+    for c in p.charts {
+        if !c.skip_flush {
+            c.flush_uvs(p.mesh, mut uvs, aspect_y, blend)
+        }
+    }
+    let _ = std.hot.try_box_put(param, move p)
+}
+
+@export("bld_uv_parametrizer_restore")
+pub fn export_restore(param: u64, mut uvs: [f32]) {
+    let .Some(p) = std.hot.try_box_take<Param>(param) else { return }
+    for c in p.charts {
+        c.restore_uvs(p.mesh, mut uvs)
+    }
+    let _ = std.hot.try_box_put(param, move p)
+}
+
+@repr(C)
+@derive(Copy)
+pub struct ChartInfo {
+    pub faces: i32
+    pub has_pins: bool
+}
+
+@export("bld_uv_parametrizer_chart_info")
+pub fn export_chart_info(param: u64, chart: u64) -> ChartInfo {
+    std.hot.try_with_box<Param, ChartInfo>(param) { p =>
+        ChartInfo { faces: p.charts[chart].face_count, has_pins: p.charts[chart].has_pins }
+    } ?? ChartInfo { faces: 0, has_pins: false }
+}
+
+/// Scales the X axis of all charts.
+@export("bld_uv_parametrizer_scale_x")
+pub fn export_scale_x(param: u64, scale: f32) {
+    let _ = std.hot.try_with_box_mut<Param, ()>(param) { mut p =>
+        for i in 0..p.charts.len() {
+            p.charts[i].scale_uvs(mut p.mesh, scale, 1.0)
+        }
+    }
+}
+
+/// Writes the UVs of all triangles of a chart, six numbers each.
+@export("bld_uv_parametrizer_chart_triangles")
+pub fn export_chart_triangles(param: u64, chart: u64, mut triangles: [f32]) {
+    let .Some(p) = std.hot.try_box_take<Param>(param) else { return }
+    let at: u64 = 0
+    let f = p.charts[chart].faces
+    while f != NIL {
+        let t = p.mesh.face_verts(f)
+        for v in [t.a, t.b, t.c] {
+            triangles[at] = p.mesh.verts[v].uv[0]
+            triangles[at + 1] = p.mesh.verts[v].uv[1]
+            at += 2
+        }
+        f = p.mesh.faces[f].next_in_list
+    }
+    let _ = std.hot.try_box_put(param, move p)
+}
+
+@export("bld_uv_parametrizer_chart_place")
+pub fn export_chart_place(param: u64, chart: u64, matrix: [f32], before: [f32], after: [f32]) {
+    let _ = std.hot.try_with_box_mut<Param, ()>(param) { mut p =>
+        p.charts[chart].place(mut p.mesh, matrix, before, after)
+    }
+}
+
+@export("bld_uv_parametrizer_slim_prepare")
+pub fn export_slim_prepare(param: u64, chart: u64, use_original_bounds: bool, h: Hooks) -> SlimSizes {
+    let sizes = SlimSizes { verts: 0, faces: 0, edges: 0, boundary: 0, pins: 0 }
+    let .Some(p) = std.hot.try_box_take<Param>(param) else { return sizes }
+    provide { std.Unsafe } {
+        provide { Host } {
+            sizes = p.charts[chart].prepare_slim(mut p.mesh, use_original_bounds, h)
+        }
+    }
+    let _ = std.hot.try_box_put(param, move p)
+    sizes
+}
+
+@export("bld_uv_parametrizer_slim_verts")
+pub fn export_slim_verts(
+    param: u64,
+    chart: u64,
+    mut positions: [f64],
+    mut uvs: [f64],
+    mut weights: [f32],
+    mut pins: [i32],
+    mut pin_positions: [f64]
+) {
+    let .Some(p) = std.hot.try_box_take<Param>(param) else { return }
+    p.charts[chart].slim_verts(p.mesh, mut positions, mut uvs, mut weights, mut pins, mut pin_positions)
+    let _ = std.hot.try_box_put(param, move p)
+}
+
+@export("bld_uv_parametrizer_slim_topology")
+pub fn export_slim_topology(
+    param: u64,
+    chart: u64,
+    mut edges: [i32],
+    mut lengths: [f64],
+    mut faces: [i32]
+) -> bool {
+    let .Some(p) = std.hot.try_box_take<Param>(param) else { return false }
+    let ok = p.charts[chart].slim_topology(mut p.mesh, mut edges, mut lengths, mut faces)
+    let _ = std.hot.try_box_put(param, move p)
+    ok
+}
+
+/// Whether a live unwrap can change the chart. If not, its UVs will be left alone.
+@export("bld_uv_parametrizer_slim_live_begin")
+pub fn export_slim_live_begin(param: u64, chart: u64) -> bool {
+    std.hot.try_with_box_mut<Param, bool>(param) { mut p =>
+        let ok = p.charts[chart].can_move_live(p.mesh)
+        if !ok {
+            p.charts[chart].skip_flush = true
+        }
+        ok
+    } ?? false
+}
+
+@export("bld_uv_parametrizer_slim_pins")
+pub fn export_slim_pins(
+    param: u64,
+    chart: u64,
+    uvs: [f32],
+    aspect_y: f32,
+    mut ids: [i32],
+    mut positions: [f64],
+    mut is_selected: [bool]
+) -> i32 {
+    let .Some(p) = std.hot.try_box_take<Param>(param) else { return 0 }
+    let count = p.charts[chart].slim_pins(
+        mut p.mesh,
+        uvs,
+        aspect_y,
+        mut ids,
+        mut positions,
+        mut is_selected
+    )
+    let _ = std.hot.try_box_put(param, move p)
+    count
+}
+
+@export("bld_uv_parametrizer_slim_store")
+pub fn export_slim_store(param: u64, chart: u64, uvs: [f64]) {
+    let _ = std.hot.try_with_box_mut<Param, ()>(param) { mut p => p.charts[chart].store_slim(mut p.mesh, uvs) }
+}
