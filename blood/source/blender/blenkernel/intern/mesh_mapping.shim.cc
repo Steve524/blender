@@ -100,7 +100,7 @@ int calc_uv_verts(const OffsetIndices<int> faces,
   BLI_assert(vert_to_corner.offsets.total_size() == corner_verts.size());
   const blender_mesh_mapping_Vec2 *uvs = reinterpret_cast<const blender_mesh_mapping_Vec2 *>(
       uv_map.data());
-  Array<bool> corner_winding;
+  Array<uint8_t> corner_winding;
   if (use_winding) {
     corner_winding.reinitialize(faces.total_size());
     threading::parallel_for(faces.index_range(), 1024, [&](const IndexRange range) {

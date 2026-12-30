@@ -102,7 +102,7 @@ pub fn c_face_tris(offsets: [i32], tri_faces: [i32], mut groups: [Group], memory
 
 /// If the UVs of each corner's face wind clockwise, for the faces from `first` until `last`.
 @export("bld_mesh_mapping_uv_winding")
-pub fn c_uv_winding(offsets: [i32], uvs: [Vec2], first: u64, last: u64, r_winding: std.ffi.MutPtr<bool>) {
+pub fn c_uv_winding(offsets: [i32], uvs: [Vec2], first: u64, last: u64, r_winding: std.ffi.MutPtr<u8>) {
     provide { std.Unsafe } {
         for face in first..last {
             let start = offsets[face].to_u64()
@@ -118,7 +118,7 @@ pub fn c_uv_winding(offsets: [i32], uvs: [Vec2], first: u64, last: u64, r_windin
                 }
             }
             for corner in start..end {
-                r_winding.write_at(corner, cross < 0.0)
+                r_winding.write_at(corner, if cross < 0.0 { 1 } else { 0 })
             }
         }
     }
@@ -130,13 +130,13 @@ priv fn connected(a: Vec2, b: Vec2) -> bool {
 }
 
 /// Groups the corners of the vertices from `first` into UV vertices. The indices are local to each vertex.
-/// `winding` is empty if it doesn't matter. `r_uv_verts` has an item per corner, `r_counts` one per vertex.
+/// `winding` is empty if it doesn't matter. It has bytes, because Blood would check all booleans in each call. `r_uv_verts` has an item per corner, `r_counts` one per vertex.
 @export("bld_mesh_mapping_uv_verts")
 pub fn c_uv_verts(
     map_offsets: [i32],
     map_corners: [i32],
     uvs: [Vec2],
-    winding: [bool],
+    winding: [u8],
     first: u64,
     r_uv_verts: std.ffi.MutPtr<i32>,
     mut r_counts: [i32]
