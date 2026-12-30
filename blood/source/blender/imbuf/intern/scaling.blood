@@ -1,0 +1,555 @@
+// SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+// SPDX-FileCopyrightText: 2024 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/imbuf/intern/scaling.cc@5c35c719b3f32de773193392b9bad2b0f4704ba0
+
+// Every function here fills a run of whole destination rows, so that threads can split the rows.
+// `first_row` is the image row at the start of `dst`.
+
+namespace blender.imbuf.scaling
+
+/// How the box filter reads and writes the pixels of an image.
+priv trait Pixels {
+    fn load(src: [Self], pixel: u64, channels: u64) -> simd<f32, 4>;
+    fn store(mut dst: [Self], pixel: u64, channels: u64, color: simd<f32, 4>);
+}
+
+impl Pixels for u8 {
+    @inline(always)
+    fn load(src: [u8], pixel: u64, _channels: u64) -> simd<f32, 4> {
+        blender.imbuf.pixel.unpack_bytes(std.bytes.load_u32_le(src, pixel * 4))
+    }
+    @inline(always)
+    fn store(mut dst: [u8], pixel: u64, _channels: u64, color: simd<f32, 4>) {
+        // The largest float below 0.5 rounds halves up without lifting the value just below them.
+        let half = std.simd.f32x4.splat(0.49999997)
+        let rounded = std.simd.f32x4.to_i32(std.simd.f32x4.add(color, half))
+        std.bytes.store_u32_le_slice(mut dst, pixel * 4, blender.imbuf.pixel.pack_bytes(rounded))
+    }
+}
+
+impl Pixels for f32 {
+    @inline(always)
+    fn load(src: [f32], pixel: u64, channels: u64) -> simd<f32, 4> {
+        blender.imbuf.pixel.load_floats(src, pixel, channels)
+    }
+    @inline(always)
+    fn store(mut dst: [f32], pixel: u64, channels: u64, color: simd<f32, 4>) {
+        blender.imbuf.pixel.store_floats(mut dst, pixel, channels, color)
+    }
+}
+
+/// The sizes of one pass of the box filter, which changes only the width or only the height.
+@derive(Copy)
+priv struct Pass {
+    channels: u64
+    /// Pixels from one source row to the next.
+    src_stride: u64
+    /// Size along the scaled axis.
+    old_size: i32
+    new_size: i32
+    /// Width of the destination.
+    width: u64
+    first_row: u64
+}
+
+@inline(always)
+priv fn mul(a: simd<f32, 4>, factor: f32) -> simd<f32, 4> {
+    std.simd.f32x4.mul(a, std.simd.f32x4.splat(factor))
+}
+
+@inline(always)
+priv fn add(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> {
+    std.simd.f32x4.add(a, b)
+}
+
+/// `-0.0` stays `-0.0`, as in `math::max`.
+@inline(always)
+priv fn at_least_zero(x: f32) -> f32 {
+    if x < 0.0 { 0.0 } else { x }
+}
+
+@inline(always)
+priv fn at_most(x: u64, last: u64) -> u64 {
+    if x < last { x } else { last }
+}
+
+/// Averages the source pixels that each destination pixel covers.
+@inline(always)
+priv fn shrink_x<T: Pixels + std.Copy>(src: [T], mut dst: [T], pass: Pass) {
+    let step = (pass.old_size.to_f32() - 0.01) / pass.new_size.to_f32()
+    let scale = 1.0 / step
+    let row_len = pass.width * pass.channels
+    // Rounding can take the last pixel of a very wide row past its end. Stay in the image then.
+    let last = src.len() / pass.channels - 1
+    for row in 0..dst.len() / row_len {
+        let from = (pass.first_row + row) * pass.src_stride
+        let sample: f32 = 0.0
+        let value = std.simd.f32x4.splat(0.0)
+        for x in 0..pass.width {
+            let sum = mul(std.simd.f32x4.neg(value), sample)
+            sample += step
+            while sample >= 1.0 {
+                sample -= 1.0
+                sum = add(sum, Pixels.load(src, at_most(from, last), pass.channels))
+                from += 1
+            }
+            value = Pixels.load(src, at_most(from, last), pass.channels)
+            from += 1
+            let color = mul(add(sum, mul(value, sample)), scale)
+            Pixels.store(mut dst, row * pass.width + x, pass.channels, color)
+            sample -= 1.0
+        }
+    }
+}
+
+/// Blends between the two nearest source pixels.
+@inline(always)
+priv fn grow_x<T: Pixels + std.Copy>(src: [T], mut dst: [T], pass: Pass) {
+    let step = (pass.old_size.to_f32() - 0.001) / pass.new_size.to_f32()
+    let row_len = pass.width * pass.channels
+    for row in 0..dst.len() / row_len {
+        let start = (pass.first_row + row) * pass.src_stride
+        if pass.old_size == 1 {
+            // The source is 1px wide (see #70356).
+            let color = Pixels.load(src, start, pass.channels)
+            for x in 0..pass.width {
+                Pixels.store(mut dst, row * pass.width + x, pass.channels, color)
+            }
+            continue
+        }
+        let steps = GrowSteps.new(step, pass.old_size)
+        let value = Pixels.load(src, start, pass.channels)
+        let next_value = Pixels.load(src, start + 1, pass.channels)
+        let diff = std.simd.f32x4.sub(next_value, value)
+        for x in 0..pass.width {
+            if steps.sample >= 1.0 {
+                value = next_value
+                next_value = Pixels.load(src, start + steps.upcoming, pass.channels)
+                diff = std.simd.f32x4.sub(next_value, value)
+                steps.advance()
+            }
+            let color = add(value, mul(diff, at_least_zero(steps.sample)))
+            Pixels.store(mut dst, row * pass.width + x, pass.channels, color)
+            steps.sample += step
+        }
+    }
+}
+
+/// Where an enlarged image is between two source pixels (or rows).
+@derive(Copy)
+priv struct GrowSteps {
+    sample: f32
+    low: u64
+    high: u64
+    /// The one to load after `high`.
+    upcoming: u64
+    counter: i32
+    old_size: i32
+}
+
+@inline(always)
+priv fn GrowSteps.new(step: f32, old_size: i32) -> GrowSteps {
+    // With only two source pixels, upstream continues from the first one again. Kept as it is.
+    let start: i32 = if old_size > 2 { 2 } else { 0 }
+    GrowSteps {
+        sample: -0.5 + step * 0.5,
+        low: 0,
+        high: 1,
+        upcoming: start.to_u64(),
+        counter: start,
+        old_size
+    }
+}
+
+@inline(always)
+priv fn GrowSteps.advance(mut s: GrowSteps) {
+    s.sample -= 1.0
+    s.low = s.high
+    s.high = s.upcoming
+    if s.counter + 1 < s.old_size {
+        s.upcoming += 1
+        s.counter += 1
+    }
+}
+
+/// As `shrink_x`, for whole rows at a time.
+@inline(always)
+priv fn shrink_y<T: Pixels + std.Copy>(src: [T], mut dst: [T], pass: Pass) {
+    let step = (pass.old_size.to_f32() - 0.01) / pass.new_size.to_f32()
+    let scale = 1.0 / step
+    let row_len = pass.width * pass.channels
+    let last_row = pass.old_size.to_u64() - 1
+    let end_row = pass.first_row + dst.len() / row_len
+    let sample: f32 = 0.0
+    let from: u64 = 0
+    for y in 0..end_row {
+        // The rows `from..to` are covered whole. The rows before and after them are shared with
+        // the neighbors: `sample_before` and `sample` are the parts that they get.
+        let sample_before = sample
+        let to = from
+        sample += step
+        while sample >= 1.0 {
+            sample -= 1.0
+            to += 1
+        }
+        if y >= pass.first_row {
+            let out = (y - pass.first_row) * pass.width
+            for x in 0..pass.width {
+                let before = std.simd.f32x4.splat(0.0)
+                if y != 0 {
+                    before = Pixels.load(src, at_most(from - 1, last_row) * pass.width + x, pass.channels)
+                }
+                let sum = mul(std.simd.f32x4.neg(before), sample_before)
+                for row in from..to {
+                    sum = add(sum, Pixels.load(src, at_most(row, last_row) * pass.width + x, pass.channels))
+                }
+                let after = Pixels.load(src, at_most(to, last_row) * pass.width + x, pass.channels)
+                Pixels.store(mut dst, out + x, pass.channels, mul(add(sum, mul(after, sample)), scale))
+            }
+        }
+        from = to + 1
+        sample -= 1.0
+    }
+}
+
+/// As `grow_x`, for whole rows at a time.
+@inline(always)
+priv fn grow_y<T: Pixels + std.Copy>(src: [T], mut dst: [T], pass: Pass) {
+    let step = (pass.old_size.to_f32() - 0.001) / pass.new_size.to_f32()
+    let row_len = pass.width * pass.channels
+    let end_row = pass.first_row + dst.len() / row_len
+    let steps = GrowSteps.new(step, pass.old_size)
+    for y in 0..end_row {
+        if pass.old_size != 1 && steps.sample >= 1.0 {
+            steps.advance()
+        }
+        if y >= pass.first_row {
+            let out = (y - pass.first_row) * pass.width
+            let factor = at_least_zero(steps.sample)
+            for x in 0..pass.width {
+                let color = Pixels.load(src, steps.low * pass.width + x, pass.channels)
+                // A source that is 1px high is only repeated (see #70356).
+                if pass.old_size != 1 {
+                    let high = Pixels.load(src, steps.high * pass.width + x, pass.channels)
+                    color = add(color, mul(std.simd.f32x4.sub(high, color), factor))
+                }
+                Pixels.store(mut dst, out + x, pass.channels, color)
+            }
+        }
+        steps.sample += step
+    }
+}
+
+@inline(always)
+priv fn scale_pass<T: Pixels + std.Copy>(src: [T], mut dst: [T], along_y: bool, pass: Pass) {
+    if pass.width == 0 {
+        return
+    }
+    let shrink = pass.new_size < pass.old_size
+    if along_y && shrink {
+        shrink_y(src, mut dst, pass)
+    } else if along_y {
+        grow_y(src, mut dst, pass)
+    } else if shrink {
+        shrink_x(src, mut dst, pass)
+    } else {
+        grow_x(src, mut dst, pass)
+    }
+}
+
+pub fn box_bytes(
+    src: [u8],
+    mut dst: [u8],
+    along_y: bool,
+    src_stride: u64,
+    old_size: i32,
+    new_size: i32,
+    width: u64,
+    first_row: u64
+) {
+    scale_pass(src, mut dst, along_y, Pass { channels: 4, src_stride, old_size, new_size, width, first_row })
+}
+
+/// Images with more than four channels are left alone, as upstream does.
+pub fn box_floats(
+    src: [f32],
+    mut dst: [f32],
+    channels: i32,
+    along_y: bool,
+    src_stride: u64,
+    old_size: i32,
+    new_size: i32,
+    width: u64,
+    first_row: u64
+) {
+    let pass = Pass { channels: 4, src_stride, old_size, new_size, width, first_row }
+    if channels == 1 {
+        scale_pass(src, mut dst, along_y, Pass { channels: 1, ..pass })
+    } else if channels == 2 {
+        scale_pass(src, mut dst, along_y, Pass { channels: 2, ..pass })
+    } else if channels == 3 {
+        scale_pass(src, mut dst, along_y, Pass { channels: 3, ..pass })
+    } else if channels == 4 {
+        scale_pass(src, mut dst, along_y, pass)
+    }
+}
+
+/// Copies the `count` words before `at` to `at`.
+priv fn repeat_words(mut words: [u32], at: u64, count: u64) {
+    let i = at
+    let end = at + count
+    while i + 4 <= end {
+        std.simd.u32x4.store_slice(std.simd.u32x4.load_slice(words, i - count), mut words, i)
+        i += 4
+    }
+    while i < end {
+        words[i] = words[i - count]
+        i += 1
+    }
+}
+
+/// Fills one row at `out` from the row that `line` starts with. `last` is its last pixel.
+@inline(always)
+@overflow(wrap)
+priv fn nearest_row(
+    mut dst: [u32],
+    out: u64,
+    line: [u32],
+    words: u64,
+    width: i64,
+    step: i64,
+    last: u64
+) {
+    let pos: u64 = 0
+    for x in 0..width.to_u64() {
+        let from = at_most(pos >> 16, last) * words
+        let to = out + x * words
+        if words == 4 {
+            std.simd.u32x4.store_slice(std.simd.u32x4.load_slice(line, from), mut dst, to)
+        } else {
+            for c in 0..words {
+                dst[to + c] = line[from + c]
+            }
+        }
+        pos += step.to_u64()
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn nearest_words(
+    src: [u32],
+    mut dst: [u32],
+    words: u64,
+    src_width: i64,
+    src_height: i64,
+    width: i64,
+    height: i64,
+    first_row: i64
+) {
+    let row_len = width.to_u64() * words
+    if row_len == 0 || src.len() < words {
+        return
+    }
+    // Step through the pixels in 16 bit fixed point coordinates.
+    let step_x = ((src_width << 16) + width / 2) / width
+    let step_y = ((src_height << 16) + height / 2) / height
+    let last = src.len() / words - 1
+    let previous: i64 = -1
+    for row in 0..dst.len() / row_len {
+        let start = ((first_row + row.to_i64()) * step_y >> 16) * src_width
+        let out = row * row_len
+        if start == previous {
+            repeat_words(mut dst, out, row_len)
+            continue
+        }
+        previous = start
+        let first = start.to_u64()
+        // Rounding can step past the last pixel when a tiny image becomes huge.
+        let reach = ((width - 1) * step_x >> 16).to_u64()
+        if first + reach <= last {
+            nearest_row(mut dst, out, src[first * words..(first + reach + 1) * words], words, width, step_x, reach)
+        } else {
+            let start_word = at_most(first, last) * words
+            nearest_row(mut dst, out, src[start_word..], words, width, step_x, last - at_most(first, last))
+        }
+    }
+}
+
+/// Repeats the nearest pixel. A pixel is `words` words: one for bytes, one per float channel.
+pub fn nearest(
+    src: [u32],
+    mut dst: [u32],
+    words: u64,
+    src_width: i64,
+    src_height: i64,
+    width: i64,
+    height: i64,
+    first_row: i64
+) {
+    if words == 1 {
+        nearest_words(src, mut dst, 1, src_width, src_height, width, height, first_row)
+    } else if words == 2 {
+        nearest_words(src, mut dst, 2, src_width, src_height, width, height, first_row)
+    } else if words == 3 {
+        nearest_words(src, mut dst, 3, src_width, src_height, width, height, first_row)
+    } else if words == 4 {
+        nearest_words(src, mut dst, 4, src_width, src_height, width, height, first_row)
+    }
+}
+
+/// The source coordinate at the center of a destination pixel.
+@inline(always)
+priv fn sample_coord(i: i32, factor: f32) -> f32 {
+    (i.to_f32() + 0.5) * factor - 0.5
+}
+
+pub fn bilinear_bytes(
+    src: [u8],
+    mut dst: [u8],
+    src_width: i32,
+    src_height: i32,
+    width: i32,
+    height: i32,
+    first_row: i32
+) {
+    if width <= 0 {
+        return
+    }
+    let factor_x = src_width.to_f32() / width.to_f32()
+    let factor_y = src_height.to_f32() / height.to_f32()
+    let rows = (dst.len() / 4 / width.to_u64()).to_i32()
+    let out: u64 = 0
+    for row in 0..rows {
+        let v = sample_coord(first_row + row, factor_y)
+        for x in 0..width {
+            let u = sample_coord(x, factor_x)
+            let word = blender.imbuf.interp.bilinear_byte(src, src_width, src_height, u, v)
+            std.bytes.store_u32_le_slice(mut dst, out * 4, word)
+            out += 1
+        }
+    }
+}
+
+@inline(always)
+priv fn bilinear_channels(
+    src: [f32],
+    mut dst: [f32],
+    channels: u64,
+    src_width: i32,
+    src_height: i32,
+    width: i32,
+    height: i32,
+    first_row: i32
+) {
+    if width <= 0 {
+        return
+    }
+    let factor_x = src_width.to_f32() / width.to_f32()
+    let factor_y = src_height.to_f32() / height.to_f32()
+    let rows = (dst.len() / channels / width.to_u64()).to_i32()
+    let out: u64 = 0
+    for row in 0..rows {
+        let v = sample_coord(first_row + row, factor_y)
+        for x in 0..width {
+            let u = sample_coord(x, factor_x)
+            let color = blender.imbuf.interp.bilinear_float(src, src_width, src_height, channels, u, v, false)
+            blender.imbuf.pixel.store_floats(mut dst, out, channels, color)
+            out += 1
+        }
+    }
+}
+
+pub fn bilinear_floats(
+    src: [f32],
+    mut dst: [f32],
+    channels: i32,
+    src_width: i32,
+    src_height: i32,
+    width: i32,
+    height: i32,
+    first_row: i32
+) {
+    if channels == 1 {
+        bilinear_channels(src, mut dst, 1, src_width, src_height, width, height, first_row)
+    } else if channels == 2 {
+        bilinear_channels(src, mut dst, 2, src_width, src_height, width, height, first_row)
+    } else if channels == 3 {
+        bilinear_channels(src, mut dst, 3, src_width, src_height, width, height, first_row)
+    } else if channels == 4 {
+        bilinear_channels(src, mut dst, 4, src_width, src_height, width, height, first_row)
+    }
+}
+
+@export("bld_scaling_box_bytes")
+pub fn export_box_bytes(
+    src: [u8],
+    mut dst: [u8],
+    along_y: bool,
+    src_stride: u64,
+    old_size: i32,
+    new_size: i32,
+    width: u64,
+    first_row: u64
+) {
+    box_bytes(src, mut dst, along_y, src_stride, old_size, new_size, width, first_row)
+}
+
+@export("bld_scaling_box_floats")
+pub fn export_box_floats(
+    src: [f32],
+    mut dst: [f32],
+    channels: i32,
+    along_y: bool,
+    src_stride: u64,
+    old_size: i32,
+    new_size: i32,
+    width: u64,
+    first_row: u64
+) {
+    box_floats(src, mut dst, channels, along_y, src_stride, old_size, new_size, width, first_row)
+}
+
+@export("bld_scaling_nearest")
+pub fn export_nearest(
+    src: [u32],
+    mut dst: [u32],
+    words: u64,
+    src_width: i64,
+    src_height: i64,
+    width: i64,
+    height: i64,
+    first_row: i64
+) {
+    nearest(src, mut dst, words, src_width, src_height, width, height, first_row)
+}
+
+@export("bld_scaling_bilinear_bytes")
+pub fn export_bilinear_bytes(
+    src: [u8],
+    mut dst: [u8],
+    src_width: i32,
+    src_height: i32,
+    width: i32,
+    height: i32,
+    first_row: i32
+) {
+    bilinear_bytes(src, mut dst, src_width, src_height, width, height, first_row)
+}
+
+@export("bld_scaling_bilinear_floats")
+pub fn export_bilinear_floats(
+    src: [f32],
+    mut dst: [f32],
+    channels: i32,
+    src_width: i32,
+    src_height: i32,
+    width: i32,
+    height: i32,
+    first_row: i32
+) {
+    bilinear_floats(src, mut dst, channels, src_width, src_height, width, height, first_row)
+}
