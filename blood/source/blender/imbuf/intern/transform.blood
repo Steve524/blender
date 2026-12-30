@@ -1,0 +1,512 @@
+// SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+// SPDX-FileCopyrightText: 2024 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/imbuf/intern/transform.cc@396509cfabd3c2b8b68794c6c573b96b68fd4fba
+
+namespace blender.imbuf.transform
+
+// `eIMBInterpolationFilterMode` in `IMB_imbuf.hh`.
+const FILTER_NEAREST: i32 = 0
+const FILTER_BILINEAR: i32 = 1
+const FILTER_CUBIC_BSPLINE: i32 = 2
+const FILTER_CUBIC_MITCHELL: i32 = 3
+const FILTER_BOX: i32 = 4
+
+// `eIMBTransformMode` in `IMB_imbuf.hh`.
+const MODE_CROP_SRC: i32 = 1
+const MODE_WRAP_REPEAT: i32 = 2
+
+/// Where the source lands in the destination, and how to sample it.
+@repr(C)
+@derive(Copy)
+pub struct Transform {
+    /// Source position of the destination origin, and the steps for one pixel in X and in Y.
+    pub start_u: f32
+    pub start_v: f32
+    pub add_x_u: f32
+    pub add_x_v: f32
+    pub add_y_u: f32
+    pub add_y_v: f32
+    /// Source area to use, in pixels, for `MODE_CROP_SRC`.
+    pub crop_xmin: f32
+    pub crop_xmax: f32
+    pub crop_ymin: f32
+    pub crop_ymax: f32
+    pub src_width: i32
+    pub src_height: i32
+    pub dst_width: i32
+    pub dst_height: i32
+    /// Destination area to fill: first column, columns, first row, rows.
+    pub first_x: i32
+    pub count_x: i32
+    pub first_y: i32
+    pub count_y: i32
+    pub mode: i32
+    pub filter: i32
+    /// Corners of the cropped source in the destination, counter-clockwise.
+    pub corners: [f32; 8]
+}
+
+@inline(always)
+priv fn larger(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+
+@inline(always)
+priv fn smaller(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+/// Finds the destination area that the cropped source covers, with a margin. `inverse` maps
+/// source to destination positions: the X axis, the Y axis and the location.
+@overflow(wrap)
+pub fn fit_to_crop(mut t: Transform, inverse: [f32]) {
+    let xs = [t.crop_xmin, t.crop_xmax, t.crop_xmax, t.crop_xmin]
+    let ys = [t.crop_ymin, t.crop_ymin, t.crop_ymax, t.crop_ymax]
+    let xmin = std.i32.MAX
+    let ymin = std.i32.MAX
+    let xmax = std.i32.MIN
+    let ymax = std.i32.MIN
+    let margin: i32 = 2
+    for i in 0..4 {
+        let u = blender.imbuf.pixel.to_int(xs[i]).to_f32()
+        let v = blender.imbuf.pixel.to_int(ys[i]).to_f32()
+        let x = u * inverse[0] + v * inverse[2] + inverse[4]
+        let y = u * inverse[1] + v * inverse[3] + inverse[5]
+        t.corners[i * 2] = x
+        t.corners[i * 2 + 1] = y
+        let xi = blender.imbuf.pixel.to_int(x)
+        let yi = blender.imbuf.pixel.to_int(y)
+        xmin = smaller(smaller(xmin, xi + margin), xi - margin)
+        xmax = larger(larger(xmax, xi + margin), xi - margin)
+        ymin = smaller(smaller(ymin, yi + margin), yi - margin)
+        ymax = larger(larger(ymax, yi + margin), yi - margin)
+    }
+    // Clamp to the destination.
+    xmin = larger(xmin, 0)
+    ymin = larger(ymin, 0)
+    xmax = smaller(xmax, t.dst_width)
+    ymax = smaller(ymax, t.dst_height)
+    if xmax >= xmin && ymax >= ymin {
+        t.first_x = xmin
+        t.count_x = xmax - xmin
+        t.first_y = ymin
+        t.count_y = ymax - ymin
+    } else {
+        t.first_x = 0
+        t.count_x = 0
+        t.first_y = 0
+        t.count_y = 0
+    }
+}
+
+/// Whether a source position is outside the crop area.
+@inline(always)
+priv fn is_cropped(t: Transform, u: f32, v: f32) -> bool {
+    t.mode == MODE_CROP_SRC && (u < t.crop_xmin || u >= t.crop_xmax || v < t.crop_ymin || v >= t.crop_ymax)
+}
+
+/// Whole pixel position inside the image, as if the image repeats.
+@inline(always)
+priv fn wrap_position(value: f32, size: i32) -> f32 {
+    let whole = std.f32.floor(value)
+    if whole >= 0.0 && whole < size.to_f32() {
+        return whole
+    }
+    let x = blender.imbuf.pixel.to_int(whole) % size
+    (if x < 0 { x + size } else { x }).to_f32()
+}
+
+/// Index of the pixel at a position, or -1 outside the image. Positions truncate, so those down to
+/// -1 still count as the first pixel.
+@inline(always)
+@overflow(wrap)
+priv fn nearest_pixel(t: Transform, u: f32, v: f32) -> i64 {
+    if u > -1.0 && u < t.src_width.to_f32() && v > -1.0 && v < t.src_height.to_f32() {
+        let at = std.simd.f32x4.to_i32(std.simd.f32x4.from_array([u, v, 0.0, 0.0]))
+        let x = std.simd.i32x4.lane(at, 0).to_i64()
+        let y = std.simd.i32x4.lane(at, 1).to_i64()
+        return y * t.src_width.to_i64() + x
+    }
+    -1
+}
+
+/// How to sample and write byte or float pixels.
+priv trait Pixels {
+    /// Writes one sample to `pixel`.
+    fn sample(
+        t: Transform,
+        src: [Self],
+        mut dst: [Self],
+        pixel: u64,
+        channels: u64,
+        filter: i32,
+        u: f32,
+        v: f32
+    );
+    /// Reads the nearest pixel with premultiplied alpha.
+    fn sample_premultiplied(t: Transform, src: [Self], channels: u64, u: f32, v: f32) -> simd<f32, 4>;
+    fn store_premultiplied(mut dst: [Self], pixel: u64, color: simd<f32, 4>);
+}
+
+/// Fills the channels that the source does not have. One channel is gray.
+@inline(always)
+priv fn to_rgba(color: simd<f32, 4>, channels: u64) -> simd<f32, 4> {
+    if channels == 4 {
+        return color
+    }
+    let a = std.simd.f32x4.to_array(color)
+    if channels == 3 {
+        std.simd.f32x4.from_array([a[0], a[1], a[2], 1.0])
+    } else if channels == 2 {
+        std.simd.f32x4.from_array([a[0], a[1], 0.0, 1.0])
+    } else {
+        std.simd.f32x4.from_array([a[0], a[0], a[0], 1.0])
+    }
+}
+
+@inline(always)
+priv fn nearest_float(t: Transform, src: [f32], channels: u64, u: f32, v: f32) -> simd<f32, 4> {
+    let from = nearest_pixel(t, u, v)
+    if from < 0 {
+        return std.simd.f32x4.splat(0.0)
+    }
+    blender.imbuf.pixel.load_floats(src, from.to_u64(), channels)
+}
+
+@inline(always)
+priv fn nearest_byte(t: Transform, src: [u8], u: f32, v: f32) -> u32 {
+    let from = nearest_pixel(t, u, v)
+    if from < 0 { 0 } else { std.bytes.load_u32_le(src, from.to_u64() * 4) }
+}
+
+impl Pixels for f32 {
+    @inline(always)
+    fn sample(
+        t: Transform,
+        src: [f32],
+        mut dst: [f32],
+        pixel: u64,
+        channels: u64,
+        filter: i32,
+        u: f32,
+        v: f32
+    ) {
+        let w = t.src_width
+        let h = t.src_height
+        let color = if filter == FILTER_NEAREST {
+            nearest_float(t, src, channels, u, v)
+        } else if filter == FILTER_BILINEAR {
+            // Upstream does not repeat the edges of four channel images. Kept as it is.
+            let repeat = channels != 4 && t.mode == MODE_WRAP_REPEAT
+            blender.imbuf.interp.bilinear_float(src, w, h, channels, u, v, repeat)
+        } else {
+            let mitchell = filter == FILTER_CUBIC_MITCHELL
+            blender.imbuf.interp.cubic_float(src, w, h, channels, u, v, mitchell)
+        }
+        std.simd.f32x4.store_slice(to_rgba(color, channels), mut dst, pixel * 4)
+    }
+    @inline(always)
+    fn sample_premultiplied(t: Transform, src: [f32], channels: u64, u: f32, v: f32) -> simd<f32, 4> {
+        to_rgba(nearest_float(t, src, channels, u, v), channels)
+    }
+    @inline(always)
+    fn store_premultiplied(mut dst: [f32], pixel: u64, color: simd<f32, 4>) {
+        std.simd.f32x4.store_slice(color, mut dst, pixel * 4)
+    }
+}
+
+impl Pixels for u8 {
+    @inline(always)
+    fn sample(
+        t: Transform,
+        src: [u8],
+        mut dst: [u8],
+        pixel: u64,
+        _channels: u64,
+        filter: i32,
+        u: f32,
+        v: f32
+    ) {
+        let w = t.src_width
+        let h = t.src_height
+        let word = if filter == FILTER_NEAREST {
+            nearest_byte(t, src, u, v)
+        } else if filter == FILTER_BILINEAR {
+            blender.imbuf.interp.bilinear_byte(src, w, h, u, v)
+        } else {
+            blender.imbuf.interp.cubic_byte(src, w, h, u, v, filter == FILTER_CUBIC_MITCHELL)
+        }
+        std.bytes.store_u32_le_slice(mut dst, pixel * 4, word)
+    }
+    @inline(always)
+    fn sample_premultiplied(t: Transform, src: [u8], _channels: u64, u: f32, v: f32) -> simd<f32, 4> {
+        let color = blender.imbuf.pixel.unpack_bytes(nearest_byte(t, src, u, v))
+        let alpha = std.simd.f32x4.lane(color, 3) * (1.0 / 255.0)
+        let scale = alpha * (1.0 / 255.0)
+        std.simd.f32x4.mul(color, std.simd.f32x4.from_array([scale, scale, scale, 1.0 / 255.0]))
+    }
+    @inline(always)
+    fn store_premultiplied(mut dst: [u8], pixel: u64, color: simd<f32, 4>) {
+        let straight = blender.imbuf.pixel.premultiplied_to_straight(color)
+        std.bytes.store_u32_le_slice(mut dst, pixel * 4, blender.imbuf.pixel.unit_floats_to_bytes(straight))
+    }
+}
+
+/// Fills rows with one sample at the center of each pixel.
+@inline(always)
+@overflow(wrap)
+priv fn sample_rows<T: Pixels + std.Copy>(
+    t: Transform,
+    src: [T],
+    mut dst: [T],
+    first_row: i32,
+    channels: u64,
+    filter: i32
+) {
+    let start_u = t.start_u + t.add_x_u * 0.5 + t.add_y_u * 0.5
+    let start_v = t.start_v + t.add_x_v * 0.5 + t.add_y_v * 0.5
+    let rows = (dst.len() / 4 / t.dst_width.to_u64()).to_i32()
+    for row in 0..rows {
+        let y = (first_row + row).to_f32()
+        let row_u = start_u + y * t.add_y_u
+        let row_v = start_v + y * t.add_y_v
+        let first_pixel = row.to_u64() * t.dst_width.to_u64()
+        for x in t.first_x..t.first_x + t.count_x {
+            let u = row_u + x.to_f32() * t.add_x_u
+            let v = row_v + x.to_f32() * t.add_x_v
+            if is_cropped(t, u, v) {
+                continue
+            }
+            if t.mode == MODE_WRAP_REPEAT {
+                u = wrap_position(u, t.src_width)
+                v = wrap_position(v, t.src_height)
+            }
+            // Interpolation blends the pixels at `floor(uv)` and `floor(uv) + 1`.
+            if filter != FILTER_NEAREST {
+                u -= 0.5
+                v -= 0.5
+            }
+            let pixel = first_pixel + x.to_u64()
+            Pixels.sample(t, src, mut dst, pixel, channels, filter, u, v)
+        }
+    }
+}
+
+/// Samples along one axis of a pixel for the box filter: the length of the step, from 2 for some
+/// anti-aliasing when rotated, to 100 to limit the cost.
+@inline
+priv fn box_sample_count(step_u: f32, step_v: f32) -> i32 {
+    let length = std.f32.round((step_u * step_u + step_v * step_v).sqrt())
+    if length < 2.0 {
+        2
+    } else if length > 100.0 {
+        100
+    } else {
+        length.to_i32()
+    }
+}
+
+/// Fills rows with the average of many samples per pixel, premultiplied while adding them up.
+@inline(always)
+priv fn box_rows<T: Pixels + std.Copy>(t: Transform, src: [T], mut dst: [T], first_row: i32, channels: u64) {
+    let count_x = box_sample_count(t.add_x_u, t.add_x_v)
+    let count_y = box_sample_count(t.add_y_u, t.add_y_v)
+    let scale = 1.0 / (count_x * count_y).to_f32()
+    let sub_x_u = t.add_x_u / count_x.to_f32()
+    let sub_x_v = t.add_x_v / count_x.to_f32()
+    let sub_y_u = t.add_y_u / count_y.to_f32()
+    let sub_y_v = t.add_y_v / count_y.to_f32()
+    let rows = (dst.len() / 4 / t.dst_width.to_u64()).to_i32()
+    for row in 0..rows {
+        let y = (first_row + row).to_f32()
+        let row_u = t.start_u + y * t.add_y_u
+        let row_v = t.start_v + y * t.add_y_v
+        for x in t.first_x..t.first_x + t.count_x {
+            let pixel_u = row_u + x.to_f32() * t.add_x_u
+            let pixel_v = row_v + x.to_f32() * t.add_x_v
+            let sum = std.simd.f32x4.splat(0.0)
+            for sub_y in 0..count_y {
+                let fy = sub_y.to_f32() + 0.5
+                for sub_x in 0..count_x {
+                    let fx = sub_x.to_f32() + 0.5
+                    let u = pixel_u + (fx * sub_x_u + fy * sub_y_u)
+                    let v = pixel_v + (fx * sub_x_v + fy * sub_y_v)
+                    if is_cropped(t, u, v) {
+                        continue
+                    }
+                    if t.mode == MODE_WRAP_REPEAT {
+                        u = wrap_position(u, t.src_width)
+                        v = wrap_position(v, t.src_height)
+                    }
+                    sum = std.simd.f32x4.add(sum, Pixels.sample_premultiplied(t, src, channels, u, v))
+                }
+            }
+            let pixel = row.to_u64() * t.dst_width.to_u64() + x.to_u64()
+            let average = std.simd.f32x4.mul(sum, std.simd.f32x4.splat(scale))
+            Pixels.store_premultiplied(mut dst, pixel, average)
+        }
+    }
+}
+
+/// Constant filters and channel counts give each combination its own loop.
+@inline(always)
+priv fn fill_rows<T: Pixels + std.Copy>(
+    transform: Transform,
+    src: [T],
+    mut dst: [T],
+    first_row: i32,
+    channels: u64
+) {
+    // A local copy can stay in registers, while `transform` is read again after every write to `dst`.
+    let t = transform
+    if t.dst_width <= 0 {
+        return
+    }
+    if t.filter == FILTER_NEAREST {
+        sample_rows(t, src, mut dst, first_row, channels, FILTER_NEAREST)
+    } else if t.filter == FILTER_BILINEAR {
+        sample_rows(t, src, mut dst, first_row, channels, FILTER_BILINEAR)
+    } else if t.filter == FILTER_CUBIC_BSPLINE {
+        sample_rows(t, src, mut dst, first_row, channels, FILTER_CUBIC_BSPLINE)
+    } else if t.filter == FILTER_CUBIC_MITCHELL {
+        sample_rows(t, src, mut dst, first_row, channels, FILTER_CUBIC_MITCHELL)
+    } else if t.filter == FILTER_BOX {
+        box_rows(t, src, mut dst, first_row, channels)
+    }
+}
+
+/// Fills whole destination rows. `first_row` is the image row at the start of `dst`.
+pub fn fill_float_rows(t: Transform, src: [f32], mut dst: [f32], first_row: i32, channels: i32) {
+    if channels == 1 {
+        fill_rows(t, src, mut dst, first_row, 1)
+    } else if channels == 2 {
+        fill_rows(t, src, mut dst, first_row, 2)
+    } else if channels == 3 {
+        fill_rows(t, src, mut dst, first_row, 3)
+    } else if channels == 4 {
+        fill_rows(t, src, mut dst, first_row, 4)
+    }
+}
+
+pub fn fill_byte_rows(t: Transform, src: [u8], mut dst: [u8], first_row: i32) {
+    fill_rows(t, src, mut dst, first_row, 4)
+}
+
+/// A line along one edge of the source, one pixel per step.
+@derive(Copy)
+priv struct Edge {
+    x: f32
+    y: f32
+    dx: f32
+    dy: f32
+    length: f32
+    is_steep: bool
+}
+
+/// The edge to smooth, or `.None` when it is so short or straight that it would not change.
+priv fn find_edge(t: Transform, i: u64) -> Option<Edge> {
+    let next = (i + 1) % 4
+    let x = t.corners[i * 2]
+    let y = t.corners[i * 2 + 1]
+    let dx = t.corners[next * 2] - x
+    let dy = t.corners[next * 2 + 1] - y
+    let abs_x = dx.abs()
+    let abs_y = dy.abs()
+    let length = if abs_x < abs_y { abs_y } else { abs_x }
+    if length < 1.0 {
+        return .None
+    }
+    let is_steep = length == abs_y
+    // It is very common to have strips that are not rotated.
+    let across = if is_steep { abs_x } else { abs_y }
+    let start = if is_steep { x } else { y }
+    if across < 1.0e-6 && (start - std.f32.round(start)).abs() < 1.0e-2 {
+        return .None
+    }
+    .Some(Edge { x, y, dx: dx / length, dy: dy / length, length, is_steep })
+}
+
+/// Pixel that step `i` of the edge covers, and how much, or `.None` outside the image.
+///
+/// The coverage is very approximate: the distance to the pixel, adjusted for the direction of the
+/// edge. Only half of the pixels that should be smoothed get here, the others are outside the
+/// source. Squaring gives more range, and looks a bit nicer that way.
+@inline(always)
+priv fn edge_pixel(t: Transform, edge: Edge, i: i32) -> Option<(u64, f32)> {
+    let x = edge.x + i.to_f32() * edge.dx
+    let y = edge.y + i.to_f32() * edge.dy
+    let xi = blender.imbuf.pixel.to_int(x)
+    let yi = blender.imbuf.pixel.to_int(y)
+    if xi < 0 || xi >= t.dst_width || yi < 0 || yi >= t.dst_height {
+        return .None
+    }
+    let coverage = if edge.is_steep { (xi.to_f32() - x).abs() } else { (yi.to_f32() - y).abs() }
+    if (edge.is_steep && edge.dy < 0.0) || (!edge.is_steep && edge.dx > 0.0) {
+        coverage = 1.0 - coverage
+    }
+    coverage = if coverage < 0.0 {
+        0.0
+    } else if coverage > 1.0 {
+        1.0
+    } else {
+        coverage
+    }
+    .Some((yi.to_u64() * t.dst_width.to_u64() + xi.to_u64(), coverage * coverage))
+}
+
+/// Fades the pixels along the edges of the source, to smooth them.
+pub fn smooth_float_edges(t: Transform, mut dst: [f32]) {
+    for side in 0..4 {
+        let .Some(edge) = find_edge(t, side) else { continue }
+        let i: i32 = 0
+        while i.to_f32() < edge.length {
+            if edge_pixel(t, edge, i) is .Some(hit) {
+                for c in 0..4 {
+                    dst[hit.0 * 4 + c] = dst[hit.0 * 4 + c] * hit.1
+                }
+            }
+            i += 1
+        }
+    }
+}
+
+pub fn smooth_byte_edges(t: Transform, mut dst: [u8]) {
+    for side in 0..4 {
+        let .Some(edge) = find_edge(t, side) else { continue }
+        let i: i32 = 0
+        while i.to_f32() < edge.length {
+            if edge_pixel(t, edge, i) is .Some(hit) {
+                dst[hit.0 * 4 + 3] = (dst[hit.0 * 4 + 3].to_f32() * hit.1).to_u8()
+            }
+            i += 1
+        }
+    }
+}
+
+@export("bld_transform_fit_to_crop")
+pub fn export_fit_to_crop(mut t: Transform, inverse: [f32]) {
+    fit_to_crop(mut t, inverse)
+}
+
+@export("bld_transform_fill_float_rows")
+pub fn export_fill_float_rows(t: Transform, src: [f32], mut dst: [f32], first_row: i32, channels: i32) {
+    fill_float_rows(t, src, mut dst, first_row, channels)
+}
+
+@export("bld_transform_fill_byte_rows")
+pub fn export_fill_byte_rows(t: Transform, src: [u8], mut dst: [u8], first_row: i32) {
+    fill_byte_rows(t, src, mut dst, first_row)
+}
+
+@export("bld_transform_smooth_float_edges")
+pub fn export_smooth_float_edges(t: Transform, mut dst: [f32]) {
+    smooth_float_edges(t, mut dst)
+}
+
+@export("bld_transform_smooth_byte_edges")
+pub fn export_smooth_byte_edges(t: Transform, mut dst: [u8]) {
+    smooth_byte_edges(t, mut dst)
+}
