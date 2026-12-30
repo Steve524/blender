@@ -71,56 +71,10 @@ priv fn delim_of(codepoint: u32) -> Delim {
 }
 
 // ---------------------------------------------------------------------------
-// UTF-8. Text is read only as far as C++ would read it, which can be past the length for a
-// character that is cut off. That is why the slices are a little longer than the text.
-
-const ERR: u32 = 0xffffffff
-
-priv fn at(text: [u8], i: u64) -> u8 { if i < text.len() { text[i] } else { 0 } }
-
-priv fn is_continuation(c: u8) -> bool { (c & 0xc0) == 0x80 }
-
-/// Decodes the character at `i`, or gives `ERR`. At most `limit` bytes belong to it.
-priv fn decode(text: [u8], i: u64, limit: u64) -> u32 {
-    let c = at(text, i)
-    if c < 128 {
-        return c.to_u32()
-    }
-    let size: u64 = 0
-    let result: u32 = 0
-    if (c & 0xe0) == 0xc0 {
-        size = 2
-        result = (c & 0x1f).to_u32()
-    } else if (c & 0xf0) == 0xe0 {
-        size = 3
-        result = (c & 0x0f).to_u32()
-    } else if (c & 0xf8) == 0xf0 {
-        size = 4
-        result = (c & 0x07).to_u32()
-    } else {
-        return ERR
-    }
-    if size > limit {
-        return ERR
-    }
-    for k in 1..size {
-        let next = at(text, i + k)
-        if !is_continuation(next) {
-            return ERR
-        }
-        result = (result << 6) | (next & 0x3f).to_u32()
-    }
-    // Reject overlong forms, UTF-16 surrogates and code-points above U+10FFFF.
-    let ok = match size {
-        2 => result >= 0x80
-        3 => result >= 0x800 && (result < 0xd800 || result > 0xdfff)
-        _ => result >= 0x10000 && result <= 0x10ffff
-    }
-    if ok { result } else { ERR }
-}
-
-// ---------------------------------------------------------------------------
 // The two kinds of text.
+//
+// UTF-8 is read only as far as C++ would read it, which can be past the length for a character that
+// is cut off. That is why the slices are a little longer than the text.
 
 priv enum Chars {
     Utf8(view [u8])
@@ -144,7 +98,7 @@ priv fn text_utf32(text: [u32], size: u64, width_fn: u64) -> Text from { text } 
 
 priv fn is_zero_width(codepoint: u32, width_fn: u64) -> bool needs { Width } {
     // Bytes that are not valid UTF-8 are shown.
-    codepoint != ERR && Width.columns(width_fn, codepoint) == 0
+    codepoint != blender.utf8.ERR && Width.columns(width_fn, codepoint) == 0
 }
 
 priv fn next_utf8(s: [u8], size: u64, width_fn: u64, mut pos: u64) needs { Width } {
@@ -152,13 +106,13 @@ priv fn next_utf8(s: [u8], size: u64, width_fn: u64, mut pos: u64) needs { Width
     let end = size + 1
     let i = pos
     while true {
-        if i < end && at(s, i) != 0 {
+        if i < end && blender.utf8.at(s, i) != 0 {
             i += 1
-            while i < end && is_continuation(at(s, i)) {
+            while i < end && blender.utf8.is_continuation(blender.utf8.at(s, i)) {
                 i += 1
             }
         }
-        if i >= end || at(s, i) == 0 || !is_zero_width(decode(s, i, 4), width_fn) {
+        if i >= end || blender.utf8.at(s, i) == 0 || !is_zero_width(blender.utf8.decode(s, i, blender.utf8.MAX), width_fn) {
             break
         }
     }
@@ -194,10 +148,10 @@ priv fn move_prev(t: Text, mut pos: u64) -> bool needs { Width } {
             }
             while true {
                 pos -= 1
-                while pos > 0 && is_continuation(at(s, pos)) {
+                while pos > 0 && blender.utf8.is_continuation(blender.utf8.at(s, pos)) {
                     pos -= 1
                 }
-                if pos == 0 || !is_zero_width(decode(s, pos, 4), t.width_fn) {
+                if pos == 0 || !is_zero_width(blender.utf8.decode(s, pos, blender.utf8.MAX), t.width_fn) {
                     break
                 }
             }
@@ -214,7 +168,7 @@ priv fn move_prev(t: Text, mut pos: u64) -> bool needs { Width } {
 
 priv fn delim_at(t: Text, pos: u64) -> Delim {
     match t.chars {
-        .Utf8(s) => delim_of(if pos < t.size { decode(s, pos, t.size - pos) } else { ERR })
+        .Utf8(s) => delim_of(if pos < t.size { blender.utf8.decode(s, pos, t.size - pos) } else { blender.utf8.ERR })
         .Utf32(s) => delim_of(s[pos])
     }
 }
