@@ -1,0 +1,355 @@
+// SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-uses: source/blender/blenlib/intern/math_geom.cc@18e763eadcaa9fb8e9cdccab7c145f61647707d0
+
+/// Lines, triangles and planes, with the same rounding as the C++ functions named in the comments.
+namespace blender.geom3
+
+const EPSILON: f32 = std.f32.EPSILON
+
+@inline
+priv fn clamp(v: f32, min: f32, max: f32) -> f32 {
+    if v < min { min } else if v > max { max } else { v }
+}
+
+/// `normal_tri_v3`
+pub fn tri_normal(a: blender.vec3.V3, b: blender.vec3.V3, c: blender.vec3.V3) -> blender.vec3.V3 {
+    a.sub(b).cross(b.sub(c)).normalized()
+}
+
+/// `mid_v3_v3v3v3`
+pub fn tri_center(a: blender.vec3.V3, b: blender.vec3.V3, c: blender.vec3.V3) -> blender.vec3.V3 {
+    blender.vec3.V3 { x: (a.x + b.x + c.x) / 3.0, y: (a.y + b.y + c.y) / 3.0, z: (a.z + b.z + c.z) / 3.0 }
+}
+
+/// `closest_to_line_v3`
+pub fn closest_on_line(p: blender.vec3.V3, l1: blender.vec3.V3, l2: blender.vec3.V3) -> blender.vec3.V3 {
+    let u = l2.sub(l1)
+    if u.is_zero() { l1 } else { l1.madd(u, u.dot(p.sub(l1)) / u.dot(u)) }
+}
+
+/// `line_point_factor_v3`
+pub fn line_factor(p: blender.vec3.V3, l1: blender.vec3.V3, l2: blender.vec3.V3) -> f32 {
+    let u = l2.sub(l1)
+    let len_sq = u.dot(u)
+    if len_sq > 0.0 { u.dot(p.sub(l1)) / len_sq } else { 0.0 }
+}
+
+/// `point_in_slice_seg`: true when the closest point on the line is between `l1` and `l2`.
+pub fn beside_segment(p: blender.vec3.V3, l1: blender.vec3.V3, l2: blender.vec3.V3) -> bool {
+    let normal = l2.sub(l1)
+    let h = normal.dot(p.sub(l1)) / normal.dot(normal)
+    !(h < 0.0 || h > 1.0)
+}
+
+/// `isect_line_plane_v3`
+pub fn line_plane(l1: blender.vec3.V3, l2: blender.vec3.V3, plane_co: blender.vec3.V3, plane_no: blender.vec3.V3) -> Option<blender.vec3.V3> {
+    let u = l2.sub(l1)
+    let dot = plane_no.dot(u)
+    if !(dot.abs() > EPSILON) {
+        return .None
+    }
+    .Some(l1.madd(u, -plane_no.dot(l1.sub(plane_co)) / dot))
+}
+
+/// `isect_ray_tri_v3`, returns the distance or a negative number.
+pub fn ray_tri(origin: blender.vec3.V3, direction: blender.vec3.V3, v0: blender.vec3.V3, v1: blender.vec3.V3, v2: blender.vec3.V3) -> f32 {
+    let epsilon: f32 = 0.00000001
+    let e1 = v1.sub(v0)
+    let e2 = v2.sub(v0)
+    let p = direction.cross(e2)
+    let a = e1.dot(p)
+    if a > -epsilon && a < epsilon {
+        return -1.0
+    }
+    let f = 1.0 / a
+    let s = origin.sub(v0)
+    let u = f * s.dot(p)
+    if u < 0.0 || u > 1.0 {
+        return -1.0
+    }
+    let q = s.cross(e1)
+    let v = f * direction.dot(q)
+    if v < 0.0 || u + v > 1.0 {
+        return -1.0
+    }
+    let lambda = f * e2.dot(q)
+    if lambda < 0.0 { -1.0 } else { lambda }
+}
+
+/// `closest_on_tri_to_point_v3`
+///
+/// Adapted from "Real-Time Collision Detection" by Christer Ericson,
+/// published by Morgan Kaufmann Publishers, copyright 2005 Elsevier Inc.
+pub fn closest_on_tri(p: blender.vec3.V3, v1: blender.vec3.V3, v2: blender.vec3.V3, v3: blender.vec3.V3) -> blender.vec3.V3 {
+    // Outside of the first corner.
+    let ab = v2.sub(v1)
+    let ac = v3.sub(v1)
+    let ap = p.sub(v1)
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return v1
+    }
+    // Outside of the second corner.
+    let bp = p.sub(v2)
+    let d3 = ab.dot(bp)
+    let d4 = ac.dot(bp)
+    if d3 >= 0.0 && d4 <= d3 {
+        return v2
+    }
+    // On the first edge.
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let ab_squared = d1 - d3
+        return if ab_squared == 0.0 { v1 } else { v1.madd(ab, d1 / ab_squared) }
+    }
+    // Outside of the third corner.
+    let cp = p.sub(v3)
+    let d5 = ab.dot(cp)
+    let d6 = ac.dot(cp)
+    if d6 >= 0.0 && d5 <= d6 {
+        return v3
+    }
+    // On the third edge.
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let ac_squared = d2 - d6
+        return if ac_squared == 0.0 { v1 } else { v1.madd(ac, d2 / ac_squared) }
+    }
+    // On the second edge.
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 {
+        let bc_squared = (d4 - d3) + (d5 - d6)
+        return if bc_squared == 0.0 { v2 } else { v3.sub(v2).scale((d4 - d3) / bc_squared).add(v2) }
+    }
+    // Inside.
+    let denom = 1.0 / (va + vb + vc)
+    v1.madd(ab, vb * denom).add(ac.scale(vc * denom))
+}
+
+@derive(Copy)
+pub struct Pair {
+    pub a: blender.vec3.V3
+    pub b: blender.vec3.V3
+}
+
+/// `isect_seg_seg_v3`: the closest points on two segments.
+pub fn closest_on_segments(a0: blender.vec3.V3, a1: blender.vec3.V3, b0: blender.vec3.V3, b1: blender.vec3.V3) -> Pair {
+    let a_dir = a1.sub(a0)
+    let b_dir = b1.sub(b0)
+    let a0b0 = b0.sub(a0)
+    let crs_ab = b_dir.cross(a_dir)
+    let nlen = crs_ab.dot(crs_ab)
+    let fac_a: f32 = 0.0
+    let fac_b: f32 = 0.0
+    if nlen == 0.0 {
+        // Parallel, any point between the closest parts will do.
+        let len_a = a_dir.dot(a_dir)
+        let len_b = b_dir.dot(b_dir)
+        if len_a != 0.0 {
+            fac_a = (clamp(a0b0.dot(a_dir), 0.0, len_a) + clamp(b1.sub(a0).dot(a_dir), 0.0, len_a)) / (2.0 * len_a)
+        }
+        if len_b != 0.0 {
+            fac_b = (clamp(-a0b0.dot(b_dir), 0.0, len_b) + clamp(-b0.sub(a1).dot(b_dir), 0.0, len_b)) / (2.0 * len_b)
+        }
+    } else {
+        let c = crs_ab.sub(a0b0)
+        fac_a = clamp(c.cross(b_dir).dot(crs_ab) / nlen, 0.0, 1.0)
+        fac_b = clamp(c.cross(a_dir).dot(crs_ab) / nlen, 0.0, 1.0)
+    }
+    Pair { a: a0.madd(a_dir, fac_a), b: b0.madd(b_dir, fac_b) }
+}
+
+/// `double[3]`
+@derive(Copy)
+pub struct D3 {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+/// `sub_v3db_v3fl_v3fl`
+@inline
+pub fn sub_d(a: blender.vec3.V3, b: blender.vec3.V3) -> D3 {
+    D3 { x: a.x.to_f64() - b.x.to_f64(), y: a.y.to_f64() - b.y.to_f64(), z: a.z.to_f64() - b.z.to_f64() }
+}
+
+@inline
+pub fn D3.dot(a: D3, b: D3) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+/// `dot_v3db_v3fl`
+@inline
+pub fn D3.dot_f(a: D3, b: blender.vec3.V3) -> f64 {
+    a.x * b.x.to_f64() + a.y * b.y.to_f64() + a.z * b.z.to_f64()
+}
+
+@inline
+pub fn D3.cross(a: D3, b: D3) -> D3 {
+    D3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+
+@derive(Copy)
+priv struct Plane {
+    normal: D3
+    d: f64
+}
+
+@inline
+priv fn plane_of(t: [blender.vec3.V3; 3]) -> Plane {
+    let normal = sub_d(t[0], t[1]).cross(sub_d(t[2], t[1]))
+    Plane { normal, d: -normal.dot_f(t[1]) }
+}
+
+/// Distance of each corner to a plane.
+@inline
+priv fn Plane.sides(p: Plane, t: [blender.vec3.V3; 3]) -> blender.vec3.V3 {
+    blender.vec3.V3 {
+        x: (p.normal.dot_f(t[0]) + p.d).to_f32(),
+        y: (p.normal.dot_f(t[1]) + p.d).to_f32(),
+        z: (p.normal.dot_f(t[2]) + p.d).to_f32(),
+    }
+}
+
+/// Both aren't zero, and are on the same side.
+@inline
+priv fn same_side(a: f32, b: f32) -> bool {
+    a != 0.0 && b != 0.0 && (a < 0.0) == (b < 0.0)
+}
+
+/// The part of a triangle on the line that intersects the planes of both triangles.
+@derive(Copy)
+priv struct Range {
+    min: f32
+    max: f32
+    at_min: blender.vec3.V3
+    at_max: blender.vec3.V3
+}
+
+priv fn range_on_line(line: D3, t: [blender.vec3.V3; 3], side: blender.vec3.V3) -> Range {
+    // Rearrange the triangle so that the corner that is alone on one side is `b`.
+    let a = t[0]
+    let b = t[1]
+    let c = t[2]
+    let sa = side.x
+    let sb = side.y
+    let sc = side.z
+    if same_side(side.x, side.y) {
+        a = t[1]
+        b = t[2]
+        c = t[0]
+        sa = side.y
+        sb = side.z
+        sc = side.x
+    } else if same_side(side.y, side.z) {
+        a = t[2]
+        b = t[0]
+        c = t[1]
+        sa = side.z
+        sb = side.x
+        sc = side.y
+    }
+    let dot_b = line.dot_f(b)
+    if sb == 0.0 {
+        return Range { min: dot_b.to_f32(), max: dot_b.to_f32(), at_min: b, at_max: b }
+    }
+    let fac0 = sb / (sb - sa)
+    let fac1 = sb / (sb - sc)
+    let offset0 = fac0.to_f64() * (line.dot_f(a) - dot_b)
+    let offset1 = fac1.to_f64() * (line.dot_f(c) - dot_b)
+    if offset0 > offset1 {
+        return Range { min: (dot_b + offset1).to_f32(), max: (dot_b + offset0).to_f32(), at_min: b.interp(c, fac1), at_max: b.interp(a, fac0) }
+    }
+    Range { min: (dot_b + offset0).to_f32(), max: (dot_b + offset1).to_f32(), at_min: b.interp(a, fac0), at_max: b.interp(c, fac1) }
+}
+
+/// `isect_tri_tri_v3_ex`: where two triangles intersect.
+@derive(Copy)
+pub struct TriTri {
+    pub found: bool
+    pub a: blender.vec3.V3
+    pub b: blender.vec3.V3
+    /// How many edges of the first triangle go through the second one.
+    pub edge_count: i32
+}
+
+pub fn tri_tri(tri_a: [blender.vec3.V3; 3], tri_b: [blender.vec3.V3; 3]) -> TriTri {
+    let none = TriTri { found: false, a: blender.vec3.ZERO, b: blender.vec3.ZERO, edge_count: 0 }
+    let plane_a = plane_of(tri_a)
+    let side_b = plane_a.sides(tri_b)
+    // Triangles in the same plane aren't supported.
+    if side_b.is_zero() || same_side(side_b.x, side_b.y) && same_side(side_b.x, side_b.z) {
+        return none
+    }
+    let plane_b = plane_of(tri_b)
+    let side_a = plane_b.sides(tri_a)
+    if same_side(side_a.x, side_a.y) && same_side(side_a.x, side_a.z) {
+        return none
+    }
+    let line = plane_a.normal.cross(plane_b.normal)
+    let r0 = range_on_line(line, tri_a, side_a)
+    let r1 = range_on_line(line, tri_b, side_b)
+    if !(r0.max > r1.min && r0.min < r1.max) {
+        return none
+    }
+    // The two points in the middle are the intersection. (B--C from A--B--C--D)
+    if r0.min >= r1.min {
+        if r0.max <= r1.max {
+            return TriTri { found: true, a: r0.at_min, b: r0.at_max, edge_count: 2 }
+        }
+        return TriTri { found: true, a: r0.at_min, b: r1.at_max, edge_count: 1 }
+    }
+    if r0.max <= r1.max {
+        return TriTri { found: true, a: r0.at_max, b: r1.at_min, edge_count: 1 }
+    }
+    TriTri { found: true, a: r1.at_min, b: r1.at_max, edge_count: 0 }
+}
+
+priv fn point_in_slice(p: blender.vec3.V3, v1: blender.vec3.V3, l1: blender.vec3.V3, l2: blender.vec3.V3) -> bool {
+    let q = closest_on_line(v1, l1, l2).sub(v1)
+    let q_squared = q.dot(q)
+    if q_squared == 0.0 {
+        return false
+    }
+    let h = q.dot(p.sub(v1)) / q_squared
+    h >= 0.0 && h <= 1.0
+}
+
+/// `isect_point_tri_prism_v3`
+pub fn in_tri_prism(p: blender.vec3.V3, v1: blender.vec3.V3, v2: blender.vec3.V3, v3: blender.vec3.V3) -> bool {
+    point_in_slice(p, v1, v2, v3) && point_in_slice(p, v2, v3, v1) && point_in_slice(p, v3, v1, v2)
+}
+
+/// `isect_line_segment_tri_v3`, returns the factor along the segment or a negative number.
+pub fn segment_tri(p1: blender.vec3.V3, p2: blender.vec3.V3, v0: blender.vec3.V3, v1: blender.vec3.V3, v2: blender.vec3.V3) -> f32 {
+    let e1 = v1.sub(v0)
+    let e2 = v2.sub(v0)
+    let d = p2.sub(p1)
+    let p = d.cross(e2)
+    let a = e1.dot(p)
+    if a == 0.0 {
+        return -1.0
+    }
+    let f = 1.0 / a
+    let s = p1.sub(v0)
+    let u = f * s.dot(p)
+    if u < 0.0 || u > 1.0 {
+        return -1.0
+    }
+    let q = s.cross(e1)
+    let v = f * d.dot(q)
+    if v < 0.0 || u + v > 1.0 {
+        return -1.0
+    }
+    let lambda = f * e2.dot(q)
+    if lambda < 0.0 || lambda > 1.0 { -1.0 } else { lambda }
+}
+
+@inline
+pub fn segment_hits_tri(p1: blender.vec3.V3, p2: blender.vec3.V3, v0: blender.vec3.V3, v1: blender.vec3.V3, v2: blender.vec3.V3) -> bool {
+    !(segment_tri(p1, p2, v0, v1, v2) < 0.0)
+}
