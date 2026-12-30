@@ -1,0 +1,161 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/io/ply/importer/ply_import.cc@79f35a31fe0d33c456399fce23e1e7f8acc0c5e3
+// port-uses: source/blender/io/ply/intern/ply_data.hh@1b540443959d58a99b2f0f6db970818cf09acfd6
+
+/// Parses the header of PLY files. C++ keeps the list of elements, and makes the objects.
+namespace blender.io.ply_header
+
+/// What a line of the header says.
+@repr(C)
+pub struct Line {
+    kind: i32
+    /// `PlyFormatType` of a format, or `PlyDataTypes` of a property.
+    value_type: i32
+    /// `PlyDataTypes`, or none when the property is not a list.
+    count_type: i32
+    /// The number of rows of an element.
+    count: i32
+    name_start: u64
+    name_end: u64
+}
+
+const KIND_OTHER: i32 = 0
+const KIND_FORMAT: i32 = 1
+const KIND_ELEMENT: i32 = 2
+const KIND_PROPERTY: i32 = 3
+const KIND_END: i32 = 4
+
+// What went wrong. C++ has the messages, in this order.
+const OK: i32 = 0
+const ERROR_NOT_PLY: i32 = 1
+const ERROR_FORMAT: i32 = 2
+const ERROR_COUNT: i32 = 3
+const ERROR_NO_ELEMENT: i32 = 4
+const ERROR_NO_END: i32 = 5
+
+const FORMAT_ASCII: i32 = 0
+const FORMAT_BINARY_LE: i32 = 1
+const FORMAT_BINARY_BE: i32 = 2
+
+const TYPE_NONE: i32 = 0
+const TYPE_CHAR: i32 = 1
+const TYPE_UCHAR: i32 = 2
+const TYPE_SHORT: i32 = 3
+const TYPE_USHORT: i32 = 4
+const TYPE_INT: i32 = 5
+const TYPE_UINT: i32 = 6
+const TYPE_FLOAT: i32 = 7
+const TYPE_DOUBLE: i32 = 8
+
+/// Moves past `keyword` if the text continues with it.
+priv fn parse_keyword(text: [u8], mut i: u64, keyword: [u8]) -> bool {
+    if text.len() - i < keyword.len() || !std.bytes.eq(text[i..i + keyword.len()], keyword) {
+        return false
+    }
+    i += keyword.len()
+    true
+}
+
+priv fn skip_space(text: [u8], mut i: u64) {
+    while i < text.len() && blender.io.numbers.is_whitespace(text[i]) {
+        i += 1
+    }
+}
+
+/// Moves past the space and the word after it. Returns where the word starts.
+priv fn next_word(text: [u8], mut i: u64) -> u64 {
+    skip_space(text, mut i)
+    let start = i
+    while i < text.len() && !blender.io.numbers.is_whitespace(text[i]) {
+        i += 1
+    }
+    start
+}
+
+priv fn parse_type(text: [u8], mut i: u64) -> i32 {
+    let start = next_word(text, mut i)
+    let word = text[start..i]
+    if std.bytes.eq(word, b"uchar") || std.bytes.eq(word, b"uint8") {
+        TYPE_UCHAR
+    } else if std.bytes.eq(word, b"char") || std.bytes.eq(word, b"int8") {
+        TYPE_CHAR
+    } else if std.bytes.eq(word, b"ushort") || std.bytes.eq(word, b"uint16") {
+        TYPE_USHORT
+    } else if std.bytes.eq(word, b"short") || std.bytes.eq(word, b"int16") {
+        TYPE_SHORT
+    } else if std.bytes.eq(word, b"uint") || std.bytes.eq(word, b"uint32") {
+        TYPE_UINT
+    } else if std.bytes.eq(word, b"int") || std.bytes.eq(word, b"int32") {
+        TYPE_INT
+    } else if std.bytes.eq(word, b"float") || std.bytes.eq(word, b"float32") {
+        TYPE_FLOAT
+    } else if std.bytes.eq(word, b"double") || std.bytes.eq(word, b"float64") {
+        TYPE_DOUBLE
+    } else {
+        TYPE_NONE
+    }
+}
+
+/// Whether the first line is the one of a PLY file.
+@export("bld_ply_import_is_ply")
+pub fn is_ply(text: [u8]) -> i32 { if std.bytes.eq(text, b"ply") { OK } else { ERROR_NOT_PLY } }
+
+/// Parses one of the other lines. `has_element` is whether there was an element before it.
+@export("bld_ply_import_header_line")
+pub fn header_line(text: [u8], has_element: bool, mut line: Line) -> i32 {
+    let i: u64 = 0
+    line.kind = KIND_OTHER
+    if parse_keyword(text, mut i, b"format") {
+        line.kind = KIND_FORMAT
+        skip_space(text, mut i)
+        if parse_keyword(text, mut i, b"ascii") {
+            line.value_type = FORMAT_ASCII
+        } else if parse_keyword(text, mut i, b"binary_big_endian") {
+            line.value_type = FORMAT_BINARY_BE
+        } else if parse_keyword(text, mut i, b"binary_little_endian") {
+            line.value_type = FORMAT_BINARY_LE
+        } else {
+            return ERROR_FORMAT
+        }
+    } else if parse_keyword(text, mut i, b"element") {
+        line.kind = KIND_ELEMENT
+        line.name_start = next_word(text, mut i)
+        line.name_end = i
+        let start = next_word(text, mut i)
+        let count = blender.io.numbers.read_i32(text[start..i], 0, false, false)
+        if !count.ok || count.next != i - start || count.value < 0 {
+            return ERROR_COUNT
+        }
+        line.count = count.value
+    } else if parse_keyword(text, mut i, b"property") {
+        if !has_element {
+            return ERROR_NO_ELEMENT
+        }
+        line.kind = KIND_PROPERTY
+        line.count_type = TYPE_NONE
+        let is_unknown_list = false
+        skip_space(text, mut i)
+        if parse_keyword(text, mut i, b"list") {
+            line.count_type = parse_type(text, mut i)
+            is_unknown_list = line.count_type == TYPE_NONE
+        }
+        line.value_type = parse_type(text, mut i)
+        if is_unknown_list {
+            // Still a list, but of unknown type. So it can't be read from binary files, like other
+            // unknown types, while text files don't need the type.
+            line.count_type = TYPE_UINT
+            line.value_type = TYPE_NONE
+        }
+        line.name_start = next_word(text, mut i)
+        line.name_end = i
+    } else if parse_keyword(text, mut i, b"end_header") {
+        line.kind = KIND_END
+    } else if text.len() == 0 || (text[0] >= '0' && text[0] <= '9') || text[0] == '-' {
+        // A value, so the header has no end.
+        return ERROR_NO_END
+    }
+    OK
+}
