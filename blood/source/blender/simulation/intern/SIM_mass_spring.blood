@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-of: source/blender/simulation/intern/SIM_mass_spring.cc@c9dcefa67e210f11321ec673bc395bf88249442e
+// port-uses: source/blender/blenkernel/BKE_cloth.hh@f20263c225ecf104565d403a6973f795fbf547de
+// port-uses: source/blender/blenlib/BLI_linklist.hh@3a4ef026431d753ed51a031a90c9853144badaa2
 
 // Cloth and hair simulation steps, on top of the solver in `implicit_blender.blood`.
 //

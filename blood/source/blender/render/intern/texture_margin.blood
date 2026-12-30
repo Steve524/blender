@@ -1,0 +1,508 @@
+// SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/render/intern/texture_margin.cc@d5db7db25d3f5a313d959db9ff2051ba065533f9
+// port-uses: source/blender/blenlib/BLI_math_interp.hh@50e9c54befcffa9b847fc62e281d8222c41567b9
+// port-uses: source/blender/blenlib/intern/math_interp.cc@e1843c9b27da6946a3ea5b1604604c5a76de9a48
+
+// Fills the pixels around UV islands with the pixels across the UV seam.
+//
+// A map has a `u32` for each pixel. Faces are stored as their index. Around them, the shortest way
+// to a face is stored: the top bit is set, the bottom 4 bits have the direction, and the rest has
+// the distance. Anything else is `EMPTY`.
+
+namespace blender.render.texture_margin
+
+const EMPTY: u32 = 0xffffffff
+const TOP_BIT: u32 = 0x80000000
+
+const DIRECTIONS: [[i32; 2]; 8] = [[-1, 0], [-1, -1], [0, -1], [1, -1], [1, 0], [1, 1], [0, 1], [-1, 1]]
+const DISTANCES: [i32; 8] = [2, 3, 2, 3, 2, 3, 2, 3]
+
+/// How many faces away to look. Further than that, too many rounding errors add up.
+const MAX_FACE_STEPS: u32 = 3
+
+@inline
+priv fn way(distance: i32, direction: u64) -> u32 {
+    (distance.to_u32() << 4).wrapping_add(TOP_BIT).wrapping_add(direction.to_u32())
+}
+
+@inline
+priv fn is_way(value: u32) -> bool { value & TOP_BIT != 0 }
+
+@inline
+priv fn way_distance(value: u32) -> u32 { (value ^ TOP_BIT) >> 4 }
+
+@inline
+priv fn way_direction(value: u32) -> u64 { (value & 7).to_u64() }
+
+@inline
+priv fn map_index(x: i32, y: i32, width: i32) -> u64 { y.to_u64() * width.to_u64() + x.to_u64() }
+
+@inline
+priv fn is_inside(x: i32, y: i32, width: i32, height: i32) -> bool {
+    x >= 0 && y >= 0 && x < width && y < height
+}
+
+@inline
+priv fn map_get(map: [u32], x: i32, y: i32, width: i32, height: i32) -> u32 {
+    if is_inside(x, y, width, height) { map[map_index(x, y, width)] } else { EMPTY }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Faces
+
+/// Stores the faces of all triangles in the map. A new mask gets marked, an existing one decides
+/// which pixels are stored.
+pub fn rasterize(
+    corners: [[f32; 2]],
+    tri_faces: [i32],
+    width: i32,
+    height: i32,
+    conservative: bool,
+    is_new_mask: bool,
+    mut map: [u32],
+    mut mask: [u8]
+) {
+    let spans = blender.render.zspan.Spans.new(width, height)
+    if conservative {
+        for i in 0..tri_faces.len() {
+            let face = tri_faces[i].to_u32()
+            for k in 0u64..3 {
+                let from: [f32; 2] = corners[i * 3 + k]
+                let to: [f32; 2] = corners[i * 3 + (k + 1) % 3]
+                let line = blender.render.zspan.line(from, to, height)
+                for y in line.y_min..line.y_max + 1 {
+                    store_row(line.row(y, width), y, width, face, is_new_mask, mut map, mut mask)
+                }
+            }
+        }
+    }
+    for i in 0..tri_faces.len() {
+        let face = tri_faces[i].to_u32()
+        let t = spans.triangle(corners[i * 3], corners[i * 3 + 1], corners[i * 3 + 2])
+        for y in t.y_min..t.y_max + 1 {
+            store_row(spans.row(t, y), y, width, face, is_new_mask, mut map, mut mask)
+        }
+    }
+}
+
+@inline
+priv fn store_row(
+    row: blender.render.zspan.Row,
+    y: i32,
+    width: i32,
+    face: u32,
+    is_new_mask: bool,
+    mut map: [u32],
+    mut mask: [u8]
+) {
+    for x in row.x0..row.x1 + 1 {
+        let i = map_index(x, y, width)
+        if is_new_mask {
+            mask[i] = 1
+            map[i] = face
+        } else if mask[i] != 0 {
+            map[i] = face
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Growing
+
+/// A pixel that can still be a shorter way for its neighbors.
+@derive(Copy)
+priv struct Active {
+    distance: i32
+    x: i32
+    y: i32
+}
+
+// A heap with the shortest distance first. It moves items exactly like `std::push_heap` and
+// `std::pop_heap`, because the order of items with the same distance changes the result.
+
+priv fn heap_up(mut heap: Vec<Active>, start: u64, item: Active) {
+    let hole = start
+    while hole > 0 {
+        let parent = (hole - 1) / 2
+        let other = heap[parent]
+        if !(other.distance > item.distance) {
+            break
+        }
+        heap[hole] = other
+        hole = parent
+    }
+    heap[hole] = item
+}
+
+priv fn heap_pop(mut heap: Vec<Active>) -> Active {
+    let first = heap[0]
+    let n = heap.len() - 1
+    let item = heap[n]
+    heap.truncate(n)
+    if n == 0 {
+        return first
+    }
+    let hole = 0u64
+    let child = 0u64
+    let last_parent = (n - 1) / 2
+    while child < last_parent {
+        child = child * 2 + 2
+        if heap[child].distance > heap[child - 1].distance {
+            child -= 1
+        }
+        heap[hole] = heap[child]
+        hole = child
+    }
+    if child == last_parent && n % 2 == 0 {
+        heap[hole] = heap[n - 1]
+        hole = n - 1
+    }
+    heap_up(mut heap, hole, item)
+    first
+}
+
+/// Grows a border around the faces with Dijkstra's algorithm. Each pixel gets the direction of the
+/// shortest way to a face.
+pub fn grow(margin: i32, width: i32, height: i32, mut map: [u32]) {
+    let active: Vec<Active> = []
+    for y in 0..height {
+        for x in 0..width {
+            if map_get(map, x, y, width, height) != EMPTY {
+                continue
+            }
+            for i in 0u64..8 {
+                let from_x = x - DIRECTIONS[i][0]
+                let from_y = y - DIRECTIONS[i][1]
+                // Upstream compares `from_y` with the width, so this does too.
+                if from_x < 0 || from_x >= width || from_y < 0 || from_y >= width {
+                    continue
+                }
+                if !is_way(map_get(map, from_x, from_y, width, height)) {
+                    map[map_index(x, y, width)] = way(DISTANCES[i], i)
+                    active.push(Active { distance: DISTANCES[i], x: x, y: y })
+                    break
+                }
+            }
+        }
+    }
+
+    while active.len() != 0 {
+        let p = heap_pop(mut active)
+        if p.distance >= 2 * (margin + 1) {
+            continue
+        }
+        for i in 0u64..8 {
+            let x = p.x + DIRECTIONS[i][0]
+            let y = p.y + DIRECTIONS[i][1]
+            if !is_inside(x, y, width, height) {
+                continue
+            }
+            let at = map_index(x, y, width)
+            let distance = p.distance + DISTANCES[i]
+            if is_way(map[at]) && way_distance(map[at]) > distance.to_u32() {
+                map[at] = way(distance, i)
+                let item = Active { distance: distance, x: x, y: y }
+                active.push(item)
+                heap_up(mut active, active.len() - 1, item)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Looking up
+
+/// The mesh, and how to get to pixels from its UVs.
+@derive(Copy)
+@repr(C)
+pub struct Placement {
+    pub width: i32
+    pub height: i32
+    pub uv_offset: [f32; 2]
+}
+
+@inline
+priv fn Placement.pixel(p: Placement, uv: [f32; 2]) -> [f32; 2] {
+    [
+        (uv[0] - p.uv_offset[0]) * p.width.to_f32() - (0.5 + 0.001),
+        (uv[1] - p.uv_offset[1]) * p.height.to_f32() - (0.5 + 0.001)
+    ]
+}
+
+/// Links each corner to the other corner that uses its edge, or to -1.
+pub fn link_corners(corner_edges: [i32], edge_count: u64, mut others: [i32]) {
+    let first: Vec<i32> = Vec.filled(edge_count, -1)
+    for i in 0..corner_edges.len() {
+        let edge = corner_edges[i].to_u64()
+        let other = first[edge]
+        others[i] = other
+        if other == -1 {
+            first[edge] = i.to_i32()
+        } else {
+            others[other.to_u64()] = i.to_i32()
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Found {
+    /// A position in the image, on the other side of the edge.
+    position: [f32; 2]
+    face: i32
+    distance: f32
+}
+
+/// Finds which edge of a face is closest to a point outside it, and the same point next to that edge
+/// in the other face. There can be none, when the point is at a corner, or nothing uses the edge.
+priv fn look_up(
+    point: [f32; 2],
+    face: u64,
+    p: Placement,
+    faces: [i32],
+    uvs: [[f32; 2]],
+    others: [i32],
+    corner_faces: [i32]
+) -> Option<Found> {
+    let start = faces[face].to_u64()
+    let end = faces[face + 1].to_u64()
+    let found = end
+    let distance: f32 = -1.0
+    let along: f32 = 0.0
+    for i in start..end {
+        let next = if i + 1 < end { i + 1 } else { start }
+        let a = p.pixel(uvs[i])
+        let b = p.pixel(uvs[next])
+        let ab = [b[0] - a[0], b[1] - a[1]]
+        let ap = [point[0] - a[0], point[1] - a[1]]
+        // The closest point on the edge.
+        let t = (ab[0] * ap[0] + ab[1] * ap[1]) / (ab[0] * ab[0] + ab[1] * ab[1])
+        if !(t >= 0.0 && t <= 1.0) {
+            continue
+        }
+        let away = [a[0] + t * ab[0] - point[0], a[1] + t * ab[1] - point[1]]
+        let size = (away[0] * away[0] + away[1] * away[1]).sqrt()
+        // Only edges that have the point on the outside.
+        let cross = ab[0] * away[1] - ab[1] * away[0]
+        if cross > 0.0 && (distance < 0.0 || size < distance) {
+            distance = size
+            along = t
+            found = i
+        }
+    }
+    if found == end || others[found] < 0 {
+        return .None
+    }
+
+    let other = others[found].to_u64()
+    let other_face = corner_faces[other]
+    let next = other + 1
+    if next >= faces[other_face.to_u64() + 1].to_u64() {
+        next = faces[other_face.to_u64()].to_u64()
+    }
+    // The other edge goes the opposite way.
+    let a = p.pixel(uvs[other])
+    let b = p.pixel(uvs[next])
+    let ab = [a[0] - b[0], a[1] - b[1]]
+    let side = [ab[1], -ab[0]]
+    let factor = distance / (side[0] * side[0] + side[1] * side[1]).sqrt()
+    let x = b[0] + along * ab[0] + factor * side[0]
+    let y = b[1] + along * ab[1] + factor * side[1]
+    .Some(Found { position: [x, y], face: other_face, distance: distance })
+}
+
+/// `look_up` for a face, or for the ones around it when that finds nothing. The closest face can be
+/// next to the one in the map, which isn't very exact.
+priv fn look_up_around(
+    point: [f32; 2],
+    face: u64,
+    p: Placement,
+    faces: [i32],
+    uvs: [[f32; 2]],
+    others: [i32],
+    corner_faces: [i32]
+) -> Option<Found> {
+    let best = look_up(point, face, p, faces, uvs, others, corner_faces)
+    if best.is_some() {
+        return best
+    }
+    let least: f32 = -1.0
+    for i in faces[face].to_u64()..faces[face + 1].to_u64() {
+        if others[i] < 0 {
+            continue
+        }
+        let near = corner_faces[others[i].to_u64()].to_u64()
+        match look_up(point, near, p, faces, uvs, others, corner_faces) {
+            .Some(found) => {
+                if least < 0.0 || found.distance < least {
+                    least = found.distance
+                    best = .Some(found)
+                }
+            }
+            .None => {}
+        }
+    }
+    if least >= 0.0 { best } else { .None }
+}
+
+/// Copies pixels from the other side of the UV seam into the margin, and marks them in the mask. Also
+/// marks all other pixels, so that the filter that runs next leaves them alone.
+/// `floats` or `bytes` can be empty.
+pub fn fill(
+    map: [u32],
+    p: Placement,
+    faces: [i32],
+    uvs: [[f32; 2]],
+    others: [i32],
+    corner_faces: [i32],
+    mut floats: [f32],
+    mut bytes: [u8],
+    mut mask: [u8]
+) {
+    for y in 0..p.height {
+        for x in 0..p.width {
+            let pixel = map_index(x, y, p.width)
+            let value = map[pixel]
+            if value == EMPTY || !is_way(value) {
+                mask[pixel] = 1
+                continue
+            }
+
+            // Follow the directions to the face that this pixel belongs to.
+            let from_x = x
+            let from_y = y
+            let distance = way_distance(value).to_i32()
+            while distance > 0 {
+                let direction = way_direction(value)
+                from_x -= DIRECTIONS[direction][0]
+                from_y -= DIRECTIONS[direction][1]
+                distance -= DISTANCES[direction]
+                value = map_get(map, from_x, from_y, p.width, p.height)
+            }
+            if value.to_u64() + 1 >= faces.len() {
+                continue
+            }
+
+            let point = [x.to_f32(), y.to_f32()]
+            let next = look_up_around(point, value.to_u64(), p, faces, uvs, others, corner_faces)
+            for _step in 0..MAX_FACE_STEPS {
+                let .Some(found) = next else {
+                    break
+                }
+                // Snap to a pixel.
+                let to_x = blender.imbuf.pixel.to_int(found.position[0].round())
+                let to_y = blender.imbuf.pixel.to_int(found.position[1].round())
+                if map_get(map, to_x, to_y, p.width, p.height) == found.face.to_u32() {
+                    if floats.len() != 0 {
+                        let color = bilinear_float(floats, p.width, p.height, found.position[0], found.position[1])
+                        std.simd.f32x4.store_slice(color, mut floats, pixel * 4)
+                    }
+                    if bytes.len() != 0 {
+                        let color = bilinear_byte(bytes, p.width, p.height, found.position[0], found.position[1])
+                        std.bytes.store_u32_le_slice(mut bytes, pixel * 4, color)
+                    }
+                    mask[pixel] = 1
+                    break
+                }
+                // Look again, from the face where this should have landed.
+                let snapped = [to_x.to_f32(), to_y.to_f32()]
+                next = look_up(snapped, found.face.to_u64(), p, faces, uvs, others, corner_faces)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Samples that blend to transparent outside the image
+
+@inline
+priv fn weights(u: f32, v: f32) -> [f32; 4] {
+    let a = u - std.f32.floor(u)
+    let b = v - std.f32.floor(v)
+    [(1.0 - a) * (1.0 - b), (1.0 - a) * b, a * (1.0 - b), a * b]
+}
+
+/// Adds up the samples in the same order as upstream.
+@inline
+priv fn blend(samples: [simd<f32, 4>; 4], w: [f32; 4]) -> simd<f32, 4> {
+    let s1 = std.simd.f32x4.mul(samples[0], std.simd.f32x4.splat(w[0]))
+    let s2 = std.simd.f32x4.mul(samples[1], std.simd.f32x4.splat(w[1]))
+    let s3 = std.simd.f32x4.mul(samples[2], std.simd.f32x4.splat(w[2]))
+    let s4 = std.simd.f32x4.mul(samples[3], std.simd.f32x4.splat(w[3]))
+    std.simd.f32x4.add(std.simd.f32x4.add(s1, s3), std.simd.f32x4.add(s2, s4))
+}
+
+@inline
+priv fn border_coord(u: f32, size: i32) -> i32 { if u >= 0.0 && u < size.to_f32() { u.to_i32() } else { -1 } }
+
+priv fn bilinear_float(src: [f32], width: i32, height: i32, u: f32, v: f32) -> simd<f32, 4> {
+    let x = [border_coord(u, width), border_coord(u + 1.0, width)]
+    let y = [border_coord(v, height), border_coord(v + 1.0, height)]
+    let samples = [std.simd.f32x4.splat(0.0); 4]
+    for i in 0u64..4 {
+        if is_inside(x[i / 2], y[i % 2], width, height) {
+            samples[i] = std.simd.f32x4.load_slice(src, map_index(x[i / 2], y[i % 2], width) * 4)
+        }
+    }
+    blend(samples, weights(u, v))
+}
+
+priv fn bilinear_byte(src: [u8], width: i32, height: i32, u: f32, v: f32) -> u32 {
+    let x0 = blender.imbuf.pixel.to_int(std.f32.floor(u))
+    let y0 = blender.imbuf.pixel.to_int(std.f32.floor(v))
+    let x = [x0, x0.wrapping_add(1)]
+    let y = [y0, y0.wrapping_add(1)]
+    let samples = [std.simd.f32x4.splat(0.0); 4]
+    for i in 0u64..4 {
+        if is_inside(x[i / 2], y[i % 2], width, height) {
+            let at = map_index(x[i / 2], y[i % 2], width) * 4
+            samples[i] = blender.imbuf.pixel.unpack_bytes(std.bytes.load_u32_le(src, at))
+        }
+    }
+    let sum = std.simd.f32x4.add(blend(samples, weights(u, v)), std.simd.f32x4.splat(0.5))
+    blender.imbuf.pixel.pack_bytes(std.simd.i32x4.clamp(std.simd.f32x4.to_i32(sum), 0, 255))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Exports
+
+@export("bld_texture_margin_rasterize")
+pub fn export_rasterize(
+    corners: [[f32; 2]],
+    tri_faces: [i32],
+    width: i32,
+    height: i32,
+    conservative: bool,
+    is_new_mask: bool,
+    mut map: [u32],
+    mut mask: [u8]
+) {
+    rasterize(corners, tri_faces, width, height, conservative, is_new_mask, mut map, mut mask)
+}
+
+@export("bld_texture_margin_grow")
+pub fn export_grow(margin: i32, width: i32, height: i32, mut map: [u32]) {
+    grow(margin, width, height, mut map)
+}
+
+@export("bld_texture_margin_link_corners")
+pub fn export_link_corners(corner_edges: [i32], edge_count: u64, mut others: [i32]) {
+    link_corners(corner_edges, edge_count, mut others)
+}
+
+@export("bld_texture_margin_fill")
+pub fn export_fill(
+    map: [u32],
+    p: Placement,
+    faces: [i32],
+    uvs: [[f32; 2]],
+    others: [i32],
+    corner_faces: [i32],
+    mut floats: [f32],
+    mut bytes: [u8],
+    mut mask: [u8]
+) {
+    fill(map, p, faces, uvs, others, corner_faces, mut floats, mut bytes, mut mask)
+}

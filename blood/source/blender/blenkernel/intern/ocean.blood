@@ -3,6 +3,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-of: source/blender/blenkernel/intern/ocean.cc@fe60a415a696092644bda413e07c150adee14269
+// port-uses: source/blender/makesdna/DNA_modifier_types.h@d97b2a2b7bd5a0ab84f6529bd580ce2687602295
+// port-uses: source/blender/blenlib/BLI_hash_c.hh@9690cebd010e0cced7ea1c22f719571bf519ee88
+// port-uses: source/blender/blenlib/BLI_rand.hh@a808d209d4f03276b7c724f891ba8fae5c75aa76
+// port-uses: source/blender/blenlib/intern/math_interp.cc@e1843c9b27da6946a3ea5b1604604c5a76de9a48
 
 // Based on original code by Drew Whitehouse / Houdini Ocean Toolkit
 // OpenMP hints by Christian Schnellhammer

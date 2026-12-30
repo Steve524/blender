@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+// port-uses: intern/sky/source/sky_math.h@87d846612b901292b8a9dc73bf0df720d66a3e59
+
 /// Vectors for the sky models. Same as `sky_math.h`.
 namespace blender.sky
 
