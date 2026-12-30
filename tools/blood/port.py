@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+"""
+Tracks which upstream files are ported to Blood, and which ports are out of date.
+
+A port names the upstream file and the exact version it was written from:
+
+    // port-of: source/blender/blenlib/intern/easing.cc@<git blob id>
+
+Commands:
+    status [PATH]   How much is ported, by folder.
+    stale           Ports whose upstream file changed. Exits with 1 if there are any.
+    diff PORT       What upstream changed since PORT was written.
+    stamp PORT...   Record that PORT now matches the current upstream file.
+"""
+
+import argparse
+import re
+import subprocess
+import sys
+from collections import Counter
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+STAMP = re.compile(r"^// port-of: (\S+)@([0-9a-f]{40})$", re.M)
+CODE = {
+    ".c", ".cc", ".cpp", ".cl", ".cu", ".glsl", ".h", ".hh", ".hpp", ".inl",
+    ".metal", ".mm", ".msl", ".bsl", ".osl", ".py",
+}
+SKIP = ("blood/", "tools/blood/")
+
+
+def git(*args: str) -> str:
+    return subprocess.run(
+        ("git", *args), cwd=ROOT, check=True, stdout=subprocess.PIPE, encoding="utf-8",
+    ).stdout
+
+
+def upstream_blobs() -> dict[str, str]:
+    """Every source file at HEAD, with its blob id."""
+    blobs = {}
+    for line in git("ls-tree", "-r", "-z", "HEAD").split("\0"):
+        if line:
+            meta, path = line.split("\t", 1)
+            if Path(path).suffix in CODE and not path.startswith(SKIP):
+                blobs[path] = meta.split()[2]
+    return blobs
+
+
+def ports() -> list[tuple[Path, str, str]]:
+    """Every (port, upstream path, blob id) stamp under `blood/`."""
+    return [
+        (port, path, blob)
+        for port in sorted((ROOT / "blood").rglob("*.blood"))
+        for path, blob in STAMP.findall(port.read_text(encoding="utf-8"))
+    ]
+
+
+def line_count(path: str) -> int:
+    return (ROOT / path).read_bytes().count(b"\n")
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    done = {path for _, path, _ in ports()}
+    files, lines, files_done, lines_done = Counter(), Counter(), Counter(), Counter()
+    for path in upstream_blobs():
+        if not path.startswith(args.path):
+            continue
+        parts = path.split("/")
+        depth = 3 if parts[0] == "source" else 2
+        count = line_count(path)
+        for key in ("/".join(parts[:-1][:depth]) or ".", "TOTAL"):
+            files[key] += 1
+            lines[key] += count
+            if path in done:
+                files_done[key] += 1
+                lines_done[key] += count
+    for key, total in sorted(lines.items(), key=lambda kv: (kv[0] == "TOTAL", kv[1])):
+        percent = 100 * lines_done[key] / total if total else 0
+        print(f"{percent:6.2f}%  {lines_done[key]:>8}/{total:<8} lines"
+              f"  {files_done[key]:>5}/{files[key]:<5} files  {key}")
+    return 0
+
+
+def cmd_stale(_args: argparse.Namespace) -> int:
+    blobs = upstream_blobs()
+    stale = [(port, path) for port, path, blob in ports() if blobs.get(path) != blob]
+    for port, path in stale:
+        what = "changed" if path in blobs else "deleted or renamed"
+        print(f"{port.relative_to(ROOT).as_posix()}: {path} {what}")
+    print(f"{len(stale)} stale")
+    return 1 if stale else 0
+
+
+def cmd_diff(args: argparse.Namespace) -> int:
+    for path, blob in STAMP.findall(args.port.read_text(encoding="utf-8")):
+        print(git("diff", blob, f"HEAD:{path}"), end="")
+    return 0
+
+
+def cmd_stamp(args: argparse.Namespace) -> int:
+    blobs = upstream_blobs()
+    for port in args.ports:
+        text = port.read_text(encoding="utf-8")
+        text, count = STAMP.subn(lambda m: f"// port-of: {m[1]}@{blobs[m[1]]}", text)
+        if not count:
+            print(f"{port}: no port-of line", file=sys.stderr)
+            return 1
+        port.write_text(text, encoding="utf-8", newline="\n")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(required=True)
+    p = sub.add_parser("status")
+    p.add_argument("path", nargs="?", default="")
+    p.set_defaults(run=cmd_status)
+    sub.add_parser("stale").set_defaults(run=cmd_stale)
+    p = sub.add_parser("diff")
+    p.add_argument("port", type=Path)
+    p.set_defaults(run=cmd_diff)
+    p = sub.add_parser("stamp")
+    p.add_argument("ports", nargs="+", type=Path)
+    p.set_defaults(run=cmd_stamp)
+    args = parser.parse_args()
+    return args.run(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

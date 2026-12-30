@@ -1,0 +1,81 @@
+# SPDX-FileCopyrightText: 2026 Blender Authors
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# Builds every `.blood` file here into one shared library, `blender_blood`.
+# See `blood/README.md`.
+
+find_program(BLOOD_EXECUTABLE blood HINTS "$ENV{LOCALAPPDATA}/Programs/Blood/bin" "$ENV{HOME}/.blood/bin")
+# Without `NO_CMAKE_PATH` the prebuilt libraries would offer their own SYCL-only Clang.
+find_program(BLOOD_CLANG clang HINTS "$ENV{ProgramFiles}/LLVM/bin" NO_CMAKE_PATH)
+mark_as_advanced(BLOOD_EXECUTABLE BLOOD_CLANG)
+if(NOT BLOOD_EXECUTABLE OR NOT BLOOD_CLANG)
+  message(FATAL_ERROR
+    "WITH_BLOOD needs the Blood compiler and Clang 16+. "
+    "Install them, set BLOOD_EXECUTABLE and BLOOD_CLANG, or use -DWITH_BLOOD=OFF for the C++ code."
+  )
+endif()
+
+file(GLOB_RECURSE _blood_sources CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/*.blood)
+
+set(_header ${CMAKE_CURRENT_BINARY_DIR}/blender_blood.h)
+set(_library ${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_SHARED_LIBRARY_PREFIX}blender_blood${CMAKE_SHARED_LIBRARY_SUFFIX})
+set(_outputs ${_library} ${_header})
+if(WIN32)
+  set(_link_library ${CMAKE_CURRENT_BINARY_DIR}/blender_blood.lib)
+  list(APPEND _outputs ${_link_library})
+else()
+  set(_link_library ${_library})
+endif()
+
+add_custom_command(
+  OUTPUT ${_outputs}
+  COMMAND ${CMAKE_COMMAND} -E env BLOOD_CC=${BLOOD_CLANG}
+    ${BLOOD_EXECUTABLE} --db ${CMAKE_CURRENT_BINARY_DIR}/store
+    build blender --release --emit cdylib --emit-header ${_header} -o ${_library}
+  # Tests run from `bin/tests`, the other build-time tools from `bin`.
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/bin/tests
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_library} ${CMAKE_BINARY_DIR}/bin
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_library} ${CMAKE_BINARY_DIR}/bin/tests
+  DEPENDS ${_blood_sources}
+  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  COMMENT "Building Blood sources"
+  VERBATIM
+)
+add_custom_target(blender_blood_build DEPENDS ${_outputs})
+
+add_library(blender_blood INTERFACE)
+target_include_directories(blender_blood INTERFACE ${CMAKE_CURRENT_BINARY_DIR})
+target_link_libraries(blender_blood INTERFACE ${_link_library})
+add_dependencies(blender_blood blender_blood_build)
+
+# Called by `blender_add_lib`. Replaces each source that has a port with its shim:
+# `source/a/b.cc` becomes `blood/source/a/b.shim.cc`.
+function(blood_swap_sources sources_var ported_var)
+  set(_result "")
+  set(_ported FALSE)
+  foreach(_src ${${sources_var}})
+    get_filename_component(_abs ${_src} ABSOLUTE)
+    file(RELATIVE_PATH _rel ${CMAKE_SOURCE_DIR} ${_abs})
+    string(REGEX REPLACE "\\.(c|cc|cpp)$" ".shim.cc" _shim "${CMAKE_SOURCE_DIR}/blood/${_rel}")
+    if(_shim MATCHES "\\.shim\\.cc$" AND EXISTS ${_shim})
+      # Lets a shim include the private headers beside the upstream file.
+      get_filename_component(_dir ${_abs} DIRECTORY)
+      set_property(SOURCE ${_shim} APPEND PROPERTY INCLUDE_DIRECTORIES ${_dir})
+      list(APPEND _result ${_shim})
+      set(_ported TRUE)
+    else()
+      list(APPEND _result ${_src})
+    endif()
+  endforeach()
+  set(${sources_var} "${_result}" PARENT_SCOPE)
+  set(${ported_var} ${_ported} PARENT_SCOPE)
+endfunction()
+
+if(WIN32)
+  install(FILES ${_library} DESTINATION ".")
+elseif(APPLE)
+  install(FILES ${_library} DESTINATION "Blender.app/Contents/Resources/lib")
+else()
+  install(FILES ${_library} DESTINATION "lib")
+endif()

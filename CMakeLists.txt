@@ -181,6 +181,7 @@ set(CMAKE_OPTIMIZE_DEPENDENCIES ON CACHE INTERNAL "")
 # Declare Options
 
 # Blender internal features
+option(WITH_BLOOD "Use the Blood ports in `blood/` instead of the C++ files they replace" ON)
 option(WITH_BLENDER "Build Blender (disable to build only Cycles stand-alone)." ON)
 mark_as_advanced(WITH_BLENDER)
 
@@ -2502,6 +2503,9 @@ include(build_files/cmake/testing.cmake)
 # Add Sub-Directories
 
 if(WITH_BLENDER)
+  if(WITH_BLOOD)
+    add_subdirectory(blood)
+  endif()
   add_subdirectory(intern)
   add_subdirectory(extern)
 

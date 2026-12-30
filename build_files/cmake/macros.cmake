@@ -452,6 +452,10 @@ function(blender_add_lib__impl
 
   # message(STATUS "Configuring library ${name}")
 
+  if(COMMAND blood_swap_sources)
+    blood_swap_sources(sources _has_blood)
+  endif()
+
   # Check if all sources are header-only (not C/C++ sources).
   set(_all_headers TRUE)
   foreach(_src ${sources})
@@ -471,6 +475,10 @@ function(blender_add_lib__impl
     add_library(${name} ${sources})
   endif()
   unset(_all_headers)
+
+  if(_has_blood)
+    target_link_libraries(${name} PUBLIC blender_blood)
+  endif()
 
   # On windows vcpkg goes out of its way to make its libs the preferred
   # libs, and needs to be explicitly be told not to do that.
