@@ -1,0 +1,298 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenkernel/intern/curve_poly.cc@26bd69da07a835f215a1dcb9837d07b50037fc65
+
+namespace blender.curve_poly
+
+const PI: f64 = 3.14159265358979323846
+
+/// Lengths below this are treated as zero.
+const EPSILON: f32 = 1.0e-9
+
+/// C math functions, so that results are the same to the last bit.
+@repr(C)
+@derive(Copy)
+pub struct Trig {
+    pub sin: u64
+    pub cos: u64
+    pub asin: u64
+}
+
+extern service Host {
+    @indirect fn call_f32(fp: u64, x: f32) -> f32
+}
+
+// ---------------------------------------------------------------------------------------------
+// Vectors
+
+@inline
+priv fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0] + b[0], a[1] + b[1], a[2] + b[2]] }
+
+@inline
+priv fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+
+@inline
+priv fn scale(a: [f32; 3], f: f32) -> [f32; 3] { [a[0] * f, a[1] * f, a[2] * f] }
+
+@inline
+priv fn divide(a: [f32; 3], f: f32) -> [f32; 3] {
+    let v = std.simd.f32x4.div(std.simd.f32x4.from_array([a[0], a[1], a[2], 0.0]), std.simd.f32x4.splat(f))
+    [std.simd.f32x4.lane(v, 0), std.simd.f32x4.lane(v, 1), std.simd.f32x4.lane(v, 2)]
+}
+
+@inline
+priv fn dot(a: [f32; 3], b: [f32; 3]) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+
+@inline
+priv fn length(a: [f32; 3]) -> f32 { dot(a, a).sqrt() }
+
+@inline
+priv fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+/// Also true for NaN, as upstream.
+@inline
+priv fn is_zero(a: [f32; 3]) -> bool { !(a[0].abs() > 0.0 || a[1].abs() > 0.0 || a[2].abs() > 0.0) }
+
+/// Tiny vectors become zero.
+@inline
+priv fn normalize(a: [f32; 3]) -> [f32; 3] {
+    let squared = dot(a, a)
+    if squared > 1.0e-35 { divide(a, squared.sqrt()) } else { [0.0, 0.0, 0.0] }
+}
+
+/// `normalize_v3_v3`, which rounds differently.
+@inline
+priv fn normalize_by_factor(a: [f32; 3]) -> [f32; 3] {
+    let squared = dot(a, a)
+    if squared > 1.0e-35 { scale(a, 1.0 / squared.sqrt()) } else { [0.0, 0.0, 0.0] }
+}
+
+priv fn safe_asin(x: f32, trig: Trig) -> f32 needs { Host } {
+    let clamped = x
+    if clamped < -1.0 {
+        clamped = -1.0
+    } else if clamped > 1.0 {
+        clamped = 1.0
+    }
+    Host.call_f32(trig.asin, clamped)
+}
+
+/// The angle between two unit vectors.
+priv fn angle_normalized(a: [f32; 3], b: [f32; 3], trig: Trig) -> f32 needs { Host } {
+    if dot(a, b) >= 0.0 {
+        return 2.0 * safe_asin(length(sub(a, b)) / 2.0, trig)
+    }
+    PI.to_f32() - 2.0 * safe_asin(length(add(a, b)) / 2.0, trig)
+}
+
+/// The angle from `b` to `a` around an axis, from zero to a full turn.
+priv fn angle_signed_on_axis(a: [f32; 3], b: [f32; 3], axis: [f32; 3], trig: Trig) -> f32 needs { Host } {
+    let flat_a = add(a, scale(axis, -dot(a, axis)))
+    let flat_b = add(b, scale(axis, -dot(b, axis)))
+    let angle = angle_normalized(normalize_by_factor(flat_a), normalize_by_factor(flat_b), trig)
+    if dot(cross(flat_b, flat_a), axis) < 0.0 { (PI * 2.0).to_f32() - angle } else { angle }
+}
+
+priv fn rotate_around_axis(direction: [f32; 3], axis: [f32; 3], angle: f32, trig: Trig) -> [f32; 3] needs { Host } {
+    let epsilon: f32 = 1.1920929e-7
+    if angle == 0.0 {
+        return direction
+    }
+    if !(direction[0].abs() > epsilon || direction[1].abs() > epsilon || direction[2].abs() > epsilon) {
+        return direction
+    }
+    let along = scale(axis, dot(direction, axis))
+    let across = sub(direction, along)
+    let side = cross(axis, across)
+    let cos = Host.call_f32(trig.cos, angle)
+    let sin = Host.call_f32(trig.sin, angle)
+    add(add(along, scale(across, cos)), scale(side, sin))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tangents
+
+/// The direction from the last point that was somewhere else, while walking along a curve.
+@derive(Copy)
+priv struct Walk {
+    direction: [f32; 3]
+    /// The previous point was in the same place as the one before it.
+    was_equal: bool
+}
+
+/// The tangent at `position`: the normalized sum of the directions to the neighbors.
+@inline
+priv fn Walk.bisect(mut w: Walk, position: [f32; 3], next: [f32; 3]) -> [f32; 3] {
+    let was_equal = w.was_equal
+    let delta = sub(next, position)
+    let distance = length(delta)
+    w.was_equal = distance < EPSILON
+    if w.was_equal {
+        // The direction of the last segment that has a length.
+        return w.direction
+    }
+    let previous = w.direction
+    let direction = divide(delta, distance)
+    w.direction = direction
+    if was_equal {
+        // The previous direction is not from an adjacent segment.
+        return direction
+    }
+    let tangent = add(previous, direction)
+    let norm = length(tangent)
+    // Less than about 45 degrees between the segments.
+    if norm < 0.6627619 {
+        // About `sin(1e-5)`.
+        if norm.to_f64() < 2e-7 {
+            return direction
+        }
+        // The sum gets close to zero here, which would lose most of its digits (see #146332).
+        return normalize(cross(cross(direction, previous), sub(direction, previous)))
+    }
+    divide(tangent, norm)
+}
+
+pub fn tangents(positions: [[f32; 3]], cyclic: bool, mut result: [[f32; 3]]) {
+    let n = positions.len()
+    if n == 0 {
+        return
+    }
+    let up: [f32; 3] = [0.0, 0.0, 1.0]
+    if n == 1 {
+        result[0] = up
+        return
+    }
+
+    // Find the first segment that has a length.
+    let first = 0u64
+    let w = Walk { direction: up, was_equal: false }
+    while first + 1 < n {
+        let delta = sub(positions[first + 1], positions[first])
+        let distance = length(delta)
+        if !(distance < EPSILON) {
+            w.direction = divide(delta, distance)
+            break
+        }
+        first += 1
+    }
+    if first + 1 == n {
+        // All points are in the same place.
+        for i in 0..n {
+            result[i] = up
+        }
+        return
+    }
+    for i in 0..first + 1 {
+        result[i] = w.direction
+    }
+
+    let position = positions[first + 1]
+    for i in first + 1..n - 1 {
+        let next = positions[i + 1]
+        result[i] = w.bisect(position, next)
+        position = next
+    }
+
+    if cyclic {
+        result[n - 1] = w.bisect(positions[n - 1], positions[0])
+        result[0] = w.bisect(positions[0], positions[1])
+    } else {
+        let delta = sub(positions[n - 1], positions[n - 2])
+        let distance = length(delta)
+        result[n - 1] = if distance < EPSILON { w.direction } else { divide(delta, distance) }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Normals
+
+/// The normal that is horizontal, and x for vertical tangents.
+@inline
+priv fn normal_z_up(tangent: [f32; 3]) -> [f32; 3] {
+    // Same as in `vec_to_quat`.
+    if tangent[0].abs() + tangent[1].abs() < 1e-4 {
+        return [1.0, 0.0, 0.0]
+    }
+    normalize([tangent[1], -tangent[0], 0.0])
+}
+
+pub fn normals_z_up(tangents: [[f32; 3]], mut normals: [[f32; 3]]) {
+    for i in 0..normals.len() {
+        normals[i] = normal_z_up(tangents[i])
+    }
+}
+
+/// Rotates the last normal in the same way the tangent has been rotated.
+priv fn next_normal(normal: [f32; 3], last_tangent: [f32; 3], tangent: [f32; 3], trig: Trig) -> [f32; 3] needs { Host } {
+    if is_zero(last_tangent) || is_zero(tangent) {
+        return normal
+    }
+    let angle = angle_normalized(last_tangent, tangent, trig)
+    if angle != 0.0 {
+        let axis = normalize(cross(last_tangent, tangent))
+        if !is_zero(axis) {
+            // Rotating the previous normal each time collects small errors, so it has to be
+            // normalized again (see #121169).
+            return normalize(rotate_around_axis(normal, axis, angle, trig))
+        }
+    }
+    normal
+}
+
+/// Normals with the least twist along the curve.
+pub fn normals_minimum(tangents: [[f32; 3]], cyclic: bool, mut normals: [[f32; 3]], trig: Trig) needs { Host } {
+    let n = normals.len()
+    if n == 0 {
+        return
+    }
+    let normal = normal_z_up(tangents[0])
+    normals[0] = normal
+    for i in 1..n {
+        normal = next_normal(normal, tangents[i - 1], tangents[i], trig)
+        normals[i] = normal
+    }
+    if !cyclic {
+        return
+    }
+
+    // How much the first normal differs from the one that was carried around the whole curve.
+    let carried = next_normal(normal, tangents[n - 1], tangents[0], trig)
+    let correction = angle_signed_on_axis(normals[0], carried, tangents[0], trig)
+    if correction.to_f64() > PI {
+        correction = (correction.to_f64() - 2.0 * PI).to_f32()
+    }
+
+    // Spread the correction over all normals.
+    let step = correction / n.to_f32()
+    for i in 0..n {
+        if !is_zero(tangents[i]) {
+            normals[i] = rotate_around_axis(normals[i], tangents[i], step * i.to_f32(), trig)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Exports
+
+@export("bld_curve_poly_tangents")
+pub fn export_tangents(positions: [[f32; 3]], cyclic: bool, mut result: [[f32; 3]]) {
+    tangents(positions, cyclic, mut result)
+}
+
+@export("bld_curve_poly_normals_z_up")
+pub fn export_normals_z_up(tangents: [[f32; 3]], mut normals: [[f32; 3]]) {
+    normals_z_up(tangents, mut normals)
+}
+
+@export("bld_curve_poly_normals_minimum")
+pub fn export_normals_minimum(tangents: [[f32; 3]], cyclic: bool, mut normals: [[f32; 3]], trig: Trig) {
+    provide { std.Unsafe } {
+        provide { Host } {
+            normals_minimum(tangents, cyclic, mut normals, trig)
+        }
+    }
+}
