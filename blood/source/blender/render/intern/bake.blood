@@ -1,0 +1,665 @@
+// SPDX-FileCopyrightText: 2010 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/render/intern/bake.cc@fc047bb89f6a6090382b41f6a9ccfa82afdca145
+// port-uses: source/blender/render/RE_bake.h@7ea80f4e5528ac7c49127eb6846a20de4e8cef71
+// port-uses: source/blender/imbuf/IMB_imbuf.hh@b049750a5961d357d3c0c17b07cbb7115cf754ae
+// port-uses: source/blender/blenlib/intern/math_matrix_c.cc@3fc9daf0844fdfb52e5f853a1768f5558259bb02
+// port-uses: source/blender/blenlib/intern/math_geom.cc@18e763eadcaa9fb8e9cdccab7c145f61647707d0
+
+// Finds what part of the mesh each pixel shows, and converts baked normals. The shim reads the
+// meshes, splits the pixels over threads, and casts the rays.
+
+namespace blender.render.bake
+
+const MASK_NULL: u8 = 0
+const MASK_MARGIN: u8 = 1
+const MASK_USED: u8 = 2
+
+/// `BakePixel`. The caller doesn't initialize these, so `is_margin` can't be a `bool`: Blood would
+/// refuse leftover values.
+@repr(C)
+@derive(Copy)
+pub struct Pixel {
+    pub primitive_id: i32
+    pub object_id: i32
+    pub seed: i32
+    pub uv: [f32; 2]
+    pub du_dx: f32
+    pub du_dy: f32
+    pub dv_dx: f32
+    pub dv_dy: f32
+    pub is_margin: u8
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Image {
+    pub width: i32
+    pub height: i32
+    pub uv_offset: [f32; 2]
+    /// Index of its first pixel.
+    pub offset: u64
+    /// Images with the same number show the same materials.
+    pub group: i32
+}
+
+/// The three corners of a triangle.
+@repr(C)
+@derive(Copy)
+pub struct Triangle {
+    pub positions: [[f32; 3]; 3]
+    pub vert_normals: [[f32; 3]; 3]
+    pub corner_normals: [[f32; 3]; 3]
+    pub tangents: [[f32; 4]; 3]
+    pub normal: [f32; 3]
+    pub is_smooth: bool
+    pub has_corner_normals: bool
+}
+
+/// An object to bake from.
+@repr(C)
+@derive(Copy)
+pub struct Source {
+    pub matrix: [[f32; 4]; 4]
+    pub inverse: [[f32; 4]; 4]
+    /// Where its triangles start, in the triangles of all objects.
+    pub first_triangle: u64
+}
+
+/// How to find the start of the rays.
+@repr(C)
+@derive(Copy)
+pub struct Target {
+    pub matrix: [[f32; 4]; 4]
+    pub inverse: [[f32; 4]; 4]
+    pub cage_matrix: [[f32; 4]; 4]
+    pub has_cage: bool
+    pub is_custom_cage: bool
+    pub cage_extrusion: f32
+    /// Zero for no limit.
+    pub max_ray_distance: f32
+}
+
+extern service Host {
+    /// Returns the triangle of the object that the ray hits first, or -1.
+    @indirect fn cast(fp: u64, data: u64, object: u64, origin: [f32], direction: [f32], mut distance: [f32]) -> i32
+}
+
+// ---------------------------------------------------------------------------------------------
+// Vector math, with the same order of operations as the C functions
+
+@inline
+priv fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0] + b[0], a[1] + b[1], a[2] + b[2]] }
+
+@inline
+priv fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+
+@inline
+priv fn scale(a: [f32; 3], f: f32) -> [f32; 3] { [a[0] * f, a[1] * f, a[2] * f] }
+
+@inline
+priv fn dot(a: [f32; 3], b: [f32; 3]) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+
+@inline
+priv fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+@inline
+priv fn normalize(a: [f32; 3]) -> [f32; 3] {
+    let d = dot(a, a)
+    if d > 1.0e-35 { scale(a, 1.0 / d.sqrt()) } else { [0.0, 0.0, 0.0] }
+}
+
+/// `mul_mat3_m4_v3`: rotates without moving.
+@inline
+priv fn rotated(m: [[f32; 4]; 4], v: [f32; 3]) -> [f32; 3] {
+    [
+        v[0] * m[0][0] + v[1] * m[1][0] + m[2][0] * v[2],
+        v[0] * m[0][1] + v[1] * m[1][1] + m[2][1] * v[2],
+        v[0] * m[0][2] + v[1] * m[1][2] + m[2][2] * v[2]
+    ]
+}
+
+/// `mul_m4_v3`.
+@inline
+priv fn transformed(m: [[f32; 4]; 4], v: [f32; 3]) -> [f32; 3] {
+    let r = rotated(m, v)
+    [r[0] + m[3][0], r[1] + m[3][1], r[2] + m[3][2]]
+}
+
+/// `mul_transposed_mat3_m4_v3`.
+@inline
+priv fn rotated_transposed(m: [[f32; 4]; 4], v: [f32; 3]) -> [f32; 3] {
+    [
+        v[0] * m[0][0] + v[1] * m[0][1] + m[0][2] * v[2],
+        v[0] * m[1][0] + v[1] * m[1][1] + m[1][2] * v[2],
+        v[0] * m[2][0] + v[1] * m[2][1] + m[2][2] * v[2]
+    ]
+}
+
+/// `interp_barycentric_tri_v3`.
+@inline
+priv fn interpolate(data: [[f32; 3]; 3], u: f32, v: f32) -> [f32; 3] {
+    add(add(scale(data[0], u), scale(data[1], v)), scale(data[2], 1.0 - u - v))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pixels of a mesh
+
+/// Marks the pixels that show something.
+pub fn fill_mask(pixels: [Pixel], mut mask: [u8]) {
+    for i in 0..pixels.len() {
+        if pixels[i].primitive_id != -1 && pixels[i].is_margin == 0 {
+            mask[i] = MASK_USED
+        }
+    }
+}
+
+/// How the barycentric coordinates change per pixel. Assumes that P1 - P3 is along u, and P2 - P3
+/// along v.
+priv fn Pixel.set_differentials(mut p: Pixel, a: [f32; 2], b: [f32; 2], c: [f32; 2]) {
+    let area = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])
+    if area.abs() > 1.1920929e-7 {
+        let f = 1.0 / area
+        p.du_dx = (b[1] - c[1]) * f
+        p.dv_dx = (c[1] - a[1]) * f
+        p.du_dy = (c[0] - b[0]) * f
+        p.dv_dy = (a[0] - c[0]) * f
+    }
+}
+
+@inline
+priv fn store(mut pixels: [Pixel], image: Image, x: i32, y: i32, u: f32, v: f32, base: Pixel) {
+    let i = image.offset + y.to_u64() * image.width.to_u64() + x.to_u64()
+    let p = base
+    p.seed = i.to_i32()
+    p.uv = [u, v]
+    p.is_margin = pixels[i].is_margin
+    pixels[i] = p
+}
+
+/// Finds the triangle and the position in it for each pixel. `uvs` has three for each triangle.
+pub fn populate(uvs: [[f32; 2]], tri_groups: [i32], images: [Image], margin: i32, mut pixels: [Pixel]) {
+    let spans: Vec<blender.render.zspan.Spans> = []
+    for image in images {
+        spans.push(blender.render.zspan.Spans.new(image.width, image.height))
+    }
+    // First the outlines, then the insides, which replace them.
+    for fill in [false, true] {
+        for i in 0..tri_groups.len() {
+            for k in 0..images.len() {
+                let image = images[k]
+                if image.group != tri_groups[i] {
+                    continue
+                }
+                let corners: [[f32; 2]; 3] = [[0.0, 0.0]; 3]
+                for a in 0u64..3 {
+                    corners[a] = [
+                        (uvs[i * 3 + a][0] - image.uv_offset[0]) * image.width.to_f32(),
+                        (uvs[i * 3 + a][1] - image.uv_offset[1]) * image.height.to_f32()
+                    ]
+                }
+                let base = Pixel {
+                    primitive_id: i.to_i32(),
+                    object_id: 0,
+                    seed: 0,
+                    uv: [0.0, 0.0],
+                    du_dx: 0.0,
+                    du_dy: 0.0,
+                    dv_dx: 0.0,
+                    dv_dy: 0.0,
+                    is_margin: 0
+                }
+                base.set_differentials(corners[0], corners[1], corners[2])
+                if fill {
+                    fill_triangle(corners, image, base, mut spans[k], mut pixels)
+                } else {
+                    draw_outline(corners, image, base, mut pixels)
+                }
+            }
+        }
+    }
+    if margin > 0 {
+        for image in images {
+            let count = image.width.to_u64() * image.height.to_u64()
+            // 4 pixels should be enough for the denoiser to tell the background apart.
+            let passes = if margin < 4 { margin } else { 4 }
+            add_margin(image, passes, mut pixels[image.offset..image.offset + count])
+        }
+    }
+}
+
+priv fn fill_triangle(
+    corners: [[f32; 2]; 3],
+    image: Image,
+    base: Pixel,
+    mut spans: blender.render.zspan.Spans,
+    mut pixels: [Pixel]
+) {
+    let t = spans.triangle(corners[0], corners[1], corners[2])
+    for y in t.y_min..t.y_max + 1 {
+        let row = spans.row(t, y)
+        for x in row.x0..row.x1 + 1 {
+            let j = (x - row.x0).to_f32()
+            store(mut pixels, image, x, y, row.u + j * t.u_x, row.v + j * t.v_x, base)
+        }
+    }
+}
+
+priv fn draw_outline(corners: [[f32; 2]; 3], image: Image, base: Pixel, mut pixels: [Pixel]) {
+    let coords: [[f32; 2]; 3] = [[1.0, 0.0], [0.0, 1.0], [0.0, 0.0]]
+    for k in 0u64..3 {
+        let next = (k + 1) % 3
+        let line = blender.render.zspan.line(corners[k], corners[next], image.height)
+        for y in line.y_min..line.y_max + 1 {
+            let row = line.row(y, image.width)
+            for x in row.x0..row.x1 + 1 {
+                let w = line.position(x, y)
+                let u = (1.0 - w) * coords[k][0] + w * coords[next][0]
+                let v = (1.0 - w) * coords[k][1] + w * coords[next][1]
+                store(mut pixels, image, x, y, u, v, base)
+            }
+        }
+    }
+}
+
+/// Copies pixels to their empty neighbors, so that denoising gets a reasonable value there and not a
+/// sharp edge.
+pub fn add_margin(image: Image, passes: i32, mut pixels: [Pixel]) {
+    let width = image.width.to_u64()
+    let height = image.height.to_u64()
+    let mask: Vec<u8> = Vec.filled(pixels.len(), MASK_NULL)
+    fill_mask(pixels, mut mask)
+    for _pass in 0..passes {
+        for y in 0..height {
+            for x in 0..width {
+                let i = y * width + x
+                if mask[i] != MASK_NULL {
+                    continue
+                }
+                let from = i
+                if y != 0 && mask[i - width] == MASK_USED {
+                    from = i - width
+                } else if y + 1 != height && mask[i + width] == MASK_USED {
+                    from = i + width
+                } else if x != 0 && mask[i - 1] == MASK_USED {
+                    from = i - 1
+                } else if x + 1 != width && mask[i + 1] == MASK_USED {
+                    from = i + 1
+                } else {
+                    continue
+                }
+                mask[i] = MASK_MARGIN
+                let p = pixels[from]
+                p.seed = (i + image.offset).to_i32()
+                p.is_margin = 1
+                pixels[i] = p
+            }
+        }
+        for i in 0..mask.len() {
+            if mask[i] == MASK_MARGIN {
+                mask[i] = MASK_USED
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pixels of other objects
+
+@derive(Copy)
+priv struct Ray {
+    origin: [f32; 3]
+    direction: [f32; 3]
+}
+
+/// The ray from a point on the cage to the same point on the mesh.
+priv fn ray_from_cage(low: Triangle, cage: Triangle, t: Target, u: f32, v: f32) -> Ray {
+    let on_mesh = transformed(t.matrix, interpolate(low.positions, u, v))
+    let on_cage = transformed(t.cage_matrix, interpolate(cage.positions, u, v))
+    Ray { origin: on_cage, direction: normalize(sub(on_mesh, on_cage)) }
+}
+
+/// The ray that starts above a point on the mesh, and goes against the normal.
+priv fn ray_from_extrusion(triangle: Triangle, t: Target, u: f32, v: f32) -> Ray {
+    let normal = triangle.normal
+    if triangle.is_smooth || t.has_cage {
+        normal = normalize(interpolate(triangle.vert_normals, u, v))
+    }
+    let origin = add(interpolate(triangle.positions, u, v), scale(normal, t.cage_extrusion))
+    let direction = normalize(normal)
+    direction = [-direction[0], -direction[1], -direction[2]]
+    Ray {
+        origin: transformed(t.matrix, origin),
+        direction: normalize(rotated_transposed(t.inverse, direction))
+    }
+}
+
+@inline
+priv fn Ray.to_object(r: Ray, s: Source) -> Ray {
+    Ray { origin: transformed(s.inverse, r.origin), direction: normalize(rotated(s.inverse, r.direction)) }
+}
+
+@inline
+priv fn Ray.at(r: Ray, distance: f32) -> [f32; 3] { add(r.origin, scale(r.direction, distance)) }
+
+/// Sets the barycentric coordinates of a point, and how they change along `dx` and `dy`.
+priv fn Pixel.set_position(mut p: Pixel, point: [f32; 3], triangle: Triangle, dx: [f32; 3], dy: [f32; 3]) {
+    // Project along the axis that is most stable.
+    let xn = triangle.normal[0].abs()
+    let yn = triangle.normal[1].abs()
+    let zn = triangle.normal[2].abs()
+    let i = 1u64
+    let j = 2u64
+    if zn >= xn && zn >= yn {
+        i = 0
+        j = 1
+    } else if yn >= xn && yn >= zn {
+        i = 0
+    }
+
+    let v1: [f32; 3] = triangle.positions[0]
+    let v2: [f32; 3] = triangle.positions[1]
+    let v3: [f32; 3] = triangle.positions[2]
+    let t00 = v3[i] - v1[i]
+    let t01 = v3[j] - v1[j]
+    let t10 = v3[i] - v2[i]
+    let t11 = v3[j] - v2[j]
+    let f = t00 * t11 - t10 * t01
+    f = if f != 0.0 { 1.0 / f } else { 0.0 }
+    t00 *= f
+    t01 *= f
+    t10 *= f
+    t11 *= f
+    p.uv = [
+        (v3[i] - point[i]) * t11 - (v3[j] - point[j]) * t10,
+        (v3[j] - point[j]) * t00 - (v3[i] - point[i]) * t01
+    ]
+    p.du_dx = dx[i] * t11 - dx[j] * t10
+    p.dv_dx = dx[j] * t00 - dx[i] * t01
+    p.du_dy = dy[i] * t11 - dy[j] * t10
+    p.dv_dy = dy[j] * t00 - dy[i] * t01
+}
+
+/// Finds the closest hit of a ray in all objects.
+priv fn cast(
+    ray: Ray,
+    low: Triangle,
+    from: Pixel,
+    t: Target,
+    sources: [Source],
+    triangles: [Triangle],
+    caster: u64,
+    data: u64
+) -> Option<Pixel> needs { Host } {
+    let best = sources.len()
+    let best_index: i32 = -1
+    let best_distance: f32 = 0.0
+    let least = t.max_ray_distance * t.max_ray_distance
+    if least == 0.0 {
+        least = 3.40282347e+38
+    }
+    for i in 0..sources.len() {
+        let inside = ray.to_object(sources[i])
+        let distance: [f32; 1] = [0.0]
+        let index = Host.cast(caster, data, i, inside.origin, inside.direction, mut distance)
+        if index < 0 {
+            continue
+        }
+        // Compare the distances in world space.
+        let away = sub(transformed(sources[i].matrix, inside.at(distance[0])), ray.origin)
+        let squared = dot(away, away)
+        if squared < least {
+            least = squared
+            best = i
+            best_index = index
+            best_distance = distance[0]
+        }
+    }
+    if best == sources.len() {
+        return .None
+    }
+
+    let source = sources[best]
+    let high = triangles[source.first_triangle + best_index.to_u64()]
+    let inside = ray.to_object(source)
+    // How the position changes per pixel, on the mesh and then on the object that was hit.
+    let along_u = sub(low.positions[0], low.positions[2])
+    let along_v = sub(low.positions[1], low.positions[2])
+    let dx = add(scale(along_u, from.du_dx), scale(along_v, from.dv_dx))
+    let dy = add(scale(along_u, from.du_dy), scale(along_v, from.dv_dy))
+    dx = rotated(source.inverse, rotated(t.matrix, dx))
+    dy = rotated(source.inverse, rotated(t.matrix, dy))
+    let slope = scale(inside.direction, 1.0 / dot(inside.direction, high.normal))
+    dx = add(dx, scale(slope, -dot(dx, high.normal)))
+    dy = add(dy, scale(slope, -dot(dy, high.normal)))
+
+    let p = from
+    p.primitive_id = best_index
+    p.object_id = best.to_i32()
+    p.set_position(inside.at(best_distance), high, dx, dy)
+    .Some(p)
+}
+
+/// Finds what each pixel shows of other objects. Pixels start at index `start`. The ones in `from`
+/// that hit nothing are cleared.
+pub fn populate_from_objects(
+    start: u64,
+    low: [Triangle],
+    cage: [Triangle],
+    t: Target,
+    sources: [Source],
+    triangles: [Triangle],
+    caster: u64,
+    data: u64,
+    mut from: [Pixel],
+    mut to: [Pixel]
+) needs { Host } {
+    for i in 0..from.len() {
+        let pixel = from[i]
+        if pixel.primitive_id == -1 {
+            to[i].primitive_id = -1
+            to[i].is_margin = 0
+            continue
+        }
+        let id = pixel.primitive_id.to_u64()
+        let base = if t.has_cage { cage[id] } else { low[id] }
+        let ray = if t.is_custom_cage {
+            ray_from_cage(low[id], cage[id], t, pixel.uv[0], pixel.uv[1])
+        } else {
+            ray_from_extrusion(base, t, pixel.uv[0], pixel.uv[1])
+        }
+        match cast(ray, base, pixel, t, sources, triangles, caster, data) {
+            .Some(hit) => {
+                to[i] = hit
+                to[i].seed = (start + i).to_i32()
+            }
+            .None => {
+                to[i].primitive_id = -1
+                to[i].object_id = -1
+                to[i].seed = 0
+                to[i].is_margin = 0
+                from[i].primitive_id = -1
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Normals
+
+/// Which axis goes in each channel: 0 to 2 for +X, +Y and +Z, 3 to 5 for the negative ones.
+@repr(C)
+@derive(Copy)
+pub struct Swizzle {
+    pub axes: [i32; 3]
+}
+
+/// Writes a normal as a color. The small bias prevents that neutral colors randomly become 127 or
+/// 128: 128 is the convention for a flat color.
+@inline
+priv fn Swizzle.store(s: Swizzle, normal: [f32; 3], mut result: [f32], at: u64) {
+    for i in 0u64..3 {
+        let axis = s.axes[i].to_u64()
+        let sign: f32 = if axis < 3 { 1.0 } else { -1.0 }
+        result[at + i] = sign * normal[axis % 3] / 2.0 + 0.5 + 1e-5
+    }
+}
+
+pub fn world_to_world(pixels: [Pixel], depth: u64, s: Swizzle, mut result: [f32]) {
+    for i in 0..pixels.len() {
+        if pixels[i].primitive_id != -1 {
+            let at = i * depth
+            s.store([result[at], result[at + 1], result[at + 2]], mut result, at)
+        }
+    }
+}
+
+pub fn world_to_object(pixels: [Pixel], depth: u64, inverse: [[f32; 4]; 4], s: Swizzle, mut result: [f32]) {
+    for i in 0..pixels.len() {
+        if pixels[i].primitive_id != -1 {
+            let at = i * depth
+            let normal = rotated(inverse, [result[at], result[at + 1], result[at + 2]])
+            s.store(normalize(normal), mut result, at)
+        }
+    }
+}
+
+/// `invert_m3_m3`.
+priv fn inverted(m: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
+    let a: [f32; 3] = m[0]
+    let b: [f32; 3] = m[1]
+    let c: [f32; 3] = m[2]
+    let r: [[f32; 3]; 3] = [
+        [b[1] * c[2] - b[2] * c[1], -a[1] * c[2] + a[2] * c[1], a[1] * b[2] - a[2] * b[1]],
+        [-b[0] * c[2] + b[2] * c[0], a[0] * c[2] - a[2] * c[0], -a[0] * b[2] + a[2] * b[0]],
+        [b[0] * c[1] - b[1] * c[0], -a[0] * c[1] + a[1] * c[0], a[0] * b[1] - a[1] * b[0]]
+    ]
+    let size = a[0] * (b[1] * c[2] - b[2] * c[1]) - b[0] * (a[1] * c[2] - a[2] * c[1])
+        + c[0] * (a[1] * b[2] - a[2] * b[1])
+    if size != 0.0 {
+        let f = 1.0 / size
+        for i in 0u64..3 {
+            r[i] = scale(r[i], f)
+        }
+    }
+    r
+}
+
+pub fn world_to_tangent(
+    pixels: [Pixel],
+    depth: u64,
+    triangles: [Triangle],
+    matrix: [[f32; 4]; 4],
+    s: Swizzle,
+    mut result: [f32]
+) {
+    for i in 0..pixels.len() {
+        let at = i * depth
+        let p = pixels[i]
+        if p.primitive_id == -1 {
+            result[at] = 0.5
+            result[at + 1] = 0.5
+            result[at + 2] = 1.0
+            if depth == 4 {
+                result[at + 3] = 1.0
+            }
+            continue
+        }
+        let t = triangles[p.primitive_id.to_u64()]
+        let u = p.uv[0]
+        let v = p.uv[1]
+
+        let normal = t.normal
+        if t.is_smooth {
+            normal = interpolate(if t.has_corner_normals { t.corner_normals } else { t.vert_normals }, u, v)
+        }
+        let a: [f32; 4] = t.tangents[0]
+        let b: [f32; 4] = t.tangents[1]
+        let c: [f32; 4] = t.tangents[2]
+        let tangent = interpolate([[a[0], a[1], a[2]], [b[0], b[1], b[2]], [c[0], c[1], c[2]]], u, v)
+        // The sign is the same at all corners, unless the face is degenerate.
+        let sign: f32 = if a[3] * u + b[3] * v + c[3] * (1.0 - u - v) < 0.0 { -1.0 } else { 1.0 }
+        let binormal = scale(cross(normal, tangent), sign)
+
+        let world = rotated_transposed(matrix, [result[at], result[at + 1], result[at + 2]])
+        let m = inverted([tangent, binormal, normal])
+        let local = [
+            m[0][0] * world[0] + m[1][0] * world[1] + m[2][0] * world[2],
+            m[0][1] * world[0] + m[1][1] * world[1] + m[2][1] * world[2],
+            m[0][2] * world[0] + m[1][2] * world[1] + m[2][2] * world[2]
+        ]
+        s.store(normalize(local), mut result, at)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Exports
+
+@repr(C)
+@derive(Copy)
+pub struct Matrix {
+    pub rows: [[f32; 4]; 4]
+}
+
+@export("bld_bake_fill_mask")
+pub fn export_fill_mask(pixels: [Pixel], mut mask: [u8]) { fill_mask(pixels, mut mask) }
+
+@export("bld_bake_clear")
+pub fn export_clear(mut pixels: [Pixel]) {
+    for i in 0..pixels.len() {
+        pixels[i].primitive_id = -1
+        pixels[i].object_id = 0
+        pixels[i].is_margin = 0
+    }
+}
+
+@export("bld_bake_populate")
+pub fn export_populate(uvs: [[f32; 2]], tri_groups: [i32], images: [Image], margin: i32, mut pixels: [Pixel]) {
+    populate(uvs, tri_groups, images, margin, mut pixels)
+}
+
+@export("bld_bake_populate_from_objects")
+pub fn export_populate_from_objects(
+    start: u64,
+    low: [Triangle],
+    cage: [Triangle],
+    t: Target,
+    sources: [Source],
+    triangles: [Triangle],
+    caster: u64,
+    data: u64,
+    mut from: [Pixel],
+    mut to: [Pixel]
+) {
+    provide { std.Unsafe } {
+        provide { Host } {
+            populate_from_objects(start, low, cage, t, sources, triangles, caster, data, mut from, mut to)
+        }
+    }
+}
+
+@export("bld_bake_world_to_world")
+pub fn export_world_to_world(pixels: [Pixel], depth: u64, s: Swizzle, mut result: [f32]) {
+    world_to_world(pixels, depth, s, mut result)
+}
+
+@export("bld_bake_world_to_object")
+pub fn export_world_to_object(pixels: [Pixel], depth: u64, inverse: Matrix, s: Swizzle, mut result: [f32]) {
+    world_to_object(pixels, depth, inverse.rows, s, mut result)
+}
+
+@export("bld_bake_world_to_tangent")
+pub fn export_world_to_tangent(
+    pixels: [Pixel],
+    depth: u64,
+    triangles: [Triangle],
+    matrix: Matrix,
+    s: Swizzle,
+    mut result: [f32]
+) {
+    world_to_tangent(pixels, depth, triangles, matrix.rows, s, mut result)
+}
