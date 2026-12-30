@@ -1,0 +1,275 @@
+// SPDX-FileCopyrightText: 2015 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenlib/intern/math_solvers.cc@edca7ec86f81b67b7e12005c9be972784396ce95
+
+namespace blender.math_solvers
+
+@repr(C)
+@derive(Copy)
+pub struct V3 {
+    x: f32
+    y: f32
+    z: f32
+}
+
+/// Same layout as `float[3][3]`.
+@repr(C)
+@derive(Copy)
+pub struct M3 {
+    a: V3
+    b: V3
+    c: V3
+}
+
+priv fn V3.sub(a: V3, b: V3) -> V3 { V3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+
+priv fn V3.scale(a: V3, f: f32) -> V3 { V3 { x: a.x * f, y: a.y * f, z: a.z * f } }
+
+priv fn V3.len_squared(a: V3) -> f32 { a.x * a.x + a.y * a.y + a.z * a.z }
+
+priv fn M3.apply(m: M3, v: V3) -> V3 {
+    V3 {
+        x: v.x * m.a.x + v.y * m.b.x + v.z * m.c.x,
+        y: v.x * m.a.y + v.y * m.b.y + v.z * m.c.y,
+        z: v.x * m.a.z + v.y * m.b.z + v.z * m.c.z,
+    }
+}
+
+priv fn M3.inverse(m: M3) -> Option<M3> {
+    let a = m.a
+    let b = m.b
+    let c = m.c
+    let det = a.x * (b.y * c.z - b.z * c.y) - b.x * (a.y * c.z - a.z * c.y) + c.x * (a.y * b.z - a.z * b.y)
+    if det == 0.0 {
+        return .None
+    }
+    let f = 1.0 / det
+    .Some(M3 {
+        a: V3 { x: b.y * c.z - b.z * c.y, y: -a.y * c.z + a.z * c.y, z: a.y * b.z - a.z * b.y }.scale(f),
+        b: V3 { x: -b.x * c.z + b.z * c.x, y: a.x * c.z - a.z * c.x, z: -a.x * b.z + a.z * b.x }.scale(f),
+        c: V3 { x: b.x * c.y - b.y * c.x, y: -a.x * c.y + a.y * c.x, z: a.x * b.y - a.y * b.x }.scale(f),
+    })
+}
+
+/// Thomas algorithm. Ignores `a[0]` and `c[n - 1]`. All inputs have the same length, not zero.
+/// `row` holds two values per input. The answer ends up in its second half.
+pub fn tridiagonal(a: [f32], b: [f32], c: [f32], d: [f32], mut row: [f64]) -> bool {
+    let n = d.len()
+    let c_prev = c[0].to_f64() / b[0].to_f64()
+    let d_prev = d[0].to_f64() / b[0].to_f64()
+    row[0] = c_prev
+    row[n] = d_prev
+    for i in 1..n {
+        let ai = a[i].to_f64()
+        let denum = b[i].to_f64() - ai * c_prev
+        c_prev = c[i].to_f64() / denum
+        row[i] = c_prev
+        // `black_box` keeps LLVM from packing both rows in one vector, which is 50% slower.
+        d_prev = (d[i].to_f64() - ai.black_box() * d_prev) / denum.black_box()
+        row[n + i] = d_prev
+    }
+    let x = d_prev
+    let i = n - 1
+    while i > 0 {
+        i -= 1
+        x = row[n + i] - row[i] * x
+        row[n + i] = x
+    }
+    x.is_finite()
+}
+
+/// `r_x` may be the same memory as an input, so nothing reads those once it is written.
+priv fn solve(a: [f32], b: [f32], c: [f32], d: [f32], r_x: std.ffi.MutPtr<f32>) -> bool needs { std.Unsafe } {
+    let n = d.len()
+    let row = Vec.filled<f64>(n * 2, 0.0)
+    let success = tridiagonal(a, b, c, d, mut row.view_of_mut())
+    let x = row.view_of()[n..]
+    for i in 0..x.len() {
+        r_x.write_at(i, x[i].to_f32())
+    }
+    success
+}
+
+/// The largest magnitude that rounds to zero as `f32` (2^-150).
+const TINY: f64 = 7.006492321624085e-46
+
+/// Same as `to_f32`. Most of `adjust` is far below `TINY`, and x86 takes over 100 cycles to
+/// convert such a value.
+@inline(always)
+priv fn narrow(v: f64) -> f32 {
+    let zero: f64 = 0.0
+    let w: f64 = if v.abs() <= TINY { zero.copysign(v) } else { v }
+    w.to_f32()
+}
+
+/// Solves a possibly cyclic system with the Sherman-Morrison formula.
+priv fn solve_cyclic(a: [f32], b: [f32], c: [f32], d: [f32], r_x: std.ffi.MutPtr<f32>) -> bool needs { std.Unsafe } {
+    let n = d.len()
+    // The general formula is wrong for one value.
+    if n == 1 {
+        let x = d[0] / (a[0] + b[0] + c[0])
+        r_x.write(x)
+        return x.is_finite()
+    }
+    if n == 2 {
+        let a2: [f32; 2] = [0.0, a[1] + c[1]]
+        let c2: [f32; 2] = [a[0] + c[0], 0.0]
+        return solve(a2, b, c2, d, r_x)
+    }
+    let a0 = a[0]
+    let cn = c[n - 1]
+    if a0 == 0.0 && cn == 0.0 {
+        return solve(a, b, c, d, r_x)
+    }
+
+    // The matching system that is not cyclic.
+    let b2 = Vec.with_capacity<f32>(n)
+    for v in b {
+        b2.push(v)
+    }
+    b2[0] = b2[0] - a0
+    b2[n - 1] = b2[n - 1] - cn
+    let ends = Vec.filled<f32>(n, 0.0)
+    ends[0] = a0
+    ends[n - 1] = cn
+
+    let row = Vec.filled<f64>(n * 4, 0.0)
+    if !tridiagonal(a, b2, c, ends, mut row.slice_mut(0, n * 2)) {
+        return false
+    }
+    let success = tridiagonal(a, b2, c, d, mut row.slice_mut(n * 2, n * 4))
+    let adjust = row.view_of()[n..n * 2]
+    let x = row.view_of()[n * 3..n * 4]
+    if !success {
+        for i in 0..x.len() {
+            r_x.write_at(i, x[i].to_f32())
+        }
+        return false
+    }
+    let coeff = (x[0].to_f32() + x[n - 1].to_f32()) / (1.0 + narrow(adjust[0]) + narrow(adjust[n - 1]))
+    for i in 0..x.len() {
+        r_x.write_at(i, x[i].to_f32() - coeff * narrow(adjust[i]))
+    }
+    true
+}
+
+/// The caller's functions, called by address. `trace` prints, and is 0 when nobody asked for it.
+extern service Calls {
+    @indirect
+    fn delta(fp: u64, userdata: u64, x: V3, mut r_delta: V3)
+    @indirect
+    fn jacobian(fp: u64, userdata: u64, x: V3, mut r_jacobian: M3)
+    @indirect
+    fn correction(fp: u64, userdata: u64, x: V3, mut step: V3, mut x_next: V3) -> bool
+    @indirect
+    fn trace(fp: u64, kind: i32, iteration: i32, x: V3, error: f32, epsilon: f32)
+}
+
+/// Addresses for `Calls`.
+@repr(C)
+@derive(Copy)
+pub struct Callbacks {
+    delta: u64
+    jacobian: u64
+    /// 0 when there is none.
+    correction: u64
+    trace: u64
+    userdata: u64
+}
+
+const TRACE_START: i32 = 0
+const TRACE_CORRECT: i32 = 1
+const TRACE_STEP: i32 = 2
+const TRACE_SEARCH: i32 = 3
+const TRACE_OK: i32 = 4
+const TRACE_FAIL: i32 = 5
+
+@inline(always)
+priv fn log(f: Callbacks, kind: i32, i: i32, x: V3, error: f32, epsilon: f32) needs { Calls } {
+    if f.trace != 0 {
+        Calls.trace(f.trace, kind, i, x, error, epsilon)
+    }
+}
+
+/// Newton's method for `delta(x) = 0`. `result` is not written when the search is given up.
+priv fn newton(f: Callbacks, precision: f32, max_iterations: i32, init: V3, mut result: V3) -> bool needs { Calls } {
+    let epsilon = precision * precision
+    let x = init
+    let delta = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    let jacobian = M3 { a: delta, b: delta, c: delta }
+    Calls.delta(f.delta, f.userdata, x, mut delta)
+    let error = delta.len_squared()
+    log(f, TRACE_START, 0, x, error, epsilon)
+
+    let i: i32 = 0
+    while i == 0 || (i < max_iterations && error > epsilon) {
+        Calls.jacobian(f.jacobian, f.userdata, x, mut jacobian)
+        let .Some(inverse) = jacobian.inverse() else { return false }
+        let step = inverse.apply(delta)
+        let next = x.sub(step)
+
+        // The caller may move values that are out of bounds.
+        if f.correction != 0 {
+            log(f, TRACE_CORRECT, i, next, 0.0, epsilon)
+            if !Calls.correction(f.correction, f.userdata, x, mut step, mut next) {
+                return false
+            }
+        }
+
+        Calls.delta(f.delta, f.userdata, next, mut delta)
+        let next_error = delta.len_squared()
+        log(f, TRACE_STEP, i, next, next_error, epsilon)
+
+        // Line search: shorten the step while it makes the error worse.
+        while next_error > error && next_error > epsilon {
+            let g0 = error.sqrt()
+            let g1 = next_error.sqrt()
+            let g01 = -g0 / step.len_squared().sqrt()
+            let det = 2.0 * (g1 - g0 - g01)
+            let l: f32 = if det == 0.0 { 0.1 } else { -g01 / det }
+            if l < 0.1 {
+                l = 0.1
+            }
+            step = step.scale(l)
+            next = x.sub(step)
+            Calls.delta(f.delta, f.userdata, next, mut delta)
+            next_error = delta.len_squared()
+            log(f, TRACE_SEARCH, i, next, next_error, epsilon)
+        }
+        x = next
+        error = next_error
+        i += 1
+    }
+
+    let success = error <= epsilon
+    log(f, if success { TRACE_OK } else { TRACE_FAIL }, i, x, error, epsilon)
+    result = x
+    success
+}
+
+@export("bld_math_solvers_tridiagonal")
+pub fn export_tridiagonal(a: [f32], b: [f32], c: [f32], d: [f32], r_x: std.ffi.MutPtr<f32>, cyclic: bool) -> bool {
+    if d.is_empty() {
+        return false
+    }
+    provide { std.Unsafe } {
+        if cyclic { solve_cyclic(a, b, c, d, r_x) } else { solve(a, b, c, d, r_x) }
+    }
+}
+
+@export("bld_math_solvers_newton3d")
+pub fn export_newton3d(
+    callbacks: Callbacks,
+    precision: f32,
+    max_iterations: i32,
+    move init: V3,
+    mut result: V3
+) -> bool {
+    provide { std.Unsafe } {
+        provide { Calls } {
+            newton(callbacks, precision, max_iterations, init, mut result)
+        }
+    }
+}

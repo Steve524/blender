@@ -1,0 +1,185 @@
+// SPDX-FileCopyrightText: 2024 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/sequencer/intern/effects/effect_glow.cc@640fc5a01af3f0c1940168186d9a1ead44dd47db
+
+namespace blender.effect_glow
+
+/// Pixels per strip, so that a strip stays in the fastest cache.
+const STRIP: i32 = 256
+
+priv fn at(x: i32, y: i32, width: i32) -> u64 { y.to_u64() * width.to_u64() + x.to_u64() }
+
+@inline(always)
+priv fn min_f(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+/// How far the blur reaches. 0 when there is nothing to blur.
+pub fn half_width(blur: f32, quality: i32) -> i32 {
+    if blur <= 0.0 {
+        return 0
+    }
+    std.num.max(((quality + 1).to_f32() * blur).to_i32(), 0)
+}
+
+/// Gaussian weights that add up to 1. `filter` has room for `half * 2`.
+@overflow(wrap)
+pub fn make_filter(blur: f32, half: i32, mut filter: [f32]) {
+    let k = -1.0 / (2.0 * std.f32.PI * blur * blur)
+    let weight: f32 = 0.0
+    for i in 0..half {
+        weight = std.f64.exp((k * (i * i).to_f32()).to_f64()).to_f32()
+        filter[(half - i).to_u64()] = weight
+        filter[(half + i).to_u64()] = weight
+    }
+    filter[0] = weight
+    let sum: f32 = 0.0
+    for w in filter {
+        sum += w
+    }
+    for i in 0..filter.len() {
+        filter[i] /= sum
+    }
+}
+
+@inline(always)
+priv fn add_strip(mut sum: [blender.seq.F4], src: [blender.seq.F4], weight: f32) {
+    let s = src[..sum.len()]
+    for i in 0..sum.len() {
+        let a = sum[i]
+        let b = s[i]
+        sum[i] = blender.seq.F4 { r: a.r + b.r * weight, g: a.g + b.g * weight, b: a.b + b.b * weight, a: a.a + b.a * weight }
+    }
+}
+
+priv fn clear(mut sum: [blender.seq.F4]) {
+    for i in 0..sum.len() {
+        sum[i] = blender.seq.F4 { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+    }
+}
+
+// Like the gaussian blur, these add whole strips of pixels, one weight at a time.
+
+/// Blurs `rows` along x. `src` and `dst` hold only those rows.
+pub fn blur_x(filter: [f32], half: i32, width: i32, rows: i32, src: [blender.seq.F4], mut dst: [blender.seq.F4]) {
+    for y in 0..rows {
+        let line = src[at(0, y, width)..at(0, y + 1, width)]
+        let x0: i32 = 0
+        while x0 < width {
+            let x1 = std.num.min(x0 + STRIP, width)
+            clear(mut dst[at(x0, y, width)..at(x1, y, width)])
+            for shift in -half..half {
+                let from = std.num.max(x0, -shift)
+                let to = std.num.min(x1, width - shift)
+                if from < to {
+                    let weight = filter[(shift + half).to_u64()]
+                    add_strip(
+                        mut dst[at(from, y, width)..at(to, y, width)],
+                        line[(from + shift).to_u64()..(to + shift).to_u64()],
+                        weight
+                    )
+                }
+            }
+            x0 = x1
+        }
+    }
+}
+
+/// Blurs `rows` along y, from row `first` on. `src` is the whole image, `dst` only those rows.
+/// `add` is empty, or the rows of an image to add to the result, which is then at most 1.
+pub fn blur_y(
+    filter: [f32],
+    half: i32,
+    width: i32,
+    height: i32,
+    first: i32,
+    rows: i32,
+    src: [blender.seq.F4],
+    add: [blender.seq.F4],
+    mut dst: [blender.seq.F4]
+) {
+    for row in 0..rows {
+        let y = first + row
+        let x0: i32 = 0
+        while x0 < width {
+            let x1 = std.num.min(x0 + STRIP, width)
+            clear(mut dst[at(x0, row, width)..at(x1, row, width)])
+            for ny in std.num.max(y - half, 0)..std.num.min(y + half, height) {
+                let weight = filter[(ny - y + half).to_u64()]
+                add_strip(
+                    mut dst[at(x0, row, width)..at(x1, row, width)],
+                    src[at(x0, ny, width)..at(x1, ny, width)],
+                    weight
+                )
+            }
+            x0 = x1
+        }
+    }
+    if add.is_empty() {
+        return
+    }
+    let base = add[..dst.len()]
+    for i in 0..dst.len() {
+        let a = base[i]
+        let b = dst[i]
+        dst[i] = blender.seq.F4 {
+            r: min_f(1.0, a.r + b.r),
+            g: min_f(1.0, a.g + b.g),
+            b: min_f(1.0, a.b + b.b),
+            a: min_f(1.0, a.a + b.a),
+        }
+    }
+}
+
+/// Keeps only what is brighter than `threshold`.
+pub fn isolate_highlights(src: [blender.seq.F4], mut dst: [blender.seq.F4], threshold: f32, boost: f32, limit: f32) {
+    let s = src[..dst.len()]
+    for i in 0..dst.len() {
+        let c = s[i]
+        let intensity = c.r + c.g + c.b - threshold
+        if intensity > 0.0 {
+            let f = boost * intensity
+            dst[i] = blender.seq.F4 {
+                r: min_f(limit, c.r * f),
+                g: min_f(limit, c.g * f),
+                b: min_f(limit, c.b * f),
+                a: min_f(limit, c.a * f),
+            }
+        } else {
+            dst[i] = blender.seq.F4 { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+        }
+    }
+}
+
+@export("bld_effect_glow_half_width")
+pub fn export_half_width(blur: f32, quality: i32) -> i32 { half_width(blur, quality) }
+
+@export("bld_effect_glow_make_filter")
+pub fn export_make_filter(blur: f32, half: i32, mut filter: [f32]) { make_filter(blur, half, mut filter) }
+
+@export("bld_effect_glow_blur_x")
+pub fn export_blur_x(filter: [f32], half: i32, width: i32, rows: i32, src: [blender.seq.F4], mut dst: [blender.seq.F4]) {
+    blur_x(filter, half, width, rows, src, mut dst)
+}
+
+@export("bld_effect_glow_blur_y")
+pub fn export_blur_y(
+    filter: [f32],
+    half: i32,
+    width: i32,
+    height: i32,
+    first: i32,
+    rows: i32,
+    src: [blender.seq.F4],
+    add: [blender.seq.F4],
+    mut dst: [blender.seq.F4]
+) {
+    blur_y(filter, half, width, height, first, rows, src, add, mut dst)
+}
+
+@export("bld_effect_glow_isolate_highlights")
+pub fn export_isolate_highlights(src: [blender.seq.F4], mut dst: [blender.seq.F4], threshold: f32, boost: f32, limit: f32) {
+    isolate_highlights(src, mut dst, threshold, boost, limit)
+}

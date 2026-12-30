@@ -1,0 +1,907 @@
+// SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenkernel/intern/mball_tessellate.cc@78cb6ceab69fc31c3962afba816f2f8023d24b60
+
+// BASED AT CODE (but mostly rewritten):
+// C code from the article
+// "An Implicit Surface Polygonizer"
+// by Jules Bloomenthal <jbloom@beauty.gmu.edu>
+// in "Graphics Gems IV", Academic Press, 1994
+//
+// Authored by Jules Bloomenthal, Xerox PARC.
+// Copyright (c) Xerox Corporation, 1991.  All rights reserved.
+// Permission is granted to reproduce, use and distribute this code for
+// any and all purposes, provided that this notice appears in all copies.
+
+// The C++ side collects the elements of the scene, and makes a `Mesh` of the result.
+
+namespace blender.mball
+
+@repr(C)
+@derive(Copy)
+pub struct V3 {
+    x: f32
+    y: f32
+    z: f32
+}
+
+/// Same layout as `float[4][4]`: four rows, the last one is the location.
+@repr(C)
+@derive(Copy)
+pub struct M4 {
+    x: V3
+    xw: f32
+    y: V3
+    yw: f32
+    z: V3
+    zw: f32
+    w: V3
+    ww: f32
+}
+
+/// One `MetaElem`. `mat` goes from the element to the object that gets the mesh, `imat` back.
+@repr(C)
+@derive(Copy)
+pub struct Element {
+    mat: M4
+    imat: M4
+    kind: i32
+    negative: bool
+    stiffness: f32
+    radius: f32
+    exp_x: f32
+    exp_y: f32
+    exp_z: f32
+    len: f32
+}
+
+/// Gets the finished mesh. `offsets` tells where in `corners` each face starts.
+extern service Output {
+    @indirect
+    fn done(fp: u64, userdata: u64, positions: [V3], normals: [V3], offsets: [i32], corners: [i32])
+}
+
+@inline(always)
+priv fn min_f(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+@inline(always)
+priv fn max_f(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+@inline(always)
+priv fn V3.sub(a: V3, b: V3) -> V3 { V3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+
+@inline(always)
+priv fn V3.dot(a: V3, b: V3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+priv fn V3.min(a: V3, b: V3) -> V3 { V3 { x: min_f(a.x, b.x), y: min_f(a.y, b.y), z: min_f(a.z, b.z) } }
+
+priv fn V3.max(a: V3, b: V3) -> V3 { V3 { x: max_f(a.x, b.x), y: max_f(a.y, b.y), z: max_f(a.z, b.z) } }
+
+@inline(always)
+priv fn V3.cross(a: V3, b: V3) -> V3 {
+    V3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+
+priv fn V3.axis(a: V3, i: i32) -> f32 {
+    match i {
+        0 => a.x,
+        1 => a.y,
+        _ => a.z,
+    }
+}
+
+@inline(always)
+priv fn V3.normalized(v: V3) -> V3 {
+    let d = v.dot(v)
+    // Not for tiny vectors or `nan`.
+    if d > 1.0e-35 {
+        let f = 1.0 / d.sqrt()
+        V3 { x: v.x * f, y: v.y * f, z: v.z * f }
+    } else {
+        V3 { x: 0.0, y: 0.0, z: 0.0 }
+    }
+}
+
+@inline(always)
+priv fn M4.apply(m: M4, v: V3) -> V3 {
+    V3 {
+        x: v.x * m.x.x + v.y * m.y.x + m.z.x * v.z + m.w.x,
+        y: v.x * m.x.y + v.y * m.y.y + m.z.y * v.z + m.w.y,
+        z: v.x * m.x.z + v.y * m.y.z + m.z.z * v.z + m.w.z,
+    }
+}
+
+@derive(Copy)
+priv struct Box {
+    min: V3
+    max: V3
+}
+
+priv fn Box.join(a: Box, b: Box) -> Box { Box { min: a.min.min(b.min), max: a.max.max(b.max) } }
+
+@inline(always)
+priv fn Box.contains(b: Box, p: V3) -> bool {
+    b.min.x <= p.x && b.max.x >= p.x && b.min.y <= p.y && b.max.y >= p.y && b.min.z <= p.z && b.max.z >= p.z
+}
+
+// Element types, from `DNA_meta_types.h`.
+const BALL: i32 = 0
+const TUBE_X: i32 = 1
+const TUBE_Y: i32 = 2
+const TUBE_Z: i32 = 3
+const TUBE: i32 = 4
+const PLANE: i32 = 5
+const ELLIPSOID: i32 = 6
+const CUBE: i32 = 7
+
+/// What the density needs of an element.
+@derive(Copy)
+priv struct Ball {
+    imat: M4
+    kind: i32
+    /// Negative for elements that take away.
+    stiffness: f32
+    /// `1 / radius^2`.
+    rad2: f32
+    exp: V3
+    len: f32
+    bounds: Box
+}
+
+@overflow(wrap)
+priv fn corner_sign(i: u32, bit: u32) -> f32 {
+    if (i >> bit) & 1 == 1 { 1.0 } else { -1.0 }
+}
+
+priv fn Ball.of(e: Element) -> Ball {
+    // More stiffness only looks ugly, because the surface is interpolated linearly.
+    let s: f32 = if e.stiffness > 10.0 { 10.0 } else { e.stiffness }
+
+    let r = e.radius
+    let size = match e.kind {
+        CUBE => V3 { x: r + e.exp_x, y: r + e.exp_y, z: r + e.exp_z },
+        PLANE => V3 { x: r + e.exp_x, y: r + e.exp_y, z: r },
+        TUBE => V3 { x: r + e.exp_x, y: r, z: r },
+        ELLIPSOID => V3 { x: r * e.exp_x, y: r * e.exp_y, z: r * e.exp_z },
+        _ => V3 { x: r, y: r, z: r },
+    }
+    let bounds = Box { min: V3 { x: 1e30, y: 1e30, z: 1e30 }, max: V3 { x: -1e30, y: -1e30, z: -1e30 } }
+    for i in 0u32..8 {
+        let corner = V3 { x: size.x * corner_sign(i, 0), y: size.y * corner_sign(i, 1), z: size.z * corner_sign(i, 2) }
+        let p = e.mat.apply(corner)
+        bounds = Box { min: p.min(bounds.min), max: p.max(bounds.max) }
+    }
+    Ball {
+        imat: e.imat,
+        kind: e.kind,
+        stiffness: if e.negative { -s } else { s },
+        rad2: 1.0 / (r * r),
+        exp: V3 { x: e.exp_x, y: e.exp_y, z: e.exp_z },
+        len: e.len,
+        bounds,
+    }
+}
+
+/// The part of `v` that sticks out of `-size..size`.
+@inline(always)
+priv fn outside(v: f32, size: f32) -> f32 {
+    if v > size {
+        v - size
+    } else if v < -size {
+        v + size
+    } else {
+        0.0
+    }
+}
+
+/// `(1 - r^2 / R^2)^3 * s`, with `r` the distance to the element, `R` its radius and `s` its
+/// stiffness.
+@inline(always)
+priv fn Ball.density(b: Ball, at: V3) -> f32 {
+    let p = b.imat.apply(at)
+    match b.kind {
+        BALL => {}
+        CUBE => {
+            p = V3 { x: outside(p.x, b.exp.x), y: outside(p.y, b.exp.y), z: outside(p.z, b.exp.z) }
+        }
+        PLANE => {
+            p = V3 { x: outside(p.x, b.exp.x), y: outside(p.y, b.exp.y), z: p.z }
+        }
+        TUBE => {
+            p.x = outside(p.x, b.exp.x)
+        }
+        ELLIPSOID => {
+            p = V3 { x: p.x / b.exp.x, y: p.y / b.exp.y, z: p.z / b.exp.z }
+        }
+        // Deprecated types.
+        TUBE_X => {
+            p.x = outside(p.x, b.len)
+        }
+        TUBE_Y => {
+            p.y = outside(p.y, b.len)
+        }
+        TUBE_Z => {
+            p.z = outside(p.z, b.len)
+        }
+        _ => {}
+    }
+    let d = 1.0 - p.dot(p) * b.rad2
+    if d < 0.0 { 0.0 } else { b.stiffness * d * d * d }
+}
+
+// A simple bounding volume hierarchy.
+
+const NONE: u32 = 0xffffffff
+
+/// One of the two halves of a node: another node, or a single ball.
+@derive(Copy)
+priv struct Half {
+    bounds: Box
+    child: u32
+    ball: u32
+}
+
+@derive(Copy)
+priv struct Node {
+    a: Half
+    b: Half
+}
+
+/// Moves the balls of `start..end` whose center is below `div` to the front.
+/// Returns where the others start.
+priv fn partition(mut balls: [Ball], start: u64, end: u64, axis: i32, div: f32) -> u64 {
+    let i = start
+    let j = end - 1
+    let twice = div * 2.0
+    loop {
+        while i < j && twice > balls[i].bounds.max.axis(axis) + balls[i].bounds.min.axis(axis) {
+            i += 1
+        }
+        while j > i && twice < balls[j].bounds.max.axis(axis) + balls[j].bounds.min.axis(axis) {
+            j -= 1
+        }
+        if i >= j {
+            break
+        }
+        let t = balls[i]
+        balls[i] = balls[j]
+        balls[j] = t
+        i += 1
+        j -= 1
+    }
+    if i == start { i + 1 } else { i }
+}
+
+/// Makes the half for `start..end`.
+priv fn build_half(mut nodes: Vec<Node>, mut balls: [Ball], start: u64, end: u64) -> Half {
+    let half = Half { bounds: balls[start].bounds, child: NONE, ball: start.to_u32() }
+    if end > start + 1 {
+        for j in start..end {
+            half.bounds = balls[j].bounds.join(half.bounds)
+        }
+        half.child = build_node(mut nodes, mut balls, start, end, half.bounds)
+    }
+    half
+}
+
+/// Splits `start..end` in the middle of the longest axis of `bounds`. Returns the new node.
+priv fn build_node(mut nodes: Vec<Node>, mut balls: [Ball], start: u64, end: u64, bounds: Box) -> u32 {
+    let dim = bounds.max.sub(bounds.min)
+    let axis: i32 = 0
+    if dim.y > dim.x && dim.y > dim.z {
+        axis = 1
+    } else if dim.z > dim.y && dim.z > dim.x {
+        axis = 2
+    }
+    let part = partition(mut balls, start, end, axis, bounds.min.axis(axis) + dim.axis(axis) / 2.0)
+
+    // Nothing is inside of this one.
+    let nothing = Box { min: V3 { x: 1e30, y: 1e30, z: 1e30 }, max: V3 { x: -1e30, y: -1e30, z: -1e30 } }
+    let empty = Half { bounds: nothing, child: NONE, ball: 0 }
+    let id = nodes.len()
+    nodes.push(Node { a: empty, b: empty })
+
+    let a = build_half(mut nodes, mut balls, start, part)
+    let b = if part < end { build_half(mut nodes, mut balls, part, end) } else { empty }
+    nodes[id] = Node { a, b }
+    id.to_u32()
+}
+
+// Cubes. Corners are numbered `x * 4 + y * 2 + z`.
+
+// Faces of a cube.
+const LEFT: i32 = 0
+const RIGHT: i32 = 1
+const BOTTOM: i32 = 2
+const TOP: i32 = 3
+const NEAR: i32 = 4
+const FAR: i32 = 5
+
+// Edges of a cube, named after the two faces they touch.
+const LB: i32 = 0
+const LT: i32 = 1
+const LN: i32 = 2
+const LF: i32 = 3
+const RB: i32 = 4
+const RT: i32 = 5
+const RN: i32 = 6
+const RF: i32 = 7
+const BN: i32 = 8
+const BF: i32 = 9
+const TN: i32 = 10
+const TF: i32 = 11
+
+const CORNER1: [u8; 12] = [0, 2, 0, 1, 4, 6, 4, 5, 0, 1, 2, 3]
+const CORNER2: [u8; 12] = [1, 3, 2, 3, 5, 7, 6, 7, 4, 5, 6, 7]
+
+/// The face on the left when going from `CORNER1` to `CORNER2`, and on the right.
+const LEFT_FACE: [i32; 12] = [BOTTOM, LEFT, LEFT, FAR, RIGHT, TOP, NEAR, RIGHT, NEAR, BOTTOM, TOP, FAR]
+const RIGHT_FACE: [i32; 12] = [LEFT, TOP, NEAR, LEFT, BOTTOM, RIGHT, RIGHT, FAR, BOTTOM, FAR, NEAR, TOP]
+
+/// The next edge clockwise around `face`.
+priv fn next_edge(edge: i32, face: i32) -> i32 {
+    match edge {
+        LB => if face == LEFT { LF } else { BN },
+        LT => if face == LEFT { LN } else { TF },
+        LN => if face == LEFT { LB } else { TN },
+        LF => if face == LEFT { LT } else { BF },
+        RB => if face == RIGHT { RN } else { BF },
+        RT => if face == RIGHT { RF } else { TN },
+        RN => if face == RIGHT { RT } else { BN },
+        RF => if face == RIGHT { RB } else { TF },
+        BN => if face == BOTTOM { RB } else { LN },
+        BF => if face == BOTTOM { LB } else { RF },
+        TN => if face == TOP { LT } else { RN },
+        _ => if face == TOP { RT } else { LF },
+    }
+}
+
+/// How the surface cuts a cube, for one combination of inside and outside corners.
+@derive(Copy)
+priv struct Case {
+    /// The polygons: for each a count and that many edges. A count of 0 ends the list.
+    polygons: [u8; 20]
+    /// A bit for each face that the surface goes through.
+    faces: u8
+}
+
+@overflow(wrap)
+priv fn make_case(corners: u32) -> Case {
+    let polygons: [u8; 20] = [0; 20]
+    let faces: u32 = 0
+    let done: [bool; 12] = [false; 12]
+    // Fills the list from the back, so that the polygon found last comes first.
+    let found: [u8; 20] = [0; 20]
+    let at: u64 = 19
+    for e in 0u64..12 {
+        let inside = (corners >> CORNER1[e].to_u32()) & 1
+        if done[e] || inside == (corners >> CORNER2[e].to_u32()) & 1 {
+            continue
+        }
+        let start = e.to_i32()
+        let edge = start
+        let face = if inside == 1 { RIGHT_FACE[e] } else { LEFT_FACE[e] }
+        let count: u8 = 0
+        loop {
+            edge = next_edge(edge, face)
+            let i = edge.to_u64()
+            done[i] = true
+            if (corners >> CORNER1[i].to_u32()) & 1 != (corners >> CORNER2[i].to_u32()) & 1 {
+                at -= 1
+                found[at] = edge.to_u8()
+                count += 1
+                let one: u32 = 1
+                faces = faces | (one << LEFT_FACE[i].to_u32()) | (one << RIGHT_FACE[i].to_u32())
+                if edge == start {
+                    break
+                }
+                // The other face that touches this edge.
+                face = if face == LEFT_FACE[i] { RIGHT_FACE[i] } else { LEFT_FACE[i] }
+            }
+        }
+        at -= 1
+        found[at] = count
+    }
+    for i in at..19 {
+        polygons[i - at] = found[i]
+    }
+    Case { polygons, faces: faces.to_u8() }
+}
+
+priv fn make_cases() -> Vec<Case> {
+    let r = Vec.with_capacity<Case>(256)
+    for i in 0u32..256 {
+        r.push(make_case(i))
+    }
+    r
+}
+
+@derive(Copy)
+priv struct Cell {
+    i: i32
+    j: i32
+    k: i32
+}
+
+@inline(always)
+priv fn Cell.same(a: Cell, b: Cell) -> bool { a.i == b.i && a.j == b.j && a.k == b.k }
+
+@overflow(wrap)
+priv fn Cell.moved(c: Cell, i: i32, j: i32, k: i32) -> Cell { Cell { i: c.i + i, j: c.j + j, k: c.k + k } }
+
+priv fn Cell.before(a: Cell, b: Cell) -> bool {
+    a.i < b.i || (a.i == b.i && (a.j < b.j || (a.j == b.j && a.k <= b.k)))
+}
+
+const HASH_SIZE: u64 = 32768
+
+@inline(always)
+@overflow(wrap)
+priv fn Cell.hash(c: Cell) -> u64 {
+    ((((c.i.to_u32() & 31) << 5 | (c.j.to_u32() & 31)) << 5) | (c.k.to_u32() & 31)).to_u64()
+}
+
+// The hash tables hold the index of the newest entry. Entries link to the one before.
+
+/// A corner of the lattice, with the density there.
+@derive(Copy)
+priv struct Corner {
+    cell: Cell
+    co: V3
+    value: f32
+    next: u32
+}
+
+/// A cube that was found before.
+@derive(Copy)
+priv struct Center {
+    cell: Cell
+    next: u32
+}
+
+/// A vertex on the edge between two corners.
+@derive(Copy)
+priv struct Edge {
+    a: Cell
+    b: Cell
+    vertex: i32
+    next: u32
+}
+
+@derive(Copy)
+priv struct Cube {
+    cell: Cell
+    corners: [u32; 8]
+}
+
+priv struct Process {
+    threshold: f32
+    size: f32
+    converge_steps: u32
+    balls: Vec<Ball>
+    nodes: Vec<Node>
+    /// Nodes to visit, for `field`.
+    queue: Vec<u32>
+    cases: Vec<Case>
+    /// Cubes to do. The last one goes first.
+    cubes: Vec<Cube>
+    corners: Vec<Corner>
+    corner_table: Vec<u32>
+    centers: Vec<Center>
+    center_table: Vec<u32>
+    edges: Vec<Edge>
+    edge_table: Vec<u32>
+    positions: Vec<V3>
+    normals: Vec<V3>
+    /// Four vertices per face. For triangles the last two are the same.
+    faces: Vec<[i32; 4]>
+}
+
+/// The threshold minus the density of all elements around `at`: positive outside.
+priv fn Process.field(mut p: Process, at: V3) -> f32 {
+    let density: f32 = 0.0
+    let front: u64 = 1
+    let back: u64 = 0
+    p.queue[0] = 0
+    while back != front {
+        let node = p.nodes[p.queue[back].to_u64()]
+        back += 1
+        if node.a.bounds.contains(at) {
+            if node.a.child != NONE {
+                p.queue[front] = node.a.child
+                front += 1
+            } else {
+                density += p.balls[node.a.ball.to_u64()].density(at)
+            }
+        }
+        if node.b.bounds.contains(at) {
+            if node.b.child != NONE {
+                p.queue[front] = node.b.child
+                front += 1
+            } else {
+                density += p.balls[node.b.ball.to_u64()].density(at)
+            }
+        }
+    }
+    p.threshold - density
+}
+
+/// The corner at `cell`. Its value is computed the first time.
+priv fn Process.corner(mut p: Process, cell: Cell) -> u32 {
+    let slot = cell.hash()
+    let at = p.corner_table[slot]
+    while at != NONE {
+        if p.corners[at.to_u64()].cell.same(cell) {
+            return at
+        }
+        at = p.corners[at.to_u64()].next
+    }
+    let co = V3 {
+        x: (cell.i.to_f32() - 0.5) * p.size,
+        y: (cell.j.to_f32() - 0.5) * p.size,
+        z: (cell.k.to_f32() - 0.5) * p.size,
+    }
+    let value = p.field(co)
+    let id = p.corners.len().to_u32()
+    p.corners.push(Corner { cell, co, value, next: p.corner_table[slot] })
+    p.corner_table[slot] = id
+    id
+}
+
+/// Puts the cube at `cell` on the stack, unless it was found before.
+@overflow(wrap)
+priv fn Process.add_cube(mut p: Process, cell: Cell) {
+    let slot = cell.hash()
+    let at = p.center_table[slot]
+    while at != NONE {
+        if p.centers[at.to_u64()].cell.same(cell) {
+            return
+        }
+        at = p.centers[at.to_u64()].next
+    }
+    let id = p.centers.len().to_u32()
+    p.centers.push(Center { cell, next: p.center_table[slot] })
+    p.center_table[slot] = id
+
+    let corners: [u32; 8] = [0; 8]
+    for n in 0i32..8 {
+        corners[n.to_u64()] = p.corner(cell.moved((n >> 2) & 1, (n >> 1) & 1, n & 1))
+    }
+    p.cubes.push(Cube { cell, corners })
+}
+
+priv fn mix(a: V3, b: V3, t: f32) -> V3 {
+    let s = 1.0 - t
+    V3 { x: s * a.x + t * b.x, y: s * a.y + t * b.y, z: s * a.z + t * b.z }
+}
+
+/// Where the surface is between two corners.
+priv fn Process.converge(mut p: Process, c1: Corner, c2: Corner) -> V3 {
+    // `a` is outside, `b` inside.
+    let swap = c1.value < c2.value
+    let a = if swap { c2.co } else { c1.co }
+    let a_value: f32 = if swap { c2.value } else { c1.value }
+    let b = if swap { c1.co } else { c2.co }
+    let b_value: f32 = if swap { c1.value } else { c2.value }
+    for _ in 0..p.converge_steps {
+        let middle = mix(a, b, 0.5)
+        let value = p.field(middle)
+        if value > 0.0 {
+            a_value = value
+            a = middle
+        } else {
+            b_value = value
+            b = middle
+        }
+    }
+    mix(a, b, -a_value / (b_value - a_value))
+}
+
+/// The vertex between two corners. Computes it the first time.
+priv fn Process.vertex(mut p: Process, id1: u32, id2: u32) -> i32 {
+    let c1 = p.corners[id1.to_u64()]
+    let c2 = p.corners[id2.to_u64()]
+    let ordered = c1.cell.before(c2.cell)
+    let a = if ordered { c1.cell } else { c2.cell }
+    let b = if ordered { c2.cell } else { c1.cell }
+    let slot = a.hash() + b.hash()
+    let at = p.edge_table[slot]
+    while at != NONE {
+        let e = p.edges[at.to_u64()]
+        if e.a.same(a) && e.b.same(b) {
+            return e.vertex
+        }
+        at = e.next
+    }
+    let co = p.converge(c1, c2)
+    let vertex = p.positions.len().to_i32()
+    p.positions.push(co)
+    p.normals.push(V3 { x: 0.0, y: 0.0, z: 0.0 })
+    let id = p.edges.len().to_u32()
+    p.edges.push(Edge { a, b, vertex, next: p.edge_table[slot] })
+    p.edge_table[slot] = id
+    vertex
+}
+
+/// `math::safe_acos_approx`.
+priv fn acos_approx(x: f32) -> f32 {
+    let f = x.abs()
+    // Clamp and crush denormals.
+    let m: f32 = if f < 1.0 { 1.0 - (1.0 - f) } else { 1.0 }
+    let a = (1.0 - m).sqrt() * (1.5707963267 + m * (-0.213300989 + m * (0.077980478 + m * -0.02164095)))
+    if x < 0.0 { std.f32.PI - a } else { a }
+}
+
+/// Adds `normal` to vertex `i`, weighted by the angle between its two edges.
+priv fn Process.add_normal(mut p: Process, i: i32, normal: V3, edge: V3, edge_before: V3) {
+    let f = acos_approx(-edge.dot(edge_before))
+    let n = p.normals[i.to_u64()]
+    p.normals[i.to_u64()] = V3 { x: n.x + normal.x * f, y: n.y + normal.y * f, z: n.z + normal.z * f }
+}
+
+priv fn Process.triangle(mut p: Process, i1: i32, i2: i32, i3: i32) {
+    p.faces.push([i1, i2, i3, i3])
+    let v1 = p.positions[i1.to_u64()]
+    let v2 = p.positions[i2.to_u64()]
+    let v3 = p.positions[i3.to_u64()]
+    let normal = v1.sub(v2).cross(v2.sub(v3)).normalized()
+    let e1 = v2.sub(v1).normalized()
+    let e2 = v3.sub(v2).normalized()
+    let e3 = v1.sub(v3).normalized()
+    p.add_normal(i1, normal, e1, e3)
+    p.add_normal(i2, normal, e2, e1)
+    p.add_normal(i3, normal, e3, e2)
+}
+
+priv fn Process.quad(mut p: Process, i1: i32, i2: i32, i3: i32, i4: i32) {
+    if i3 == i4 {
+        p.triangle(i1, i2, i3)
+        return
+    }
+    p.faces.push([i1, i2, i3, i4])
+    let v1 = p.positions[i1.to_u64()]
+    let v2 = p.positions[i2.to_u64()]
+    let v3 = p.positions[i3.to_u64()]
+    let v4 = p.positions[i4.to_u64()]
+    let normal = v1.sub(v3).cross(v2.sub(v4)).normalized()
+    let e1 = v2.sub(v1).normalized()
+    let e2 = v3.sub(v2).normalized()
+    let e3 = v4.sub(v3).normalized()
+    let e4 = v1.sub(v4).normalized()
+    p.add_normal(i1, normal, e1, e4)
+    p.add_normal(i2, normal, e2, e1)
+    p.add_normal(i3, normal, e3, e2)
+    p.add_normal(i4, normal, e4, e3)
+}
+
+/// Makes the faces of one cube, and adds the neighbors that the surface goes on in.
+@overflow(wrap)
+priv fn Process.do_cube(mut p: Process, cube: Cube) {
+    let index: u64 = 0
+    let bit: u64 = 1
+    for i in 0..8 {
+        if p.corners[cube.corners[i].to_u64()].value > 0.0 {
+            index += bit
+        }
+        bit = bit << 1
+    }
+    let shape = p.cases[index]
+    let faces = shape.faces.to_u32()
+    if faces & 1 != 0 {
+        p.add_cube(cube.cell.moved(-1, 0, 0))
+    }
+    if faces & 2 != 0 {
+        p.add_cube(cube.cell.moved(1, 0, 0))
+    }
+    if faces & 4 != 0 {
+        p.add_cube(cube.cell.moved(0, -1, 0))
+    }
+    if faces & 8 != 0 {
+        p.add_cube(cube.cell.moved(0, 1, 0))
+    }
+    if faces & 16 != 0 {
+        p.add_cube(cube.cell.moved(0, 0, -1))
+    }
+    if faces & 32 != 0 {
+        p.add_cube(cube.cell.moved(0, 0, 1))
+    }
+
+    let at: u64 = 0
+    while shape.polygons[at] != 0 {
+        let count = shape.polygons[at].to_u64()
+        at += 1
+        let v: [i32; 12] = [0; 12]
+        for n in 0..count {
+            let e = shape.polygons[at + n].to_u64()
+            v[n] = p.vertex(cube.corners[CORNER1[e].to_u64()], cube.corners[CORNER2[e].to_u64()])
+        }
+        at += count
+        match count {
+            3 => p.quad(v[2], v[1], v[0], v[0]),
+            4 => p.quad(v[3], v[2], v[1], v[0]),
+            5 => {
+                p.quad(v[3], v[2], v[1], v[0])
+                p.quad(v[4], v[3], v[0], v[0])
+            }
+            6 => {
+                p.quad(v[3], v[2], v[1], v[0])
+                p.quad(v[5], v[4], v[3], v[0])
+            }
+            7 => {
+                p.quad(v[3], v[2], v[1], v[0])
+                p.quad(v[5], v[4], v[3], v[0])
+                p.quad(v[6], v[5], v[0], v[0])
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn next_lattice(v: f32, size: f32) -> i32 { (v / size + 0.5).ceil().to_i32() }
+
+priv fn closest_lattice(v: f32, size: f32) -> i32 { (v / size + 1.0).floor().to_i32() }
+
+/// Walks from the center of a ball in 26 directions, to find cubes to start from.
+@overflow(wrap)
+priv fn Process.find_first_cubes(mut p: Process, ball: u64) {
+    let b = p.balls[ball].bounds
+    let size = p.size
+    let center = Cell {
+        i: closest_lattice(0.5 * (b.min.x + b.max.x), size),
+        j: closest_lattice(0.5 * (b.min.y + b.max.y), size),
+        k: closest_lattice(0.5 * (b.min.z + b.max.z), size),
+    }
+    let low = Cell {
+        i: next_lattice(b.min.x, size) - 1,
+        j: next_lattice(b.min.y, size) - 1,
+        k: next_lattice(b.min.z, size) - 1,
+    }
+    let high = Cell { i: next_lattice(b.max.x, size), j: next_lattice(b.max.y, size), k: next_lattice(b.max.z, size) }
+
+    for di in -1i32..2 {
+        for dj in -1i32..2 {
+            for dk in -1i32..2 {
+                if di == 0 && dj == 0 && dk == 0 {
+                    continue
+                }
+                let at = center
+                let id = p.corner(at)
+                let value = p.corners[id.to_u64()].value
+                loop {
+                    let before = value
+                    let last = at
+                    at = at.moved(di, dj, dk)
+                    id = p.corner(at)
+                    value = p.corners[id.to_u64()].value
+                    if before * value < 0.0 {
+                        // The cube between both corners.
+                        p.add_cube(Cell {
+                            i: std.num.min(last.i, at.i),
+                            j: std.num.min(last.j, at.j),
+                            k: std.num.min(last.k, at.k),
+                        })
+                        break
+                    }
+                    let inside = at.i > low.i && at.j > low.j && at.k > low.k
+                    if !(inside && at.i < high.i && at.j < high.j && at.k < high.k) {
+                        break
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn table(size: u64) -> Vec<u32> { Vec.filled<u32>(size, NONE) }
+
+/// `axis_length_squared` tells how much the object scales each axis.
+priv fn polygonize(
+    elements: [Element],
+    threshold: f32,
+    size: f32,
+    axis_length_squared: V3,
+    fp: u64,
+    userdata: u64
+) needs { Output } {
+    if elements.is_empty() {
+        return
+    }
+    let balls = Vec.with_capacity<Ball>(elements.len())
+    for e in elements {
+        balls.push(Ball.of(e))
+    }
+    let bounds = balls[0].bounds
+    for b in balls {
+        bounds = b.bounds.join(bounds)
+    }
+    let nodes: Vec<Node> = []
+    let count = balls.len()
+    let _ = build_node(mut nodes, mut balls.view_of_mut(), 0, count, bounds)
+
+    // Not when the resolution is too high, because the main object is too small.
+    // With 0.0001 this gave problems for the blood animation of the open movie "Sintel".
+    let eps: f32 = 0.00001
+    let extent = bounds.max.sub(bounds.min)
+    for i in 0i32..3 {
+        let e = eps * extent.axis(i)
+        if axis_length_squared.axis(i) < e * e {
+            return
+        }
+    }
+
+    let converge_steps: u32 = if threshold < 0.001 {
+        16
+    } else if threshold < 0.01 {
+        8
+    } else if threshold < 0.1 {
+        4
+    } else {
+        2
+    }
+    let queue = Vec.filled<u32>(nodes.len(), 0)
+    let p = Process {
+        threshold,
+        size,
+        converge_steps,
+        balls,
+        nodes,
+        queue,
+        cases: make_cases(),
+        cubes: [],
+        corners: Vec.with_capacity<Corner>(4096),
+        corner_table: table(HASH_SIZE),
+        centers: Vec.with_capacity<Center>(4096),
+        center_table: table(HASH_SIZE),
+        edges: Vec.with_capacity<Edge>(4096),
+        edge_table: table(HASH_SIZE * 2),
+        positions: Vec.with_capacity<V3>(4096),
+        normals: Vec.with_capacity<V3>(4096),
+        faces: Vec.with_capacity<[i32; 4]>(4096),
+    }
+    for i in 0..count {
+        p.find_first_cubes(i)
+    }
+    while (try p.cubes.pop()).ok() is .Some(cube) {
+        p.do_cube(cube)
+    }
+    if p.faces.is_empty() {
+        return
+    }
+
+    let offsets = Vec.with_capacity<i32>(p.faces.len())
+    let corners = Vec.with_capacity<i32>(p.faces.len() * 4)
+    for f in p.faces {
+        offsets.push(corners.len().to_i32())
+        corners.push(f[0])
+        corners.push(f[1])
+        corners.push(f[2])
+        if f[2] != f[3] {
+            corners.push(f[3])
+        }
+    }
+    for i in 0..p.normals.len() {
+        p.normals[i] = p.normals[i].normalized()
+    }
+    Output.done(fp, userdata, p.positions, p.normals, offsets, corners)
+}
+
+/// Calls `done` with the mesh. Does not call it when there is no surface.
+@export("bld_mball_tessellate_polygonize")
+pub fn export_polygonize(
+    elements: [Element],
+    threshold: f32,
+    size: f32,
+    move axis_length_squared: V3,
+    done: u64,
+    userdata: u64
+) {
+    provide { std.Unsafe } {
+        provide { Output } { polygonize(elements, threshold, size, axis_length_squared, done, userdata) }
+    }
+}

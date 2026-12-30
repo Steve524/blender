@@ -1,0 +1,229 @@
+// SPDX-FileCopyrightText: 2002-2022 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: intern/dualcon/intern/Projections.cpp@c0a8e042ce22ca2894179aeedb07901226463304
+
+// Projections of triangles and cubes onto separating axes, for scan conversion.
+// Original author: Tao Ju
+
+namespace blender.dualcon
+
+/// The corners of a cube.
+pub const CORNERS: [[i32; 3]; 8] = [
+    [0, 0, 0],
+    [0, 0, 1],
+    [0, 1, 0],
+    [0, 1, 1],
+    [1, 0, 0],
+    [1, 0, 1],
+    [1, 1, 0],
+    [1, 1, 1],
+]
+
+/// The two corners of each edge of a cube.
+pub const EDGE_CORNERS: [[i32; 2]; 12] = [
+    [0, 4],
+    [1, 5],
+    [2, 6],
+    [3, 7],
+    [0, 2],
+    [1, 3],
+    [4, 6],
+    [5, 7],
+    [0, 1],
+    [2, 3],
+    [4, 5],
+    [6, 7],
+]
+
+@derive(Copy)
+priv struct L3 {
+    x: i64
+    y: i64
+    z: i64
+}
+
+@overflow(wrap)
+priv fn L3.sub(a: L3, b: L3) -> L3 { L3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+
+@overflow(wrap)
+priv fn L3.cross(a: L3, b: L3) -> L3 {
+    L3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+
+@overflow(wrap)
+priv fn L3.dot(a: L3, b: L3) -> i64 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+// Axes:
+//  0,  1,  2: cube face normals
+//          3: triangle normal
+//  4,  5,  6,
+//  7,  8,  9,
+// 10, 11, 12: cross of each triangle edge with each cube face normal
+
+/// What stays the same for all cubes.
+@derive(Copy)
+pub struct TriangleProjection {
+    min: [i64; 13]
+    max: [i64; 13]
+    normal: [f32; 3]
+}
+
+/// A cube on one axis.
+@derive(Copy)
+priv struct AxisProjection {
+    origin: i64
+    edges: [i64; 3]
+    min: i64
+    max: i64
+}
+
+@derive(Copy)
+pub struct CubeProjection {
+    axes: [AxisProjection; 13]
+}
+
+priv fn normal_of(a: L3, b: L3, c: L3) -> [f32; 3] {
+    let ux = b.x.to_f64() - a.x.to_f64()
+    let uy = b.y.to_f64() - a.y.to_f64()
+    let uz = b.z.to_f64() - a.z.to_f64()
+    let vx = c.x.to_f64() - b.x.to_f64()
+    let vy = c.y.to_f64() - b.y.to_f64()
+    let vz = c.z.to_f64() - b.z.to_f64()
+    let x = uy * vz - uz * vy
+    let y = uz * vx - ux * vz
+    let z = ux * vy - uy * vx
+    let l = x * x + y * y + z * z
+    if l > 0.0 {
+        l = l.sqrt()
+        x /= l
+        y /= l
+        z /= l
+    }
+    [x.to_f32(), y.to_f32(), z.to_f32()]
+}
+
+/// Projects a triangle, and the cube from 0 to `size`.
+@overflow(wrap)
+pub fn project(t: [i64; 9], size: i64, mut triangle: TriangleProjection, mut cube: CubeProjection) {
+    let zero = L3 { x: 0, y: 0, z: 0 }
+    let v: [L3; 3] = [
+        L3 { x: t[0], y: t[1], z: t[2] },
+        L3 { x: t[3], y: t[4], z: t[5] },
+        L3 { x: t[6], y: t[7], z: t[8] },
+    ]
+    let axes: [L3; 13] = [zero; 13]
+    axes[0] = L3 { x: 1, y: 0, z: 0 }
+    axes[1] = L3 { x: 0, y: 1, z: 0 }
+    axes[2] = L3 { x: 0, y: 0, z: 1 }
+    let edges: [L3; 3] = [v[1].sub(v[0]), v[2].sub(v[1]), v[0].sub(v[2])]
+    axes[3] = edges[0].cross(edges[1])
+    for i in 0u64..3 {
+        for j in 0u64..3 {
+            axes[4 + i * 3 + j] = axes[j].cross(edges[i])
+        }
+    }
+    triangle.normal = normal_of(v[0], v[1], v[2])
+
+    for i in 0u64..13 {
+        let a = axes[i]
+        let e: [i64; 3] = [a.x * size, a.y * size, a.z * size]
+        let min: i64 = 0
+        let max: i64 = 0
+        for k in 0..3 {
+            if e[k] < 0 {
+                min += e[k]
+            } else {
+                max += e[k]
+            }
+        }
+        cube.axes[i] = AxisProjection { origin: 0, edges: e, min, max }
+
+        let p0 = a.dot(v[0])
+        let p1 = a.dot(v[1])
+        let p2 = a.dot(v[2])
+        triangle.min[i] = std.num.min(p0, std.num.min(p1, p2))
+        triangle.max[i] = std.num.max(p0, std.num.max(p1, p2))
+    }
+}
+
+/// The first child cube.
+pub fn CubeProjection.half(c: CubeProjection) -> CubeProjection {
+    let r = c
+    for i in 0u64..13 {
+        let a = c.axes[i]
+        r.axes[i] = AxisProjection {
+            origin: a.origin,
+            edges: [a.edges[0] >> 1, a.edges[1] >> 1, a.edges[2] >> 1],
+            min: a.min >> 1,
+            max: a.max >> 1,
+        }
+    }
+    r
+}
+
+/// A bit for each child cube that touches the bounding box of the triangle.
+@overflow(wrap)
+pub fn CubeProjection.box_mask(c: CubeProjection, t: TriangleProjection) -> u32 {
+    let half = c.axes[0].edges[0] >> 1
+    // Child cubes with 0 for this axis, and those with 1.
+    let low: [u32; 3] = [0x0f, 0x33, 0x55]
+    let mask: u32 = 0xff
+    for i in 0u64..3 {
+        let middle = c.axes[i].origin + half
+        let m: u32 = 0
+        if middle >= t.min[i] {
+            m = m | low[i]
+        }
+        if middle < t.max[i] {
+            m = m | (low[i] ^ 0xff)
+        }
+        mask = mask & m
+    }
+    mask
+}
+
+/// Moves the cube by a number of cubes.
+@overflow(wrap)
+pub fn CubeProjection.shift(mut c: CubeProjection, x: i64, y: i64, z: i64) {
+    for i in 0u64..13 {
+        let e = c.axes[i].edges
+        c.axes[i].origin += x * e[0] + y * e[1] + z * e[2]
+    }
+}
+
+@overflow(wrap)
+pub fn CubeProjection.touches(c: CubeProjection, t: TriangleProjection) -> bool {
+    for i in 0u64..13 {
+        let a = c.axes[i]
+        if a.origin + a.min > t.max[i] || a.origin + a.max < t.min[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether the triangle cuts the edge along `axis` that starts at the first corner.
+@overflow(wrap)
+pub fn CubeProjection.edge_touches(c: CubeProjection, t: TriangleProjection, axis: u64) -> bool {
+    for i in 0u64..13 {
+        let from = c.axes[i].origin
+        let to = from + c.axes[i].edges[axis]
+        if std.num.min(from, to) > t.max[i] || std.num.max(from, to) < t.min[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Where the triangle cuts that edge, from 0 to 1.
+@overflow(wrap)
+pub fn CubeProjection.edge_intersection(c: CubeProjection, t: TriangleProjection, axis: u64) -> f32 {
+    let d = c.axes[3].edges[axis]
+    if d == 0 {
+        return 0.5
+    }
+    let alpha = (t.max[3] - c.axes[3].origin).to_f64() / d.to_f64()
+    if alpha < 0.0 || alpha > 1.0 { 0.5 } else { alpha.to_f32() }
+}
