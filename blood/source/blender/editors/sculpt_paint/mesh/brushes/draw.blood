@@ -1,0 +1,21 @@
+// SPDX-FileCopyrightText: 2024 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/editors/sculpt_paint/mesh/brushes/draw.cc@3bb49e9c1ff6011d7db71901071abbc56a463ddb
+// port-uses: source/blender/editors/sculpt_paint/mesh/sculpt.cc@09097240a2bfeed3c45fbc1997541c9067569cf2
+
+/// Moves everything the same way.
+namespace blender.sculpt_draw
+
+pub fn translate(offset: blender.geom.V3, factors: [f32], mut translations: [blender.geom.V3]) {
+    for i in 0..translations.len() {
+        translations[i] = offset.scale(factors[i])
+    }
+}
+
+@export("bld_draw_translations")
+pub fn export_translations(offset: blender.geom.V3, limits: blender.sculpt.Limits, positions: [blender.geom.V3], factors: [f32], mut translations: [blender.geom.V3]) {
+    translate(offset, factors, mut translations)
+    blender.sculpt.limit(limits, positions, mut translations)
+}
