@@ -1,0 +1,2021 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/geometry/intern/uv_pack.cc@74a81c1710dbd5f1c08bc130f9eaa89edd9fe703
+
+// `PackIsland` stays a C++ class, which only collects triangles. Its shim passes all islands at
+// once, and gets a placement for each. `Host` has what still comes from C++: hulls, the box
+// packer, and the C math functions, so that results are the same to the last bit.
+
+namespace blender.uv_pack
+
+const PI_F: f32 = 3.14159265358979323846
+/// Degrees to radians.
+const DEGREE: f32 = 0.017453292519943295769
+const QUARTER_TURN: f32 = 90.0 * 0.017453292519943295769
+
+// `eUVPackIsland_MarginMethod`.
+const MARGIN_SCALED: i32 = 0
+const MARGIN_FRACTION: i32 = 2
+
+// `eUVPackIsland_RotationMethod`.
+const ROTATION_NONE: i32 = 0
+const ROTATION_AXIS_ALIGNED: i32 = 1
+const ROTATION_AXIS_ALIGNED_X: i32 = 2
+const ROTATION_AXIS_ALIGNED_Y: i32 = 3
+const ROTATION_CARDINAL: i32 = 4
+const ROTATION_ANY: i32 = 5
+
+// `eUVPackIsland_ShapeMethod`.
+const SHAPE_AABB: i32 = 0
+const SHAPE_CONVEX: i32 = 1
+
+// `eUVPackIsland_PinMethod`.
+const PIN_LOCK_ROTATION: i32 = 2
+const PIN_LOCK_ROTATION_SCALE: i32 = 3
+const PIN_LOCK_SCALE: i32 = 4
+const PIN_LOCK_ALL: i32 = 5
+
+/// The parts of `UVPackIsland_Params` that matter here.
+@repr(C)
+@derive(Copy)
+pub struct Params {
+    pub margin_method: i32
+    pub rotate_method: i32
+    pub shape_method: i32
+    pub pin_method: i32
+    pub margin: f32
+    pub target_extent: f32
+    pub target_aspect_y: f32
+    pub udim_offset: [f32; 2]
+    pub scale_to_fit: bool
+    pub merge_overlap: bool
+    pub has_progress: bool
+}
+
+/// One `PackIsland`. The first fields go in, the others come out.
+@repr(C)
+@derive(Copy)
+pub struct IslandData {
+    /// Corners of its triangles, in the array of all islands.
+    pub corner_count: u64
+    pub aspect_y: f32
+    pub pinned: bool
+    pub angle: f32
+    pub pre_translate: [f32; 2]
+}
+
+/// Function pointers for `Host`.
+@repr(C)
+@derive(Copy)
+pub struct Hooks {
+    pub data: u64
+    pub hull: u64
+    pub fit_box: u64
+    pub fill: u64
+    pub pack_boxes: u64
+    pub is_cancelled: u64
+    pub advance: u64
+    pub sin_f64: u64
+    pub cos_f64: u64
+    pub cos_f32: u64
+    pub atan2_f32: u64
+}
+
+extern service Host {
+    /// Writes the indices of the convex hull, and returns how many there are.
+    @indirect fn hull(fp: u64, points: [[f32; 2]], mut indices: [i32]) -> i32
+    /// Sine and cosine of the rotation that makes the bounds of the points smallest.
+    @indirect fn fit_box(fp: u64, points: [[f32; 2]], mut sin_cos: [f32])
+    @indirect fn fill(fp: u64, data: u64, points: [[f32; 2]], mut triangles: [u32])
+    /// Changes the sizes to positions. `total` gets the size of the result.
+    @indirect fn pack_boxes(fp: u64, mut boxes: [[f32; 2]], mut total: [f32])
+    @indirect fn is_cancelled(fp: u64, data: u64) -> bool
+    /// Shrinks the work that is left by a factor.
+    @indirect fn advance(fp: u64, data: u64, reduction: f32)
+    @indirect fn call_f32(fp: u64, x: f32) -> f32
+    @indirect fn call2_f32(fp: u64, y: f32, x: f32) -> f32
+    @indirect fn call_f64(fp: u64, x: f64) -> f64
+}
+
+// ---------------------------------------------------------------------------------------------
+// Basics
+
+@inline
+priv fn add2(a: [f32; 2], b: [f32; 2]) -> [f32; 2] { [a[0] + b[0], a[1] + b[1]] }
+
+@inline
+priv fn sub2(a: [f32; 2], b: [f32; 2]) -> [f32; 2] { [a[0] - b[0], a[1] - b[1]] }
+
+@inline
+priv fn squared_length(a: [f32; 2]) -> f32 { a[0] * a[0] + a[1] * a[1] }
+
+/// `std::max`.
+@inline
+priv fn larger(a: f32, b: f32) -> f32 { if a < b { b } else { a } }
+
+/// `std::min`.
+@inline
+priv fn smaller(a: f32, b: f32) -> f32 { if b < a { b } else { a } }
+
+@inline
+priv fn larger_int(a: i32, b: i32) -> i32 { if a < b { b } else { a } }
+
+@inline
+priv fn smaller_int(a: i32, b: i32) -> i32 { if b < a { b } else { a } }
+
+/// Truncates as C++ does on x86.
+@inline
+priv fn to_int(x: f32) -> i32 { blender.imbuf.pixel.to_int(x) }
+
+/// Columns of a 2x2 matrix.
+@derive(Copy)
+priv struct Matrix {
+    x: [f32; 2]
+    y: [f32; 2]
+}
+
+@inline
+priv fn Matrix.apply(m: Matrix, v: [f32; 2]) -> [f32; 2] {
+    [m.x[0] * v[0] + m.y[0] * v[1], m.x[1] * v[0] + m.y[1] * v[1]]
+}
+
+/// Scales and rotates. V is `aspect_y` times as long as U.
+@inline
+priv fn transformation(sine: f64, cosine: f64, scale: f32, aspect_y: f32) -> Matrix {
+    let s = scale.to_f64()
+    let a = aspect_y.to_f64()
+    Matrix {
+        x: [(cosine * s).to_f32(), (-sine * s * a).to_f32()],
+        y: [(sine * s / a).to_f32(), (cosine * s).to_f32()]
+    }
+}
+
+priv fn transformation_for(angle: f32, scale: f32, aspect_y: f32, h: Hooks) -> Matrix needs { Host } {
+    let cosine = Host.call_f64(h.cos_f64, angle.to_f64())
+    let sine = Host.call_f64(h.sin_f64, angle.to_f64())
+    transformation(sine, cosine, scale, aspect_y)
+}
+
+@derive(Copy)
+priv struct Rect {
+    xmin: f32
+    xmax: f32
+    ymin: f32
+    ymax: f32
+}
+
+@inline
+priv fn rect_to(x: f32, y: f32) -> Rect { Rect { xmin: 0.0, xmax: x, ymin: 0.0, ymax: y } }
+
+@inline
+priv fn Rect.include(mut r: Rect, p: [f32; 2]) {
+    if p[0] < r.xmin {
+        r.xmin = p[0]
+    }
+    if p[0] > r.xmax {
+        r.xmax = p[0]
+    }
+    if p[1] < r.ymin {
+        r.ymin = p[1]
+    }
+    if p[1] > r.ymax {
+        r.ymax = p[1]
+    }
+}
+
+/// The larger dimension, factoring in the target aspect ratio.
+@inline
+priv fn Rect.scaled_extent(r: Rect, p: Params) -> f32 {
+    larger((r.xmax - r.xmin) / p.target_aspect_y, r.ymax - r.ymin)
+}
+
+@inline
+priv fn Rect.scaled_area(r: Rect, p: Params) -> f32 {
+    (r.xmax - r.xmin) / p.target_aspect_y * (r.ymax - r.ymin)
+}
+
+/// `compare_ff_relative` with the arguments that packing uses.
+priv fn is_about_equal(a: f32, b: f32) -> bool {
+    if (a - b).abs() <= 1.1920928955078125e-7 {
+        return true
+    }
+    if a.is_nan() || b.is_nan() {
+        return false
+    }
+    let a_size = a.abs().to_bits()
+    let b_size = b.abs().to_bits()
+    let distance: u32 = 0
+    if a.to_bits() >> 31 != b.to_bits() >> 31 {
+        distance = a_size.wrapping_add(b_size)
+    } else if a_size > b_size {
+        distance = a_size - b_size
+    } else {
+        distance = b_size - a_size
+    }
+    distance <= 64
+}
+
+/// Whether `b` is a better layout than `a`.
+priv fn is_larger(a: Rect, b: Rect, p: Params) -> bool {
+    let extent_a = a.scaled_extent(p)
+    let extent_b = b.scaled_extent(p)
+    if is_about_equal(extent_a, extent_b) {
+        return b.scaled_area(p) < a.scaled_area(p)
+    }
+    extent_b < extent_a
+}
+
+/// Where an island goes: its rotation, and where its pivot ends up.
+@derive(Copy)
+priv struct Placement {
+    at: [f32; 2]
+    rotation: f32
+}
+
+const NOWHERE: Placement = Placement { at: [-1.0, -1.0], rotation: 0.0 }
+
+@inline
+priv fn Placement.is_valid(p: Placement) -> bool { p.at[0] != -1.0 }
+
+// ---------------------------------------------------------------------------------------------
+// Islands
+
+priv struct Island {
+    /// Three per triangle.
+    corners: Vec<[f32; 2]>
+    aspect_y: f32
+    pinned: bool
+    /// Center of its bounds. Inside of or touching the convex hull.
+    pivot: [f32; 2]
+    /// Half of the diagonal of its bounds.
+    half_diagonal: [f32; 2]
+    /// Rotation before packing, to rotate without trigonometric functions.
+    pre_rotate: [f32; 2]
+    pre_translate: [f32; 2]
+    angle: f32
+}
+
+priv fn Island.new(aspect_y: f32, pinned: bool, capacity: u64) -> Island {
+    Island {
+        corners: Vec.with_capacity(capacity),
+        aspect_y,
+        pinned,
+        pivot: [0.0, 0.0],
+        half_diagonal: [0.0, 0.0],
+        pre_rotate: [0.0, 1.0],
+        pre_translate: [0.0, 0.0],
+        angle: 0.0
+    }
+}
+
+priv fn Island.can_scale(i: Island, p: Params) -> bool { can_scale(i.pinned, p.scale_to_fit, p.pin_method) }
+
+pub fn can_scale(pinned: bool, scale_to_fit: bool, pin_method: i32) -> bool {
+    if !scale_to_fit {
+        return false
+    }
+    !pinned
+        || (pin_method != PIN_LOCK_ALL && pin_method != PIN_LOCK_SCALE && pin_method != PIN_LOCK_ROTATION_SCALE)
+}
+
+priv fn Island.can_translate(i: Island, p: Params) -> bool { !i.pinned || p.pin_method != PIN_LOCK_ALL }
+
+priv fn Island.can_rotate_with(i: Island, p: Params, rotate_method: i32) -> bool {
+    // When axis aligned along X/Y coordinates, rotation is performed once early on, but no rotation
+    // is allowed when packing.
+    if rotate_method == ROTATION_NONE
+        || rotate_method == ROTATION_AXIS_ALIGNED_X
+        || rotate_method == ROTATION_AXIS_ALIGNED_Y
+    {
+        return false
+    }
+    !i.pinned
+        || (
+            p.pin_method != PIN_LOCK_ALL
+                && p.pin_method != PIN_LOCK_ROTATION
+                && p.pin_method != PIN_LOCK_ROTATION_SCALE
+        )
+}
+
+priv fn Island.can_rotate(i: Island, p: Params) -> bool { i.can_rotate_with(p, p.rotate_method) }
+
+/// The scale for an island when the others get `scale`.
+priv fn Island.scale_for(i: Island, scale: f32, p: Params) -> f32 { if i.can_scale(p) { scale } else { 1.0 } }
+
+/// Squared distance to a line through `a` and `b`, negative on one side.
+@inline
+priv fn signed_squared_distance(probe: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+    Line.new(a, b).signed_squared_distance(probe)
+}
+
+@derive(Copy)
+priv struct Line {
+    start: [f32; 2]
+    dir: [f32; 2]
+    squared_length: f32
+}
+
+@inline
+priv fn Line.new(a: [f32; 2], b: [f32; 2]) -> Line {
+    let dir = sub2(b, a)
+    Line { start: a, dir, squared_length: squared_length(dir) }
+}
+
+@inline(always)
+priv fn Line.signed_squared_distance(t: Line, probe: [f32; 2]) -> f32 {
+    let side = sub2(probe, t.start)
+    // Tolerance here is to avoid division by zero later.
+    if t.squared_length < 1.0e-40 {
+        return squared_length(side)
+    }
+    let cross = t.dir[0] * side[1] - t.dir[1] * side[0]
+    (if cross >= 0.0 { cross * cross } else { -cross * cross }) / t.squared_length
+}
+
+/// Adds a triangle with the winding that packing needs.
+@inline
+priv fn Island.add_triangle(mut i: Island, a: [f32; 2], b: [f32; 2], c: [f32; 2]) {
+    i.corners.push(a)
+    if signed_squared_distance(a, b, c) < 0.0 {
+        i.corners.push(b)
+        i.corners.push(c)
+    } else {
+        i.corners.push(c)
+        i.corners.push(b)
+    }
+}
+
+/// Bounds of a list with at least one point.
+priv fn bounds_of(points: [[f32; 2]]) -> Rect {
+    let first = points[0]
+    let r = Rect { xmin: first[0], xmax: first[0], ymin: first[1], ymax: first[1] }
+    for p in points {
+        r.xmin = smaller(r.xmin, p[0])
+        r.xmax = larger(r.xmax, p[0])
+        r.ymin = smaller(r.ymin, p[1])
+        r.ymax = larger(r.ymax, p[1])
+    }
+    r
+}
+
+/// The pivot can be anywhere inside of the convex hull. Ideally it would be the center of the
+/// smallest circle around the island, which would help packing, but that is complicated to
+/// compute efficiently. The center of the bounds is a compromise.
+priv fn Island.update_pivot(mut i: Island) {
+    let r = bounds_of(i.corners)
+    i.pivot = [(r.xmin + r.xmax) * 0.5, (r.ymin + r.ymax) * 0.5]
+    i.half_diagonal = [(r.xmax - r.xmin) * 0.5, (r.ymax - r.ymin) * 0.5]
+}
+
+// Rotations as sine and cosine avoid trigonometric functions, which can give different results
+// between platforms.
+
+@inline
+priv fn rotated_90(r: [f32; 2]) -> [f32; 2] { [r[1], -r[0]] }
+
+/// Wraps the angle into the range from -90 to 90 degrees. Exactly 90 degrees changes its sign.
+@inline
+priv fn wrapped(r: [f32; 2]) -> [f32; 2] { if r[1] <= 0.0 { [-r[0], -r[1]] } else { r } }
+
+/// As `wrapped`, and snaps to -90, 0 and 90 degrees.
+priv fn snapped(rotation: [f32; 2]) -> [f32; 2] {
+    let r = wrapped(rotation)
+    // Close enough to the sine of 0.1 degrees.
+    let tenth: f32 = 0.1
+    let limit = tenth * DEGREE
+    if r[0].abs() < limit {
+        [0.0, 1.0]
+    } else if r[1].abs() < limit {
+        [if r[0] < 0.0 { -1.0 } else { 1.0 }, 0.0]
+    } else {
+        r
+    }
+}
+
+/// As a heuristic to improve layout efficiency, rotates the island so that its bounds have the
+/// smallest area. They also "stand up", so that they are tall rather than wide. The packing
+/// strategies may rotate it further later.
+priv fn Island.pre_rotate_corners(mut i: Island, p: Params, h: Hooks) needs { Host } {
+    i.pre_rotate = [0.0, 1.0]
+    if p.rotate_method == ROTATION_CARDINAL {
+        return
+    }
+    let is_axis = p.rotate_method == ROTATION_AXIS_ALIGNED_X || p.rotate_method == ROTATION_AXIS_ALIGNED_Y
+    if !i.can_rotate_with(p, if is_axis { ROTATION_AXIS_ALIGNED } else { p.rotate_method }) {
+        return
+    }
+
+    let coords: Vec<[f32; 2]> = Vec.with_capacity(i.corners.len())
+    for c in i.corners {
+        coords.push([c[0] * i.aspect_y, c[1]])
+    }
+    let fit: [f32; 2] = [0.0, 1.0]
+    Host.fit_box(h.fit_box, coords, mut fit)
+    let fit_matrix = Matrix { x: [fit[1], fit[0]], y: [-fit[0], fit[1]] }
+    for k in 0..coords.len() {
+        coords[k] = fit_matrix.apply(coords[k])
+    }
+    let r = bounds_of(coords)
+    let width = r.xmax - r.xmin
+    let height = r.ymax - r.ymin
+
+    let rotation = [-fit[0], fit[1]]
+    if p.rotate_method == ROTATION_AXIS_ALIGNED_X {
+        if width < height {
+            rotation = rotated_90(rotation)
+        }
+        rotation = wrapped(rotation)
+    } else {
+        if width > height {
+            rotation = rotated_90(rotation)
+        }
+        rotation = if p.rotate_method == ROTATION_AXIS_ALIGNED_Y { wrapped(rotation) } else { snapped(rotation) }
+    }
+    if rotation[0] == 0.0 && rotation[1] == 1.0 {
+        return
+    }
+    i.pre_rotate = rotation
+    let m = Matrix {
+        x: [rotation[1], -rotation[0] * i.aspect_y],
+        y: [rotation[0] / i.aspect_y, rotation[1]]
+    }
+    for k in 0..i.corners.len() {
+        i.corners[k] = m.apply(i.corners[k])
+    }
+}
+
+/// Runs once for each island, after all geometry is there and before packing.
+priv fn Island.finalize(mut i: Island, p: Params, h: Hooks) needs { Host } {
+    i.pre_rotate_corners(p, h)
+    if p.shape_method == SHAPE_CONVEX && i.corners.len() > 3 {
+        let indices: Vec<i32> = Vec.filled(i.corners.len(), 0)
+        let count = Host.hull(h.hull, i.corners, mut indices)
+        if count >= 3 {
+            let hull: Vec<[f32; 2]> = Vec.with_capacity(count.to_u64())
+            for k in 0..count.to_u64() {
+                hull.push(i.corners[indices[k].to_u64()])
+            }
+            i.corners.clear()
+            i.add_polygon(hull, h)
+        }
+    }
+    i.update_pivot()
+}
+
+priv fn Island.add_polygon(mut i: Island, points: Vec<[f32; 2]>, h: Hooks) needs { Host } {
+    if points.len() == 3 {
+        i.add_triangle(points[0], points[1], points[2])
+        return
+    }
+    let triangles: Vec<u32> = Vec.filled((points.len() - 2) * 3, 0)
+    Host.fill(h.fill, h.data, points, mut triangles)
+    for t in 0..triangles.len() / 3 {
+        i.add_triangle(
+            points[triangles[t * 3].to_u64()],
+            points[triangles[t * 3 + 1].to_u64()],
+            points[triangles[t * 3 + 2].to_u64()]
+        )
+    }
+}
+
+/// Turns a placement into the values that the caller uses.
+priv fn Island.place(mut i: Island, scale: f32, placement: Placement, h: Hooks) needs { Host } {
+    // The angle is only used for output, so differences between platforms are harmless.
+    i.angle = placement.rotation + Host.call2_f32(h.atan2_f32, i.pre_rotate[0], i.pre_rotate[1])
+    let cosine = Host.call_f64(h.cos_f64, placement.rotation.to_f64())
+    let sine = Host.call_f64(h.sin_f64, placement.rotation.to_f64())
+    let s = scale.to_f64()
+    let a = i.aspect_y.to_f64()
+    let inverse = Matrix {
+        x: [(cosine / s).to_f32(), (sine / s * a).to_f32()],
+        y: [(-sine / s / a).to_f32(), (cosine / s).to_f32()]
+    }
+    i.pre_translate = sub2(inverse.apply(placement.at), i.pivot)
+    if i.pre_rotate[0] != 0.0 || i.pre_rotate[1] != 1.0 {
+        let back = Matrix {
+            x: [i.pre_rotate[1], i.pre_rotate[0] * i.aspect_y],
+            y: [-i.pre_rotate[0] / i.aspect_y, i.pre_rotate[1]]
+        }
+        i.pre_translate = back.apply(i.pre_translate)
+    }
+}
+
+/// Distance from the pivot to the top-right corner of the bounds. Only exact for turns of 90
+/// degrees. For others it is an upper bound.
+priv fn Island.diagonal_support(i: Island, scale: f32, rotation: f32, margin: f32, h: Hooks) -> [f32; 2] needs { Host } {
+    let half = i.half_diagonal
+    if rotation == -2.0 * QUARTER_TURN || rotation == 0.0 || rotation == 2.0 * QUARTER_TURN {
+        return [half[0] * scale + margin, half[1] * scale + margin]
+    }
+    if rotation == -QUARTER_TURN || rotation == QUARTER_TURN || rotation == 270.0 * DEGREE {
+        return [half[1] / i.aspect_y * scale + margin, half[0] * i.aspect_y * scale + margin]
+    }
+    let r = transformation_for(rotation, scale, i.aspect_y, h).apply(half)
+    let x = r[0].abs()
+    let y = r[1].abs()
+    [x + y * 0.7071 + margin, x * 0.7071 + y + margin]
+}
+
+// ---------------------------------------------------------------------------------------------
+// Packing boxes
+
+/// Compact representation of an island, for packing its bounds.
+@derive(Copy)
+priv struct Aabb {
+    diagonal: [f32; 2]
+    index: u64
+    aspect_y: f32
+}
+
+/// Packs boxes using the "Alpaca" strategy, with no rotation. Returns the size.
+///
+/// Each box is packed into an "L" shaped region, gradually filling up space.
+/// "Alpaca" is a pun, as it's pronounced the same as "L-Packer" in English.
+///
+/// In theory this should be the fastest non-trivial packer. It is only `O(n)`, but to get
+/// reasonable results the input must be sorted. `exclude` is the space that is taken already.
+priv fn pack_alpaca(exclude: Rect, boxes: [Aabb], target_aspect_y: f32, mut placements: Vec<Placement>) -> Rect {
+    let next_u = exclude.xmax
+    let next_v = exclude.ymax
+    let zigzag = next_u < next_v * target_aspect_y
+    let u: f32 = if zigzag { next_u } else { 0.0 }
+    let v: f32 = if zigzag { 0.0 } else { next_v }
+    for box in boxes {
+        let width = box.diagonal[0]
+        let height = box.diagonal[1]
+        let restart = if zigzag { next_v < v + height } else { next_u < u + width }
+        if restart {
+            // We're at the end of a strip. Restart from U axis or V axis.
+            zigzag = next_u < next_v * target_aspect_y
+            u = if zigzag { next_u } else { 0.0 }
+            v = if zigzag { 0.0 } else { next_v }
+        }
+        placements[box.index] = Placement { at: [u + width * 0.5, v + height * 0.5], rotation: 0.0 }
+        if zigzag {
+            // Move upwards.
+            v += height
+            next_u = larger(u + width, next_u)
+            next_v = larger(v, next_v)
+        } else {
+            // Move sideways.
+            u += width
+            next_v = larger(v + height, next_v)
+            next_u = larger(u, next_u)
+        }
+    }
+    rect_to(next_u, next_v)
+}
+
+/// Unused space that can still be filled.
+@derive(Copy)
+priv struct Hole {
+    at: [f32; 2]
+    /// Never wider than high.
+    diagonal: [f32; 2]
+    /// The real hole is wider than high.
+    is_rotated: bool
+}
+
+/// Uses the box from `(u0, v0)` to `(u1, v1)` as the hole if it is larger.
+priv fn Hole.update(mut t: Hole, u0: f32, v0: f32, u1: f32, v1: f32) {
+    if (u1 - u0) * (v1 - v0) <= t.diagonal[0] * t.diagonal[1] {
+        return
+    }
+    let width = u1 - u0
+    let height = v1 - v0
+    t.at = [u0, v0]
+    t.is_rotated = height < width
+    t.diagonal = if t.is_rotated { [height, width] } else { [width, height] }
+}
+
+/// As `pack_alpaca`, but with rotation in steps of 90 degrees, and with a hole that can be filled.
+/// Tracking the hole has a slight cost, while improving packing efficiency.
+priv fn pack_alpaca_rotate(
+    exclude: Rect,
+    boxes: [Aabb],
+    target_aspect_y: f32,
+    mut placements: Vec<Placement>
+) -> Rect {
+    let next_u = exclude.xmax
+    let next_v = exclude.ymax
+    let zigzag = next_u / target_aspect_y < next_v
+    let hole = Hole { at: [0.0, 0.0], diagonal: [0.0, 0.0], is_rotated: false }
+    let u: f32 = if zigzag { next_u } else { 0.0 }
+    let v: f32 = if zigzag { 0.0 } else { next_v }
+    for box in boxes {
+        let aspect = box.aspect_y
+        let width = box.diagonal[0]
+        let height = box.diagonal[1]
+        let scaled_width = width * aspect
+        let short = smaller(scaled_width, height)
+        let long = larger(scaled_width, height)
+        let turned = [height * 0.5 / aspect, width * 0.5 * aspect]
+        let straight = [width * 0.5, height * 0.5]
+
+        if short < hole.diagonal[0] && long < hole.diagonal[1] {
+            // Place the island in the hole.
+            let at = hole.at
+            placements[box.index] = if hole.is_rotated == (short == width) {
+                Placement { at: add2(at, turned), rotation: QUARTER_TURN }
+            } else {
+                Placement { at: add2(at, straight), rotation: 0.0 }
+            }
+
+            // Update the space that is left in the hole.
+            let right = at[0] + (if hole.is_rotated { long } else { short }) / aspect
+            let top = at[1] + (if hole.is_rotated { short } else { long })
+            let end_u = at[0] + (if hole.is_rotated { hole.diagonal[1] } else { hole.diagonal[0] })
+            let end_v = at[1] + (if hole.is_rotated { hole.diagonal[0] } else { hole.diagonal[1] })
+            hole.diagonal[0] = 0.0
+            hole.update(at[0], top, end_u, end_v)
+            hole.update(right, at[1], end_u, end_v)
+            continue
+        }
+
+        let restart = if zigzag { next_v < v + short } else { next_u < u + short / aspect }
+        if restart {
+            hole.update(u, v, next_u, next_v)
+            // We're at the end of a strip. Restart from U axis or V axis.
+            zigzag = next_u / target_aspect_y < next_v
+            u = if zigzag { next_u } else { 0.0 }
+            v = if zigzag { 0.0 } else { next_v }
+        }
+        placements[box.index] = if zigzag == (short == scaled_width) {
+            Placement { at: add2([u, v], turned), rotation: QUARTER_TURN }
+        } else {
+            Placement { at: add2([u, v], straight), rotation: 0.0 }
+        }
+        if zigzag {
+            // Move upwards.
+            v += short
+            next_u = larger(u + long / aspect, next_u)
+            next_v = larger(v, next_v)
+        } else {
+            // Move sideways.
+            u += short / aspect
+            next_v = larger(v + long, next_v)
+            next_u = larger(u, next_u)
+        }
+    }
+    rect_to(next_u, next_v)
+}
+
+priv fn pack_fast(
+    exclude: Rect,
+    boxes: [Aabb],
+    rotate: bool,
+    target_aspect_y: f32,
+    mut placements: Vec<Placement>
+) -> Rect {
+    if rotate {
+        pack_alpaca_rotate(exclude, boxes, target_aspect_y, mut placements)
+    } else {
+        pack_alpaca(exclude, boxes, target_aspect_y, mut placements)
+    }
+}
+
+// The best known ways to pack squares of size 1 in a square: X, Y and rotation for each.
+
+/// Walter Trump, 1979. The size of the square is 3.8770.
+const SQUARES_11: [f32; 33] = [
+    2.6238700165660708840676, 2.4365065643739085565755, 0.70130710554829878145,
+    1.9596047386700836678841, 1.6885655318806973568257, 0.70130710554829878145,
+    1.9364970731945949644626, 3.1724566890997589752033, 0.70130710554829878145,
+    1.2722458068219282267819, 2.4245322476118422727609, 0.70130710554829878145,
+    3.1724918301381124230431, 1.536261617698265524723, 0.70130710554829878145,
+    3.3770999999999999907629, 3.3770999999999999907629, 0.0,
+    0.5, 1.5, 0.0,
+    2.5325444557069398676674, 0.5, 0.0,
+    0.5, 3.3770999999999999907629, 0.0,
+    1.5, 0.5, 0.0,
+    0.5, 0.5, 0.0
+]
+
+/// Pertti Hamalainen, 1979. The size of the square is 4.8228.
+const SQUARES_18: [f32; 54] = [
+    2.4700161985907582717914, 2.4335783708246112588824, 0.42403103949074028022892,
+    1.3528594569415370862941, 2.3892972847076845432923, 0.42403103949074028022892,
+    2.0585783708246108147932, 1.5221405430584633577951, 0.42403103949074028022892,
+    1.7642972847076845432923, 3.3007351124738324443797, 0.42403103949074028022892,
+    3.3228756555322949139963, 1.5, 0.0,
+    3.3228756555322949139963, 3.3228756555322949139963, 0.0,
+    0.5, 1.5, 0.0,
+    2.3228756555322949139963, 4.3228756555322949139963, 0.0,
+    0.5, 3.3228756555322949139963, 0.0,
+    1.5, 0.5, 0.0,
+    3.3228756555322949139963, 0.5, 0.0,
+    3.3228756555322949139963, 4.3228756555322949139963, 0.0,
+    4.3228756555322949139963, 1.5, 0.0,
+    4.3228756555322949139963, 3.3228756555322949139963, 0.0,
+    0.5, 0.5, 0.0,
+    0.5, 4.3228756555322949139963, 0.0,
+    4.3228756555322949139963, 0.5, 0.0,
+    4.3228756555322949139963, 4.3228756555322949139963, 0.0
+]
+
+/// Robert Wainwright, 1979. The size of the square is 4.8856.
+const SQUARES_19: [f32; 57] = [
+    2.1785113019775792508881, 1.9428090415820631342569, 0.78539816339744827899949,
+    1.4714045207910317891731, 2.6499158227686105959719, 0.78539816339744827899949,
+    2.9428090415820640224354, 2.7071067811865479058042, 0.78539816339744827899949,
+    2.2357022603955165607204, 3.4142135623730953675192, 0.78539816339744827899949,
+    1.4428090415820635783462, 1.2642977396044836613243, 0.78539816339744827899949,
+    3.3856180831641271566923, 1.5, 0.0,
+    0.73570226039551600560884, 1.9714045207910311230393, 0.78539816339744827899949,
+    3.6213203435596432733234, 3.4428090415820635783462, 0.78539816339744827899949,
+    2.9142135623730958116084, 4.1499158227686105959719, 0.78539816339744827899949,
+    2.3856180831641271566923, 0.5, 0.0,
+    0.5, 3.3856180831641271566923, 0.0,
+    1.5, 4.3856180831641271566923, 0.0,
+    4.3856180831641271566923, 2.5, 0.0,
+    3.3856180831641271566923, 0.5, 0.0,
+    4.3856180831641271566923, 1.5, 0.0,
+    0.5, 0.5, 0.0,
+    0.5, 4.3856180831641271566923, 0.0,
+    4.3856180831641271566923, 0.5, 0.0,
+    4.3856180831641271566923, 4.3856180831641271566923, 0.0
+]
+
+/// Erich Friedman, 1997. The size of the square is 5.6213.
+const SQUARES_26: [f32; 78] = [
+    2.3106601717798209705279, 2.8106601717798214146171, 0.78539816339744827899949,
+    1.6035533905932735088129, 2.1035533905932739529021, 0.78539816339744827899949,
+    3.0177669529663684322429, 2.1035533905932739529021, 0.78539816339744827899949,
+    2.3106601717798209705279, 1.3964466094067264911871, 0.78539816339744827899949,
+    1.6035533905932735088129, 3.5177669529663688763321, 0.78539816339744827899949,
+    0.89644660940672593607559, 2.8106601717798214146171, 0.78539816339744827899949,
+    3.0177669529663684322429, 3.5177669529663688763321, 0.78539816339744827899949,
+    3.7248737341529158939579, 2.8106601717798214146171, 0.78539816339744827899949,
+    2.3106601717798209705279, 4.2248737341529167821363, 0.78539816339744827899949,
+    0.5, 1.5, 0.0,
+    1.5, 0.5, 0.0,
+    3.1213203435596419410558, 0.5, 0.0,
+    4.1213203435596419410558, 1.5, 0.0,
+    0.5, 4.1213203435596419410558, 0.0,
+    0.5, 0.5, 0.0,
+    4.1213203435596419410558, 4.1213203435596419410558, 0.0,
+    4.1213203435596419410558, 0.5, 0.0,
+    1.5, 5.1213203435596419410558, 0.0,
+    3.1213203435596419410558, 5.1213203435596419410558, 0.0,
+    5.1213203435596419410558, 2.5, 0.0,
+    5.1213203435596419410558, 1.5, 0.0,
+    0.5, 5.1213203435596419410558, 0.0,
+    4.1213203435596419410558, 5.1213203435596419410558, 0.0,
+    5.1213203435596419410558, 4.1213203435596419410558, 0.0,
+    5.1213203435596419410558, 0.5, 0.0,
+    5.1213203435596419410558, 5.1213203435596419410558, 0.0
+]
+
+/// Frits Göbel, 1979.
+priv fn pack_gobel(boxes: [Aabb], scale: f32, m: i64, mut placements: Vec<Placement>, h: Hooks) needs { Host } {
+    let half: f32 = 0.5
+    let root = half.sqrt()
+    let diagonal_start = m * (m + 1) + 1
+    for k in 0..boxes.len() {
+        let i = k.to_i64()
+        let r = Placement { at: [0.5 * scale, 0.5 * scale], rotation: 0.0 }
+        if i > 0 {
+            let x = (i - 1) % m
+            let y = (i - 1) / m
+            r.at = [(x.to_f32() + 0.5) * scale, (y.to_f32() + 0.5) * scale]
+            if x >= y {
+                r.at[0] += (1.0 + root) * scale
+            } else {
+                r.at[1] += root * scale
+            }
+        }
+        if i > 0 && i == diagonal_start {
+            r.at[0] += (m.to_f32() + root) * scale
+            r.at[1] -= scale
+        } else if i > diagonal_start {
+            r.rotation = 45.0 * DEGREE
+            let cosine = Host.call_f32(h.cos_f32, r.rotation)
+            let along = (((i - m * (m + 1)).to_f32() - 1.5) * cosine + 1.0) * scale
+            r.at = [along, along]
+        }
+        placements[boxes[k].index] = r
+    }
+}
+
+/// Uses a table if it has enough squares, and the result is not worse.
+priv fn pack_table(
+    table: [f32],
+    size: f32,
+    count: u64,
+    square: f32,
+    boxes: [Aabb],
+    p: Params,
+    mut placements: Vec<Placement>,
+    mut extent: Rect
+) {
+    if table.len() / 3 < count {
+        return
+    }
+    let new_extent = rect_to(square * size, square * size)
+    if is_larger(new_extent, extent, p) {
+        return
+    }
+    extent = new_extent
+    for i in 0..count {
+        placements[boxes[i].index] = Placement {
+            at: [table[i * 3] * square, table[i * 3 + 1] * square],
+            rotation: table[i * 3 + 2]
+        }
+    }
+}
+
+/// Tries to find an "optimal" packing, as if all islands are squares with the size of the largest.
+priv fn pack_optimal(
+    boxes: [Aabb],
+    p: Params,
+    mut placements: Vec<Placement>,
+    mut extent: Rect,
+    h: Hooks
+) needs { Host } {
+    if p.shape_method == SHAPE_AABB || p.target_aspect_y != 1.0 || p.rotate_method != ROTATION_ANY {
+        return
+    }
+    let square: f32 = 0.0
+    for box in boxes {
+        square = larger(box.diagonal[0], square)
+        square = larger(box.diagonal[1], square)
+    }
+    let count = boxes.len()
+    pack_table(SQUARES_11, 3.8770999999999999907629, count, square, boxes, p, mut placements, mut extent)
+    pack_table(SQUARES_18, 4.8228756555322949139963, count, square, boxes, p, mut placements, mut extent)
+    pack_table(SQUARES_19, 4.8856180831641271566923, count, square, boxes, p, mut placements, mut extent)
+    pack_table(SQUARES_26, 5.6213203435596419410558, count, square, boxes, p, mut placements, mut extent)
+
+    // These have better solutions, which are not here yet: Cantrell 2002 for 37 and 50, Hajba 2009
+    // for 51, Göbel 1979 for 65 and Stenlund 1980 for 66.
+    let rounded = count.to_i64()
+    if rounded == 37 {
+        rounded = 38
+    } else if rounded == 50 || rounded == 51 {
+        rounded = 52
+    } else if rounded == 65 || rounded == 66 {
+        rounded = 67
+    }
+    // See https://www.combinatorics.org/files/Surveys/ds7/ds7v5-2009/ds7-2009.html
+    // https://erich-friedman.github.io/packing/squinsqu
+    let two: f32 = 2.0
+    let half: f32 = 0.5
+    for a in 1i64..20 {
+        let n = ((a * a + a + 3).to_f32() + std.f32.floor((a - 1).to_f32() * two.sqrt())).to_i64()
+        if rounded == n {
+            let size = square * ((a + 1).to_f32() + half.sqrt())
+            if is_larger(extent, rect_to(size, size), p) {
+                extent = rect_to(size, size)
+                pack_gobel(boxes, square, a, mut placements, h)
+            }
+            return
+        }
+    }
+}
+
+/// Uses `BLI_box_pack_2d`, if the result is better.
+priv fn pack_boxes_2d(
+    boxes: [Aabb],
+    p: Params,
+    mut placements: Vec<Placement>,
+    mut extent: Rect,
+    h: Hooks
+) needs { Host } {
+    let sizes: Vec<[f32; 2]> = Vec.with_capacity(boxes.len())
+    for box in boxes {
+        sizes.push([box.diagonal[0] / p.target_aspect_y, box.diagonal[1]])
+    }
+    let corners = sizes.clone()
+    let total: [f32; 2] = [0.0, 0.0]
+    Host.pack_boxes(h.pack_boxes, mut corners, mut total)
+    let new_extent = rect_to(total[0] * p.target_aspect_y, total[1])
+    if !is_larger(extent, new_extent, p) {
+        return
+    }
+    extent = new_extent
+    for i in 0..boxes.len() {
+        placements[boxes[i].index] = Placement {
+            at: [
+                (corners[i][0] + sizes[i][0] * 0.5) * p.target_aspect_y,
+                corners[i][1] + sizes[i][1] * 0.5
+            ],
+            rotation: 0.0
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Packing shapes
+
+const BITMAP_SIZE: i32 = 800
+/// Distance for pixels without an island. More than 4 times the bitmap.
+const FAR: f32 = 1048576.0
+
+/// Accelerates geometry queries by approximating them with a bitmap. Each pixel has the distance to
+/// the nearest island. For the `xatlas` strategy.
+priv struct Occupancy {
+    bitmap: Vec<f32>
+    /// Pixels per unit.
+    resolution: f32
+    /// A pixel that was occupied before, with its distance.
+    witness: [f32; 2]
+    witness_distance: f32
+    /// A corner of a triangle that overlapped before.
+    triangle_hint: u64
+}
+
+priv fn Occupancy.new(initial_scale: f32) -> Occupancy {
+    let size = BITMAP_SIZE.to_u64()
+    Occupancy {
+        bitmap: Vec.filled(size * size, FAR),
+        resolution: BITMAP_SIZE.to_f32() / initial_scale,
+        witness: [-1.0, -1.0],
+        witness_distance: 0.0,
+        triangle_hint: 0
+    }
+}
+
+priv fn Occupancy.clear(mut t: Occupancy) {
+    for i in 0..t.bitmap.len() {
+        t.bitmap[i] = FAR
+    }
+    t.witness = [-1.0, -1.0]
+    t.witness_distance = 0.0
+    t.triangle_hint = 0
+}
+
+/// A triangle in pixels, prepared for many distance queries.
+@derive(Copy)
+priv struct Triangle {
+    ab: Line
+    bc: Line
+    ca: Line
+}
+
+@inline
+priv fn Triangle.new(a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> Triangle {
+    Triangle { ab: Line.new(a, b), bc: Line.new(b, c), ca: Line.new(c, a) }
+}
+
+/// Distance to the outline, negative inside.
+@inline(always)
+priv fn Triangle.signed_distance(t: Triangle, probe: [f32; 2]) -> f32 {
+    let r = larger(
+        larger(t.ab.signed_squared_distance(probe), t.bc.signed_squared_distance(probe)),
+        t.ca.signed_squared_distance(probe)
+    )
+    if r < 0.0 {
+        return -(-r).sqrt()
+    }
+    r = smaller(r, squared_length(sub2(probe, t.ab.start)))
+    r = smaller(r, squared_length(sub2(probe, t.bc.start)))
+    r = smaller(r, squared_length(sub2(probe, t.ca.start)))
+    r.sqrt()
+}
+
+/// Range of pixels that a triangle touches.
+@derive(Copy)
+priv struct PixelRange {
+    x0: i32
+    x1: i32
+    y0: i32
+    y1: i32
+}
+
+priv fn Occupancy.pixels_of(t: Occupancy, a: [f32; 2], b: [f32; 2], c: [f32; 2], spread: f32) -> PixelRange {
+    let x0 = smaller(smaller(a[0], b[0]), c[0])
+    let y0 = smaller(smaller(a[1], b[1]), c[1])
+    let x1 = larger(larger(a[0], b[0]), c[0])
+    let y1 = larger(larger(a[1], b[1]), c[1])
+    PixelRange {
+        x0: larger_int(to_int(std.f32.floor((x0 - spread) * t.resolution)), 0),
+        x1: smaller_int(to_int(std.f32.floor((x1 + spread) * t.resolution + 2.0)), BITMAP_SIZE),
+        y0: larger_int(to_int(std.f32.floor((y0 - spread) * t.resolution)), 0),
+        y1: smaller_int(to_int(std.f32.floor((y1 + spread) * t.resolution + 2.0)), BITMAP_SIZE)
+    }
+}
+
+@inline
+priv fn Occupancy.to_pixels(t: Occupancy, a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> Triangle {
+    let f = t.resolution
+    Triangle.new([a[0] * f, a[1] * f], [b[0] * f, b[1] * f], [c[0] * f, c[1] * f])
+}
+
+/// Marks the pixels around a triangle.
+priv fn Occupancy.write_triangle(mut t: Occupancy, a: [f32; 2], b: [f32; 2], c: [f32; 2], margin: f32) {
+    let r = t.pixels_of(a, b, c, margin * 2.0)
+    let triangle = t.to_pixels(a, b, c)
+    for y in r.y0..r.y1 {
+        for x in r.x0..r.x1 {
+            let i = (y * BITMAP_SIZE + x).to_u64()
+            let distance = triangle.signed_distance([x.to_f32(), y.to_f32()])
+            if distance < t.bitmap[i] {
+                t.bitmap[i] = distance
+            }
+        }
+    }
+}
+
+/// How far a triangle overlaps with the islands so far, or a negative number if it doesn't.
+priv fn Occupancy.probe_triangle(mut t: Occupancy, a: [f32; 2], b: [f32; 2], c: [f32; 2], margin: f32) -> f32 {
+    let r = t.pixels_of(a, b, c, 0.0)
+    let triangle = t.to_pixels(a, b, c)
+    // The square root of 0.5, rounded up.
+    let reach = larger(0.7071, 2.0 * margin * t.resolution)
+
+    let w = t.witness
+    if r.x0.to_f32() <= w[0] && w[0] < r.x1.to_f32() && r.y0.to_f32() <= w[1] && w[1] < r.y1.to_f32() {
+        let overlap = reach - triangle.signed_distance(w) - t.witness_distance
+        // Go faster on nearly-axis aligned edges.
+        if overlap > -0.1 {
+            return larger(0.0, overlap)
+        }
+    }
+
+    // Go in the opposite direction to the outer search, to improve the use of the witness.
+    let y = r.y1
+    while y > r.y0 {
+        y -= 1
+        let row = (y * BITMAP_SIZE).to_u64()
+        let pixels = t.bitmap.view_of()[row..row + BITMAP_SIZE.to_u64()]
+        let x = r.x1
+        while x > r.x0 {
+            x -= 1
+            let nearest = pixels[x.to_u64()]
+            if nearest > reach {
+                continue
+            }
+            let probe = [x.to_f32(), y.to_f32()]
+            let overlap = reach - triangle.signed_distance(probe) - nearest
+            if overlap > 0.0 {
+                t.witness = probe
+                t.witness_distance = nearest
+                return overlap
+            }
+        }
+    }
+    -1.0
+}
+
+/// Marks an island that has its place.
+priv fn Occupancy.write_island(
+    mut t: Occupancy,
+    island: Island,
+    placement: Placement,
+    scale: f32,
+    margin: f32,
+    h: Hooks
+) needs { Host } {
+    let m = transformation_for(placement.rotation, scale, island.aspect_y, h)
+    let delta = sub2(placement.at, m.apply(island.pivot))
+    for k in 0..island.corners.len() / 3 {
+        let a = add2(m.apply(island.corners[k * 3]), delta)
+        let b = add2(m.apply(island.corners[k * 3 + 1]), delta)
+        let c = add2(m.apply(island.corners[k * 3 + 2]), delta)
+        t.write_triangle(a, b, c, margin)
+    }
+}
+
+/// How far an island overlaps with the others, or a negative number if it doesn't. `support` is its
+/// diagonal support including the margin.
+priv fn Occupancy.probe_island(
+    mut t: Occupancy,
+    island: Island,
+    at: [f32; 2],
+    m: Matrix,
+    support: [f32; 2],
+    margin: f32
+) -> f32 {
+    if at[0] < support[0] || at[1] < support[1] {
+        return FAR
+    }
+    let delta = sub2(at, m.apply(island.pivot))
+    let count = island.corners.len()
+    let corners = island.corners.view_of()
+    let i: u64 = 0
+    while i < count {
+        let j = (i + t.triangle_hint) % count
+        let a = add2(m.apply(corners[j]), delta)
+        let b = add2(m.apply(corners[j + 1]), delta)
+        let c = add2(m.apply(corners[j + 2]), delta)
+        let overlap = t.probe_triangle(a, b, c, margin)
+        if overlap >= 0.0 {
+            t.triangle_hint = j
+            return overlap
+        }
+        i += 3
+    }
+    -1.0
+}
+
+/// Finds a place for an island along the current scan line, or `NOWHERE`.
+///
+/// Different xatlas implementations make different choices here, either fixing the size of the
+/// output before packing, or allowing results that are not square. This one grows using the
+/// "Alpaca" rules, and lowers the resolution if that goes badly.
+///
+/// One nice extension might be to grow in all 4 directions, in a "+" shape. That will likely pack
+/// better, at a cost of increased complexity and memory.
+priv fn Occupancy.find_place(
+    mut t: Occupancy,
+    island: Island,
+    scan_line: i32,
+    scale: f32,
+    rotation: f32,
+    margin: f32,
+    target_aspect_y: f32,
+    h: Hooks
+) -> Placement needs { Host } {
+    let pixel = 1.0 / t.resolution
+    let root = target_aspect_y.sqrt()
+    let scan_x = to_int(scan_line.to_f32() * root)
+    let scan_y = to_int(scan_line.to_f32() / root)
+    let m = transformation_for(rotation, scale, island.aspect_y, h)
+    let support = island.diagonal_support(scale, rotation, margin, h)
+    // Without margin, as this tracks the top-right corner.
+    let corner = island.diagonal_support(scale, rotation, 0.0, h)
+
+    // First horizontally, using "less-than".
+    let i = to_int(std.f32.ceil((2.0 * corner[0] + margin) * t.resolution))
+    while i < scan_x {
+        let at = sub2([i.to_f32() * pixel, scan_y.to_f32() * pixel], corner)
+        let overlap = t.probe_island(island, at, m, support, margin)
+        if overlap < 0.0 {
+            return Placement { at, rotation }
+        }
+        i += larger_int(1, to_int(overlap))
+    }
+
+    // Then vertically, using "less-than-or-equal".
+    i = to_int(std.f32.ceil((2.0 * corner[1] + margin) * t.resolution))
+    while i <= scan_y {
+        let at = sub2([scan_x.to_f32() * pixel, i.to_f32() * pixel], corner)
+        let overlap = t.probe_island(island, at, m, support, margin)
+        if overlap < 0.0 {
+            return Placement { at, rotation }
+        }
+        i += larger_int(1, to_int(overlap))
+    }
+    NOWHERE
+}
+
+/// Finds the rotation of a list of points with the smallest square around them.
+priv struct SquareFinder {
+    points: Vec<[f32; 2]>
+    margin: f32
+    params: Params
+    best_size: f32
+    best_angle: f32
+    best_bounds: Rect
+}
+
+/// Tries a rotation, and returns the size of its square.
+priv fn SquareFinder.try_angle(mut t: SquareFinder, angle: f32, h: Hooks) -> f32 needs { Host } {
+    let x = Host.call_f64(h.cos_f64, angle.to_f64()).to_f32()
+    let y = Host.call_f64(h.sin_f64, angle.to_f64()).to_f32()
+    let r = Rect { xmin: std.f32.MAX, xmax: -std.f32.MAX, ymin: std.f32.MAX, ymax: -std.f32.MAX }
+    for p in t.points {
+        r.include([p[0] * x + p[1] * y, -p[0] * y + p[1] * x])
+    }
+    r.xmin -= t.margin
+    r.ymin -= t.margin
+    r.xmax += t.margin
+    r.ymax += t.margin
+    let size = r.scaled_extent(t.params)
+    if t.best_size > size {
+        t.best_size = size
+        t.best_angle = angle
+        t.best_bounds = r
+    }
+    size
+}
+
+priv fn SquareFinder.search(
+    mut t: SquareFinder,
+    angle0: f32,
+    size0: f32,
+    angle1: f32,
+    size1: f32,
+    h: Hooks
+) needs { Host } {
+    let mid = (angle0 + angle1) * 0.5
+    let mid_size = t.try_angle(mid, h)
+    let separation = angle1 - angle0
+    if separation < 0.002 * DEGREE {
+        return
+    }
+    let is_wide = 10.0 * DEGREE < separation
+    if is_wide || size0 <= size1 {
+        t.search(angle0, size0, mid, mid_size, h)
+    }
+    if is_wide || size1 <= size0 {
+        t.search(mid, mid_size, angle1, size1, h)
+    }
+}
+
+/// Rotates the islands as a whole if they fit in a smaller square that way. Returns whether they do.
+priv fn rotate_inside_square(
+    boxes: [Aabb],
+    islands: Vec<Island>,
+    order: Vec<u64>,
+    p: Params,
+    scale: f32,
+    margin: f32,
+    mut placements: Vec<Placement>,
+    mut extent: Rect,
+    h: Hooks
+) -> bool needs { Host } {
+    if boxes.len() == 0 || p.rotate_method != ROTATION_ANY {
+        return false
+    }
+    // The margins of boxes are not preserved under rotation, unless there's only one island.
+    if p.shape_method == SHAPE_AABB && boxes.len() > 1 {
+        return false
+    }
+
+    let points: Vec<[f32; 2]> = []
+    for box in boxes {
+        let i = box.index
+        // Aspect ratios are not preserved under rotation.
+        if islands[order[i]].aspect_y != 1.0 {
+            return false
+        }
+        let island_scale = islands[order[i]].scale_for(scale, p)
+        let m = transformation_for(placements[i].rotation, island_scale, islands[order[i]].aspect_y, h)
+        let delta = sub2(placements[i].at, m.apply(islands[order[i]].pivot))
+        for c in islands[order[i]].corners {
+            points.push(add2(m.apply(c), delta))
+        }
+    }
+
+    // Only the convex hull matters.
+    let indices: Vec<i32> = Vec.filled(points.len(), 0)
+    let hull_len = Host.hull(h.hull, points, mut indices)
+    let hull: Vec<[f32; 2]> = Vec.with_capacity(hull_len.to_u64())
+    for k in 0..hull_len.to_u64() {
+        hull.push(points[indices[k].to_u64()])
+    }
+
+    let finder = SquareFinder {
+        points: move hull,
+        margin,
+        params: p,
+        best_size: extent.scaled_extent(p) * 0.999,
+        best_angle: 0.0,
+        best_bounds: rect_to(0.0, 0.0)
+    }
+    let half_turn = 180.0 * DEGREE
+    let size = finder.try_angle(-half_turn, h)
+    finder.search(-half_turn, size, half_turn, size, h)
+    if finder.best_angle == 0.0 {
+        return false
+    }
+
+    // Rotate, then translate back to the origin.
+    let best = finder.best_bounds
+    for box in boxes {
+        let i = box.index
+        let m = transformation_for(finder.best_angle, 1.0, islands[order[i]].aspect_y, h)
+        placements[i].rotation += finder.best_angle
+        let at = m.apply(placements[i].at)
+        placements[i].at = [at[0] - best.xmin, at[1] - best.ymin]
+    }
+    extent = rect_to(best.xmax - best.xmin, best.ymax - best.ymin)
+    true
+}
+
+priv fn guess_initial_scale(islands: Vec<Island>, order: Vec<u64>, scale: f32, margin: f32) -> f32 {
+    let sum: f32 = 1.0e-40
+    for i in order {
+        sum += islands[i].half_diagonal[0] * 2.0 * scale + 2.0 * margin
+        sum += islands[i].half_diagonal[1] * 2.0 * scale + 2.0 * margin
+    }
+    sum.sqrt() / 6.0
+}
+
+/// Packs the shapes using the `xatlas` strategy, with rotation in steps of 90 degrees. Returns how
+/// many islands it packed, or 0 if it didn't improve the layout.
+///
+/// Loosely based on the 'xatlas' code by Jonathan Young from https://github.com/jpcy/xatlas
+///
+/// A brute force packer with accelerators:
+/// - Uses a bitmap for occupancy, with a "witness" pixel and a triangle hint.
+/// - Writes with twice the margin, and reads without.
+/// - Restarts its search lazily.
+///
+/// Performance of "xatlas" would normally be `O(n^4)` or worse. With a bitmap of constant size it is
+/// `O(n^3)`. If `n` can ever be large, that size will need to vary.
+priv fn pack_xatlas(
+    boxes: [Aabb],
+    islands: Vec<Island>,
+    order: Vec<u64>,
+    scale: f32,
+    margin: f32,
+    p: Params,
+    mut placements: Vec<Placement>,
+    mut extent: Rect,
+    h: Hooks
+) -> u64 needs { Host } {
+    if p.shape_method == SHAPE_AABB {
+        return 0
+    }
+    let found: Vec<Placement> = Vec.filled(placements.len(), NOWHERE)
+    let occupancy = Occupancy.new(guess_initial_scale(islands, order, scale, margin))
+    let new_extent = rect_to(0.0, 0.0)
+
+    // A heuristic to improve the final layout: rotate to the smallest square after this many.
+    let square_milestone = (boxes.len().to_f64().sqrt() / 4.0 + 2.0).to_u64()
+    let scan_line: i32 = 0
+    let traced: u64 = 0
+    let i: u64 = 0
+    let placed_can_rotate = true
+
+    // Limits how often the search area grows. See #159462 for an example where even the faces of a
+    // cube hang, although degenerate UVs may cause the same problem.
+    let growth_left: i32 = 32
+
+    let least_aspect = smaller(p.target_aspect_y, 1.0 / p.target_aspect_y)
+    let last_scan_line = BITMAP_SIZE.to_f32() * least_aspect.sqrt()
+
+    while i < boxes.len() {
+        if Host.is_cancelled(h.is_cancelled, h.data) {
+            break
+        }
+        while traced < i {
+            let k = boxes[traced].index
+            let island_scale = islands[order[k]].scale_for(scale, p)
+            occupancy.write_island(islands[order[k]], found[k], island_scale, margin, h)
+            traced += 1
+        }
+
+        let index = boxes[i].index
+        let id = order[index]
+        if !islands[id].can_translate(p) {
+            // Move the pinned island into the correct coordinate system.
+            found[index] = Placement { at: sub2(islands[id].pivot, p.udim_offset), rotation: 0.0 }
+            i += 1
+            // Further rotation will cause a translation.
+            placed_can_rotate = false
+            continue
+        }
+        let island_scale = islands[id].scale_for(scale, p)
+
+        let turns: i32 = 1
+        if !islands[id].can_rotate(p) {
+            placed_can_rotate = false
+        } else if i > 0 && i < 50 {
+            turns = 4
+        }
+        let place = NOWHERE
+        for turn in 0..turns {
+            let rotation = (turn * 90).to_f32() * DEGREE
+            place = occupancy.find_place(
+                islands[id],
+                scan_line,
+                island_scale,
+                rotation,
+                margin,
+                p.target_aspect_y,
+                h
+            )
+            if place.is_valid() {
+                break
+            }
+        }
+
+        if !place.is_valid() {
+            // Steps of 2 change the sampling pattern. With another step, the bitmap size and the
+            // number of islands for the slow packer need tuning again.
+            scan_line += if i < 10 { 1 } else { 2 }
+            if scan_line.to_f32() < last_scan_line {
+                continue
+            }
+            growth_left -= 1
+            if growth_left < 0 {
+                // Give up, and keep the layout of the packers before.
+                return 0
+            }
+            scan_line = 0
+            occupancy.resolution *= 0.5
+            occupancy.clear()
+            traced = 0
+            continue
+        }
+
+        found[index] = place
+        i += 1
+        if i == square_milestone && placed_can_rotate {
+            if rotate_inside_square(
+                boxes[..i],
+                islands,
+                order,
+                p,
+                scale,
+                margin,
+                mut found,
+                mut new_extent,
+                h
+            ) {
+                scan_line = 0
+                traced = 0
+                occupancy.clear()
+                continue
+            }
+        }
+
+        let top_right = add2(islands[id].diagonal_support(island_scale, place.rotation, margin, h), place.at)
+        new_extent.xmax = larger(top_right[0], new_extent.xmax)
+        new_extent.ymax = larger(top_right[1], new_extent.ymax)
+        if i >= square_milestone && !is_larger(extent, new_extent, p) {
+            // We already have a better layout.
+            return 0
+        }
+
+        // Reduce the size of the brute-force search. The 25 must be odd.
+        scan_line = if i < 128 || i & 31 == 16 { 0 } else { larger_int(0, scan_line - 25) }
+
+        if p.has_progress {
+            // We don't (yet) have a good model for how long packing is going to take.
+            let count = boxes.len().to_f32()
+            Host.advance(h.advance, h.data, count / (count + 0.5))
+        }
+    }
+
+    if !is_larger(extent, new_extent, p) {
+        return 0
+    }
+    extent = new_extent
+    for j in 0..i {
+        placements[boxes[j].index] = found[boxes[j].index]
+    }
+    i
+}
+
+// ---------------------------------------------------------------------------------------------
+// Combining the packers
+
+/// Sorts from "biggest" to "smallest", with locked islands first.
+priv fn sort_boxes(mut boxes: Vec<Aabb>, is_locked: Vec<bool>, all_can_rotate: bool) {
+    boxes.sort_by { a, b =>
+        if is_locked[a.index] != is_locked[b.index] {
+            if is_locked[a.index] { .Less } else { .Greater }
+        } else if all_can_rotate {
+            compare_long_edges(a, b)
+        } else {
+            let area_a = a.diagonal[0] * a.diagonal[1]
+            let area_b = b.diagonal[0] * b.diagonal[1]
+            if area_b < area_a {
+                .Less
+            } else if area_a < area_b {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+    }
+}
+
+/// Puts the box with the longest long edge first.
+priv fn compare_long_edges(a: Aabb, b: Aabb) -> Ordering {
+    let a_short = a.diagonal[0] * a.aspect_y
+    let a_long = a.diagonal[1]
+    let b_short = b.diagonal[0] * b.aspect_y
+    let b_long = b.diagonal[1]
+    if a_short > a_long {
+        std.mem.swap(mut a_short, mut a_long)
+    }
+    if b_short > b_long {
+        std.mem.swap(mut b_short, mut b_long)
+    }
+    let short = a_short - b_short
+    // Robust sort, smooth over round-off errors.
+    let long = a_long - b_long + short * 0.05
+    let by = if long == 0.0 { short } else { long }
+    if by > 0.0 {
+        .Less
+    } else if by < 0.0 {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Packs islands that are scaled by `scale`, with `margin` around them. Returns the size of the
+/// square around the result.
+///
+/// `BLI_box_pack_2d` gives good layouts, but has `O(n^3)` time complexity. See: #102843.
+/// `pack_alpaca` is fast, but not so good if the boxes have a spread of sizes and aspect ratios.
+/// So this combines them:
+/// - Sort islands in size order.
+/// - Try all of the packers on the largest ones, and choose the best layout.
+/// - Rotate that into the smallest square.
+/// - Use the fast packer on the remaining islands.
+priv fn pack_scaled(
+    islands: Vec<Island>,
+    order: Vec<u64>,
+    scale: f32,
+    margin: f32,
+    p: Params,
+    mut placements: Vec<Placement>,
+    h: Hooks
+) -> f32 needs { Host } {
+    let count = order.len()
+    let all_can_rotate = true
+    let boxes: Vec<Aabb> = Vec.with_capacity(count)
+    let is_locked: Vec<bool> = Vec.with_capacity(count)
+    for index in 0..count {
+        let id = order[index]
+        if !islands[id].can_rotate(p) {
+            all_can_rotate = false
+        }
+        let island_scale = islands[id].scale_for(scale, p)
+        let half = islands[id].half_diagonal
+        boxes.push(Aabb {
+            diagonal: [half[0] * 2.0 * island_scale + 2.0 * margin, half[1] * 2.0 * island_scale + 2.0 * margin],
+            index,
+            aspect_y: islands[id].aspect_y
+        })
+        is_locked.push(!islands[id].can_translate(p))
+    }
+    sort_boxes(mut boxes, is_locked, all_can_rotate)
+
+    // Locked islands stay in place.
+    let locked = rect_to(0.0, 0.0)
+    let locked_count: u64 = 0
+    while locked_count < count && is_locked[boxes[locked_count].index] {
+        let index = boxes[locked_count].index
+        let id = order[index]
+        let pivot = islands[id].pivot
+        let bottom_left = sub2(pivot, islands[id].half_diagonal)
+        let top_right = add2(pivot, islands[id].half_diagonal)
+        if locked_count == 0 {
+            locked = Rect {
+                xmin: bottom_left[0],
+                xmax: top_right[0],
+                ymin: bottom_left[1],
+                ymax: top_right[1]
+            }
+        } else {
+            locked.include(bottom_left)
+            locked.include(top_right)
+        }
+        placements[index] = Placement { at: sub2(pivot, p.udim_offset), rotation: 0.0 }
+        locked_count += 1
+    }
+
+    // The largest islands go to the slow packers. Fewer of them if this is called repeatedly.
+    let slow_count: u64 = if p.margin_method == MARGIN_FRACTION && margin > 0.0 { 81 } else { 1024 }
+    if slow_count < locked_count {
+        slow_count = locked_count
+    }
+    if slow_count > count {
+        slow_count = count
+    }
+
+    // The fast packer can sometimes give optimal results.
+    let all = boxes.view_of()
+    let extent = pack_fast(
+        locked,
+        all[locked_count..slow_count],
+        all_can_rotate,
+        p.target_aspect_y,
+        mut placements
+    )
+    let fast_extent = extent
+    if locked_count == 0 {
+        pack_optimal(all[..slow_count], p, mut placements, mut extent, h)
+        pack_boxes_2d(all[..slow_count], p, mut placements, mut extent, h)
+    }
+    let shape_count = pack_xatlas(
+        all[..slow_count],
+        islands,
+        order,
+        scale,
+        margin,
+        p,
+        mut placements,
+        mut extent,
+        h
+    )
+    if shape_count != 0 {
+        slow_count = shape_count
+    }
+
+    // Users often prefer to avoid diagonal islands, so only do this if there is more to pack.
+    if all_can_rotate && count > slow_count {
+        let _ = rotate_inside_square(
+            all[..slow_count],
+            islands,
+            order,
+            p,
+            scale,
+            margin,
+            mut placements,
+            mut extent,
+            h
+        )
+    }
+
+    if extent.xmin == fast_extent.xmin
+        && extent.xmax == fast_extent.xmax
+        && extent.ymin == fast_extent.ymin
+        && extent.ymax == fast_extent.ymax
+    {
+        // The fast packer was the best so far, so use it for everything.
+        slow_count = locked_count
+        extent = locked
+    }
+    let final_extent = pack_fast(extent, all[slow_count..], all_can_rotate, p.target_aspect_y, mut placements)
+    final_extent.scaled_extent(p)
+}
+
+/// Finds the largest scale that packs the islands into the unit square, and places them.
+///
+/// First searches until the scale is known within a factor of 10. Then uses a modified secant
+/// method to converge, with some knowledge of the problem to go faster.
+priv fn pack_to_fit(
+    mut islands: Vec<Island>,
+    order: Vec<u64>,
+    margin_fraction: f32,
+    rescale_margin: bool,
+    p: Params,
+    h: Hooks
+) -> f32 needs { Host } {
+    // Smaller scales are unlikely to fit, and destroy information in existing UVs.
+    let least_scale: f32 = 1.0e-5
+    let low: f32 = 0.0
+    let low_value: f32 = 0.0
+    let high: f32 = 0.0
+    let high_value: f32 = 0.0
+    let best: Vec<Placement> = Vec.filled(order.len(), NOWHERE)
+    let current: Vec<Placement> = Vec.filled(order.len(), NOWHERE)
+    let has_best = false
+
+    // Some inputs might not converge, so this limits the iterations.
+    for iteration in 0u32..25 {
+        let scale: f32 = 1.0
+        if iteration == 0 {
+            scale = 1.0
+        } else if low == 0.0 {
+            // Shrink until it fits.
+            scale = high * 0.1
+        } else if high == 0.0 {
+            // Grow until it doesn't fit.
+            scale = low * 10.0
+        } else {
+            if high < low * 1.0001 {
+                break
+            }
+            // Secant method for the area.
+            scale = (low.sqrt() * high_value - high.sqrt() * low_value) / (high_value - low_value)
+            scale = scale * scale
+            if iteration & 1 != 0 {
+                // Modified binary search, to be more robust.
+                scale = (scale * (low * high).sqrt()).sqrt()
+            }
+        }
+        scale = larger(scale, least_scale)
+
+        let margin = if rescale_margin { margin_fraction * scale } else { margin_fraction }
+        let size = pack_scaled(islands, order, scale, margin, p, mut current, h) / p.target_extent
+        let value = size.sqrt() - 1.0
+        if value <= 0.0 {
+            low = scale
+            low_value = value
+            std.mem.swap(mut best, mut current)
+            has_best = true
+            if value == 0.0 {
+                break
+            }
+        } else {
+            high = scale
+            high_value = value
+            if scale == least_scale {
+                // Unable to pack without damaging UVs.
+                low = scale
+                break
+            }
+            if !has_best {
+                // May as well do "something", even if it's wrong.
+                std.mem.swap(mut best, mut current)
+                has_best = true
+            }
+        }
+    }
+
+    if has_best {
+        for k in 0..order.len() {
+            let scale = islands[order[k]].scale_for(low, p)
+            islands[order[k]].place(scale, best[k], h)
+        }
+    }
+    low
+}
+
+/// Packs the islands that `order` lists, and returns the scale for those that can scale.
+priv fn pack_list(mut islands: Vec<Island>, order: Vec<u64>, p: Params, h: Hooks) -> f32 needs { Host } {
+    if order.is_empty() {
+        return 1.0
+    }
+    let scale_count: u64 = 0
+    let translate_count: u64 = 0
+    for id in order {
+        islands[id].finalize(p, h)
+        if islands[id].can_scale(p) {
+            scale_count += 1
+        }
+        if islands[id].can_translate(p) {
+            translate_count += 1
+        }
+    }
+    if translate_count == 0 {
+        return 1.0
+    }
+    if p.margin_method == MARGIN_FRACTION && p.margin > 0.0 && scale_count > 0 {
+        // About ten times slower than the others.
+        return pack_to_fit(mut islands, order, p.margin, false, p, h)
+    }
+
+    let margin = p.margin
+    if p.margin_method == MARGIN_SCALED {
+        // Multiplies the margin by the size of the islands, so that the result doesn't depend on
+        // the current UV scale.
+        let sum: f64 = 0.0
+        for id in order {
+            let half = islands[id].half_diagonal
+            sum += (half[0] * 2.0 * (half[1] * 2.0)).sqrt().to_f64()
+        }
+        let tenth: f32 = 0.1
+        margin = (p.margin.to_f64() * sum * tenth.to_f64()).to_f32()
+    }
+    if scale_count > 0 && scale_count != order.len() {
+        return pack_to_fit(mut islands, order, margin, true, p, h)
+    }
+
+    // Either all of the islands can scale, or none of them can.
+    let placements: Vec<Placement> = Vec.filled(order.len(), NOWHERE)
+    let size = pack_scaled(islands, order, 1.0, margin, p, mut placements, h)
+    for k in 0..order.len() {
+        islands[order[k]].place(1.0, placements[k], h)
+    }
+    if scale_count > 0 && size > 1.0e-14 { p.target_extent / size } else { 1.0 }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Overlapping islands stick together
+
+/// Positive if `p` is on the left of the line from `a` to `b`.
+@inline
+priv fn side(a: [f32; 2], b: [f32; 2], p: [f32; 2]) -> f32 {
+    (a[0] - p[0]) * (b[1] - p[1]) - (b[0] - p[0]) * (a[1] - p[1])
+}
+
+/// `isect_tri_tri_v2` in `math_geom.cc`, where a corner of the second triangle is nearest.
+priv fn overlaps_at_corner(
+    a0: [f32; 2],
+    a1: [f32; 2],
+    a2: [f32; 2],
+    b0: [f32; 2],
+    b1: [f32; 2],
+    b2: [f32; 2]
+) -> bool {
+    if side(b2, b0, a1) >= 0.0 {
+        if side(b2, b1, a1) <= 0.0 {
+            if side(a0, b0, a1) > 0.0 {
+                return side(a0, b1, a1) <= 0.0
+            }
+            return side(a0, b0, a2) >= 0.0 && side(a1, a2, b0) >= 0.0
+        }
+        return side(a0, b1, a1) <= 0.0 && side(b2, b1, a2) <= 0.0 && side(a1, a2, b1) >= 0.0
+    }
+    if side(b2, b0, a2) >= 0.0 {
+        if side(a1, a2, b2) >= 0.0 {
+            return side(a0, b0, a2) >= 0.0
+        }
+        return side(a1, a2, b1) >= 0.0 && side(b2, a2, b1) >= 0.0
+    }
+    false
+}
+
+/// `isect_tri_tri_v2`, where the edge from `b2` to `b0` is nearest.
+priv fn overlaps_at_edge(a0: [f32; 2], a1: [f32; 2], a2: [f32; 2], b0: [f32; 2], b2: [f32; 2]) -> bool {
+    if side(b2, b0, a1) >= 0.0 {
+        if side(a0, b0, a1) >= 0.0 {
+            return side(a0, a1, b2) >= 0.0
+        }
+        return side(a1, a2, b0) >= 0.0 && side(a2, a0, b0) >= 0.0
+    }
+    if side(b2, b0, a2) >= 0.0 {
+        return side(a0, b0, a2) >= 0.0 && (side(a0, a2, b2) >= 0.0 || side(a1, a2, b2) >= 0.0)
+    }
+    false
+}
+
+/// Both triangles are counter-clockwise.
+priv fn overlaps_ccw(
+    a0: [f32; 2],
+    a1: [f32; 2],
+    a2: [f32; 2],
+    b0: [f32; 2],
+    b1: [f32; 2],
+    b2: [f32; 2]
+) -> bool {
+    if side(b0, b1, a0) >= 0.0 {
+        if side(b1, b2, a0) >= 0.0 {
+            return side(b2, b0, a0) >= 0.0 || overlaps_at_edge(a0, a1, a2, b0, b2)
+        }
+        if side(b2, b0, a0) >= 0.0 {
+            return overlaps_at_edge(a0, a1, a2, b2, b1)
+        }
+        return overlaps_at_corner(a0, a1, a2, b0, b1, b2)
+    }
+    if side(b1, b2, a0) >= 0.0 {
+        if side(b2, b0, a0) >= 0.0 {
+            return overlaps_at_edge(a0, a1, a2, b1, b0)
+        }
+        return overlaps_at_corner(a0, a1, a2, b1, b2, b0)
+    }
+    overlaps_at_corner(a0, a1, a2, b2, b0, b1)
+}
+
+priv fn triangles_overlap(
+    a0: [f32; 2],
+    a1: [f32; 2],
+    a2: [f32; 2],
+    b0: [f32; 2],
+    b1: [f32; 2],
+    b2: [f32; 2]
+) -> bool {
+    let flip_a = side(a0, a1, a2) < 0.0
+    let flip_b = side(b0, b1, b2) < 0.0
+    overlaps_ccw(
+        a0,
+        if flip_a { a2 } else { a1 },
+        if flip_a { a1 } else { a2 },
+        b0,
+        if flip_b { b2 } else { b1 },
+        if flip_b { b1 } else { b2 }
+    )
+}
+
+priv fn Island.overlaps(a: Island, b: Island) -> bool {
+    // Can't merge islands with different aspect ratios.
+    if a.aspect_y != b.aspect_y {
+        return false
+    }
+    for k in 0..2 {
+        if a.pivot[k] + a.half_diagonal[k] <= b.pivot[k] - b.half_diagonal[k] {
+            return false
+        }
+        if b.pivot[k] + b.half_diagonal[k] <= a.pivot[k] - a.half_diagonal[k] {
+            return false
+        }
+    }
+    let i: u64 = 0
+    while i < a.corners.len() {
+        let j: u64 = 0
+        while j < b.corners.len() {
+            if triangles_overlap(
+                a.corners[i],
+                a.corners[i + 1],
+                a.corners[i + 2],
+                b.corners[j],
+                b.corners[j + 1],
+                b.corners[j + 2]
+            ) {
+                return true
+            }
+            j += 3
+        }
+        i += 3
+    }
+    false
+}
+
+priv fn merged(a: Island, b: Island) -> Island {
+    let r = Island.new(
+        (a.aspect_y * b.aspect_y).sqrt(),
+        a.pinned || b.pinned,
+        a.corners.len() + b.corners.len()
+    )
+    for t in 0..a.corners.len() / 3 {
+        r.add_triangle(a.corners[t * 3], a.corners[t * 3 + 1], a.corners[t * 3 + 2])
+    }
+    for t in 0..b.corners.len() / 3 {
+        r.add_triangle(b.corners[t * 3], b.corners[t * 3 + 1], b.corners[t * 3 + 2])
+    }
+    r.update_pivot()
+    r
+}
+
+@derive(Copy)
+priv struct Merge {
+    a: u64
+    b: u64
+    result: u64
+}
+
+/// Merges islands that overlap, packs those, and gives the parts the placement of the whole.
+priv fn pack_merged(mut islands: Vec<Island>, p: Params, h: Hooks) -> f32 needs { Host } {
+    let count = islands.len()
+    let order: Vec<u64> = []
+    let merges: Vec<Merge> = []
+    for i in 0..count {
+        islands[i].update_pivot()
+        let current = i
+        // Going backwards builds a tree of all merged islands in a single pass.
+        let j = order.len()
+        while j > 0 {
+            j -= 1
+            if islands[current].overlaps(islands[order[j]]) {
+                let result = merged(islands[current], islands[order[j]])
+                merges.push(Merge { a: current, b: order[j], result: islands.len() })
+                current = islands.len()
+                islands.push(move result)
+                for k in j + 1..order.len() {
+                    order[k - 1] = order[k]
+                }
+                order.truncate(order.len() - 1)
+            }
+        }
+        order.push(current)
+    }
+
+    let scale = pack_list(mut islands, order, p, h)
+
+    // This must go backwards, from the whole to the parts.
+    let m = merges.len()
+    while m > 0 {
+        m -= 1
+        let merge = merges[m]
+        let angle = islands[merge.result].angle
+        let pre_translate = islands[merge.result].pre_translate
+        let pinned = islands[merge.result].pinned
+        for part in [merge.a, merge.b] {
+            islands[part].angle = angle
+            islands[part].pre_translate = pre_translate
+            // The parts of a pinned island are pinned too, for the right scale.
+            if pinned {
+                islands[part].pinned = true
+            }
+        }
+    }
+    scale
+}
+
+/// Packs islands, and returns the scale for those that can scale. `corners` has the triangles of
+/// all islands.
+priv fn pack(mut data: [IslandData], corners: [[f32; 2]], p: Params, h: Hooks) -> f32 needs { Host } {
+    let islands: Vec<Island> = Vec.with_capacity(data.len())
+    let order: Vec<u64> = Vec.with_capacity(data.len())
+    let first: u64 = 0
+    for i in 0..data.len() {
+        let island = Island.new(data[i].aspect_y, data[i].pinned, data[i].corner_count)
+        for t in 0..data[i].corner_count / 3 {
+            let at = first + t * 3
+            island.add_triangle(corners[at], corners[at + 1], corners[at + 2])
+        }
+        first += data[i].corner_count
+        islands.push(move island)
+        order.push(i)
+    }
+    let scale = if p.merge_overlap {
+        pack_merged(mut islands, p, h)
+    } else {
+        pack_list(mut islands, order, p, h)
+    }
+    for i in 0..data.len() {
+        data[i].pinned = islands[i].pinned
+        data[i].angle = islands[i].angle
+        data[i].pre_translate = islands[i].pre_translate
+    }
+    scale
+}
+
+@export("bld_uv_pack_islands")
+pub fn export_pack(mut data: [IslandData], corners: [[f32; 2]], p: Params, h: Hooks) -> f32 {
+    let scale: f32 = 1.0
+    provide { std.Unsafe } {
+        provide { Host } {
+            scale = pack(mut data, corners, p, h)
+        }
+    }
+    scale
+}
+
+@export("bld_uv_pack_can_scale")
+pub fn export_can_scale(pinned: bool, scale_to_fit: bool, pin_method: i32) -> bool {
+    can_scale(pinned, scale_to_fit, pin_method)
+}
+
+/// Writes the two columns of the matrix for an angle.
+@export("bld_uv_pack_transformation")
+pub fn export_transformation(sine: f64, cosine: f64, scale: f32, aspect_y: f32, mut matrix: [f32]) {
+    let m = transformation(sine, cosine, scale, aspect_y)
+    matrix[0] = m.x[0]
+    matrix[1] = m.x[1]
+    matrix[2] = m.y[0]
+    matrix[3] = m.y[1]
+}
