@@ -1,0 +1,138 @@
+// SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: intern/iksolver/intern/IK_Solver.cpp@eeda7ddfd5e24cc6ecdcc69a49a29213d08c8031
+
+namespace blender.ik
+
+/// `float[3][3]` from Blender: three columns.
+@repr(C)
+@derive(Copy)
+pub struct FloatM3 {
+    v: [f32; 9]
+}
+
+priv fn FloatM3.to_m3(m: FloatM3) -> M3 {
+    M3 {
+        x: v3(m.v[0].to_f64(), m.v[1].to_f64(), m.v[2].to_f64()),
+        y: v3(m.v[3].to_f64(), m.v[4].to_f64(), m.v[5].to_f64()),
+        z: v3(m.v[6].to_f64(), m.v[7].to_f64(), m.v[8].to_f64()),
+    }
+}
+
+@repr(C)
+@derive(Copy)
+pub struct FloatV3 {
+    v: [f32; 3]
+}
+
+priv fn FloatV3.to_v3(a: FloatV3) -> V3 { v3(a.v[0].to_f64(), a.v[1].to_f64(), a.v[2].to_f64()) }
+
+/// Returns false when `flag` has no axes. `flag` is 1 for X, 2 for Y and 4 for Z.
+@export("bld_ik_segment_init")
+pub fn export_segment_init(mut s: Segment, flag: i32, translate: bool) -> bool {
+    s = Segment.with_axes(flag, translate)
+    s.dof_count > 0
+}
+
+@export("bld_ik_segment_set_transform")
+pub fn export_segment_set_transform(mut s: Segment, start: FloatV3, rest: FloatM3, basis: FloatM3, length: f32) {
+    s.set_transform(start.to_v3(), rest.to_m3(), basis.to_m3(), length.to_f64())
+}
+
+/// A second half of a bone, that starts where the first one ends.
+@export("bld_ik_segment_set_length")
+pub fn export_segment_set_length(mut s: Segment, length: f32) {
+    s.set_transform(v3(0.0, 0.0, 0.0), identity(), identity(), length.to_f64())
+}
+
+@export("bld_ik_segment_set_limit")
+pub fn export_segment_set_limit(mut s: Segment, axis: i32, min: f32, max: f32) {
+    s.set_limit(axis, min.to_f64(), max.to_f64())
+}
+
+/// `stiffness` is 0 to 1.
+@export("bld_ik_segment_set_stiffness")
+pub fn export_segment_set_stiffness(mut s: Segment, axis: i32, stiffness: f32) {
+    let most = (1.0 - IK_STRETCH_STIFF_EPS.to_f64()).to_f32()
+    let v: f32 = if most < stiffness { most } else { stiffness }
+    s.set_weight(axis, (1.0 - v).to_f64())
+}
+
+const IK_STRETCH_STIFF_EPS: f32 = 0.01
+
+@export("bld_ik_segment_basis_change")
+pub fn export_segment_basis_change(s: Segment, mut r: FloatM3) {
+    let m = s.basis_change()
+    r.v = [
+        m.x.x.to_f32(),
+        m.x.y.to_f32(),
+        m.x.z.to_f32(),
+        m.y.x.to_f32(),
+        m.y.y.to_f32(),
+        m.y.z.to_f32(),
+        m.z.x.to_f32(),
+        m.z.y.to_f32(),
+        m.z.z.to_f32(),
+    ]
+}
+
+@export("bld_ik_segment_translation_change")
+pub fn export_segment_translation_change(s: Segment, mut r: FloatV3) {
+    let v = s.translation_change()
+    r.v = [v.x.to_f32(), v.y.to_f32(), v.z.to_f32()]
+}
+
+@export("bld_ik_solver_init")
+pub fn export_solver_init(mut s: Solver) {
+    let zero = v3(0.0, 0.0, 0.0)
+    s = Solver {
+        root: Transform { linear: identity(), location: zero },
+        has_pole: false,
+        get_pole_angle: false,
+        pole_angle: 0.0,
+        pole_tip: 0,
+        goal: zero,
+        pole_goal: zero,
+    }
+}
+
+@export("bld_ik_solver_set_pole")
+pub fn export_solver_set_pole(mut s: Solver, goal: FloatV3, pole_goal: FloatV3, angle: f32, get_angle: bool) {
+    s.has_pole = true
+    s.goal = goal.to_v3()
+    s.pole_goal = pole_goal.to_v3()
+    s.pole_angle = if get_angle { 0.0 } else { angle }
+    s.get_pole_angle = get_angle
+}
+
+priv fn new_task(weight: f32) -> Task {
+    Task {
+        segment: 0,
+        is_orientation: false,
+        location: v3(0.0, 0.0, 0.0),
+        rotation: identity(),
+        weight: weight.to_f64().sqrt(),
+        clamp_length: 0.0,
+        row: 0,
+    }
+}
+
+@export("bld_ik_task_location")
+pub fn export_task_location(mut t: Task, goal: FloatV3, weight: f32) {
+    t = Task { location: goal.to_v3(), ..new_task(weight) }
+}
+
+@export("bld_ik_task_orientation")
+pub fn export_task_orientation(mut t: Task, goal: FloatM3, weight: f32) {
+    t = Task { is_orientation: true, rotation: goal.to_m3(), ..new_task(weight) }
+}
+
+/// `svd` is the address of a function like `Eigen.svd`.
+@export("bld_ik_solve")
+pub fn export_solve(svd: u64, mut s: Solver, mut segments: [Segment], mut tasks: [Task], max_iterations: i32) -> bool {
+    provide { std.Unsafe } {
+        provide { Eigen } { solve(svd, mut s, mut segments, mut tasks, max_iterations) }
+    }
+}
