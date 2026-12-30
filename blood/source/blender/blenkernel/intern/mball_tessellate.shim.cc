@@ -4,6 +4,7 @@
 
 /* C++ side of `mball_tessellate.blood`. */
 
+#include <atomic>
 #include <cstring>
 
 #include "DNA_layer_types.h"
@@ -40,8 +41,16 @@ using BloodV3 = blender_mball_V3;
 static_assert(sizeof(BloodV3) == sizeof(float3));
 static_assert(sizeof(BloodElement::mat) == sizeof(float[4][4]));
 
-/* The table is part of the Blood code now, and does not need to be freed. */
-void BKE_mball_cubeTable_free() {}
+/* In C++ the cube table is built once and never again after it was freed, so from then on metaballs
+ * have no mesh. Blender only frees it on exit, but the tests free it after each test, and the
+ * expected results of the OBJ exporter tests rely on this. */
+static std::atomic<bool> cube_table_used = false;
+static std::atomic<bool> cube_table_lost = false;
+
+void BKE_mball_cubeTable_free()
+{
+  cube_table_lost = cube_table_used.load();
+}
 
 static bool object_has_zero_axis_matrix(const Object *bob)
 {
@@ -209,9 +218,13 @@ Mesh *BKE_mball_polygonize(Depsgraph *depsgraph, Scene *scene, Object *ob)
   }
 
   const Vector<BloodElement> elements = collect_elements(depsgraph, scene, ob);
+  if (elements.is_empty() || cube_table_lost) {
+    return nullptr;
+  }
+  cube_table_used = true;
 
   const float4x4 &object_to_world = ob->object_to_world();
-  BloodV3 axis_length_squared;
+  BloodV3 axis_length_squared = {};
   axis_length_squared.x = math::length_squared(object_to_world[0].xyz());
   axis_length_squared.y = math::length_squared(object_to_world[1].xyz());
   axis_length_squared.z = math::length_squared(object_to_world[2].xyz());

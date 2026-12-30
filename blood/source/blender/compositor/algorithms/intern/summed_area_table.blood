@@ -1,0 +1,40 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/compositor/algorithms/intern/summed_area_table.cc@5a596d311b1e7ebebee524c72148f62f22589307
+
+namespace blender.compositor.summed_area_table
+
+/// Horizontal pass: every pixel becomes the sum of those before it in the row, and itself.
+pub fn sum_row(row: [f32], square: bool, mut out: [f32]) {
+    let sum = std.simd.f32x4.splat(0.0)
+    for i in 0..std.num.min(row.len(), out.len()) / 4 {
+        let color = std.simd.f32x4.load_slice(row, i * 4)
+        if square {
+            color = std.simd.f32x4.mul(color, color)
+        }
+        sum = std.simd.f32x4.add(sum, color)
+        std.simd.f32x4.store_slice(sum, mut out, i * 4)
+    }
+}
+
+/// Vertical pass: adds the row above, which is empty for the first row.
+pub fn add_row(above: [f32], mut row: [f32]) {
+    if above.is_empty() {
+        for i in 0..row.len() {
+            row[i] = 0.0 + row[i]
+        }
+        return
+    }
+    let a = above[..row.len()]
+    for i in 0..row.len() {
+        row[i] = a[i] + row[i]
+    }
+}
+
+@export("bld_summed_area_table_sum_row")
+pub fn export_sum_row(row: [f32], square: bool, mut out: [f32]) { sum_row(row, square, mut out) }
+
+@export("bld_summed_area_table_add_row")
+pub fn export_add_row(above: [f32], mut row: [f32]) { add_row(above, mut row) }

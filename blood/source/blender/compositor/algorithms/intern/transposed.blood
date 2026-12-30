@@ -1,0 +1,56 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+/// The blurs here work along rows, and write their result transposed. Then a second pass over
+/// that is a blur along columns, and gives an image that is the right way around again.
+///
+/// Threads share the rows of the output, which are columns of the input. A strip of columns at a
+/// time is small enough to stay in the cache, and wide enough for vector instructions.
+namespace blender.compositor.transposed
+
+/// Columns that get computed together.
+pub const STRIP: u64 = 64
+
+/// Copies pixels of `row` from `first` on into `line`. The edge pixels go on outside of the row.
+pub fn load_extended(row: [f32], channels: u64, first: i64, mut line: [f32]) {
+    let last = (row.len() / channels).to_i64() - 1
+    let count = (line.len() / channels).to_i64()
+    // The part that is inside the row.
+    let from = std.num.clamp(-first, 0, count)
+    let to = std.num.clamp(last + 1 - first, from, count)
+    for i in 0..from {
+        load_pixel(row, channels, std.num.clamp(first + i, 0, last), mut line, i)
+    }
+    if from < to {
+        let at = (first + from).to_u64() * channels
+        let len = (to - from).to_u64() * channels
+        let start = from.to_u64() * channels
+        std.slice.copy_from(mut line[start..start + len], row[at..at + len])
+    }
+    for i in to..count {
+        load_pixel(row, channels, std.num.clamp(first + i, 0, last), mut line, i)
+    }
+}
+
+@inline(always)
+priv fn load_pixel(row: [f32], channels: u64, x: i64, mut line: [f32], i: i64) {
+    for c in 0..channels {
+        line[i.to_u64() * channels + c] = row[x.to_u64() * channels + c]
+    }
+}
+
+/// Writes pixels of input row `y` into `out`, one into each of its rows. Those have `height` pixels.
+@inline(always)
+pub fn store(mut out: [f32], channels: u64, height: u64, y: u64, pixels: [f32]) {
+    if channels == 4 {
+        for i in 0..pixels.len() / 4 {
+            let color = std.simd.f32x4.load_slice(pixels, i * 4)
+            std.simd.f32x4.store_slice(color, mut out, (i * height + y) * 4)
+        }
+    } else {
+        for i in 0..pixels.len() {
+            out[i * height + y] = pixels[i]
+        }
+    }
+}

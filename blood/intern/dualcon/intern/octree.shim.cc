@@ -107,7 +107,7 @@ void Octree::scanConvert()
   std::vector<blender_dualcon_Triangle> triangles;
   triangles.reserve(size_t(std::max(reader->getNumTriangles(), 0)));
   while (Triangle *triangle = reader->getNextTriangle()) {
-    blender_dualcon_Triangle t;
+    blender_dualcon_Triangle t = {};
     for (int i = 0; i < 9; i++) {
       t.v[i] = triangle->vt[i / 3][i % 3];
     }

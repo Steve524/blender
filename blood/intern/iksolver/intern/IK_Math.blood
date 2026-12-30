@@ -94,15 +94,26 @@ pub fn m3_rows(a: V3, b: V3, c: V3) -> M3 {
 
 pub fn M3.transposed(m: M3) -> M3 { m3_rows(m.x, m.y, m.z) }
 
+/// Eigen computes the first two rows together with vector instructions, and the last one on its
+/// own. That one adds in another order, which changes the rounding.
 pub fn M3.apply(m: M3, v: V3) -> V3 {
     v3(
         m.x.x * v.x + m.y.x * v.y + m.z.x * v.z,
         m.x.y * v.x + m.y.y * v.y + m.z.y * v.z,
-        m.x.z * v.x + m.y.z * v.y + m.z.z * v.z
+        m.x.z * v.x + (m.y.z * v.y + m.z.z * v.z)
     )
 }
 
 pub fn M3.mul(a: M3, b: M3) -> M3 { M3 { x: a.apply(b.x), y: a.apply(b.y), z: a.apply(b.z) } }
+
+/// `a.transposed() * b`. Here Eigen adds all rows in the same order.
+pub fn M3.transposed_mul(a: M3, b: M3) -> M3 {
+    M3 {
+        x: v3(a.x.dot(b.x), a.y.dot(b.x), a.z.dot(b.x)),
+        y: v3(a.x.dot(b.y), a.y.dot(b.y), a.z.dot(b.y)),
+        z: v3(a.x.dot(b.z), a.y.dot(b.z), a.z.dot(b.z)),
+    }
+}
 
 pub fn M3.column(m: M3, i: i32) -> V3 {
     match i {
@@ -132,13 +143,13 @@ pub fn rotation_sin_cos(sine: f64, cosine: f64, axis: i32) -> M3 {
     }
 }
 
-pub fn rotation(angle: f64, axis: i32) -> M3 { rotation_sin_cos(std.f64.sin(angle), std.f64.cos(angle), axis) }
+pub fn rotation(angle: f64, axis: i32) -> M3 needs { blender.libm.F64 } { rotation_sin_cos(blender.libm.F64.sin(angle), blender.libm.F64.cos(angle), axis) }
 
 /// Rotation around the vector `d` by its length (Rodrigues' formula). `length` is not zero.
-pub fn rotation_vector(d: V3, length: f64) -> M3 {
+pub fn rotation_vector(d: V3, length: f64) -> M3 needs { blender.libm.F64 } {
     let w = d.scale(1.0 / length)
-    let s = std.f64.sin(length)
-    let c = std.f64.cos(length)
+    let s = blender.libm.F64.sin(length)
+    let c = blender.libm.F64.cos(length)
     let t = 1.0 - c
     let sx = w.x * s
     let sy = w.y * s
@@ -152,38 +163,38 @@ pub fn rotation_vector(d: V3, length: f64) -> M3 {
     m3_rows(v3(c + xx, -sz + xy, sy + xz), v3(sz + xy, c + yy, -sx + yz), v3(-sy + xz, sx + yz, c + zz))
 }
 
-pub fn euler_angle(m: M3, axis: i32) -> f64 {
+pub fn euler_angle(m: M3, axis: i32) -> f64 needs { blender.libm.F64 } {
     let t = (m.x.x * m.x.x + m.y.x * m.y.x).sqrt()
     if t > 16.0 * EPSILON {
         return match axis {
-            0 => -std.f64.atan2(m.z.y, m.z.z),
-            1 => std.f64.atan2(-m.z.x, t),
-            _ => -std.f64.atan2(m.y.x, m.x.x),
+            0 => -blender.libm.F64.atan2(m.z.y, m.z.z),
+            1 => blender.libm.F64.atan2(-m.z.x, t),
+            _ => -blender.libm.F64.atan2(m.y.x, m.x.x),
         }
     }
     match axis {
-        0 => -std.f64.atan2(-m.y.z, m.y.y),
-        1 => std.f64.atan2(-m.z.x, t),
+        0 => -blender.libm.F64.atan2(-m.y.z, m.y.y),
+        1 => blender.libm.F64.atan2(-m.z.x, t),
         _ => 0.0,
     }
 }
 
-pub fn safe_acos(f: f64) -> f64 {
-    if f <= -1.0 { std.f64.PI } else if f >= 1.0 { 0.0 } else { std.f64.acos(f) }
+pub fn safe_acos(f: f64) -> f64 needs { blender.libm.F64 } {
+    if f <= -1.0 { std.f64.PI } else if f >= 1.0 { 0.0 } else { blender.libm.F64.acos(f) }
 }
 
 /// The rotation around the Y axis.
-pub fn twist_of(m: M3) -> f64 {
+pub fn twist_of(m: M3) -> f64 needs { blender.libm.F64 } {
     // The y and w components of the quaternion.
     let qy = m.z.x - m.x.z
     let qw = m.x.x + m.y.y + m.z.z + 1.0
-    2.0 * std.f64.atan2(qy, qw)
+    2.0 * blender.libm.F64.atan2(qy, qw)
 }
 
-pub fn M3.without_twist(m: M3) -> M3 { m.mul(rotation(twist_of(m), 1).transposed()) }
+pub fn M3.without_twist(m: M3) -> M3 needs { blender.libm.F64 } { m.mul(rotation(twist_of(m), 1).transposed()) }
 
 /// Swing in `x` and `z`, twist in `y`.
-pub fn spherical_parameters(m: M3) -> V3 {
+pub fn spherical_parameters(m: M3) -> V3 needs { blender.libm.F64 } {
     let tau = twist_of(m)
     let num = 2.0 * (1.0 + m.y.y)
     // Singularity at pi. This rotates by pi over the z axis, but it could be any axis.
@@ -210,7 +221,7 @@ pub fn swing_matrix(ax: f64, az: f64) -> M3 {
 }
 
 /// The axis, as long as the angle.
-pub fn axis_angle(m: M3) -> V3 {
+pub fn axis_angle(m: M3) -> V3 needs { blender.libm.F64 } {
     let d = v3(m.y.z - m.z.y, m.z.x - m.x.z, m.x.y - m.y.x)
     let c = safe_acos((m.x.x + m.y.y + m.z.z - 1.0) / 2.0)
     let l = d.length()

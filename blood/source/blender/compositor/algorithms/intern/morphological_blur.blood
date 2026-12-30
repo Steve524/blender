@@ -1,0 +1,24 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/compositor/algorithms/intern/morphological_blur.cc@01accd6c583768bdbaad0942e88b0b5b50881e6e
+
+namespace blender.compositor.morphological_blur
+
+/// Takes the maximum of the input and the blurred input, or the minimum to erode.
+pub fn apply(input: [f32], mut blurred: [f32], dilate: bool) {
+    let a = input[..blurred.len()]
+    if dilate {
+        for i in 0..blurred.len() {
+            blurred[i] = if a[i] < blurred[i] { blurred[i] } else { a[i] }
+        }
+    } else {
+        for i in 0..blurred.len() {
+            blurred[i] = if blurred[i] < a[i] { blurred[i] } else { a[i] }
+        }
+    }
+}
+
+@export("bld_morphological_blur_apply")
+pub fn export_apply(input: [f32], mut blurred: [f32], dilate: bool) { apply(input, mut blurred, dilate) }

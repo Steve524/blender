@@ -1,0 +1,148 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenkernel/intern/ocean_spectrum.cc@3fa337617d50f374c1d916212ce74b14992e8cdc
+// port-uses: source/blender/blenkernel/intern/ocean_intern.h@fdfe4bd397043ddfcf8d09031214e667842d9935
+
+// Original code from EncinoWaves project Copyright (c) 2015 Christopher Jon Horvath
+// Modifications made to work within blender.
+// See: https://github.com/blackencino/EncinoWaves
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+
+namespace blender.ocean_spectrum
+
+pub const GRAVITY: f32 = 9.81
+
+/// The settings of an ocean that its waves depend on.
+@repr(C)
+@derive(Copy)
+pub struct Sea {
+    wind_speed: f32
+    wind_x: f32
+    wind_z: f32
+    wind_alignment: f32
+    damp_reflections: f32
+    depth: f32
+    fetch_jonswap: f32
+    sharpen_peak_jonswap: f32
+    /// Only for the Phillips spectrum: strength, largest wave and smallest wave.
+    strength: f32
+    largest_wave: f32
+    smallest_wave: f32
+}
+
+/// A common algorithm for the Pierson-Moskowitz, JONSWAP and TMA models.
+/// This is a modified implementation from the EncinoWaves project.
+priv fn alpha_beta(
+    alpha: f32,
+    beta: f32,
+    gamma: f32,
+    omega: f32,
+    peak: f32
+) -> f32 needs { blender.libm.F64 } {
+    let a = (alpha * gamma.sqrt()).to_f64() / blender.libm.F64.pow(omega.to_f64(), 5.0)
+    let b = blender.libm.F64.exp((-beta).to_f64() * blender.libm.F64.pow((peak / omega).to_f64(), 4.0))
+    (a * b).to_f32()
+}
+
+priv fn peak_sharpen(omega: f32, peak: f32, gamma: f32) -> f32 needs { blender.libm.F32 } {
+    let sigma: f32 = if omega < peak { 0.07 } else { 0.09 }
+    let q = (omega - peak) / (sigma * peak)
+    blender.libm.F32.pow(gamma, blender.libm.F32.exp(-(q * q) / 2.0))
+}
+
+/// Changes that every spectrum needs.
+priv fn wind_and_damp(
+    sea: Sea,
+    kx: f32,
+    kz: f32,
+    value: f32
+) -> f32 needs { blender.libm.F32 } {
+    let inv = 1.0 / (kx * kx + kz * kz)
+    let k_dot_w = (kx * inv * sea.wind_x) + (kz * inv * sea.wind_z)
+    // Bias towards the wind direction.
+    let v = value * blender.libm.F32.pow(k_dot_w.abs(), sea.wind_alignment)
+    // Reduce reflected waves.
+    if k_dot_w < 0.0 && sea.wind_alignment > 0.0 { v * sea.damp_reflections } else { v }
+}
+
+priv fn omega_of(sea: Sea, k2: f32) -> f32 needs { blender.libm.F32 } {
+    let k = k2.sqrt()
+    (GRAVITY * k * blender.libm.F32.tanh(k * sea.depth)).sqrt()
+}
+
+priv fn jonswap_base(sea: Sea, k2: f32) -> f32 needs { blender.libm.F32, blender.libm.F64 } {
+    let omega = omega_of(sea, k2)
+
+    // Strictly, this should be a random value from a Gaussian (mean 3.3, variance 0.67),
+    // clamped 1.0 to 6.0.
+    let gamma = sea.sharpen_peak_jonswap
+    if gamma < 1.0 {
+        gamma = 1.0
+    }
+    if gamma > 6.0 {
+        gamma = 6.0
+    }
+
+    // EncinoWaves uses the square of the wind speed here, not the root. The root makes the sea
+    // much more choppy, and unlike the "Established Ocean". Keep it until somebody validates
+    // the whole algorithm.
+    let fetch = (GRAVITY * sea.fetch_jonswap / sea.wind_speed.sqrt()).abs()
+    let alpha = (0.076 * blender.libm.F64.pow(fetch.to_f64(), -0.22)).to_f32()
+    let tau: f32 = 2.0 * std.f32.PI
+    let speed = (GRAVITY / sea.wind_speed).abs()
+    let peak = (tau.to_f64() * 3.5 * speed.to_f64() * blender.libm.F64.pow(fetch.to_f64(), -0.33)).to_f32()
+
+    alpha_beta(alpha, 1.25, GRAVITY, omega, peak) * peak_sharpen(omega, peak, gamma)
+}
+
+/// Pierson-Moskowitz.
+pub fn pierson_moskowitz(sea: Sea, kx: f32, kz: f32) -> f32 needs { blender.libm.F32, blender.libm.F64 } {
+    let k2 = kx * kx + kz * kz
+    if k2 == 0.0 {
+        return 0.0
+    }
+    let peak = 0.87 * GRAVITY / sea.wind_speed
+    wind_and_damp(sea, kx, kz, alpha_beta(0.0081, 1.291, GRAVITY, omega_of(sea, k2), peak))
+}
+
+/// Texel-Marsen-Arsloe: JONSWAP for shallow water.
+pub fn texel_marsen_arsloe(sea: Sea, kx: f32, kz: f32) -> f32 needs { blender.libm.F32, blender.libm.F64 } {
+    let k2 = kx * kx + kz * kz
+    if k2 == 0.0 {
+        return 0.0
+    }
+    let v = wind_and_damp(sea, kx, kz, jonswap_base(sea, k2))
+    let w = omega_of(sea, k2) * (sea.depth / GRAVITY).sqrt()
+    let depth = (0.5 + 0.5 * blender.libm.F64.tanh(1.8 * (w.to_f64() - 1.125))).to_f32()
+    wind_and_damp(sea, kx, kz, v * depth)
+}
+
+pub fn jonswap(sea: Sea, kx: f32, kz: f32) -> f32 needs { blender.libm.F32, blender.libm.F64 } {
+    let k2 = kx * kx + kz * kz
+    if k2 == 0.0 {
+        return 0.0
+    }
+    wind_and_damp(sea, kx, kz, jonswap_base(sea, k2))
+}
+
+@export("bld_ocean_spectrum_pierson_moskowitz")
+pub fn export_pierson_moskowitz(sea: Sea, kx: f32, kz: f32) -> f32 {
+    provide { blender.libm.F32, blender.libm.F64 } { pierson_moskowitz(sea, kx, kz) }
+}
+
+@export("bld_ocean_spectrum_texel_marsen_arsloe")
+pub fn export_texel_marsen_arsloe(sea: Sea, kx: f32, kz: f32) -> f32 {
+    provide { blender.libm.F32, blender.libm.F64 } { texel_marsen_arsloe(sea, kx, kz) }
+}
+
+@export("bld_ocean_spectrum_jonswap")
+pub fn export_jonswap(sea: Sea, kx: f32, kz: f32) -> f32 {
+    provide { blender.libm.F32, blender.libm.F64 } { jonswap(sea, kx, kz) }
+}

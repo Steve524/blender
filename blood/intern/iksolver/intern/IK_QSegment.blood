@@ -149,7 +149,7 @@ pub fn Segment.with_axes(flag: i32, translate: bool) -> Segment {
 
 pub fn Segment.is_translational(s: Segment) -> bool { s.kind == TRANSLATE }
 
-priv fn Segment.set_basis(mut s: Segment, basis: M3) {
+priv fn Segment.set_basis(mut s: Segment, basis: M3) needs { blender.libm.F64 } {
     match s.kind {
         FIXED => {
             s.basis = identity()
@@ -173,7 +173,7 @@ priv fn Segment.set_basis(mut s: Segment, basis: M3) {
     }
 }
 
-pub fn Segment.set_transform(mut s: Segment, start: V3, rest_basis: M3, basis: M3, length: f64) {
+pub fn Segment.set_transform(mut s: Segment, start: V3, rest_basis: M3, basis: M3, length: f64) needs { blender.libm.F64 } {
     s.max_extension = start.length() + length
     s.start = start
     s.rest_basis = rest_basis
@@ -183,11 +183,11 @@ pub fn Segment.set_transform(mut s: Segment, start: V3, rest_basis: M3, basis: M
     s.original_translation = s.translation
 }
 
-pub fn Segment.basis_change(s: Segment) -> M3 { s.original_basis.transposed().mul(s.basis) }
+pub fn Segment.basis_change(s: Segment) -> M3 { s.original_basis.transposed_mul(s.basis) }
 
 pub fn Segment.translation_change(s: Segment) -> V3 { s.translation.sub(s.original_translation) }
 
-pub fn Segment.set_limit(mut s: Segment, axis: i32, from: f64, to: f64) {
+pub fn Segment.set_limit(mut s: Segment, axis: i32, from: f64, to: f64) needs { blender.libm.F64 } {
     if from > to {
         return
     }
@@ -228,8 +228,8 @@ pub fn Segment.set_limit(mut s: Segment, axis: i32, from: f64, to: f64) {
                 return
             }
             // As axis angle parameters.
-            s.min[i] = -std.f64.sin(max * 0.5)
-            s.max[i] = -std.f64.sin(min * 0.5)
+            s.min[i] = -blender.libm.F64.sin(max * 0.5)
+            s.max[i] = -blender.libm.F64.sin(min * 0.5)
             s.has_limit[i] = true
         }
         _ => {}
@@ -325,7 +325,7 @@ priv fn Segment.limit(s: Segment, i: u64, old: f64, value: f64) -> Limited {
 
 /// Computes where the changes in the Jacobian move this joint. Returns true when that hits a
 /// limit. Then `hit` tells for which degrees of freedom, and `delta` the changes up to the limit.
-pub fn Segment.update_angle(mut s: Segment, j: Jacobian, mut delta: V3, mut hit: [bool; 3]) -> bool {
+pub fn Segment.update_angle(mut s: Segment, j: Jacobian, mut delta: V3, mut hit: [bool; 3]) -> bool needs { blender.libm.F64 } {
     let dof = s.dof.to_u64()
     match s.kind {
         REVOLUTE => {
@@ -411,7 +411,7 @@ priv fn Segment.limit_swing(s: Segment, mut ax: f64, mut az: f64, mut hit_x: boo
     }
 }
 
-priv fn Segment.update_swing(mut s: Segment, j: Jacobian, mut delta: V3, mut hit: [bool; 3]) -> bool {
+priv fn Segment.update_swing(mut s: Segment, j: Jacobian, mut delta: V3, mut hit: [bool; 3]) -> bool needs { blender.libm.F64 } {
     if s.locked[0] && s.locked[1] {
         return false
     }
@@ -438,12 +438,12 @@ priv fn Segment.update_swing(mut s: Segment, j: Jacobian, mut delta: V3, mut hit
         return false
     }
     s.new_basis = swing_matrix(ax, az)
-    let r = axis_angle(s.basis.transposed().mul(s.new_basis))
+    let r = axis_angle(s.basis.transposed_mul(s.new_basis))
     delta = v3(r.x, r.z, 0.0)
     true
 }
 
-priv fn Segment.update_spherical(mut s: Segment, j: Jacobian, mut delta: V3, mut hit: [bool; 3]) -> bool {
+priv fn Segment.update_spherical(mut s: Segment, j: Jacobian, mut delta: V3, mut hit: [bool; 3]) -> bool needs { blender.libm.F64 } {
     if s.locked[0] && s.locked[1] && s.locked[2] {
         return false
     }
@@ -474,7 +474,7 @@ priv fn Segment.update_spherical(mut s: Segment, j: Jacobian, mut delta: V3, mut
     if !any {
         return false
     }
-    delta = axis_angle(s.basis.transposed().mul(s.new_basis))
+    delta = axis_angle(s.basis.transposed_mul(s.new_basis))
     if !(s.locked[0] || s.locked[2]) && (hit_x || hit_z) {
         s.locked_at.x = ax
         s.locked_at.z = az
@@ -522,7 +522,7 @@ pub fn Segment.unlock(mut s: Segment) {
     s.locked = [false, false, false]
 }
 
-pub fn Segment.apply_angle(mut s: Segment) {
+pub fn Segment.apply_angle(mut s: Segment) needs { blender.libm.F64 } {
     match s.kind {
         REVOLUTE => {
             s.angle = s.new_angle
@@ -531,8 +531,8 @@ pub fn Segment.apply_angle(mut s: Segment) {
         ELBOW => {
             s.angle = s.new_angle
             s.twist = s.new_twist
-            s.sin_twist = std.f64.sin(s.twist)
-            s.cos_twist = std.f64.cos(s.twist)
+            s.sin_twist = blender.libm.F64.sin(s.twist)
+            s.cos_twist = blender.libm.F64.cos(s.twist)
             s.basis = rotation(s.angle, s.axis[0]).mul(rotation_sin_cos(s.sin_twist, s.cos_twist, 1))
         }
         TRANSLATE => {

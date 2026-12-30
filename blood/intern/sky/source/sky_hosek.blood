@@ -1,0 +1,160 @@
+// SPDX-FileCopyrightText: 2012-2013 Lukas Hosek and Alexander Wilkie. All rights reserved.
+//
+// SPDX-License-Identifier: BSD-3-Clause
+
+// port-of: intern/sky/source/sky_hosek.cpp@516b3d626cbdef113b4be1dfd488d0a894ff393a
+
+// "An Analytic Model for Full Spectral Sky-Dome Radiance" and "Adding a Solar Radiance Function to
+// the Hosek Skylight Model", both by Lukas Hosek and Alexander Wilkie, Charles University in
+// Prague, Czech Republic. See `sky_hosek.h`.
+//
+// The C++ side owns the state, and passes the tables of `sky_hosek_data.h`.
+
+namespace blender.sky.hosek
+
+/// Numbers in the model for one color channel or wavelength.
+const CONFIG_LEN: u64 = 9
+/// Tables have a part for every whole turbidity, first for albedo 0 and then for albedo 1.
+const TURBIDITIES: u64 = 10
+/// Wavelengths in a state, 40 nm apart.
+const BANDS: i32 = 11
+
+/// What the state is made for.
+@derive(Copy)
+priv struct Setting {
+    turbidity: i32
+    /// How far it is to the next turbidity.
+    rest: f64
+    albedo: f64
+    /// Of the control points of a Bezier curve over the elevation.
+    weights: [f64; 6]
+}
+
+priv fn setting(turbidity: f64, albedo: f64, solar_elevation: f64) -> Setting needs { blender.libm.F64 } {
+    let whole = turbidity.to_i32()
+    let t = blender.libm.F64.pow(solar_elevation / (std.f64.PI / 2.0), 1.0 / 3.0)
+    let s = 1.0 - t
+    let weights = [
+        blender.libm.F64.pow(s, 5.0),
+        5.0 * blender.libm.F64.pow(s, 4.0) * t,
+        10.0 * blender.libm.F64.pow(s, 3.0) * blender.libm.F64.pow(t, 2.0),
+        10.0 * blender.libm.F64.pow(s, 2.0) * blender.libm.F64.pow(t, 3.0),
+        5.0 * s * blender.libm.F64.pow(t, 4.0),
+        blender.libm.F64.pow(t, 5.0),
+    ]
+    Setting { turbidity: whole, rest: turbidity - whole.to_f64(), albedo, weights }
+}
+
+/// Mixes the tables. Each has `out.len()` numbers for every control point.
+@inline(always)
+priv fn mix_tables(dataset: [f64], at: Setting, mut out: [f64]) {
+    let n = out.len()
+    let w = at.weights
+    let low = (at.turbidity - 1).to_u64()
+    for i in 0..n {
+        out[i] = 0.0
+    }
+    for part in 0..4 {
+        // Albedo 0 and 1 for the lower turbidity, then for the higher one.
+        let high = part >= 2
+        if high && at.turbidity == 10 {
+            return
+        }
+        let bright = part % 2 == 1
+        let amount = (if bright { at.albedo } else { 1.0 - at.albedo }) * (if high { at.rest } else { 1.0 - at.rest })
+        let row = low + (if high { 1 } else { 0 }) + (if bright { TURBIDITIES } else { 0 })
+        let table = dataset[row * 6 * n..(row + 1) * 6 * n]
+        for i in 0..n {
+            out[i] += amount
+                * (w[0] * table[i]
+                    + w[1] * table[i + n]
+                    + w[2] * table[i + n * 2]
+                    + w[3] * table[i + n * 3]
+                    + w[4] * table[i + n * 4]
+                    + w[5] * table[i + n * 5])
+        }
+    }
+}
+
+/// Makes the part of the state for one color channel.
+pub fn cook(
+    config_table: [f64],
+    radiance_table: [f64],
+    turbidity: f64,
+    albedo: f64,
+    solar_elevation: f64,
+    mut config: [f64],
+    mut radiance: [f64]
+) needs { blender.libm.F64 } {
+    let at = setting(turbidity, albedo, solar_elevation)
+    mix_tables(config_table, at, mut config)
+    mix_tables(radiance_table, at, mut radiance)
+}
+
+priv fn radiance_internal(c: [f64], theta: f64, gamma: f64) -> f64 needs { blender.libm.F64 } {
+    let cos_gamma = blender.libm.F64.cos(gamma)
+    let cos_theta = blender.libm.F64.cos(theta)
+    let exp_m = blender.libm.F64.exp(c[4] * gamma)
+    let ray_m = cos_gamma * cos_gamma
+    let mie_m = (1.0 + cos_gamma * cos_gamma)
+        / blender.libm.F64.pow(1.0 + c[8] * c[8] - 2.0 * c[8] * cos_gamma, 1.5)
+    let zenith = cos_theta.sqrt()
+    (1.0 + c[0] * blender.libm.F64.exp(c[1] / (cos_theta + 0.01)))
+        * (c[2] + c[3] * exp_m + c[5] * ray_m + c[6] * mie_m + c[7] * zenith)
+}
+
+/// `configs`, `radiances` and `corrections` are those of the state, one for every band.
+pub fn radiance(
+    configs: [f64],
+    radiances: [f64],
+    corrections: [f64],
+    theta: f64,
+    gamma: f64,
+    wavelength: f64
+) -> f64 needs { blender.libm.F64 } {
+    let band = (wavelength - 320.0) / 40.0
+    let low = band.to_i32()
+    if low < 0 || low >= BANDS {
+        return 0.0
+    }
+    let i = low.to_u64()
+    let mix = band - band.trunc()
+    let config = configs[i * CONFIG_LEN..(i + 1) * CONFIG_LEN]
+    let value = radiance_internal(config, theta, gamma) * radiances[i] * corrections[i]
+    if mix < 1e-6 {
+        return value
+    }
+    let result = (1.0 - mix) * value
+    if low + 1 < BANDS {
+        let next = configs[(i + 1) * CONFIG_LEN..(i + 2) * CONFIG_LEN]
+        result += mix * radiance_internal(next, theta, gamma) * radiances[i + 1] * corrections[i + 1]
+    }
+    result
+}
+
+@export("bld_sky_hosek_cook")
+pub fn export_cook(
+    config_table: [f64],
+    radiance_table: [f64],
+    turbidity: f64,
+    albedo: f64,
+    solar_elevation: f64,
+    mut config: [f64],
+    mut radiance: [f64]
+) {
+    provide { blender.libm.F64 } {
+        cook(config_table, radiance_table, turbidity, albedo, solar_elevation, mut config, mut radiance)
+    }
+}
+
+@export("bld_sky_hosek_radiance")
+pub fn export_radiance(
+    configs: [f64],
+    radiances: [f64],
+    corrections: [f64],
+    theta: f64,
+    gamma: f64,
+    wavelength: f64
+) -> f64 {
+    provide { blender.libm.F64 } { radiance(configs, radiances, corrections, theta, gamma, wavelength) }
+}

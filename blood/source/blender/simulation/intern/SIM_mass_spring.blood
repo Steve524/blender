@@ -1,0 +1,729 @@
+// SPDX-FileCopyrightText: 2004-2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/simulation/intern/SIM_mass_spring.cc@c9dcefa67e210f11321ec673bc395bf88249442e
+// port-uses: source/blender/blenkernel/BKE_cloth.hh@f20263c225ecf104565d403a6973f795fbf547de
+// port-uses: source/blender/blenlib/BLI_linklist.hh@3a4ef026431d753ed51a031a90c9853144badaa2
+
+// Cloth and hair simulation steps, on top of the solver in `implicit_blender.blood`.
+//
+// C++ runs the loop over steps in `SIM_cloth_solve`, since effectors and collisions are done there.
+
+namespace blender.mass_spring
+
+const VERT_PINNED: i32 = 1
+
+const SPRING_STRUCTURAL: i32 = 2
+const SPRING_SHEAR: i32 = 4
+const SPRING_BENDING: i32 = 8
+const SPRING_SEWING: i32 = 32
+const SPRING_BENDING_HAIR: i32 = 64
+const SPRING_INTERNAL: i32 = 128
+
+const SPRING_DEACTIVATE: i32 = 2
+/// The spring has values to be applied.
+const SPRING_NEEDED: i32 = 4
+
+/// `ClothVertex`
+@repr(C)
+@derive(Copy)
+pub struct Vert {
+    pub flags: i32
+    pub v: blender.implicit.Vec3
+    pub xconst: blender.implicit.Vec3
+    pub x: blender.implicit.Vec3
+    pub xold: blender.implicit.Vec3
+    pub tx: blender.implicit.Vec3
+    pub txold: blender.implicit.Vec3
+    pub tv: blender.implicit.Vec3
+    pub mass: f32
+    pub goal: f32
+    pub impulse: blender.implicit.Vec3
+    pub xrest: blender.implicit.Vec3
+    pub dcvel: blender.implicit.Vec3
+    pub impulse_count: u32
+    pub avg_spring_len: f32
+    pub struct_stiff: f32
+    pub bend_stiff: f32
+    pub shear_stiff: f32
+    pub spring_count: i32
+    pub shrink_factor: f32
+    pub internal_stiff: f32
+    pub pressure_factor: f32
+}
+
+/// `ClothHairData`
+@repr(C)
+@derive(Copy)
+pub struct HairVert {
+    pub loc: blender.implicit.Vec3
+    pub rot: blender.implicit.Mat3
+    pub rest_target: blender.implicit.Vec3
+    pub radius: f32
+    pub bending_stiffness: f32
+}
+
+/// `ClothSpring`
+@repr(C)
+@derive(Copy)
+pub struct Spring {
+    pub ij: i32
+    pub kl: i32
+    pub mn: i32
+    pub pa: u64
+    pub pb: u64
+    pub la: i32
+    pub lb: i32
+    pub rest_len: f32
+    pub rest_angle: f32
+    pub kind: i32
+    pub flags: i32
+    pub lin_stiffness: f32
+    pub ang_stiffness: f32
+    pub edit_rest_len: f32
+    pub target: blender.implicit.Vec3
+}
+
+/// Offset of `flags` in `Spring`, checked in `SIM_mass_spring.shim.cc`.
+const SPRING_FLAGS_OFFSET: u64 = 52
+
+/// `LinkNode`
+@repr(C)
+@derive(Copy)
+pub struct Link {
+    pub next: u64
+    pub spring: u64
+}
+
+/// The parts of `ClothSimSettings` that are used here, and other values that are the same for a whole step.
+@repr(C)
+@derive(Copy)
+pub struct Settings {
+    pub gravity: blender.implicit.Vec3
+    /// `ClothSimSettings::Cvi`
+    pub air_viscosity: f32
+    pub time_scale: f32
+    pub goal_spring: f32
+    pub goal_friction: f32
+    pub avg_spring_len: f32
+    pub tension: f32
+    pub compression: f32
+    pub shear: f32
+    pub bending: f32
+    pub max_tension: f32
+    pub max_compression: f32
+    pub max_shear: f32
+    pub max_bend: f32
+    pub max_sewing: f32
+    pub tension_damp: f32
+    pub compression_damp: f32
+    pub shear_damp: f32
+    pub bending_damping: f32
+    pub internal_tension: f32
+    pub internal_compression: f32
+    pub max_internal_tension: f32
+    pub max_internal_compression: f32
+    pub uniform_pressure_force: f32
+    pub target_volume: f32
+    pub pressure_factor: f32
+    pub fluid_density: f32
+    pub initial_volume: f32
+    pub average_acceleration: blender.implicit.Vec3
+    pub velocity_smooth: f32
+    pub density_target: f32
+    pub density_strength: f32
+    pub voxel_cell_size: f32
+    /// Use weights of vertices for pressure.
+    pub use_pressure_weights: bool
+    /// Vertices can be pinned.
+    pub use_pinning: bool
+    pub use_pressure: bool
+    pub use_target_volume: bool
+    pub use_angular_bending: bool
+    pub resist_compress: bool
+}
+
+// -----------------------------------------------------------------------------
+// Springs.
+
+// Springs are pointers to the linked list of C++.
+
+@inline
+priv fn link_at(link: u64) -> Link needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<Link>(link).read()
+}
+
+@inline
+priv fn spring_at(spring: u64) -> Spring needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<Spring>(spring).read()
+}
+
+/// Number of off-diagonal non-zero matrix blocks.
+/// Basically there is one of these for each vertex-vertex interaction.
+priv fn count_blocks(springs: u64) -> i32 needs { std.Unsafe } {
+    let num: i32 = 0
+    let link = springs
+    while link != 0 {
+        let l = link_at(link)
+        // Angular bending combines 3 vertices, other springs depend on 2 vertices only.
+        num += if spring_at(l.spring).kind == SPRING_BENDING_HAIR { 3 } else { 1 }
+        link = l.next
+    }
+    num
+}
+
+/// Scales a stiffness between its normal and maximum value.
+@inline
+priv fn scaled(value: f32, max: f32, factor: f32) -> f32 {
+    value + factor * (max - value).abs()
+}
+
+priv fn indices(pointer: u64, num: i32) -> Vec<i32> needs { std.Unsafe } {
+    let p = std.ffi.Ptr.from_raw<i32>(pointer)
+    let v: Vec<i32> = Vec.with_capacity(num.to_u64())
+    for i in 0..num.to_u64() {
+        v.push(p.read_at(i))
+    }
+    v
+}
+
+/// Returns true if the type of the spring is known.
+priv fn spring_force(mut d: blender.implicit.Solver, p: Settings, s: Spring, atan2_fn: u64) -> bool needs { blender.implicit.SolverCallbacks, std.Unsafe } {
+    let i = s.ij.to_u64()
+    let j = s.kl.to_u64()
+    let resist_compress = p.resist_compress && !p.use_angular_bending
+    let spring_len = p.avg_spring_len + std.f32.EPSILON
+    let needed = false
+
+    // Calculate force of bending springs.
+    if s.kind & SPRING_BENDING != 0 && p.use_angular_bending {
+        needed = true
+        // Multiplying by 0.1, just to scale the forces to more reasonable values.
+        let k = scaled(p.bending, p.max_bend, s.ang_stiffness) * s.rest_len * 0.1
+        let a = indices(s.pa, s.la)
+        let b = indices(s.pb, s.lb)
+        d.force_spring_angular(i, j, a, b, s.rest_angle, k, p.bending_damping, atan2_fn)
+    }
+
+    let linear = blender.implicit.LinearSpring {
+        rest_len: s.rest_len,
+        stiffness_tension: 0.0,
+        damping_tension: p.tension_damp,
+        stiffness_compression: 0.0,
+        damping_compression: 0.0,
+        clamp_force: 0.0,
+        resist_compress: false,
+        new_compress: false,
+    }
+    // Calculate force of structural + shear springs.
+    if s.kind & SPRING_SEWING != 0 {
+        // TODO: verify, half verified (couldn't see error) sewing springs usually have a large distance at first
+        // so clamp the force so we don't get tunneling through collision objects.
+        linear.stiffness_tension = scaled(p.tension, p.max_tension, s.lin_stiffness) / spring_len
+        linear.clamp_force = p.max_sewing
+    } else if s.kind & SPRING_STRUCTURAL != 0 {
+        linear.stiffness_tension = scaled(p.tension, p.max_tension, s.lin_stiffness) / spring_len
+        linear.stiffness_compression = scaled(p.compression, p.max_compression, s.lin_stiffness) / spring_len
+        linear.damping_compression = p.compression_damp
+        linear.resist_compress = resist_compress
+        linear.new_compress = p.use_angular_bending
+    } else if s.kind & SPRING_INTERNAL != 0 {
+        linear.stiffness_tension = scaled(p.internal_tension, p.max_internal_tension, s.lin_stiffness) / spring_len
+        linear.stiffness_compression = scaled(p.internal_compression, p.max_internal_compression, s.lin_stiffness) / spring_len
+        // No damping without stiffness, so it behaves as if no spring was there at all.
+        linear.damping_tension = if linear.stiffness_tension == 0.0 { 0.0 } else { p.tension_damp }
+        linear.damping_compression = if linear.stiffness_compression == 0.0 { 0.0 } else { p.compression_damp }
+        linear.resist_compress = resist_compress
+        linear.new_compress = p.use_angular_bending
+    } else if s.kind & SPRING_SHEAR != 0 {
+        linear.stiffness_tension = scaled(p.shear, p.max_shear, s.lin_stiffness) / spring_len
+        linear.damping_tension = p.shear_damp
+        linear.resist_compress = resist_compress
+    } else if s.kind & SPRING_BENDING != 0 {
+        let kb = scaled(p.bending, p.max_bend, s.lin_stiffness) / (20.0 * spring_len)
+        // Fix for #45084 for cloth stiffness must have cb proportional to kb.
+        let _ = d.force_spring_bending(i, j, s.rest_len, kb, kb * p.bending_damping)
+        return true
+    } else if s.kind & SPRING_BENDING_HAIR != 0 {
+        // XXX WARNING: angular bending springs for hair apply stiffness factor as an overall factor,
+        // unlike cloth springs! This is crap, but needed due to cloth/hair mixing ... max_bend factor
+        // is not even used for hair, so ...
+        let kb = s.lin_stiffness * p.bending / (20.0 * spring_len)
+        // Fix for #45084 for cloth stiffness must have cb proportional to kb.
+        // XXX assuming same rest length for ij and jk segments here, this can be done correctly for hair later.
+        d.force_spring_bending_hair(i, j, s.mn.to_u64(), s.target, kb, kb * p.bending_damping)
+        return true
+    } else {
+        return needed
+    }
+    let _ = d.force_spring_linear(i, j, linear)
+    true
+}
+
+priv fn spring_forces(mut d: blender.implicit.Solver, p: Settings, springs: u64, atan2_fn: u64) needs { blender.implicit.SolverCallbacks, std.Unsafe } {
+    let link = springs
+    while link != 0 {
+        let l = link_at(link)
+        let s = spring_at(l.spring)
+        // Only handle active springs.
+        if s.flags & SPRING_DEACTIVATE == 0 {
+            let needed = spring_force(mut d, p, s, atan2_fn)
+            let flags = (s.flags & ~SPRING_NEEDED) | (if needed { SPRING_NEEDED } else { 0 })
+            if flags != s.flags {
+                std.ffi.MutPtr.from_raw<i32>(l.spring + SPRING_FLAGS_OFFSET).write(flags)
+            }
+        }
+        link = l.next
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Pressure.
+
+/// Weights of the vertices, or none to skip a triangle.
+@inline
+priv fn pressure_weights(p: Settings, verts: [Vert], t: blender.implicit.Tri) -> Option<blender.implicit.Vec3> {
+    if !p.use_pressure_weights {
+        return .Some(blender.implicit.Vec3 { x: 1.0, y: 1.0, z: 1.0 })
+    }
+    // We have custom vertex weights for pressure.
+    let w = blender.implicit.Vec3 {
+        x: verts[t.a.to_u64()].pressure_factor,
+        y: verts[t.b.to_u64()].pressure_factor,
+        z: verts[t.c.to_u64()].pressure_factor,
+    }
+    // Skip the entire triangle if it has a zero weight.
+    if w.x == 0.0 || w.y == 0.0 || w.z == 0.0 { .None } else { .Some(w) }
+}
+
+/// The volume of the (closed) cloth before it's deformed.
+priv fn rest_volume(p: Settings, verts: [Vert], tris: [blender.implicit.Tri]) -> f32 {
+    let volume: f32 = 0.0
+    for t in tris {
+        if pressure_weights(p, verts, t).is_some() {
+            volume += blender.implicit.volume_6x(
+                verts[t.a.to_u64()].xrest,
+                verts[t.b.to_u64()].xrest,
+                verts[t.c.to_u64()].xrest
+            )
+        }
+    }
+    // We need to divide by 6 to get the actual volume.
+    volume / 6.0
+}
+
+priv fn pressure_forces(mut d: blender.implicit.Solver, p: Settings, verts: [Vert], tris: [blender.implicit.Tri]) {
+    // The difference in pressure between the inside and outside of the mesh.
+    let difference: f32 = 0.0
+    let volume_factor: f32 = 1.0
+    let initial = if p.use_target_volume { p.target_volume } else { p.initial_volume }
+
+    // Check if we need to calculate the volume of the mesh.
+    if initial > 1.0e-6 {
+        let volume: f32 = 0.0
+        for t in tris {
+            if pressure_weights(p, verts, t).is_some() {
+                volume += d.tri_volume_6x(t)
+            }
+        }
+        volume = volume / 6.0
+
+        // If the volume is the same don't apply any pressure.
+        volume_factor = initial / volume
+        difference = volume_factor - 1.0
+
+        // Clamp the cloth pressure to an artificial maximum value.
+        let max = p.uniform_pressure_force.abs() + 200.0
+        if difference > max {
+            difference = max
+        }
+    }
+    difference += p.uniform_pressure_force
+    difference *= p.pressure_factor
+
+    // Compute the hydrostatic pressure gradient if enabled: an array of per-vertex pressure minus the average.
+    let hydrostatic: Vec<f32> = []
+    // kg/l -> kg/m3
+    let density = p.fluid_density * 1000.0
+    if density.abs() > 1.0e-6 {
+        let gradient = p.gravity
+        // When the fluid is inside the object, factor in the acceleration of the object into the pressure field,
+        // as gravity is indistinguishable from acceleration from the inside.
+        if density > 0.0 {
+            gradient = blender.implicit.sub(gradient, p.average_acceleration)
+            // Preserve the total mass by scaling density to match the change in volume.
+            density *= volume_factor
+        }
+        gradient = blender.implicit.mul(gradient, density)
+        for i in 0..d.len() {
+            hydrostatic.push(blender.implicit.dot(d.to_world(i, d.x[i]), gradient))
+        }
+
+        let total_force: f32 = 0.0
+        let total_area: f32 = 0.0
+        for t in tris {
+            if pressure_weights(p, verts, t).is_some() {
+                let area = d.tri_area(t)
+                total_force += (hydrostatic[t.a.to_u64()] + hydrostatic[t.b.to_u64()] + hydrostatic[t.c.to_u64()]) * area / 3.0
+                total_area += area
+            }
+        }
+        difference -= total_force / total_area
+    }
+
+    // Apply pressure.
+    let use_hydrostatic = hydrostatic.len() != 0
+    if !use_hydrostatic && !(difference.abs() > 1.0e-6) {
+        return
+    }
+    for t in tris {
+        if pressure_weights(p, verts, t) is .Some(weights) {
+            let extra: Option<blender.implicit.Vec3> = if use_hydrostatic {
+                .Some(blender.implicit.Vec3 {
+                    x: hydrostatic[t.a.to_u64()],
+                    y: hydrostatic[t.b.to_u64()],
+                    z: hydrostatic[t.c.to_u64()],
+                })
+            } else {
+                .None
+            }
+            d.force_pressure(t, difference, extra, weights)
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Forces of a step.
+
+/// Constraints, and forces that don't need effectors.
+priv fn begin_step(mut d: blender.implicit.Solver, p: Settings, mut verts: [Vert], tris: [blender.implicit.Tri], time: f32) {
+    // Init constraint matrix. This is part of the modified CG method suggested by Baraff/Witkin in
+    // "Large Steps in Cloth Simulation" (SIGGRAPH 1998).
+    d.clear_constraints()
+    for i in 0..verts.len() {
+        if verts[i].flags & VERT_PINNED != 0 {
+            // The velocity is defined externally.
+            d.add_constraint_ndof0(i, blender.implicit.ZERO3)
+        }
+        verts[i].impulse_count = 0
+    }
+    d.clear_forces()
+
+    for i in 0..verts.len() {
+        let vert = verts[i]
+        d.force_gravity(i, vert.mass, p.gravity)
+
+        // Vertex goal springs.
+        if vert.flags & VERT_PINNED == 0 && vert.goal > std.f32.EPSILON {
+            // Divide by `time_scale` to prevent goal vertices' delta locations from being multiplied.
+            let goal_x = blender.implicit.interp(vert.xold, vert.xconst, time / p.time_scale)
+            // Distance covered over dt==1.
+            let goal_v = blender.implicit.sub(vert.xconst, vert.xold)
+            let k = vert.goal * p.goal_spring / (p.avg_spring_len + std.f32.EPSILON)
+            let _ = d.force_spring_goal(i, goal_x, goal_v, k, p.goal_friction * 0.01)
+        }
+    }
+
+    // Viscosity of air scaled in percent.
+    d.force_drag(p.air_viscosity * 0.01)
+
+    if p.use_pressure {
+        pressure_forces(mut d, p, verts, tris)
+    }
+}
+
+/// External forces like wind, with values per vertex. Without triangles all forces are in `winds`.
+priv fn effector_forces(mut d: blender.implicit.Solver, tris: [blender.implicit.Tri], winds: [blender.implicit.Vec3], forces: [blender.implicit.Vec3]) {
+    if tris.len() == 0 {
+        for i in 0..winds.len() {
+            d.force_vertex_wind(i, winds[i])
+        }
+        return
+    }
+    let has_wind = false
+    for w in winds {
+        has_wind = has_wind || !blender.implicit.is_zero(w)
+    }
+    let has_force = false
+    for f in forces {
+        has_force = has_force || !blender.implicit.is_zero(f)
+    }
+    if !has_wind && !has_force {
+        return
+    }
+    for t in tris {
+        let a = t.a.to_u64()
+        let b = t.b.to_u64()
+        let c = t.c.to_u64()
+        if has_wind {
+            d.force_face_wind(t, blender.implicit.Mat3 { a: winds[a], b: winds[b], c: winds[c] })
+        }
+        if has_force {
+            d.force_face_extern(t, blender.implicit.Mat3 { a: forces[a], b: forces[b], c: forces[c] })
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Hair continuum.
+
+/// A vertex in the space of the hair grid, where a cell has size 1.
+@derive(Copy)
+priv struct GridPoint {
+    x: blender.implicit.Vec3
+    v: blender.implicit.Vec3
+}
+
+priv fn grid_point(d: blender.implicit.Solver, g: blender.hair_volume.GridGeometry, i: u64) -> GridPoint {
+    let scale: f32 = if g.cellsize > 0.0 { 1.0 / g.cellsize } else { 0.0 }
+    let offset = blender.implicit.neg(blender.implicit.mul(g.gmin, scale))
+    GridPoint {
+        x: blender.implicit.add(blender.implicit.mul(d.to_world(i, d.x[i]), scale), offset),
+        v: d.to_world(i, d.v_new[i]),
+    }
+}
+
+/// Adds the segments of all hair.
+///
+/// XXX this is nasty: cloth meshes do not explicitly store the order of hair segments!
+/// But each structural spring is a segment, and this only needs the ends of those.
+priv fn fill_grid(d: blender.implicit.Solver, mut g: blender.hair_volume.Grid, springs: u64) needs { std.Unsafe } {
+    let geometry = g.geometry
+    let link = springs
+    while link != 0 {
+        let l = link_at(link)
+        let s = spring_at(l.spring)
+        if s.kind == SPRING_STRUCTURAL {
+            let a = grid_point(d, geometry, s.kl.to_u64())
+            let b = grid_point(d, geometry, s.ij.to_u64())
+            g.add_segment(a.x, a.v, b.x, b.v)
+        }
+        link = l.next
+    }
+    g.normalize()
+}
+
+@inline
+priv fn min(a: f32, b: f32) -> f32 {
+    if b < a { b } else { a }
+}
+
+@inline
+priv fn max(a: f32, b: f32) -> f32 {
+    if a < b { b } else { a }
+}
+
+/// Changes velocities by the density of hair. Returns the grid that was used.
+priv fn continuum_step(mut d: blender.implicit.Solver, p: Settings, springs: u64, log_fn: u64) -> Option<blender.hair_volume.GridGeometry> needs { blender.hair_volume.HairCallbacks, std.Unsafe } {
+    if !(p.velocity_smooth > 0.0 || p.density_strength > 0.0) {
+        return .None
+    }
+    let gmin = blender.implicit.Vec3 { x: 1.0e30, y: 1.0e30, z: 1.0e30 }
+    let gmax = blender.implicit.Vec3 { x: -1.0e30, y: -1.0e30, z: -1.0e30 }
+    for i in 0..d.len() {
+        let x = d.to_world(i, d.x[i])
+        gmin = blender.implicit.Vec3 { x: min(gmin.x, x.x), y: min(gmin.y, x.y), z: min(gmin.z, x.z) }
+        gmax = blender.implicit.Vec3 { x: max(gmax.x, x.x), y: max(gmax.y, x.y), z: max(gmax.z, x.z) }
+    }
+
+    // Gather velocities & density.
+    let g = blender.hair_volume.Grid.create(p.voxel_cell_size, gmin, gmax)
+    fill_grid(d, mut g, springs)
+
+    // Main hair continuum solver.
+    let _ = g.solve_divergence(p.density_target, p.density_strength, log_fn)
+
+    // Blend between PIC and FLIP methods.
+    let fluid_factor: f32 = 0.95
+    for i in 0..d.len() {
+        // Calculate volumetric velocity influence.
+        let v = d.to_world(i, d.v_new[i])
+        let nv = g.fluid_velocity(d.to_world(i, d.x[i]), v, fluid_factor)
+        d.v_new[i] = d.to_root(i, blender.implicit.interp(v, nv, p.velocity_smooth))
+    }
+    .Some(g.geometry)
+}
+
+// -----------------------------------------------------------------------------
+// C++ interface.
+//
+// `solver` is a handle to a `blender.implicit.Solver`, and `springs` a pointer to a list that may be null.
+
+@export("bld_mass_spring_create")
+pub fn c_create(verts: [Vert], springs: u64) -> u64 {
+    let num: i32 = 0
+    provide { std.Unsafe } {
+        num = count_blocks(springs)
+    }
+    let d = blender.implicit.Solver.create(verts.len(), num.to_u64())
+    for i in 0..verts.len() {
+        d.mass[i] = verts[i].mass
+        // Upstream uses the transform here before it's set.
+        d.x[i] = d.to_root(i, verts[i].x)
+        d.v[i] = d.to_root(i, blender.implicit.ZERO3)
+    }
+    std.hot.box_new_shared(move d)
+}
+
+/// `hair` is empty for cloth.
+@export("bld_mass_spring_set_positions")
+pub fn c_set_positions(solver: u64, verts: [Vert], hair: [HairVert]) {
+    std.hot.with_box_mut(solver) { mut d: blender.implicit.Solver =>
+        for i in 0..verts.len() {
+            d.tfm[i] = if hair.len() != 0 { hair[i].rot } else { blender.implicit.IDENTITY }
+            d.x[i] = d.to_root(i, verts[i].x)
+            d.v[i] = d.to_root(i, verts[i].v)
+        }
+    }
+}
+
+@export("bld_mass_spring_rest_volume")
+pub fn c_rest_volume(p: Settings, verts: [Vert], tris: [blender.implicit.Tri]) -> f32 {
+    rest_volume(p, verts, tris)
+}
+
+/// Updates velocities with constrained velocities from pinned vertices.
+@export("bld_mass_spring_set_pinned_velocities")
+pub fn c_set_pinned_velocities(solver: u64, p: Settings, verts: [Vert]) {
+    std.hot.with_box_mut(solver) { mut d: blender.implicit.Solver =>
+        for i in 0..verts.len() {
+            let vert = verts[i]
+            if vert.flags & VERT_PINNED != 0 {
+                // Divide by `time_scale` to prevent constrained velocities from being multiplied.
+                let v = blender.implicit.mul(blender.implicit.sub(vert.xconst, vert.xold), 1.0 / p.time_scale)
+                d.v[i] = d.to_root(i, v)
+            }
+        }
+    }
+}
+
+/// Starts a step: constraints, and forces that don't need effectors. `tris` is empty for hair.
+@export("bld_mass_spring_begin_step")
+pub fn c_begin_step(solver: u64, p: Settings, mut verts: [Vert], tris: [blender.implicit.Tri], time: f32) {
+    let d = std.hot.box_take<blender.implicit.Solver>(solver)
+    begin_step(mut d, p, mut verts, tris, time)
+    std.hot.box_put(solver, move d)
+}
+
+/// The positions and velocities to calculate effectors with.
+@export("bld_mass_spring_motion_state")
+pub fn c_motion_state(solver: u64, mut x: [blender.implicit.Vec3], mut v: [blender.implicit.Vec3]) {
+    let d = std.hot.box_take<blender.implicit.Solver>(solver)
+    for i in 0..x.len() {
+        x[i] = d.to_world(i, d.x[i])
+        v[i] = d.to_world(i, d.v[i])
+    }
+    std.hot.box_put(solver, move d)
+}
+
+/// `tris` is empty for hair, all forces are in `winds` then.
+@export("bld_mass_spring_effector_forces")
+pub fn c_effector_forces(solver: u64, tris: [blender.implicit.Tri], winds: [blender.implicit.Vec3], forces: [blender.implicit.Vec3]) {
+    std.hot.with_box_mut(solver) { mut d: blender.implicit.Solver => effector_forces(mut d, tris, winds, forces) }
+}
+
+/// Adds the forces of springs, and calculates new velocities.
+@export("bld_mass_spring_solve_velocities")
+pub fn c_solve_velocities(solver: u64, p: Settings, springs: u64, dt: f32, parallel_fn: u64, atan2_fn: u64) -> blender.implicit.SolverResult {
+    let d = std.hot.box_take<blender.implicit.Solver>(solver)
+    let result = blender.implicit.SolverResult { status: 0, iterations: 0, error: 0.0 }
+    provide { std.Unsafe } {
+        provide { blender.implicit.SolverCallbacks } {
+            spring_forces(mut d, p, springs, atan2_fn)
+            result = d.solve_velocities(parallel_fn, dt)
+        }
+    }
+    std.hot.box_put(solver, move d)
+    result
+}
+
+/// Updates vertices to the new positions, for collisions.
+@export("bld_mass_spring_begin_collisions")
+pub fn c_begin_collisions(solver: u64, mut verts: [Vert], dt: f32) {
+    let d = std.hot.box_take<blender.implicit.Solver>(solver)
+    d.solve_positions(dt)
+    for i in 0..verts.len() {
+        verts[i].tx = d.to_world(i, d.x_new[i])
+        verts[i].tv = blender.implicit.sub(verts[i].tx, verts[i].txold)
+        verts[i].dcvel = blender.implicit.ZERO3
+    }
+    std.hot.box_put(solver, move d)
+}
+
+/// Applies the velocity changes of collisions.
+@export("bld_mass_spring_finish_collisions")
+pub fn c_finish_collisions(solver: u64, p: Settings, mut verts: [Vert], time_multiplier: f32) {
+    let d = std.hot.box_take<blender.implicit.Solver>(solver)
+    for i in 0..verts.len() {
+        if p.use_pinning && verts[i].flags & VERT_PINNED != 0 {
+            continue
+        }
+        let tv = blender.implicit.madd(d.to_world(i, d.v_new[i]), verts[i].dcvel, time_multiplier)
+        verts[i].tv = tv
+        d.v_new[i] = d.to_root(i, tv)
+    }
+    std.hot.box_put(solver, move d)
+}
+
+/// Changes velocities by the density of hair. Returns false if that's disabled.
+@export("bld_mass_spring_continuum_step")
+pub fn c_continuum_step(solver: u64, p: Settings, springs: u64, log_fn: u64, mut geometry: blender.hair_volume.GridGeometry) -> bool {
+    let d = std.hot.box_take<blender.implicit.Solver>(solver)
+    let used = false
+    provide { std.Unsafe } {
+        provide { blender.hair_volume.HairCallbacks } {
+            if continuum_step(mut d, p, springs, log_fn) is .Some(g) {
+                geometry = g
+                used = true
+            }
+        }
+    }
+    std.hot.box_put(solver, move d)
+    used
+}
+
+/// `smooth` is `pow(0.25, dt)`.
+@export("bld_mass_spring_average_acceleration")
+pub fn c_average_acceleration(solver: u64, dt: f32, smooth: f32, mut acceleration: blender.implicit.Vec3) {
+    let d = std.hot.box_take<blender.implicit.Solver>(solver)
+    let total = blender.implicit.ZERO3
+    for i in 0..d.len() {
+        total = blender.implicit.add(total, blender.implicit.sub(d.to_world(i, d.v_new[i]), d.to_world(i, d.v[i])))
+    }
+    total = blender.implicit.mul(total, 1.0 / dt / d.len().to_f32())
+    // Smooth the data using a running average to prevent instability.
+    // This is effectively an abstraction of the wave propagation speed in fluid.
+    acceleration = blender.implicit.interp(total, acceleration, smooth)
+    std.hot.box_put(solver, move d)
+}
+
+/// Moves to the new positions. `time` is the end of the step.
+@export("bld_mass_spring_finish_step")
+pub fn c_finish_step(solver: u64, p: Settings, mut verts: [Vert], dt: f32, time: f32) {
+    let d = std.hot.box_take<blender.implicit.Solver>(solver)
+    d.solve_positions(dt)
+    d.apply_result()
+    for i in 0..verts.len() {
+        // Move pinned vertices to the correct position.
+        if p.use_pinning && verts[i].flags & VERT_PINNED != 0 {
+            // Divide by `time_scale` to prevent pinned vertices' delta locations from being multiplied.
+            let x = blender.implicit.interp(verts[i].xold, verts[i].xconst, time / p.time_scale)
+            d.x[i] = d.to_root(i, x)
+        }
+        verts[i].txold = d.to_world(i, d.x[i])
+    }
+    std.hot.box_put(solver, move d)
+}
+
+/// Copies results back to cloth data.
+@export("bld_mass_spring_get_result")
+pub fn c_get_result(solver: u64, mut verts: [Vert]) {
+    let d = std.hot.box_take<blender.implicit.Solver>(solver)
+    for i in 0..verts.len() {
+        verts[i].x = d.to_world(i, d.x[i])
+        verts[i].v = d.to_world(i, d.v[i])
+        verts[i].txold = verts[i].x
+    }
+    std.hot.box_put(solver, move d)
+}

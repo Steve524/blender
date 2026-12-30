@@ -1,0 +1,138 @@
+// SPDX-FileCopyrightText: 2009 Ruben Smits
+//
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+// port-of: intern/itasc/WDLSSolver.cpp@b76558a9d34239e7aab8def2a491bcb625090fb6
+
+// Weighted damped least squares solver.
+//
+// Eigen does the matrix products and the singular value decomposition in the shim.
+// Matrices are `f64` slices, column by column as Eigen stores them.
+
+namespace itasc.wdls
+
+@repr(C)
+@derive(Copy)
+pub struct Settings {
+    /// Maximum joint velocity.
+    pub qmax: f64
+    pub lambda: f64
+    /// Singular values below this are damped.
+    pub epsilon: f64
+    /// `KDL::epsilon`
+    pub kdl_epsilon: f64
+}
+
+/// Tracks the largest gap between two singular values in a row.
+@derive(Copy)
+pub struct Gap {
+    delta: f64
+    value: f64
+    previous: f64
+}
+
+pub const NO_GAP: Gap = Gap { delta: 0.0, value: 1.0, previous: 0.0 }
+
+pub fn Gap.add(mut gap: Gap, value: f64, first: bool) {
+    if !first && gap.previous - value > gap.delta {
+        gap.delta = gap.previous - value
+        gap.value = gap.previous
+    }
+    gap.previous = value
+}
+
+pub fn Gap.nonlinearity(gap: Gap, kdl_epsilon: f64) -> f64 {
+    if gap.delta == 0.0 { kdl_epsilon } else { (gap.value - gap.delta) / gap.value }
+}
+
+/// Dot product of `b` and the part of `a` from `start`. Adds in the same order as Eigen, two at a time.
+pub fn dot(a: [f64], start: u64, b: [f64]) -> f64 {
+    let size = b.len()
+    let packets = size / 2
+    if packets == 0 {
+        return if size == 0 { 0.0 } else { a[start] * b[0] }
+    }
+    let sums: [f64; 8] = [0.0; 8]
+    for i in 0..packets * 2 {
+        let product = a[start + i] * b[i]
+        sums[i % 8] = if i < 8 { product } else { product + sums[i % 8] }
+    }
+    for lane in 0..2 {
+        if packets >= 4 {
+            sums[4 + lane] = sums[4 + lane] + sums[6 + lane]
+        }
+        if packets >= 3 {
+            sums[2 + lane] = sums[2 + lane] + sums[4 + lane]
+        }
+        if packets >= 2 {
+            sums[lane] = sums[lane] + sums[2 + lane]
+        }
+    }
+    let sum = sums[0] + sums[1]
+    if size % 2 == 1 {
+        sum = a[start + size - 1] * b[size - 1] + sum
+    }
+    sum
+}
+
+/// Largest absolute value in `num` items from `start`.
+pub fn max_abs(a: [f64], start: u64, num: u64) -> f64 {
+    let result: f64 = 0.0
+    for i in start..start + num {
+        let value = a[i].abs()
+        if value > result {
+            result = value
+        }
+    }
+    result
+}
+
+/// `out += column * factor`
+pub fn add_scaled(mut out: [f64], a: [f64], start: u64, factor: f64) {
+    for i in 0..out.len() {
+        out[i] = out[i] + a[start + i] * factor
+    }
+}
+
+/// Weights the rows of the jacobian and the wanted velocities.
+@export("bld_WDLSSolver_weigh")
+pub fn c_weigh(weights: [f64], jacobian: [f64], ydot: [f64], mut r_jacobian: [f64], mut r_ydot: [f64]) {
+    let rows = weights.len()
+    if rows == 0 {
+        return
+    }
+    for column in 0..jacobian.len() / rows {
+        for row in 0..rows {
+            r_jacobian[column * rows + row] = weights[row] * jacobian[column * rows + row]
+        }
+    }
+    for row in 0..rows {
+        r_ydot[row] = weights[row] * ydot[row]
+    }
+}
+
+/// Joint velocities from the decomposition: `u` has a row per constraint, `wq_v` one per joint, and both
+/// have a column per singular value. Returns the nonlinearity coefficient.
+@export("bld_WDLSSolver_joint_velocities")
+pub fn c_joint_velocities(p: Settings, singular: [f64], u: [f64], ydot: [f64], wq_v: [f64], mut r_qdot: [f64]) -> f64 {
+    let rows = ydot.len()
+    let joints = r_qdot.len()
+    for i in 0..joints {
+        r_qdot[i] = 0.0
+    }
+    let gap = NO_GAP
+    for i in 0..singular.len() {
+        let s = singular[i]
+        if s <= p.kdl_epsilon {
+            break
+        }
+        gap.add(s, i == 0)
+        let ratio = s / p.epsilon
+        let lambda = if s < p.epsilon { (1.0 - ratio * ratio) * p.lambda * p.lambda } else { 0.0 }
+        let alpha = dot(u, i * rows, ydot) * s / (s * s + lambda)
+        let norm = (alpha * max_abs(wq_v, i * joints, joints)).abs()
+        let factor = if norm > p.qmax { alpha * p.qmax / norm } else { alpha }
+        add_scaled(mut r_qdot, wq_v, i * joints, factor)
+    }
+    gap.nonlinearity(p.kdl_epsilon)
+}

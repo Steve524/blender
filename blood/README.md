@@ -68,4 +68,4 @@ Rules that bite:
 
 ## Needs
 
-Blood 0.0.26 or newer and Clang 16 or newer. Only Windows x64 is tested so far.
+Blood 0.0.28 or newer and Clang 16 or newer. Only Windows x64 is tested so far.

@@ -1,0 +1,72 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/compositor/algorithms/intern/symmetric_separable_blur.cc@2cbfa3d7abfc98279f653a49f6af836892d70d42
+
+namespace blender.compositor.symmetric_separable_blur
+
+@inline(always)
+priv fn add_pair(mut sum: [f32], right: [f32], left: [f32], weight: f32) {
+    let r = right[..sum.len()]
+    let l = left[..sum.len()]
+    for i in 0..sum.len() {
+        sum[i] = sum[i] + r[i] * weight + l[i] * weight
+    }
+}
+
+/// Blurs the columns from `first` on along x, and writes them as rows. `weights` starts with that
+/// of the center. The filter is symmetric, so there is only the positive half.
+pub fn blur(
+    input: [f32],
+    width: u64,
+    height: u64,
+    channels: u64,
+    weights: [f32],
+    first: u64,
+    mut out: [f32]
+) {
+    let strip = blender.compositor.transposed.STRIP
+    let radius = weights.len() - 1
+    let sums = Vec.filled<f32>(strip * channels, 0.0)
+    let lines = Vec.filled<f32>((strip + radius * 2) * channels, 0.0)
+    let columns = out.len() / (height * channels)
+    let x: u64 = 0
+    while x < columns {
+        let count = std.num.min(strip, columns - x)
+        for y in 0..height {
+            let row = input[y * width * channels..(y + 1) * width * channels]
+            let line = lines.slice_mut(0, (count + radius * 2) * channels)
+            let start = (first + x).to_i64() - radius.to_i64()
+            blender.compositor.transposed.load_extended(row, channels, start, mut line)
+            let sum = sums.slice_mut(0, count * channels)
+            for i in 0..sum.len() {
+                sum[i] = 0.0 + line[radius * channels + i] * weights[0]
+            }
+            for i in 1..radius + 1 {
+                add_pair(mut sum, line[(radius + i) * channels..], line[(radius - i) * channels..], weights[i])
+            }
+            blender.compositor.transposed.store(
+                mut out[x * height * channels..(x + count) * height * channels],
+                channels,
+                height,
+                y,
+                sum
+            )
+        }
+        x += count
+    }
+}
+
+@export("bld_symmetric_separable_blur")
+pub fn export_blur(
+    input: [f32],
+    width: u64,
+    height: u64,
+    channels: u64,
+    weights: [f32],
+    first: u64,
+    mut out: [f32]
+) {
+    blur(input, width, height, channels, weights, first, mut out)
+}
