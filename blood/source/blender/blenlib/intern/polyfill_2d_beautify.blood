@@ -1,0 +1,515 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenlib/intern/polyfill_2d_beautify.cc@acae0924658e7d6553f78a4f0dd4cf18102e5aef
+
+// Improves the tessellation resulting from `polyfill_2d`, creating optimal topology.
+//
+// The functionality here matches `BM_mesh_beautify_fill`, but it's far simpler to perform this
+// operation in 2d, on a simple polygon representation where we _know_:
+//
+// - The polygon is primitive with no holes with a continuous boundary.
+// - Triangles have consistent winding.
+// - 2d saves some hassles projecting face pairs on an axis for every edge-rotation,
+//   and saves us having to store all previous edge-states (see `EdRotState` in `bmesh_beautify.cc`).
+
+namespace blender.polyfill_2d_beautify
+
+const UNSET: u32 = 0xffffffff
+
+@repr(C)
+@derive(Copy)
+pub struct TidyPoint {
+    pub x: f32
+    pub y: f32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct TidyVec3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct TidyTri {
+    pub a: u32
+    pub b: u32
+    pub c: u32
+}
+
+/// Used to find matching edges.
+@repr(C)
+@derive(Copy)
+pub struct TidyOrderEdge {
+    pub v0: u32
+    pub v1: u32
+    pub e_half: u32
+}
+
+/// Half edge used for rotating in-place.
+@repr(C)
+@derive(Copy)
+pub struct TidyHalfEdge {
+    pub v: u32
+    pub e_next: u32
+    pub e_radial: u32
+    pub base_index: u32
+}
+
+/// An edge between two triangles, and a slot of the heap that orders them.
+@repr(C)
+@derive(Copy)
+pub struct TidyHeapEdge {
+    pub cost: f32
+    /// The half edge to rotate.
+    pub e_half: u32
+    /// Where this edge is in the heap, or `UNSET`.
+    pub at: u32
+    /// The edge in the heap at the position of this item. Unrelated to the fields above.
+    pub slot: u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct TidyCost {
+    pub cost: f32
+    pub area: f32
+}
+
+// -----------------------------------------------------------------------------
+// Rotation cost.
+
+@inline
+priv fn cross_tri(v1: TidyPoint, v2: TidyPoint, v3: TidyPoint) -> f32 {
+    (v1.x - v2.x) * (v2.y - v3.y) + (v1.y - v2.y) * (v3.x - v2.x)
+}
+
+@inline
+priv fn dist(a: TidyPoint, b: TidyPoint) -> f32 {
+    let x = a.x - b.x
+    let y = a.y - b.y
+    (x * x + y * y).sqrt()
+}
+
+/// The cost of rotating edge `(v2, v4)` to `(v1, v3)`. Negative when that's an improvement.
+/// Also returns the area of the quad.
+priv fn quad_rotate_cost(v1: TidyPoint, v2: TidyPoint, v3: TidyPoint, v4: TidyPoint, lock_degenerate: bool) -> TidyCost {
+    // Allow very small faces to be considered non-zero.
+    let eps_zero_area: f32 = 1.0e-12
+    let cross_234 = cross_tri(v2, v3, v4)
+    let cross_241 = cross_tri(v2, v4, v1)
+    let cross_123 = cross_tri(v1, v2, v3)
+    let cross_134 = cross_tri(v1, v3, v4)
+    let area_234 = cross_234.abs()
+    let area_241 = cross_241.abs()
+    let area_123 = cross_123.abs()
+    let area_134 = cross_134.abs()
+    // Include both pairs for predictable results.
+    let area = (area_234 + area_241 + area_123 + area_134) / 8.0
+
+    // Test for unusable (1-3) state.
+    // - Area sign flipping to check faces aren't going to point in opposite directions.
+    // - Area epsilon check that the one of the faces won't be zero area.
+    if (cross_123 >= 0.0) != (cross_134 >= 0.0) || area_123 <= eps_zero_area || area_134 <= eps_zero_area {
+        return TidyCost { cost: std.f32.MAX, area }
+    }
+
+    // Test for unusable (2-4) state (same as above).
+    if (cross_234 >= 0.0) != (cross_241 >= 0.0) {
+        // Always rotate, unless that's locked.
+        return TidyCost { cost: if lock_degenerate { std.f32.MAX } else { -std.f32.MAX }, area }
+    }
+    if area_234 <= eps_zero_area || area_241 <= eps_zero_area {
+        // Always rotate.
+        return TidyCost { cost: -std.f32.MAX, area }
+    }
+
+    // Testing rule: the area divided by the perimeter,
+    // check if (1-3) beats the existing (2-4) edge rotation.
+    //
+    // The area is in fact (area * 2), but that's OK since we're comparing ratios.
+    let len_12 = dist(v1, v2)
+    let len_23 = dist(v2, v3)
+    let len_34 = dist(v3, v4)
+    let len_41 = dist(v4, v1)
+    let len_13 = dist(v1, v3)
+    let len_24 = dist(v2, v4)
+    let fac_24 = (area_234 / (len_23 + len_34 + len_24)) + (area_241 / (len_41 + len_12 + len_24))
+    let fac_13 = (area_123 / (len_12 + len_23 + len_13)) + (area_134 / (len_34 + len_41 + len_13))
+    TidyCost { cost: fac_24 - fac_13, area }
+}
+
+@inline
+priv fn cross_tri_v3(v1: TidyVec3, v2: TidyVec3, v3: TidyVec3) -> TidyVec3 {
+    let ax = v1.x - v2.x
+    let bx = v2.x - v3.x
+    let ay = v1.y - v2.y
+    let by = v2.y - v3.y
+    let az = v1.z - v2.z
+    let bz = v2.z - v3.z
+    TidyVec3 { x: ay * bz - az * by, y: az * bx - ax * bz, z: ax * by - ay * bx }
+}
+
+@inline
+priv fn dot(a: TidyVec3, b: TidyVec3) -> f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+@inline
+priv fn signum_eps(a: f32, eps: f32) -> i32 {
+    if a > eps {
+        1
+    } else if a < -eps {
+        -1
+    } else {
+        0
+    }
+}
+
+/// The cost of rotating the edge `(v2, v4)` of two triangles in 3D.
+pub fn edge_rotate_cost(v1: TidyVec3, v2: TidyVec3, v3: TidyVec3, v4: TidyVec3, lock_degenerate: bool) -> f32 {
+    let no_a = cross_tri_v3(v2, v3, v4)
+    let no_b = cross_tri_v3(v2, v4, v1)
+    let no = TidyVec3 { x: no_a.x + no_b.x, y: no_a.y + no_b.y, z: no_a.z + no_b.z }
+    let len_sq = dot(no, no)
+    if !(len_sq > 1.0e-35) {
+        return std.f32.MAX
+    }
+    let no_scale = len_sq.sqrt()
+    let inv = 1.0 / no_scale
+    let n = TidyVec3 { x: no.x * inv, y: no.y * inv, z: no.z * inv }
+
+    // The first two rows of `axis_dominant_v3_to_m3`.
+    let axis_x = TidyVec3 { x: if n.z < 0.0 { -1.0 } else { 1.0 }, y: 0.0, z: 0.0 }
+    let axis_y = TidyVec3 { x: 0.0, y: 1.0, z: 0.0 }
+    let f = n.x * n.x + n.y * n.y
+    if f > std.f32.EPSILON {
+        let d = 1.0 / f.sqrt()
+        axis_x = TidyVec3 { x: n.y * d, y: -n.x * d, z: 0.0 }
+        axis_y = TidyVec3 { x: -n.z * axis_x.y, y: n.z * axis_x.x, z: n.x * axis_x.y - n.y * axis_x.x }
+    }
+    let p1 = TidyPoint { x: dot(axis_x, v1), y: dot(axis_y, v1) }
+    let p2 = TidyPoint { x: dot(axis_x, v2), y: dot(axis_y, v2) }
+    let p3 = TidyPoint { x: dot(axis_x, v3), y: dot(axis_y, v3) }
+    let p4 = TidyPoint { x: dot(axis_x, v4), y: dot(axis_y, v4) }
+
+    // Check if input faces are already flipped.
+    //
+    // Accept:
+    // - (1, 1) or (-1, -1): same side (common case).
+    // - (-1/1, 0): one degenerate, OK since we may rotate into a valid state.
+    //
+    // Ignore:
+    // - (-1, 1): opposite winding, ignore.
+    // - ( 0, 0): both degenerate, ignore.
+    //
+    // The cross product is divided by `no_scale` so the rotation calculation is scale independent.
+    let eps: f32 = 1.0e-5
+    if signum_eps(cross_tri(p2, p3, p4) / no_scale, eps) + signum_eps(cross_tri(p2, p4, p1) / no_scale, eps) == 0 {
+        return std.f32.MAX
+    }
+    // Important to lock degenerate here, since the triangle pairs will be projected into different 2D spaces.
+    // Allowing to rotate out of a degenerate state can flip the faces (when performed iteratively).
+    quad_rotate_cost(p1, p2, p3, p4, lock_degenerate).cost
+}
+
+// -----------------------------------------------------------------------------
+// Heap of edges by lowest cost.
+//
+// The steps match `BLI_heap.cc`: edges of equal cost come out in an order that depends on them.
+
+@inline
+priv fn heap_put(mut heap: [TidyHeapEdge], at: u32, edge: u32) {
+    heap[at.to_u64()].slot = edge
+    heap[edge.to_u64()].at = at
+}
+
+@inline
+priv fn heap_cost(heap: [TidyHeapEdge], at: u32) -> f32 {
+    heap[heap[at.to_u64()].slot.to_u64()].cost
+}
+
+priv fn heap_swap(mut heap: [TidyHeapEdge], a: u32, b: u32) {
+    let edge_a = heap[a.to_u64()].slot
+    let edge_b = heap[b.to_u64()].slot
+    heap_put(mut heap, b, edge_a)
+    heap_put(mut heap, a, edge_b)
+}
+
+priv fn heap_down(mut heap: [TidyHeapEdge], size: u32, start: u32) {
+    let i = start
+    loop {
+        let l = i * 2 + 1
+        let r = l + 1
+        let smallest = i
+        if l < size && heap_cost(heap, l) < heap_cost(heap, smallest) {
+            smallest = l
+        }
+        if r < size && heap_cost(heap, r) < heap_cost(heap, smallest) {
+            smallest = r
+        }
+        if smallest == i {
+            break
+        }
+        heap_swap(mut heap, i, smallest)
+        i = smallest
+    }
+}
+
+priv fn heap_up(mut heap: [TidyHeapEdge], start: u32) {
+    let i = start
+    while i > 0 {
+        let p = (i - 1) / 2
+        if heap_cost(heap, p) < heap_cost(heap, i) {
+            break
+        }
+        heap_swap(mut heap, p, i)
+        i = p
+    }
+}
+
+priv fn heap_insert_or_update(mut heap: [TidyHeapEdge], mut size: u32, edge: u32, cost: f32, e_half: u32) {
+    let old = heap[edge.to_u64()]
+    heap[edge.to_u64()].e_half = e_half
+    if old.at == UNSET {
+        heap[edge.to_u64()].cost = cost
+        heap_put(mut heap, size, edge)
+        size += 1
+        heap_up(mut heap, size - 1)
+    } else if cost < old.cost {
+        heap[edge.to_u64()].cost = cost
+        heap_up(mut heap, old.at)
+    } else if cost > old.cost {
+        heap[edge.to_u64()].cost = cost
+        heap_down(mut heap, size, old.at)
+    }
+}
+
+/// Returns the half edge to rotate.
+priv fn heap_pop(mut heap: [TidyHeapEdge], mut size: u32) -> u32 {
+    let edge = heap[0].slot
+    size -= 1
+    if size != 0 {
+        heap_swap(mut heap, 0, size)
+        heap_down(mut heap, size, 0)
+    }
+    heap[edge.to_u64()].at = UNSET
+    heap[edge.to_u64()].e_half
+}
+
+priv fn heap_remove(mut heap: [TidyHeapEdge], mut size: u32, edge: u32) {
+    let i = heap[edge.to_u64()].at
+    if i == UNSET {
+        return
+    }
+    while i > 0 {
+        let p = (i - 1) / 2
+        heap_swap(mut heap, p, i)
+        i = p
+    }
+    let _ = heap_pop(mut heap, mut size)
+}
+
+// -----------------------------------------------------------------------------
+// Beautify.
+
+priv fn half_edge_cost(coords: [TidyPoint], edges: [TidyHalfEdge], e: u32) -> TidyCost {
+    let e_a = edges[e.to_u64()]
+    let e_b = edges[e_a.e_radial.to_u64()]
+    let e_a_other = edges[edges[e_a.e_next.to_u64()].e_next.to_u64()]
+    let e_b_other = edges[edges[e_b.e_next.to_u64()].e_next.to_u64()]
+    quad_rotate_cost(
+        coords[e_a_other.v.to_u64()],
+        coords[e_a.v.to_u64()],
+        coords[e_b_other.v.to_u64()],
+        coords[e_b.v.to_u64()],
+        false
+    )
+}
+
+priv fn cost_update(coords: [TidyPoint], edges: [TidyHalfEdge], mut heap: [TidyHeapEdge], mut size: u32, e: u32) {
+    let edge = edges[e.to_u64()].base_index
+    if edge == UNSET {
+        return
+    }
+    let c = half_edge_cost(coords, edges, e)
+    // We can get cases where both choices generate very small negative costs,
+    // which leads to infinite loop. Anyway, costs above that are not worth recomputing.
+    // `FLT_EPSILON` is too small in some cases. See #43578, #49478.
+    //
+    // A larger epsilon can still fail when the area of the face is very large,
+    // so the epsilon is scaled by the face area. See #56532.
+    if c.cost < -1.0e-6 * (if c.area > 1.0 { c.area } else { 1.0 }) {
+        heap_insert_or_update(mut heap, mut size, edge, c.cost, e)
+    } else {
+        heap_remove(mut heap, mut size, edge)
+    }
+}
+
+/// CCW winding, rotate internal edge to new vertical state.
+///
+/// ```text
+///   Before         After
+///      X             X
+///     / \           /|\
+///  e4/   \e5     e4/ | \e5
+///   / e3  \       /  |  \
+/// X ------- X -> X e0|e3 X
+///   \ e0  /       \  |  /
+///  e2\   /e1     e2\ | /e1
+///     \ /           \|/
+///      X             X
+/// ```
+priv fn rotate(mut edges: [TidyHalfEdge], e0: u32) {
+    let e1 = edges[e0.to_u64()].e_next
+    let e2 = edges[e1.to_u64()].e_next
+    let e3 = edges[e0.to_u64()].e_radial
+    let e4 = edges[e3.to_u64()].e_next
+    let e5 = edges[e4.to_u64()].e_next
+
+    edges[e0.to_u64()].e_next = e2
+    edges[e1.to_u64()].e_next = e3
+    edges[e2.to_u64()].e_next = e4
+    edges[e3.to_u64()].e_next = e5
+    edges[e4.to_u64()].e_next = e0
+    edges[e5.to_u64()].e_next = e1
+
+    edges[e0.to_u64()].v = edges[e5.to_u64()].v
+    edges[e3.to_u64()].v = edges[e2.to_u64()].v
+}
+
+/// Links the half edge going from `v0` to `v1`, and queues it for pairing if it's an internal edge.
+@inline
+priv fn add_half_edge(
+    mut edges: [TidyHalfEdge],
+    mut order: [TidyOrderEdge],
+    mut order_num: u64,
+    at: u32,
+    next: u32,
+    v0: u32,
+    v1: u32,
+    coord_last: u32
+) {
+    edges[at.to_u64()] = TidyHalfEdge { v: v0, e_next: next, e_radial: UNSET, base_index: UNSET }
+    let lo = if v0 > v1 { v1 } else { v0 }
+    let hi = if v0 > v1 { v0 } else { v1 }
+    if !(lo + 1 == hi || (lo == 0 && hi == coord_last)) {
+        order[order_num] = TidyOrderEdge { v0: lo, v1: hi, e_half: at }
+        order_num += 1
+    }
+}
+
+priv fn order_cmp(a: TidyOrderEdge, b: TidyOrderEdge) -> Ordering {
+    if a.v0 != b.v0 {
+        if a.v0 < b.v0 { .Less } else { .Greater }
+    } else if a.v1 != b.v1 {
+        if a.v1 < b.v1 { .Less } else { .Greater }
+    } else if a.e_half < b.e_half {
+        .Less
+    } else if a.e_half > b.e_half {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// `tris` has 2 fewer items than `coords`. The other slices are scratch space and don't need to be initialized:
+/// `edges` holds 3 for each triangle, and with one internal edge fewer than triangles, `order` holds 2 and
+/// `heap` 1 for each of those.
+pub fn beautify(
+    coords: [TidyPoint],
+    mut tris: [TidyTri],
+    mut edges: [TidyHalfEdge],
+    mut order: [TidyOrderEdge],
+    mut heap: [TidyHeapEdge]
+) {
+    let coord_last = coords.len().to_u32() - 1
+
+    // First build edges.
+    let order_num: u64 = 0
+    let at: u32 = 0
+    for tri in tris {
+        add_half_edge(mut edges, mut order, mut order_num, at + 2, at, tri.c, tri.a, coord_last)
+        add_half_edge(mut edges, mut order, mut order_num, at, at + 1, tri.a, tri.b, coord_last)
+        add_half_edge(mut edges, mut order, mut order_num, at + 1, at + 2, tri.b, tri.c, coord_last)
+        at += 3
+    }
+    std.slice.sort_unstable_by(mut order[0..order_num]) { a, b => order_cmp(a, b) }
+    for i in 0..order_num / 2 {
+        let a = order[i * 2].e_half
+        let b = order[i * 2 + 1].e_half
+        edges[a.to_u64()].e_radial = b
+        edges[b.to_u64()].e_radial = a
+        edges[a.to_u64()].base_index = i.to_u32()
+        edges[b.to_u64()].base_index = i.to_u32()
+        heap[i].at = UNSET
+    }
+
+    // Build the heap.
+    let size: u32 = 0
+    for i in 0..at {
+        let e = edges[i.to_u64()]
+        // Skips boundary edges too, those are `UNSET`.
+        if e.e_radial < i {
+            let c = half_edge_cost(coords, edges, i)
+            if c.cost < 0.0 {
+                heap_insert_or_update(mut heap, mut size, e.base_index, c.cost, i)
+            }
+        }
+    }
+
+    // Now perform iterative rotations.
+    while size != 0 {
+        let e = heap_pop(mut heap, mut size)
+        rotate(mut edges, e)
+
+        // Recalculate the other edges of both faces.
+        let a = edges[e.to_u64()].e_next
+        let b = edges[a.to_u64()].e_next
+        let c = edges[edges[e.to_u64()].e_radial.to_u64()].e_next
+        let d = edges[c.to_u64()].e_next
+        cost_update(coords, edges, mut heap, mut size, a)
+        cost_update(coords, edges, mut heap, mut size, b)
+        cost_update(coords, edges, mut heap, mut size, c)
+        cost_update(coords, edges, mut heap, mut size, d)
+    }
+
+    // Get triangles from half edges.
+    let tri: u64 = 0
+    for i in 0..at.to_u64() {
+        let e0 = edges[i]
+        if e0.v != UNSET {
+            let e1 = edges[e0.e_next.to_u64()]
+            let e2 = edges[e1.e_next.to_u64()]
+            tris[tri] = TidyTri { a: e0.v, b: e1.v, c: e2.v }
+            tri += 1
+            edges[e0.e_next.to_u64()].v = UNSET
+            edges[e1.e_next.to_u64()].v = UNSET
+        }
+    }
+}
+
+@export("bld_polyfill_2d_beautify_calc")
+pub fn c_beautify(
+    coords: [TidyPoint],
+    mut tris: [TidyTri],
+    mut edges: [TidyHalfEdge],
+    mut order: [TidyOrderEdge],
+    mut heap: [TidyHeapEdge]
+) {
+    beautify(coords, mut tris, mut edges, mut order, mut heap)
+}
+
+@export("bld_polyfill_2d_beautify_quad_rotate_cost")
+pub fn c_quad_rotate_cost(v1: TidyPoint, v2: TidyPoint, v3: TidyPoint, v4: TidyPoint, lock_degenerate: bool) -> TidyCost {
+    quad_rotate_cost(v1, v2, v3, v4, lock_degenerate)
+}
+
+@export("bld_polyfill_2d_beautify_edge_rotate_cost")
+pub fn c_edge_rotate_cost(v1: TidyVec3, v2: TidyVec3, v3: TidyVec3, v4: TidyVec3, lock_degenerate: bool) -> f32 {
+    edge_rotate_cost(v1, v2, v3, v4, lock_degenerate)
+}
