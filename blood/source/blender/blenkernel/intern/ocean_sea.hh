@@ -15,7 +15,7 @@ namespace blender {
 /* The settings that the waves depend on. */
 inline blender_ocean_spectrum_Sea ocean_sea(const Ocean *oc)
 {
-  blender_ocean_spectrum_Sea sea;
+  blender_ocean_spectrum_Sea sea = {};
   sea.wind_speed = oc->_V;
   sea.wind_x = oc->_wx;
   sea.wind_z = oc->_wz;

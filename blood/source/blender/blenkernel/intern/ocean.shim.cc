@@ -769,7 +769,7 @@ static blender_ocean_Image ocean_cache_image(const ImBuf *ibuf)
 
 blender_ocean_Frame ocean_cache_frame(const OceanCache *och, const int f)
 {
-  blender_ocean_Frame frame;
+  blender_ocean_Frame frame = {};
   frame.disp = ocean_cache_image(och->ibufs_disp[f]);
   frame.foam = ocean_cache_image(och->ibufs_foam[f]);
   frame.spray = ocean_cache_image(och->ibufs_spray[f]);

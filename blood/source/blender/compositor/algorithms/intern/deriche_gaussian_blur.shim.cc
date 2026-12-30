@@ -152,8 +152,8 @@ static void blur_pass_cpu(Context &context,
   const float4 causal_feedforward = float4(coefficients.causal_feedforward_coefficients());
   const float4 non_causal_feedforward = float4(coefficients.non_causal_feedforward_coefficients());
   const float4 feedback = float4(coefficients.feedback_coefficients());
-  blender_compositor_deriche_gaussian_blur_Filter causal;
-  blender_compositor_deriche_gaussian_blur_Filter non_causal;
+  blender_compositor_deriche_gaussian_blur_Filter causal = {};
+  blender_compositor_deriche_gaussian_blur_Filter non_causal = {};
   for (int i = 0; i < 4; i++) {
     causal.feedforward[i] = causal_feedforward[i];
     non_causal.feedforward[i] = non_causal_feedforward[i];
