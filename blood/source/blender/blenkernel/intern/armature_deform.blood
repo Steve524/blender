@@ -1,0 +1,459 @@
+// SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenkernel/intern/armature_deform.cc@c34ae0afbba413737dd0cb5604c3d91ad2e20147
+// port-uses: source/blender/blenlib/intern/math_rotation_c.cc@a1d3a91ed0b77bc40fbcc32f6e95ecd7eec4f7d7
+// port-uses: source/blender/makesdna/DNA_vec_types.h@0f872ba61a7804a1e897e80d0f4bfca2612fdbef
+
+// Deforms points with the bones of an armature.
+
+namespace blender.armature_deform
+
+/// `DualQuat`
+@repr(C)
+@derive(Copy)
+pub struct DualQuat {
+    quat: [f32; 4]
+    trans: [f32; 4]
+    scale: blender.vec3.M4
+    scale_weight: f32
+}
+
+/// A bone and its pose.
+@repr(C)
+@derive(Copy)
+pub struct Bone {
+    head: blender.vec3.V3
+    tail: blender.vec3.V3
+    radius_head: f32
+    radius_tail: f32
+    /// Distance from the bone where the envelope ends.
+    falloff: f32
+    /// Weight of the envelope.
+    weight: f32
+    /// Multiply weights from vertex groups by the envelope.
+    multiply_envelope: bool
+    use_deform: bool
+    /// The bone has segments, `segment_mats` and `segment_quats` are used instead of `mat` and `quat`.
+    use_segments: bool
+    /// `float4x4 *`
+    mat: u64
+    /// `DualQuat *`
+    quat: u64
+    /// `float4x4 *`, starts before the first segment.
+    segment_mats: u64
+    /// `DualQuat *`
+    segment_quats: u64
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Params {
+    to_armature: blender.vec3.M4
+    from_armature: blender.vec3.M4
+    /// The first bones use envelopes if vertex groups did not move a point.
+    envelope_bones: i32
+    use_groups: bool
+    /// Preserves volume.
+    use_quats: bool
+    /// Another vertex group that limits the influence of the armature, or -1.
+    mask_group: i32
+    invert_mask: bool
+    /// `BKE_pchan_bbone_deform_segment_index`
+    segment_fn: u64
+    userdata: u64
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Segment {
+    index: i32
+    /// Factor to the next segment.
+    blend: f32
+}
+
+extern service ArmatureCallbacks {
+    /// Finds the segment of a bone that is close to a point.
+    @indirect fn segment(fp: u64, userdata: u64, bone: i32, co: blender.vec3.V3) -> Segment;
+}
+
+// -----------------------------------------------------------------------------
+// Envelopes.
+
+@inline
+priv fn envelope_falloff(distance_squared: f32, radius: f32, falloff: f32) -> f32 {
+    if distance_squared < radius * radius {
+        return 1.0
+    }
+    if falloff == 0.0 || distance_squared >= (radius + falloff) * (radius + falloff) {
+        return 0.0
+    }
+    let d = distance_squared.sqrt() - radius
+    1.0 - d * d / (falloff * falloff)
+}
+
+/// Influence of the envelope of a bone.
+priv fn envelope(co: blender.vec3.V3, head: blender.vec3.V3, tail: blender.vec3.V3, radius_head: f32, radius_tail: f32, falloff: f32) -> f32 {
+    let vec = tail.sub(head)
+    let length = vec.dot(vec)
+    let axis = blender.vec3.ZERO
+    if length > 1.0e-35 {
+        length = length.sqrt()
+        axis = blender.vec3.V3 { x: vec.x / length, y: vec.y / length, z: vec.z / length }
+    } else {
+        length = 0.0
+    }
+    let from_head = co.sub(head)
+    let height = from_head.dot(axis)
+    if height < 0.0 {
+        return envelope_falloff(from_head.dot(from_head), radius_head, falloff)
+    }
+    if height > length {
+        let from_tail = tail.sub(co)
+        return envelope_falloff(from_tail.dot(from_tail), radius_tail, falloff)
+    }
+    let radius = radius_head
+    if length != 0.0 {
+        let t = height / length
+        radius = radius_head * (1.0 - t) + radius_tail * t
+    }
+    envelope_falloff(from_head.dot(from_head) - height * height, radius, falloff)
+}
+
+@inline
+priv fn Bone.envelope(b: Bone, co: blender.vec3.V3) -> f32 {
+    envelope(co, b.head, b.tail, b.radius_head, b.radius_tail, b.falloff)
+}
+
+// -----------------------------------------------------------------------------
+// Sums of transforms.
+
+@inline
+priv fn scaled(m: blender.vec3.M4, f: f32) -> blender.vec3.M4 {
+    blender.vec3.M4 {
+        x: m.x.scale(f),
+        xw: m.xw * f,
+        y: m.y.scale(f),
+        yw: m.yw * f,
+        z: m.z.scale(f),
+        zw: m.zw * f,
+        w: m.w.scale(f),
+        ww: m.ww * f,
+    }
+}
+
+@inline
+priv fn m3_scaled(m: blender.rotation.M3, f: f32) -> blender.rotation.M3 {
+    blender.rotation.M3 { x: m.x.scale(f), y: m.y.scale(f), z: m.z.scale(f) }
+}
+
+@inline
+priv fn m3_mul(a: blender.rotation.M3, b: blender.rotation.M3) -> blender.rotation.M3 {
+    blender.rotation.M3 { x: a.apply(b.x), y: a.apply(b.y), z: a.apply(b.z) }
+}
+
+@inline
+priv fn m3_of(m: blender.vec3.M4) -> blender.rotation.M3 {
+    blender.rotation.M3 { x: m.x, y: m.y, z: m.z }
+}
+
+const NO_MAT: blender.vec3.M4 = blender.vec3.M4 { x: blender.vec3.ZERO, xw: 0.0, y: blender.vec3.ZERO, yw: 0.0, z: blender.vec3.ZERO, zw: 0.0, w: blender.vec3.ZERO, ww: 0.0 }
+const NO_MAT3: blender.rotation.M3 = blender.rotation.M3 { x: blender.vec3.ZERO, y: blender.vec3.ZERO, z: blender.vec3.ZERO }
+
+@derive(Copy)
+priv struct LinearSum {
+    delta: blender.vec3.V3
+    mat: blender.rotation.M3
+}
+
+@inline
+priv fn LinearSum.add(mut sum: LinearSum, mat: u64, co: blender.vec3.V3, weight: f32, full: bool) needs { std.Unsafe } {
+    let m = std.ffi.Ptr.from_raw<blender.vec3.M4>(mat).read()
+    sum.delta = sum.delta.madd(m.point(co).sub(co), weight)
+    if full {
+        sum.mat.x = sum.mat.x.madd(m.x, weight)
+        sum.mat.y = sum.mat.y.madd(m.y, weight)
+        sum.mat.z = sum.mat.z.madd(m.z, weight)
+    }
+}
+
+/// `add_weighted_dq_dq_pivot`. Without `full` only the location of `co` is correct.
+@inline
+priv fn DualQuat.add(mut sum: DualQuat, quat: u64, co: blender.vec3.V3, weight: f32, full: bool) needs { std.Unsafe } {
+    let p = std.ffi.Ptr.from_raw<DualQuat>(quat)
+    let scale_weight = std.ffi.Ptr.from_raw<f32>(quat + 96).read()
+    let q = std.ffi.Ptr.from_raw<[f32; 4]>(quat).read()
+    let t = std.ffi.Ptr.from_raw<[f32; 4]>(quat + 16).read()
+
+    // Interpolate in the right direction.
+    let flipped = q[0] * sum.quat[0] + q[1] * sum.quat[1] + q[2] * sum.quat[2] + q[3] * sum.quat[3] < 0.0
+    let f = if flipped { -weight } else { weight }
+
+    if scale_weight != 0.0 {
+        let scale = p.read().scale
+        // Move the translation from the scale at the point to the dual quaternion.
+        // See: #32022, #43188, #100373.
+        let d = scale.point(co).sub(co)
+        t[0] = t[0] - 0.5 * (q[1] * d.x + q[2] * d.y + q[3] * d.z)
+        t[1] = t[1] + 0.5 * (q[0] * d.x + q[2] * d.z - q[3] * d.y)
+        t[2] = t[2] + 0.5 * (q[0] * d.y + q[3] * d.x - q[1] * d.z)
+        t[3] = t[3] + 0.5 * (q[0] * d.z + q[1] * d.y - q[2] * d.x)
+        if full {
+            // Now the matrix keeps the point where it is.
+            scale.w = scale.w.sub(d)
+            let s = scaled(scale, weight)
+            sum.scale = blender.vec3.M4 {
+                x: sum.scale.x.add(s.x),
+                xw: sum.scale.xw + s.xw,
+                y: sum.scale.y.add(s.y),
+                yw: sum.scale.yw + s.yw,
+                z: sum.scale.z.add(s.z),
+                zw: sum.scale.zw + s.zw,
+                w: sum.scale.w.add(s.w),
+                ww: sum.scale.ww + s.ww,
+            }
+            sum.scale_weight = sum.scale_weight + weight
+        }
+    }
+    for i in 0..4 {
+        sum.quat[i] = sum.quat[i] + f * q[i]
+        sum.trans[i] = sum.trans[i] + f * t[i]
+    }
+}
+
+/// `normalize_dq`
+priv fn DualQuat.normalize(mut dq: DualQuat, total: f32) {
+    let f = 1.0 / total
+    for i in 0..4 {
+        dq.quat[i] = dq.quat[i] * f
+        dq.trans[i] = dq.trans[i] * f
+    }
+    if dq.scale_weight != 0.0 {
+        // Make up for quaternions without scale.
+        let add = total - dq.scale_weight
+        if add != 0.0 {
+            dq.scale.x.x = dq.scale.x.x + add
+            dq.scale.y.y = dq.scale.y.y + add
+            dq.scale.z.z = dq.scale.z.z + add
+            dq.scale.ww = dq.scale.ww + add
+        }
+        dq.scale = scaled(dq.scale, f)
+        dq.scale_weight = 1.0
+    }
+}
+
+@derive(Copy)
+priv struct Moved {
+    co: blender.vec3.V3
+    mat: blender.rotation.M3
+}
+
+/// `mul_v3m3_dq`
+priv fn DualQuat.apply(dq: DualQuat, co: blender.vec3.V3, full: bool) -> Moved {
+    let w = dq.quat[0]
+    let x = dq.quat[1]
+    let y = dq.quat[2]
+    let z = dq.quat[3]
+    let t0 = dq.trans[0]
+    let t1 = dq.trans[1]
+    let t2 = dq.trans[2]
+    let t3 = dq.trans[3]
+    let m = blender.rotation.M3 {
+        x: blender.vec3.V3 { x: w * w + x * x - y * y - z * z, y: 2.0 * (x * y + w * z), z: 2.0 * (x * z - w * y) },
+        y: blender.vec3.V3 { x: 2.0 * (x * y - w * z), y: w * w + y * y - x * x - z * z, z: 2.0 * (y * z + w * x) },
+        z: blender.vec3.V3 { x: 2.0 * (x * z + w * y), y: 2.0 * (y * z - w * x), z: w * w + z * z - x * x - y * y },
+    }
+    let len2 = w * w + x * x + y * y + z * z
+    if len2 > 0.0 {
+        len2 = 1.0 / len2
+    }
+    let t = blender.vec3.V3 {
+        x: 2.0 * (-t0 * x + w * t1 - t2 * z + y * t3),
+        y: 2.0 * (-t0 * y + t1 * z - x * t3 + w * t2),
+        z: 2.0 * (-t0 * z + x * t2 + w * t3 - t1 * y),
+    }
+    let use_scale = dq.scale_weight != 0.0
+    let r = if use_scale { dq.scale.point(co) } else { co }
+    let mat = NO_MAT3
+    if full {
+        mat = m3_scaled(if use_scale { m3_mul(m, m3_of(dq.scale)) } else { m }, len2)
+    }
+    Moved { co: m.apply(r).add(t).scale(len2), mat }
+}
+
+// -----------------------------------------------------------------------------
+// Points.
+
+/// The sum of all bones that move a point.
+@derive(Copy)
+priv struct Mixer {
+    linear: LinearSum
+    quat: DualQuat
+}
+
+const EMPTY: Mixer = Mixer {
+    linear: LinearSum { delta: blender.vec3.ZERO, mat: NO_MAT3 },
+    quat: DualQuat { quat: [0.0; 4], trans: [0.0; 4], scale: NO_MAT, scale_weight: 0.0 },
+}
+
+@inline
+priv fn Mixer.add(mut m: Mixer, p: Params, bones: [Bone], index: u64, co: blender.vec3.V3, weight: f32, full: bool) needs { ArmatureCallbacks, std.Unsafe } {
+    if bones[index].use_segments {
+        let s = ArmatureCallbacks.segment(p.segment_fn, p.userdata, index.to_i32(), co)
+        let first = s.index.to_u64()
+        let w1 = weight * (1.0 - s.blend)
+        let w2 = weight * s.blend
+        if p.use_quats {
+            m.quat.add(bones[index].segment_quats + first * 100, co, w1, full)
+            m.quat.add(bones[index].segment_quats + (first + 1) * 100, co, w2, full)
+        } else {
+            m.linear.add(bones[index].segment_mats + (first + 1) * 64, co, w1, full)
+            m.linear.add(bones[index].segment_mats + (first + 2) * 64, co, w2, full)
+        }
+    } else if p.use_quats {
+        m.quat.add(bones[index].quat, co, weight, full)
+    } else {
+        m.linear.add(bones[index].mat, co, weight, full)
+    }
+}
+
+/// Moves a point. `previous` has the coordinates before other armature modifiers, or is empty.
+/// `mat` is a pointer to the deformation of the point, or null.
+@inline
+priv fn deform(
+    p: Params,
+    bones: [Bone],
+    group_bones: [i32],
+    dvert: blender.deform_weights.Vert,
+    use_dvert: bool,
+    use_previous: bool,
+    previous: blender.vec3.V3,
+    current: blender.vec3.V3,
+    mat: u64
+) -> blender.vec3.V3 needs { ArmatureCallbacks, std.Unsafe } {
+    let influence: f32 = 1.0
+    let previous_weight: f32 = 0.0
+    if p.mask_group != -1 && use_dvert {
+        let mask = dvert.find(p.mask_group)
+        // With several modifiers the mask is used to blend with the previous coordinates.
+        if use_previous {
+            previous_weight = if p.invert_mask { mask } else { 1.0 - mask }
+            if previous_weight == 1.0 {
+                return current
+            }
+        } else {
+            influence = if p.invert_mask { 1.0 - mask } else { mask }
+            if influence == 0.0 {
+                return current
+            }
+        }
+    }
+
+    let full = mat != 0
+    let co = p.to_armature.point(if use_previous { previous } else { current })
+    let mixer = EMPTY
+    let total: f32 = 0.0
+    let deformed = false
+    if p.use_groups && use_dvert {
+        for i in 0..dvert.num {
+            let w = dvert.at(i)
+            if w.group.to_u64() >= group_bones.len() || group_bones[w.group.to_u64()] < 0 {
+                continue
+            }
+            let bone = group_bones[w.group.to_u64()].to_u64()
+            let weight = w.weight
+            if bones[bone].multiply_envelope {
+                weight = weight * bones[bone].envelope(co)
+            }
+            if weight != 0.0 {
+                mixer.add(p, bones, bone, co, weight, full)
+                total = total + weight
+            }
+            deformed = true
+        }
+    }
+    // Use envelopes if no bone moved the point yet.
+    if !deformed {
+        for bone in 0..p.envelope_bones.to_u64() {
+            if !bones[bone].use_deform || bones[bone].weight == 0.0 {
+                continue
+            }
+            let fac = bones[bone].envelope(co)
+            if fac == 0.0 {
+                continue
+            }
+            let weight = fac * bones[bone].weight
+            mixer.add(p, bones, bone, co, weight, full)
+            total = total + weight
+        }
+    }
+
+    if total > 0.0001 {
+        let local = NO_MAT3
+        if p.use_quats {
+            mixer.quat.normalize(total)
+            let moved = mixer.quat.apply(co, full)
+            co = co.add(moved.co.sub(co).scale(influence))
+            // The quaternion already corrected the scale.
+            local = moved.mat
+        } else {
+            let f = influence / total
+            co = co.add(mixer.linear.delta.scale(f))
+            local = m3_scaled(mixer.linear.mat, f)
+        }
+        if full {
+            let old = std.ffi.Ptr.from_raw<blender.rotation.M3>(mat).read()
+            let new = m3_mul(m3_mul(m3_mul(m3_of(p.from_armature), local), m3_of(p.to_armature)), old)
+            std.ffi.MutPtr.from_raw<blender.rotation.M3>(mat).write(new)
+        }
+    }
+
+    let result = p.from_armature.point(co)
+    if use_previous {
+        return result.scale(1.0 - previous_weight).add(current.scale(previous_weight))
+    }
+    result
+}
+
+// -----------------------------------------------------------------------------
+// C++ interface.
+
+@export("bld_armature_deform_envelope")
+pub fn c_envelope(co: blender.vec3.V3, head: blender.vec3.V3, tail: blender.vec3.V3, radius_head: f32, radius_tail: f32, falloff: f32) -> f32 {
+    envelope(co, head, tail, radius_head, radius_tail, falloff)
+}
+
+/// `group_bones` has the bone of each vertex group, or -1. `previous` can be empty.
+/// Points without an item in `deform_verts` aren't in any group. `mats` is a `float3x3 *` or null.
+@export("bld_armature_deform_points")
+pub fn c_points(
+    p: Params,
+    bones: [Bone],
+    group_bones: [i32],
+    deform_verts: [blender.deform_weights.Vert],
+    previous: [blender.vec3.V3],
+    mats: u64,
+    mut coords: [blender.vec3.V3]
+) {
+    let use_previous = previous.len() != 0
+    let no_vert = blender.deform_weights.Vert { weights: 0, num: 0, flag: 0 }
+    provide { std.Unsafe } {
+        provide { ArmatureCallbacks } {
+            for i in 0..coords.len() {
+                let use_dvert = i < deform_verts.len()
+                coords[i] = deform(
+                    p,
+                    bones,
+                    group_bones,
+                    if use_dvert { deform_verts[i] } else { no_vert },
+                    use_dvert,
+                    use_previous,
+                    if use_previous { previous[i] } else { blender.vec3.ZERO },
+                    coords[i],
+                    if mats != 0 { mats + i * 36 } else { 0 }
+                )
+            }
+        }
+    }
+}
