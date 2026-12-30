@@ -248,8 +248,14 @@ priv fn derive_loop(
     mut out: [Complex]
 ) {
     // Displacements multiply by `-i * -scale * chop`, Jacobians by `-chop`, normals by `-i`.
-    let push = ((-scale).to_f64() * chop.to_f64()).to_f32().to_f64()
-    let chop_d = -chop.to_f64()
+    let push = (scale.to_f64() * chop.to_f64()).to_f32().to_f64()
+    let factor = if what == NORMAL_X || what == NORMAL_Z {
+        Complex { re: 0.0, im: -1.0 }
+    } else if what == DISP_X || what == DISP_Z {
+        Complex { re: 0.0, im: push }
+    } else {
+        Complex { re: -chop.to_f64(), im: 0.0 }
+    }
     let stride = kz.len() / 2 + 1
     for i in 0..kx.len() {
         let x = kx[i]
@@ -262,19 +268,10 @@ priv fn derive_loop(
             let h = hs[j]
             let kk = ks[j]
             let z = zs[j]
-            let re: f64 = 0.0
-            let im: f64 = 0.0
+            // The products with zero decide the sign of a zero.
+            let re = factor.re * h.re - factor.im * h.im
+            let im = factor.re * h.im + factor.im * h.re
             let f: f32 = normal_k
-            if what == NORMAL_X || what == NORMAL_Z {
-                re = h.im
-                im = -h.re
-            } else if what == DISP_X || what == DISP_Z {
-                re = push * h.im
-                im = -(push * h.re)
-            } else {
-                re = chop_d * h.re
-                im = chop_d * h.im
-            }
             if what == DISP_X {
                 f = x / kk
             } else if what == DISP_Z {
