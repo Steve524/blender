@@ -1,0 +1,63 @@
+// SPDX-FileCopyrightText: 2004 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// Pixels for the effects in this folder. Byte pixels have straight alpha, float pixels have
+// premultiplied alpha. Same math as `load_premul_pixel` and `store_premul_pixel` in `effects.hh`.
+
+namespace blender.seq
+
+@repr(C)
+@derive(Copy)
+pub struct F4 {
+    r: f32
+    g: f32
+    b: f32
+    a: f32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct B4 {
+    r: u8
+    g: u8
+    b: u8
+    a: u8
+}
+
+/// 0..1 to 0..255, rounded. `to_u8` clamps.
+@inline(always)
+pub fn unit_to_byte(v: f32) -> u8 { (255.0 * v + 0.5).to_u8() }
+
+/// Pixels per block, for loops that need a value per channel.
+pub const BLOCK: u64 = 64
+
+/// `value` for the three color channels, and 0 for alpha. With that, blending changes nothing, so
+/// one flat loop can handle all four channels. That is what fits vectors.
+@inline(always)
+pub fn spread(mut channels: [i32], pixel: u64, value: i32) {
+    let at = pixel * 4
+    channels[at] = value
+    channels[at + 1] = value
+    channels[at + 2] = value
+    channels[at + 3] = 0
+}
+
+@inline(always)
+pub fn B4.to_premul(c: B4) -> F4 {
+    let alpha = c.a.to_f32() * (1.0 / 255.0)
+    let fac = alpha * (1.0 / 255.0)
+    F4 { r: c.r.to_f32() * fac, g: c.g.to_f32() * fac, b: c.b.to_f32() * fac, a: alpha }
+}
+
+@inline(always)
+pub fn F4.to_straight(c: F4) -> B4 {
+    let f: f32 = if c.a == 0.0 || c.a == 1.0 { 1.0 } else { 1.0 / c.a }
+    B4 { r: unit_to_byte(c.r * f), g: unit_to_byte(c.g * f), b: unit_to_byte(c.b * f), a: unit_to_byte(c.a) }
+}
+
+/// `x * fx + y * fy`.
+@inline(always)
+pub fn F4.mix(x: F4, fx: f32, y: F4, fy: f32) -> F4 {
+    F4 { r: x.r * fx + y.r * fy, g: x.g * fx + y.g * fy, b: x.b * fx + y.b * fy, a: x.a * fx + y.a * fy }
+}
