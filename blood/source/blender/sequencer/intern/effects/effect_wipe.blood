@@ -1,0 +1,266 @@
+// SPDX-FileCopyrightText: 2024 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/sequencer/intern/effects/effect_wipe.cc@26a5c41fb77872eaf3aee9c4da26c67da3a7d83a
+
+namespace blender.effect_wipe
+
+// `eEffectWipeType` in `DNA_sequence_types.h`.
+const SINGLE: i32 = 0
+const DOUBLE: i32 = 1
+const IRIS: i32 = 2
+const CLOCK: i32 = 3
+
+/// The settings of a wipe, from `WipeVars`.
+@repr(C)
+@derive(Copy)
+pub struct Settings {
+    kind: i32
+    width: i32
+    height: i32
+    edge_width: f32
+    angle: f32
+    fac: f32
+    forward: bool
+}
+
+@derive(Copy)
+priv struct V2 {
+    x: f32
+    y: f32
+}
+
+priv fn V2.scale(a: V2, f: f32) -> V2 { V2 { x: a.x * f, y: a.y * f } }
+
+@inline(always)
+priv fn V2.sub(a: V2, b: V2) -> V2 { V2 { x: a.x - b.x, y: a.y - b.y } }
+
+@inline(always)
+priv fn V2.dot(a: V2, b: V2) -> f32 { a.x * b.x + a.y * b.y }
+
+/// Everything about a wipe that is the same for all pixels.
+@derive(Copy)
+priv struct Wipe {
+    size: V2
+    /// A point on the wipe line.
+    pos: V2
+    /// Normal of the single or double wipe line.
+    normal: V2
+    blend_width_inv: f32
+    iris_dist: f32
+    /// Smallest and largest clock angle.
+    clock_min: f32
+    clock_max: f32
+    clock_inv: f32
+}
+
+priv fn safe_inverse(v: f32) -> f32 {
+    if v == 0.0 { 0.0 } else { 1.0 / v }
+}
+
+@overflow(wrap)
+priv fn Wipe.new(s: Settings) -> Wipe {
+    let size = V2 { x: s.width.to_f32(), y: s.height.to_f32() }
+    // `fac` when going forward, and how much is left.
+    let along: f32 = if s.forward { s.fac } else { 1.0 - s.fac }
+    let left: f32 = if s.forward { 1.0 - s.fac } else { s.fac }
+
+    let pos = V2 { x: 0.0, y: 0.0 }
+    if s.kind == SINGLE {
+        // The line moves along the image diagonal, or the other one when the angle is negative.
+        pos = size.scale(along)
+        if s.angle < 0.0 {
+            pos.x = size.x - pos.x
+        }
+    }
+    if s.kind == DOUBLE {
+        // From the center along the diagonal. The other line mirrors this one.
+        let offset = size.scale(left).scale(0.5)
+        if s.angle < 0.0 {
+            offset.x = -offset.x
+        }
+        pos = V2 { x: size.x * 0.5 + offset.x, y: size.y * 0.5 + offset.y }
+    }
+
+    // The angle is negative to match how it always was.
+    let normal = V2 { x: -std.f32.sin(-s.angle), y: std.f32.cos(-s.angle) }
+
+    let blend_width = s.edge_width * ((s.width + s.height).to_f32() / 2.0)
+    if s.kind == DOUBLE || s.kind == IRIS {
+        blend_width *= 0.5
+    }
+    if s.kind == SINGLE || s.kind == DOUBLE {
+        // No blend zone at the start and end.
+        let from_start = s.fac * size.y
+        if from_start < blend_width {
+            blend_width = from_start
+        }
+        let to_end = size.y - s.fac * size.y
+        if to_end < blend_width {
+            blend_width = to_end
+        }
+    }
+
+    let iris = size.scale(0.5).scale(left)
+
+    let full: f32 = 2.0 * std.f32.PI
+    let angle_now = full * left
+    let angle_width = s.edge_width * std.f32.PI
+    let clock_min = angle_now - angle_width * along
+    if clock_min < 0.0 {
+        clock_min = 0.0
+    }
+    let clock_max = angle_now + angle_width * left
+    if full < clock_max {
+        clock_max = full
+    }
+    Wipe {
+        size,
+        pos,
+        normal,
+        blend_width_inv: safe_inverse(blend_width),
+        iris_dist: iris.dot(iris).sqrt(),
+        clock_min,
+        clock_max,
+        clock_inv: safe_inverse(clock_max - clock_min),
+    }
+}
+
+@inline(always)
+priv fn band(dist: f32, width_inv: f32) -> f32 {
+    if width_inv == 0.0 {
+        if dist < 0.0 { 0.0 } else { 1.0 }
+    } else {
+        dist * width_inv + 0.5
+    }
+}
+
+/// `atan2` as 0 to 2 pi, off by at most 0.006.
+@inline(always)
+priv fn rough_angle(p: V2) -> f32 {
+    let ax = p.x.abs()
+    let ay = p.y.abs()
+    let small: f32 = if ax < ay { ax } else { ay }
+    let large: f32 = if ax < ay { ay } else { ax }
+    let z = small / large
+    let a = z * (0.9724 - 0.1919 * z * z)
+    let b: f32 = if ax < ay { 0.5 * std.f32.PI - a } else { a }
+    let c: f32 = if p.x < 0.0 { std.f32.PI - b } else { b }
+    if p.y < 0.0 { 2.0 * std.f32.PI - c } else { c }
+}
+
+/// How much of the first image shows at `p`, when going forward.
+@inline(always)
+priv fn Wipe.blend_at(w: Wipe, kind: i32, p: V2) -> f32 {
+    match kind {
+        SINGLE => band(p.sub(w.pos).dot(w.normal), w.blend_width_inv),
+        DOUBLE => {
+            let d1 = p.sub(w.pos).dot(V2 { x: -w.normal.x, y: -w.normal.y })
+            let d2 = p.sub(w.size.sub(w.pos)).dot(w.normal)
+            band(if d2 < d1 { d2 } else { d1 }, w.blend_width_inv)
+        }
+        CLOCK => {
+            let offset = p.sub(w.size.scale(0.5))
+            if offset.dot(offset) < 0.001 {
+                return 0.0
+            }
+            // Most pixels are far from the blend zone, there a rough angle is enough.
+            let rough = rough_angle(offset)
+            if rough < w.clock_min - 0.01 {
+                return 1.0
+            }
+            if rough > w.clock_max + 0.01 {
+                return 0.0
+            }
+            let angle = std.f32.atan2(offset.y, offset.x)
+            if angle < 0.0 {
+                angle += 2.0 * std.f32.PI
+            }
+            if angle < w.clock_min {
+                1.0
+            } else if angle > w.clock_max {
+                0.0
+            } else {
+                (w.clock_max - angle) * w.clock_inv
+            }
+        }
+        IRIS => {
+            let d = p.sub(w.size.scale(0.5))
+            band(w.iris_dist - d.dot(d).sqrt(), w.blend_width_inv)
+        }
+        _ => 0.0,
+    }
+}
+
+/// Fills rows from `first` on. The slices hold only those rows.
+pub fn wipe_byte(s: Settings, first: i32, src1: [blender.seq.B4], src2: [blender.seq.B4], mut dst: [blender.seq.B4]) {
+    let w = Wipe.new(s)
+    let width = s.width.to_u64()
+    let n = dst.len()
+    let s1 = src1[..n]
+    let s2 = src2[..n]
+    let y = first
+    let start: u64 = 0
+    while start < n {
+        let fy = y.to_f32()
+        for x in 0..width {
+            let i = start + x
+            let blend = w.blend_at(s.kind, V2 { x: x.to_f32(), y: fy })
+            if !s.forward {
+                blend = 1.0 - blend
+            }
+            if blend <= 0.0 {
+                // Only read the image that shows. For large images, memory is the limit.
+                dst[i] = s2[i]
+            } else if blend >= 1.0 {
+                dst[i] = s1[i]
+            } else {
+                dst[i] = s1[i].to_premul().mix(blend, s2[i].to_premul(), 1.0 - blend).to_straight()
+            }
+        }
+        start += width
+        y += 1
+    }
+}
+
+/// Fills rows from `first` on. The slices hold only those rows.
+pub fn wipe_float(s: Settings, first: i32, src1: [blender.seq.F4], src2: [blender.seq.F4], mut dst: [blender.seq.F4]) {
+    let w = Wipe.new(s)
+    let width = s.width.to_u64()
+    let n = dst.len()
+    let s1 = src1[..n]
+    let s2 = src2[..n]
+    let y = first
+    let start: u64 = 0
+    while start < n {
+        let fy = y.to_f32()
+        for x in 0..width {
+            let i = start + x
+            let blend = w.blend_at(s.kind, V2 { x: x.to_f32(), y: fy })
+            if !s.forward {
+                blend = 1.0 - blend
+            }
+            if blend <= 0.0 {
+                // Only read the image that shows. For large images, memory is the limit.
+                dst[i] = s2[i]
+            } else if blend >= 1.0 {
+                dst[i] = s1[i]
+            } else {
+                dst[i] = s1[i].mix(blend, s2[i], 1.0 - blend)
+            }
+        }
+        start += width
+        y += 1
+    }
+}
+
+@export("bld_effect_wipe_byte")
+pub fn export_wipe_byte(s: Settings, first: i32, src1: [blender.seq.B4], src2: [blender.seq.B4], mut dst: [blender.seq.B4]) {
+    wipe_byte(s, first, src1, src2, mut dst)
+}
+
+@export("bld_effect_wipe_float")
+pub fn export_wipe_float(s: Settings, first: i32, src1: [blender.seq.F4], src2: [blender.seq.F4], mut dst: [blender.seq.F4]) {
+    wipe_float(s, first, src1, src2, mut dst)
+}
