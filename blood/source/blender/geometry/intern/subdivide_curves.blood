@@ -66,13 +66,28 @@ priv fn interpolate_segment(from: [f32; 4], to: [f32; 4], size: u64, start: u64,
     }
     let step = 1.0 / n.to_f32()
     let at = start + size
+    let a = std.simd.f32x4.from_array(from)
+    let b = std.simd.f32x4.from_array(to)
     for i in 1..n {
         let t = i.to_i32().to_f32() * step
-        let rest = 1.0 - t
-        for k in 0..size {
-            dst[at + k] = from[k] * rest + to[k] * t
+        if size >= 3 && at + 4 <= dst.len() {
+            // For three floats, the fourth is replaced by the next value.
+            let mixed_a = std.simd.f32x4.mul(a, std.simd.f32x4.splat(1.0 - t))
+            let mixed_b = std.simd.f32x4.mul(b, std.simd.f32x4.splat(t))
+            std.simd.f32x4.store_slice(std.simd.f32x4.add(mixed_a, mixed_b), mut dst, at)
+        } else {
+            put_mix(from, to, t, size, mut dst[at..at + size])
         }
         at += size
+    }
+}
+
+/// `dst` is a single value, so that its bounds are only checked once.
+@inline(always)
+priv fn put_mix(from: [f32; 4], to: [f32; 4], t: f32, size: u64, mut dst: [f32]) {
+    let rest = 1.0 - t
+    for k in 0..size {
+        dst[k] = from[k] * rest + to[k] * t
     }
 }
 

@@ -152,9 +152,9 @@ static bke::CurvesGeometry convert_curves_to_bezier(const bke::CurvesGeometry &s
                        BLD_SPAN(src_points_by_curve.data()),
                        BLD_SPAN(dst_points_by_curve.data()),
                        BLD_BOOLS(src_cyclic),
-                       BLD_FLOAT3(src_positions),
-                       BLD_FLOAT3_MUT(dst_handles_l.slice(points)),
-                       BLD_FLOAT3_MUT(dst_handles_r.slice(points)));
+                       BLD_SPAN(blood::as_floats(GSpan(src_positions))),
+                       BLD_SPAN(blood::as_floats(GMutableSpan(dst_handles_l.slice(points)))),
+                       BLD_SPAN(blood::as_floats(GMutableSpan(dst_handles_r.slice(points)))));
                  });
 
     for (bke::AttributeTransferData &attribute : generic_attributes) {
@@ -368,7 +368,7 @@ static bke::CurvesGeometry convert_curves_to_nurbs(const bke::CurvesGeometry &sr
                        BLD_SPAN(src_points_by_curve.data()),
                        BLD_SPAN(dst_points_by_curve.data()),
                        BLD_BOOLS(cyclic),
-                       BLD_FLOAT3(src_positions),
+                       BLD_SPAN(blood::as_floats(GSpan(src_positions))),
                        BLD_FLOAT3_MUT(dst_positions.slice(points)));
                  });
 

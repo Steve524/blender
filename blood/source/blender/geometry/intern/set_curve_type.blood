@@ -110,53 +110,71 @@ priv fn catmull_rom_end(position: [f32; 3], previous: [f32; 3], next: [f32; 3]) 
     }
 }
 
-@inline(always)
-priv fn catmull_rom_inner(position: [f32; 3], previous: [f32; 3], next: [f32; 3]) -> Handles {
-    // Subtracting the same offset would give zeros another sign.
-    let back = blender.curve_math.scale(blender.curve_math.sub(previous, next), HANDLE_FACTOR)
-    let forward = blender.curve_math.scale(blender.curve_math.sub(next, previous), HANDLE_FACTOR)
-    Handles {
-        left: blender.curve_math.add(position, back),
-        right: blender.curve_math.add(position, forward)
+/// The handles of all points that have two neighbors. This is the same for every float, so the
+/// slices are of floats: the values of the points, and of the ones before and after them.
+@overflow(wrap)
+priv fn catmull_rom_inner(points: [f32], before: [f32], after: [f32], mut left: [f32], mut right: [f32]) {
+    let n = points.len()
+    let factor = std.simd.f32x4.splat(HANDLE_FACTOR)
+    let i = 0u64
+    while i + 4 <= n {
+        let point = std.simd.f32x4.load_slice(points, i)
+        let a = std.simd.f32x4.load_slice(before, i)
+        let b = std.simd.f32x4.load_slice(after, i)
+        // Subtracting the same offset would give zeros another sign.
+        let back = std.simd.f32x4.mul(std.simd.f32x4.sub(a, b), factor)
+        let forward = std.simd.f32x4.mul(std.simd.f32x4.sub(b, a), factor)
+        std.simd.f32x4.store_slice(std.simd.f32x4.add(point, back), mut left, i)
+        std.simd.f32x4.store_slice(std.simd.f32x4.add(point, forward), mut right, i)
+        i += 4
+    }
+    while i < n {
+        left[i] = points[i] + (before[i] - after[i]) * HANDLE_FACTOR
+        right[i] = points[i] + (after[i] - before[i]) * HANDLE_FACTOR
+        i += 1
     }
 }
 
-/// Writes the handles of a curve. They start at `at`.
-@inline(always)
-priv fn catmull_rom_handles(
-    points: [[f32; 3]],
-    cyclic: bool,
-    at: u64,
-    mut left: [[f32; 3]],
-    mut right: [[f32; 3]]
-) {
-    let last = points.len() - 1
+@inline
+priv fn point_at(floats: [f32], i: u64) -> [f32; 3] { [floats[i * 3], floats[i * 3 + 1], floats[i * 3 + 2]] }
+
+@inline
+priv fn put_point(point: [f32; 3], i: u64, mut floats: [f32]) {
+    floats[i * 3] = point[0]
+    floats[i * 3 + 1] = point[1]
+    floats[i * 3 + 2] = point[2]
+}
+
+/// Writes the handles of a curve. All slices have three floats for each of its points.
+priv fn catmull_rom_handles(points: [f32], cyclic: bool, mut left: [f32], mut right: [f32]) {
+    let n = points.len()
+    let last = n / 3 - 1
+    let start = point_at(points, 0)
     if last == 0 {
-        left[at] = points[0]
-        right[at] = points[0]
+        put_point(start, 0, mut left)
+        put_point(start, 0, mut right)
         return
     }
-    let first = catmull_rom_end(points[0], points[if cyclic { last } else { 0 }], points[1])
-    left[at] = first.left
-    right[at] = first.right
-    let previous = points[0]
-    let position = points[1]
-    let to = at + 1
-    for i in 1..last {
-        let next = points[i + 1]
-        let handles = catmull_rom_inner(position, previous, next)
-        left[to] = handles.left
-        right[to] = handles.right
-        previous = position
-        position = next
-        to += 1
+    let end = point_at(points, last)
+    let first = catmull_rom_end(start, if cyclic { end } else { start }, point_at(points, 1))
+    put_point(first.left, 0, mut left)
+    put_point(first.right, 0, mut right)
+    if last > 1 {
+        catmull_rom_inner(
+            points[3..n - 3],
+            points[0..n - 6],
+            points[6..n],
+            mut left[3..n - 3],
+            mut right[3..n - 3]
+        )
     }
-    let end = catmull_rom_end(points[last], points[last - 1], points[if cyclic { 0 } else { last }])
-    left[to] = end.left
-    right[to] = end.right
+    let final = catmull_rom_end(end, point_at(points, last - 1), if cyclic { start } else { end })
+    put_point(final.left, last, mut left)
+    put_point(final.right, last, mut right)
 }
 
-/// The results are only for the points from the first to the last curve.
+/// The results are only for the points from the first to the last curve. All positions are three
+/// floats for each point.
 @export("bld_set_curve_type_catmull_rom_to_bezier")
 pub fn export_catmull_rom_to_bezier(
     curves: [i16],
@@ -164,15 +182,20 @@ pub fn export_catmull_rom_to_bezier(
     src_offsets: [i32],
     dst_offsets: [i32],
     cyclic: [u8],
-    positions: [[f32; 3]],
-    mut left: [[f32; 3]],
-    mut right: [[f32; 3]]
+    positions: [f32],
+    mut left: [f32],
+    mut right: [f32]
 ) {
     for index in curves {
         let curve = part.base + index.to_u64()
         let src = blender.curve_math.range_of(src_offsets, curve)
-        let at = part.range_of(dst_offsets, curve).start
-        catmull_rom_handles(positions[src.start..src.end], cyclic[curve] != 0, at, mut left, mut right)
+        let dst = part.range_of(dst_offsets, curve)
+        catmull_rom_handles(
+            positions[src.start * 3..src.end * 3],
+            cyclic[curve] != 0,
+            mut left[dst.start * 3..dst.end * 3],
+            mut right[dst.start * 3..dst.end * 3]
+        )
     }
 }
 
@@ -184,25 +207,26 @@ pub fn export_catmull_rom_to_points(
     src_offsets: [i32],
     dst_offsets: [i32],
     cyclic: [u8],
-    positions: [[f32; 3]],
+    positions: [f32],
     mut result: [[f32; 3]]
 ) {
-    let left: Vec<[f32; 3]> = []
-    let right: Vec<[f32; 3]> = []
+    let left: Vec<f32> = []
+    let right: Vec<f32> = []
     for index in curves {
         let curve = part.base + index.to_u64()
         let src = blender.curve_math.range_of(src_offsets, curve)
-        while left.len() < src.len() {
-            left.push([0.0, 0.0, 0.0])
-            right.push([0.0, 0.0, 0.0])
+        let size = src.len() * 3
+        while left.len() < size {
+            left.push(0.0)
+            right.push(0.0)
         }
-        let points = positions[src.start..src.end]
-        catmull_rom_handles(points, cyclic[curve] != 0, 0, mut left, mut right)
+        let points = positions[src.start * 3..src.end * 3]
+        catmull_rom_handles(points, cyclic[curve] != 0, mut left[0..size], mut right[0..size])
         let at = part.range_of(dst_offsets, curve).start
-        for i in 0..points.len() {
-            result[at] = left[i]
-            result[at + 1] = points[i]
-            result[at + 2] = right[i]
+        for i in 0..src.len() {
+            result[at] = point_at(left, i)
+            result[at + 1] = point_at(points, i)
+            result[at + 2] = point_at(right, i)
             at += 3
         }
     }
