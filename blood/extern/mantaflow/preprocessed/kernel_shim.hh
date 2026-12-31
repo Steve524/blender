@@ -200,33 +200,41 @@ struct CellReduce : public KernelBase {
   }
 };
 
-/** Loops over all cells like #IndexKernel, and adds up a result like #CellReduce. */
-struct IndexSum : public KernelBase {
-  template<typename Fn> struct Body {
+/** Loops over all cells like #IndexKernel, and collects a result like #CellReduce. */
+struct IndexReduce : public KernelBase {
+  template<typename Result, typename Fn, typename Join> struct Body {
+    const Result &start;
     const Fn &fn;
-    double sum = 0.0;
+    const Join &join_results;
+    Result result;
 
-    Body(const Fn &fn) : fn(fn) {}
-    Body(Body &o, tbb::split) : fn(o.fn) {}
+    Body(const Result &start, const Fn &fn, const Join &join_results)
+        : start(start), fn(fn), join_results(join_results), result(start)
+    {
+    }
+    Body(Body &o, tbb::split) : Body(o.start, o.fn, o.join_results) {}
     void operator()(const tbb::blocked_range<IndexInt> &r)
     {
-      sum = fn(size_t(r.begin()), size_t(r.end() - r.begin()), sum);
+      result = fn(size_t(r.begin()), size_t(r.end() - r.begin()), result);
     }
     void join(const Body &o)
     {
-      sum += o.sum;
+      result = join_results(result, o.result);
     }
   };
 
-  IndexSum(const GridBase &grid) : KernelBase(&grid, 0) {}
+  IndexReduce(const GridBase &grid) : KernelBase(&grid, 0) {}
 
-  template<typename Fn> static double run(const char *name, const GridBase &grid, const Fn &fn)
+  /** `fn` gets the result so far, and returns the one with a part of the cells in it. */
+  template<typename Result, typename Fn, typename Join>
+  static Result run(
+      const char *name, const GridBase &grid, const Result &start, const Fn &fn, const Join &join)
   {
-    const IndexSum base(grid);
+    const IndexReduce base(grid);
     debMsg("Executing kernel " << name << " ", 3);
-    Body<Fn> body(fn);
+    Body<Result, Fn, Join> body(start, fn, join);
     tbb::parallel_reduce(tbb::blocked_range<IndexInt>(0, base.size), body);
-    return body.sum;
+    return body.result;
   }
 };
 

@@ -121,10 +121,14 @@ void ApplyPreconditionMultigrid(GridMg *pMG, Grid<Real> &dst, Grid<Real> &Var1)
 
 static double GridDotProduct(const Grid<Real> &a, const Grid<Real> &b)
 {
-  return IndexSum::run(
-      "GridDotProduct", a, [&](const size_t begin, const size_t num, const double sum) {
+  return IndexReduce::run(
+      "GridDotProduct",
+      a,
+      0.0,
+      [&](const size_t begin, const size_t num, const double sum) {
         return bld_conjugategrad_dot(PART(a), PART(b), sum);
-      });
+      },
+      [](const double a, const double b) { return a + b; });
 }
 
 //! Kernel: update search vector
