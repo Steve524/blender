@@ -8,7 +8,7 @@ Tracks which upstream files are ported to Blood, and which ports are out of date
 
 A port names the upstream file and the exact version it was written from:
 
-    // port-of: source/blender/blenlib/intern/easing.cc@<git blob id>
+    // port-of: source/blender/blenlib/intern/astar.cc@<git blob id>
 
 A port that also copies a few things from another upstream file, such as constants or helpers,
 names that file with `port-uses:` instead. It is checked for changes, but not counted as ported.

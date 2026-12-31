@@ -5,12 +5,12 @@ in place, unedited. The build uses a port instead of its C++ file when one exist
 
 ## How it fits together
 
-For the upstream file `source/blender/blenlib/intern/easing.cc`:
+For the upstream file `source/blender/blenlib/intern/astar.cc`:
 
 | File | Job |
 |---|---|
-| `blood/source/blender/blenlib/intern/easing.blood` | The code, in Blood |
-| `blood/source/blender/blenlib/intern/easing.shim.cc` | Gives C++ callers the same functions as before, and calls Blood |
+| `blood/source/blender/blenlib/intern/astar.blood` | The code, in Blood |
+| `blood/source/blender/blenlib/intern/astar.shim.cc` | Gives C++ callers the same functions as before, and calls Blood |
 
 All `.blood` files build into one shared library, `blender_blood`. `blender_add_lib` swaps
 in the shim wherever one exists, so no `CMakeLists.txt` needs editing to add a port.
