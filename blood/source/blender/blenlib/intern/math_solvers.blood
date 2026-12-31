@@ -53,37 +53,96 @@ priv fn M3.inverse(m: M3) -> Option<M3> {
     })
 }
 
-/// Thomas algorithm. Ignores `a[0]` and `c[n - 1]`. All inputs have the same length, not zero.
-/// `row` holds two values per input. The answer ends up in its second half.
-pub fn tridiagonal(a: [f32], b: [f32], c: [f32], d: [f32], mut row: [f64]) -> bool {
+/// The first half of the Thomas algorithm. Ignores `a[0]` and `c[n - 1]`. All arrays have the same length, not
+/// zero. `rows` gets a factor for each input, then their right sides. The last one is the last value of the answer.
+@inline
+priv fn eliminate(a: [f32], b: [f32], c: [f32], d: [f32], mut rows: [f64]) {
     let n = d.len()
     let c_prev = c[0].to_f64() / b[0].to_f64()
     let d_prev = d[0].to_f64() / b[0].to_f64()
-    row[0] = c_prev
-    row[n] = d_prev
+    rows[0] = c_prev
+    rows[n] = d_prev
     for i in 1..n {
         let ai = a[i].to_f64()
         let denum = b[i].to_f64() - ai * c_prev
         c_prev = c[i].to_f64() / denum
-        row[i] = c_prev
+        rows[i] = c_prev
         // `black_box` keeps LLVM from packing both rows in one vector, which is 50% slower.
-        d_prev = (d[i].to_f64() - ai.black_box() * d_prev) / denum.black_box()
-        row[n + i] = d_prev
+        d_prev = (d[i].to_f64() - ai * d_prev) / denum.black_box()
+        rows[n + i] = d_prev
     }
-    let x = d_prev
+}
+
+/// Thomas algorithm. Writes the answer to `r_x`, which may be the same memory as an input, so nothing reads those once it
+/// is written.
+priv fn solve_into(a: [f32], b: [f32], c: [f32], d: [f32], r_x: std.ffi.MutPtr<f32>) -> bool needs { std.Unsafe } {
+    let n = d.len()
+    let rows = Vec.filled<f64>(n * 2, 0.0)
+    eliminate(a, b, c, d, mut rows)
     let i = n - 1
+    let x = rows[n + i]
+    r_x.write_at(i, x.to_f32())
     while i > 0 {
         i -= 1
-        x = row[n + i] - row[i] * x
-        row[n + i] = x
+        x = rows[n + i] - rows[i] * x
+        r_x.write_at(i, x.to_f32())
     }
     x.is_finite()
+}
+
+/// The Thomas algorithm for two right sides at once: `d`, and the ends of a cyclic system, which are
+/// `first`, zeros and `last`. The matrix is only factored once, so this costs little more than
+/// one answer. `row` holds the factors, then pairs of the answer for the ends and for `d`.
+/// Returns whether each answer is finite.
+priv fn tridiagonal_cyclic(
+    a: [f32]
+    b: [f32]
+    c: [f32]
+    d: [f32]
+    first: f32
+    last: f32
+    mut row: [f64]
+) -> [bool; 2] {
+    let n = d.len()
+    let end = n - 1
+    // The first and last value on the diagonal are different from `b`.
+    let diagonal = (b[0] - first).to_f64()
+    let c_prev = c[0].to_f64() / diagonal
+    let e_prev = first.to_f64() / diagonal
+    let d_prev = d[0].to_f64() / diagonal
+    row[0] = c_prev
+    row[n] = e_prev
+    row[n + 1] = d_prev
+    for i in 1..n {
+        let ai = a[i].to_f64()
+        let bi = if i == end { b[i] - last } else { b[i] }
+        let e = if i == end { last.to_f64() } else { 0.0 }
+        let denum = bi.to_f64() - ai * c_prev
+        c_prev = c[i].to_f64() / denum
+        e_prev = (e - ai * e_prev) / denum
+        d_prev = (d[i].to_f64() - ai * d_prev) / denum
+        row[i] = c_prev
+        row[n + i * 2] = e_prev
+        row[n + i * 2 + 1] = d_prev
+    }
+    let i = end
+    while i > 0 {
+        i -= 1
+        let ci = row[i]
+        e_prev = row[n + i * 2] - ci * e_prev
+        d_prev = row[n + i * 2 + 1] - ci * d_prev
+        row[n + i * 2] = e_prev
+        row[n + i * 2 + 1] = d_prev
+    }
+    [e_prev.is_finite(), d_prev.is_finite()]
 }
 
 /// Where the answer is in the rows that were used to calculate it.
 priv struct Answer {
     row: Vec<f64>
     first: u64
+    /// Distance between two values.
+    step: u64
     /// Cyclic systems have something to subtract from it, multiplied with `factor`.
     adjust: u64
     factor: f32
@@ -91,11 +150,20 @@ priv struct Answer {
     is_finite: bool
 }
 
+/// Thomas algorithm.
 priv fn solve(a: [f32], b: [f32], c: [f32], d: [f32]) -> Answer {
     let n = d.len()
-    let row = Vec.filled<f64>(n * 2, 0.0)
-    let is_finite = tridiagonal(a, b, c, d, mut row.view_of_mut())
-    Answer { row, first: n, adjust: 0, factor: 0.0, is_adjusted: false, is_finite }
+    let rows = Vec.filled<f64>(n * 2, 0.0)
+    eliminate(a, b, c, d, mut rows)
+    let x = rows[n * 2 - 1]
+    let row = Vec.filled<f64>(n, x)
+    let i = n - 1
+    while i > 0 {
+        i -= 1
+        x = rows[n + i] - rows[i] * x
+        row[i] = x
+    }
+    Answer { row, first: 0, step: 1, adjust: 0, factor: 0.0, is_adjusted: false, is_finite: x.is_finite() }
 }
 
 /// The largest magnitude that rounds to zero as `f32` (2^-150).
@@ -117,7 +185,7 @@ priv fn solve_cyclic(a: [f32], b: [f32], c: [f32], d: [f32]) -> Answer {
     if n == 1 {
         let x = d[0] / (a[0] + b[0] + c[0])
         let row = Vec.filled<f64>(1, x.to_f64())
-        return Answer { row, first: 0, adjust: 0, factor: 0.0, is_adjusted: false, is_finite: x.is_finite() }
+        return Answer { row, first: 0, step: 1, adjust: 0, factor: 0.0, is_adjusted: false, is_finite: x.is_finite() }
     }
     if n == 2 {
         let a2: [f32; 2] = [0.0, a[1] + c[1]]
@@ -130,28 +198,18 @@ priv fn solve_cyclic(a: [f32], b: [f32], c: [f32], d: [f32]) -> Answer {
         return solve(a, b, c, d)
     }
 
-    // The matching system that is not cyclic.
-    let b2 = Vec.with_capacity<f32>(n)
-    for v in b {
-        b2.push(v)
+    let row = Vec.filled<f64>(n * 3, 0.0)
+    let finite = tridiagonal_cyclic(a, b, c, d, a0, cn, mut row.view_of_mut())
+    // The caller's memory doesn't change if the first one fails.
+    if !finite[0] {
+        return Answer { row: Vec.new(), first: 0, step: 2, adjust: 0, factor: 0.0, is_adjusted: false, is_finite: false }
     }
-    b2[0] = b2[0] - a0
-    b2[n - 1] = b2[n - 1] - cn
-    let ends = Vec.filled<f32>(n, 0.0)
-    ends[0] = a0
-    ends[n - 1] = cn
-
-    let row = Vec.filled<f64>(n * 4, 0.0)
-    // The caller's memory doesn't change if this fails.
-    if !tridiagonal(a, b2, c, ends, mut row.slice_mut(0, n * 2)) {
-        return Answer { row: Vec.new(), first: 0, adjust: 0, factor: 0.0, is_adjusted: false, is_finite: false }
+    if !finite[1] {
+        return Answer { row, first: n + 1, step: 2, adjust: n, factor: 0.0, is_adjusted: false, is_finite: false }
     }
-    if !tridiagonal(a, b2, c, d, mut row.slice_mut(n * 2, n * 4)) {
-        return Answer { row, first: n * 3, adjust: 0, factor: 0.0, is_adjusted: false, is_finite: false }
-    }
-    let factor = (row[n * 3].to_f32() + row[n * 4 - 1].to_f32())
-        / (1.0 + narrow(row[n]) + narrow(row[n * 2 - 1]))
-    Answer { row, first: n * 3, adjust: n, factor, is_adjusted: true, is_finite: true }
+    let factor = (row[n + 1].to_f32() + row[n * 3 - 1].to_f32())
+        / (1.0 + narrow(row[n]) + narrow(row[n * 3 - 2]))
+    Answer { row, first: n + 1, step: 2, adjust: n, factor, is_adjusted: true, is_finite: true }
 }
 
 /// Adds the answer to `out`, one value for each input. False if there is none.
@@ -165,9 +223,9 @@ pub fn solve_tridiagonal(a: [f32], b: [f32], c: [f32], d: [f32], cyclic: bool, m
             if answer.row.len() == 0 {
                 0.0
             } else if answer.is_adjusted {
-                answer.row[answer.first + i].to_f32() - answer.factor * narrow(answer.row[answer.adjust + i])
+                answer.row[answer.first + i * 2].to_f32() - answer.factor * narrow(answer.row[answer.adjust + i * 2])
             } else {
-                answer.row[answer.first + i].to_f32()
+                answer.row[answer.first + i * answer.step].to_f32()
             }
         )
     }
@@ -179,16 +237,16 @@ priv fn write(answer: Answer, n: u64, r_x: std.ffi.MutPtr<f32>) needs { std.Unsa
     if answer.row.len() == 0 {
         return
     }
-    let x = answer.row.view_of()[answer.first..answer.first + n]
+    let row = answer.row.view_of()
     if !answer.is_adjusted {
-        for i in 0..x.len() {
-            r_x.write_at(i, x[i].to_f32())
+        for i in 0..n {
+            r_x.write_at(i, row[answer.first + i * answer.step].to_f32())
         }
         return
     }
-    let adjust = answer.row.view_of()[answer.adjust..answer.adjust + n]
-    for i in 0..x.len() {
-        r_x.write_at(i, x[i].to_f32() - answer.factor * narrow(adjust[i]))
+    let pairs = row[answer.adjust..answer.adjust + n * 2]
+    for i in 0..n {
+        r_x.write_at(i, pairs[i * 2 + 1].to_f32() - answer.factor * narrow(pairs[i * 2]))
     }
 }
 
@@ -292,7 +350,10 @@ pub fn export_tridiagonal(a: [f32], b: [f32], c: [f32], d: [f32], r_x: std.ffi.M
         return false
     }
     provide { std.Unsafe } {
-        let answer = if cyclic { solve_cyclic(a, b, c, d) } else { solve(a, b, c, d) }
+        if !cyclic {
+            return solve_into(a, b, c, d, r_x)
+        }
+        let answer = solve_cyclic(a, b, c, d)
         write(answer, d.len(), r_x)
         answer.is_finite
     }
