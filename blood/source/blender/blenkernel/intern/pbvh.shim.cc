@@ -951,17 +951,17 @@ static void normals_calc_verts_simple(const GroupedSpan<int> vert_to_face_map,
                                       MutableSpan<float3> vert_normals)
 {
   PRF_scope(ProfileCategory::Core);
-  const Span<int> map_offsets = vert_to_face_map.offsets.data();
-  bld_pbvh_vert_normals(map_offsets.data(),
-                        size_t(map_offsets.size()),
-                        vert_to_face_map.data.data(),
-                        size_t(vert_to_face_map.data.size()),
-                        to_blood(face_normals),
-                        size_t(face_normals.size()),
-                        verts.data(),
-                        size_t(verts.size()),
-                        to_blood(vert_normals),
-                        size_t(vert_normals.size()));
+  for (const int vert : verts) {
+    float3 normal(0.0f);
+    for (const int face : vert_to_face_map[vert]) {
+      normal += face_normals[face];
+    }
+    float length;
+    vert_normals[vert] = math::normalize_and_get_length(normal, length);
+    if (length == 0.0f) {
+      vert_normals[vert] = float3(0, 0, 1);
+    }
+  }
 }
 
 static void calc_shared_vert_normals(const GroupedSpan<int> vert_to_face_map,
@@ -1011,19 +1011,18 @@ static Vector<int> gather_shared_verts(const Span<MeshNode> nodes,
     return verts.extract_vector();
   }
 
-  Vector<int> verts(shared_verts_num);
-  int count = 0;
-  Array<uint64_t> visited(int64_t(verts_num) / 64 + 1, 0);
+  Vector<int> verts;
+  verts.reserve(shared_verts_num);
+  BitVector<> visited(verts_num);
   nodes_to_update.foreach_index([&](const int i) {
-    const Span<int> shared_verts = nodes[i].shared_verts();
-    count += bld_pbvh_gather_unvisited(shared_verts.data(),
-                                       size_t(shared_verts.size()),
-                                       visited.data(),
-                                       size_t(visited.size()),
-                                       verts.data() + count,
-                                       size_t(verts.size() - count));
+    for (const int vert : nodes[i].shared_verts()) {
+      MutableBitRef visited_vert = visited[vert];
+      if (!visited_vert) {
+        visited_vert.set();
+        verts.append_unchecked(vert);
+      }
+    }
   });
-  verts.resize(count);
   return verts;
 }
 
@@ -1298,19 +1297,15 @@ void store_bounds_orig(Tree &pbvh)
       pbvh.nodes_);
 }
 
-/** \a state is from Blood: 1 for fully masked, 2 for fully unmasked. */
-static void node_set_mask_state(Node &node, const int state)
-{
-  SET_FLAG_FROM_TEST(node.flag_, state & 1, Node::FullyMasked);
-  SET_FLAG_FROM_TEST(node.flag_, state & 2, Node::FullyUnmasked);
-}
-
 void node_update_mask_mesh(const Span<float> mask, MeshNode &node)
 {
   const Span<int> verts = node.all_verts();
-  node_set_mask_state(
-      node,
-      bld_pbvh_mask_state(mask.data(), size_t(mask.size()), verts.data(), size_t(verts.size())));
+  const bool fully_masked = std::all_of(
+      verts.begin(), verts.end(), [&](const int vert) { return mask[vert] == 1.0f; });
+  const bool fully_unmasked = std::all_of(
+      verts.begin(), verts.end(), [&](const int vert) { return mask[vert] <= 0.0f; });
+  SET_FLAG_FROM_TEST(node.flag_, fully_masked, Node::FullyMasked);
+  SET_FLAG_FROM_TEST(node.flag_, fully_unmasked, Node::FullyUnmasked);
 }
 
 void update_mask_mesh(const Mesh &mesh, const IndexMask &node_mask, Tree &pbvh)
@@ -1333,12 +1328,11 @@ void update_mask_mesh(const Mesh &mesh, const IndexMask &node_mask, Tree &pbvh)
 void node_update_mask_grids(const CCGKey &key, const Span<float> masks, GridsNode &node)
 {
   const Span<int> grids = node.grids();
-  node_set_mask_state(node,
-                      bld_pbvh_grid_mask_state(masks.data(),
-                                               size_t(masks.size()),
-                                               key.grid_area,
-                                               grids.data(),
-                                               size_t(grids.size())));
+  /* 1 for fully masked, 2 for fully unmasked. */
+  const int state = bld_pbvh_grid_mask_state(
+      masks.data(), size_t(masks.size()), key.grid_area, grids.data(), size_t(grids.size()));
+  SET_FLAG_FROM_TEST(node.flag_, state & 1, Node::FullyMasked);
+  SET_FLAG_FROM_TEST(node.flag_, state & 2, Node::FullyUnmasked);
 }
 
 void update_mask_grids(const SubdivCCG &subdiv_ccg, const IndexMask &node_mask, Tree &pbvh)
@@ -1395,8 +1389,8 @@ void node_update_visibility_mesh(const Span<bool> hide_vert, MeshNode &node)
 {
   BLI_assert(!hide_vert.is_empty());
   const Span<int> verts = node.all_verts();
-  const bool fully_hidden = bld_pbvh_all_hidden(
-      to_blood(hide_vert), size_t(hide_vert.size()), verts.data(), size_t(verts.size()));
+  const bool fully_hidden = std::all_of(
+      verts.begin(), verts.end(), [&](const int vert) { return hide_vert[vert]; });
   SET_FLAG_FROM_TEST(node.flag_, fully_hidden, Node::FullyHidden);
 }
 
@@ -1788,24 +1782,21 @@ bool ray_face_nearest_tri(const float3 &ray_start,
 
 /**
  * For meshes that are deformed, \a node_positions only has the vertices of the node.
- * This finds the index in there for each corner of its faces.
+ * This gets the position of each corner of its faces.
  */
-static Vector<int> calc_local_corner_verts(const MeshNode &node,
-                                           const Span<float3> node_positions,
-                                           const OffsetIndices<int> faces,
-                                           const Span<int> corner_verts)
+static Vector<float3> calc_corner_positions(const MeshNode &node,
+                                            const Span<float3> node_positions,
+                                            const OffsetIndices<int> faces,
+                                            const Span<int> corner_verts)
 {
-  Vector<int> local_verts;
-  if (node_positions.is_empty()) {
-    return local_verts;
-  }
-  local_verts.reserve(node.corners_num());
+  Vector<float3> positions;
+  positions.reserve(node.corners_num());
   for (const int face : node.faces()) {
     for (const int vert : corner_verts.slice(faces[face])) {
-      local_verts.append(node.vert_indices_.index_of(vert));
+      positions.append_unchecked(node_positions[node.vert_indices_.index_of(vert)]);
     }
   }
-  return local_verts;
+  return positions;
 }
 
 bool node_raycast_mesh(const MeshNode &node,
@@ -1825,9 +1816,12 @@ bool node_raycast_mesh(const MeshNode &node,
 {
   const Span<int> face_indices = node.faces();
 
-  const Span<float3> positions = node_positions.is_empty() ? vert_positions : node_positions;
-  const Vector<int> local_verts = calc_local_corner_verts(
-      node, node_positions, faces, corner_verts);
+  const bool is_local = !node_positions.is_empty();
+  Vector<float3> corner_positions;
+  if (is_local) {
+    corner_positions = calc_corner_positions(node, node_positions, faces, corner_verts);
+  }
+  const Span<float3> positions = is_local ? corner_positions.as_span() : vert_positions;
   BloodHit hit = {};
   hit.depth = *depth;
   bld_pbvh_raycast_faces(
@@ -1835,8 +1829,7 @@ bool node_raycast_mesh(const MeshNode &node,
       size_t(face_indices.size()),
       to_blood(positions),
       size_t(positions.size()),
-      local_verts.data(),
-      size_t(local_verts.size()),
+      is_local,
       faces.data().data(),
       size_t(faces.data().size()),
       corner_verts.data(),
@@ -1962,9 +1955,12 @@ static bool pbvh_faces_node_nearest_to_ray(const MeshNode &node,
 {
   const Span<int> face_indices = node.faces();
 
-  const Span<float3> positions = node_positions.is_empty() ? vert_positions : node_positions;
-  const Vector<int> local_verts = calc_local_corner_verts(
-      node, node_positions, faces, corner_verts);
+  const bool is_local = !node_positions.is_empty();
+  Vector<float3> corner_positions;
+  if (is_local) {
+    corner_positions = calc_corner_positions(node, node_positions, faces, corner_verts);
+  }
+  const Span<float3> positions = is_local ? corner_positions.as_span() : vert_positions;
   BloodHit hit = {};
   hit.depth = *r_depth;
   hit.dist_sq = *dist_sq;
@@ -1973,8 +1969,7 @@ static bool pbvh_faces_node_nearest_to_ray(const MeshNode &node,
       size_t(face_indices.size()),
       to_blood(positions),
       size_t(positions.size()),
-      local_verts.data(),
-      size_t(local_verts.size()),
+      is_local,
       faces.data().data(),
       size_t(faces.data().size()),
       corner_verts.data(),
