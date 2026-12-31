@@ -25,14 +25,9 @@ namespace {
 
 using BloodOffset = blender_libmv_warp_WarpOffset;
 
-/* One channel of a pixel. */
-struct BloodByte {
-  unsigned char value;
-};
-struct BloodFloat {
-  float value;
-};
-static_assert(sizeof(BloodByte) == 1 && sizeof(BloodFloat) == sizeof(float), "");
+/* Only names for the templates. The pixels are always read and written as what they are. */
+struct BloodByte;
+struct BloodFloat;
 
 const BloodByte* blood_pixels(const unsigned char* pixels)
 {
@@ -174,16 +169,18 @@ void LookupWarpGrid::Apply(const BloodByte* input_buffer,
                            int channels,
                            BloodByte* output_buffer)
 {
+  const unsigned char* input = reinterpret_cast<const unsigned char*>(input_buffer);
+  unsigned char* output = reinterpret_cast<unsigned char*>(output_buffer);
   const size_t row_size = size_t(width) * channels;
   parallel_for(0, height, [&](const int y) {
-    bld_libmv_warp_bytes(&input_buffer->value,
+    bld_libmv_warp_bytes(input,
                          row_size * height,
                          width,
                          channels,
                          y,
                          reinterpret_cast<const BloodOffset*>(offset_) + size_t(y) * width,
                          size_t(width),
-                         &output_buffer->value + row_size * y,
+                         output + row_size * y,
                          row_size);
   });
 }
@@ -195,16 +192,18 @@ void LookupWarpGrid::Apply(const BloodFloat* input_buffer,
                            int channels,
                            BloodFloat* output_buffer)
 {
+  const float* input = reinterpret_cast<const float*>(input_buffer);
+  float* output = reinterpret_cast<float*>(output_buffer);
   const size_t row_size = size_t(width) * channels;
   parallel_for(0, height, [&](const int y) {
-    bld_libmv_warp_floats(&input_buffer->value,
+    bld_libmv_warp_floats(input,
                           row_size * height,
                           width,
                           channels,
                           y,
                           reinterpret_cast<const BloodOffset*>(offset_) + size_t(y) * width,
                           size_t(width),
-                          &output_buffer->value + row_size * y,
+                          output + row_size * y,
                           row_size);
   });
 }

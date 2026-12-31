@@ -192,10 +192,10 @@ blender_libmv_sample_MvImage to_blood(const FloatImage& image) {
   return {image.Width(), image.Height(), image.Depth()};
 }
 
-bool Overlaps(const FloatImage& image, const float* data, size_t size) {
+bool Overlaps(const FloatImage& a, const FloatImage& b) {
   const std::less<const float*> less;
-  return less(image.Data(), data + size) &&
-         less(data, image.Data() + image.Size());
+  return less(a.Data(), b.Data() + b.Size()) &&
+         less(b.Data(), a.Data() + a.Size());
 }
 
 }  // namespace
@@ -209,10 +209,7 @@ bool SamplePlanarPatch(const FloatImage& image,
                        FloatImage* patch,
                        double* warped_position_x,
                        double* warped_position_y) {
-  const size_t patch_size =
-      size_t(num_samples_x) * num_samples_y * image.Depth();
-  if (Overlaps(image, patch->Data(), patch_size) ||
-      (mask && Overlaps(*mask, patch->Data(), patch_size))) {
+  const auto use_upstream = [&]() {
     return UpstreamSamplePlanarPatch(image,
                                      xs,
                                      ys,
@@ -222,6 +219,10 @@ bool SamplePlanarPatch(const FloatImage& image,
                                      patch,
                                      warped_position_x,
                                      warped_position_y);
+  };
+  if (patch == &image) {
+    // Resizing the patch would change the image before upstream checks it.
+    return use_upstream();
   }
 
   // Bail early if the points are outside the image.
@@ -232,6 +233,9 @@ bool SamplePlanarPatch(const FloatImage& image,
 
   // Make the patch have the appropriate size, and match the depth of image.
   patch->Resize(num_samples_y, num_samples_x, image.Depth());
+  if (Overlaps(*patch, image) || (mask && Overlaps(*patch, *mask))) {
+    return use_upstream();
+  }
 
   // Compute the warp from rectangular coordinates.
   const Mat3 canonical_homography =
