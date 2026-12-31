@@ -1,0 +1,47 @@
+// SPDX-FileCopyrightText: 2026 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-uses: source/blender/functions/FN_multi_function_builder.hh@e1964656d9d21eb8b689e250ed1949e041634b18
+
+/// Inputs of functions that change one color at a time. They are for a chunk of pixels, and many of them
+/// have the same value for all pixels.
+namespace blender.nodes.composite.inputs
+
+/// Where the values of an input are.
+@repr(C)
+@derive(Copy)
+pub struct Input {
+    offset: i32
+    /// How far the next pixel is. Zero when there is only one value.
+    stride: i32
+}
+
+@derive(Copy)
+pub struct Inputs {
+    values: [f32]
+    inputs: [Input]
+}
+
+@inline(always)
+pub fn Inputs.at(s: Inputs, input: u64, pixel: u64) -> f32 {
+    let i = s.inputs[input]
+    s.values[i.offset.to_u64() + i.stride.to_u64() * pixel]
+}
+
+/// One channel of a color.
+@inline(always)
+pub fn Inputs.channel(s: Inputs, input: u64, pixel: u64, channel: u64) -> f32 {
+    let i = s.inputs[input]
+    s.values[i.offset.to_u64() + i.stride.to_u64() * pixel + channel]
+}
+
+/// If the inputs from this one on are the same for all pixels.
+pub fn Inputs.is_single_from(s: Inputs, first: u64) -> bool {
+    for i in first..s.inputs.len() {
+        if s.inputs[i].stride != 0 {
+            return false
+        }
+    }
+    true
+}
