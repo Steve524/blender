@@ -107,7 +107,7 @@ add `--log-traps` to list the refused calls. It rebuilds all shims.
 - No check uses these ports: drawing meshes in the viewport (`mesh_extractors`, `gpu_vertex_format_normals`),
   painting on textures (`pbvh_pixels_copy`, `pbvh_uv_islands`), drawing annotations (`annotations_geom`), the scopes
   of the video editor (`sequencer_scopes`), automatic bone weights (half of `meshlaplacian`) and `md4c`.
-  Try those by hand.
+  Sculpting with dynamic topology isn't checked either, because C++ itself is random there. Try those by hand.
 - Compositor shims also start GPU shaders. The `compositor` check runs each node on the GPU too, but says `SKIPPED`
   on a computer without one. Then someone has to try the changed node with the GPU compositor.
 - `tools/blood/compare_test.py` tests that a crashed or empty program can't pass. Run it after changing `compare.py`.

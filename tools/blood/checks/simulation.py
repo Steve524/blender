@@ -366,7 +366,7 @@ def fluid_grids(folder):
         elif path.suffix == ".vdb":
             for grid in sorted(openvdb.readAll(str(path))[0], key=lambda grid: grid.name):
                 result.append((path.name, grid.name, grid.activeVoxelCount()))
-                if "Points" not in type(grid).__name__ and "point" not in str(grid.valueTypeName) and result[-1][2]:
+                if "Point" not in type(grid).__name__ and result[-1][2]:
                     low, high = grid.evalActiveVoxelBoundingBox()
                     size = [b - a + 1 for a, b in zip(low, high)] + [3] * ("vec3" in grid.valueTypeName)
                     values = np.zeros(size, "f4")
@@ -416,10 +416,10 @@ FLUIDS = {
     "fire_noise": dict(kind='GAS', flow=FIRE, burning_rate=0.9, flame_smoke=1, flame_vorticity=0.6, use_noise=True,
                        noise_scale=2,
                        vorticity=0.3),
-    "liquid_mesh": dict(kind='LIQUID', flow=LIQUID, obstacle=True, particles=['FLIP'], use_flip_particles=True,
+    "liquid_mesh": dict(kind='LIQUID', flow=LIQUID, obstacle=True, particles=['FLIP'],
                         use_mesh=True,
                         mesh_generator='UNION', use_fractions=True),
-    "liquid_viscous": dict(kind='LIQUID', flow=LIQUID, particles=['FLIP'], use_flip_particles=True, use_viscosity=True,
+    "liquid_viscous": dict(kind='LIQUID', flow=LIQUID, particles=['FLIP'], use_viscosity=True,
                            viscosity_value=0.3),
     "liquid_spray": dict(kind='LIQUID', flow=LIQUID, particles=['SPRAY'], use_spray_particles=True,
                          use_foam_particles=True,

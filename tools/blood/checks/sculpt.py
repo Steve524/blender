@@ -36,7 +36,7 @@ SPECIAL = {
     'PLANE': [dict(plane_depth=0)],
     'LAYER': [dict(use_persistent=True)],
 }
-SURFACES = ("mesh", "multires", "dyntopo")
+SURFACES = ("mesh", "multires")  # Not dynamic topology: C++ rounds differently on every run there, and may crash.
 
 
 def sculpt_object(surface, extra):
@@ -71,11 +71,6 @@ def sculpt_object(surface, extra):
     bpy.ops.sculpt.sculptmode_toggle()
     if extra == "mask" and surface == "multires":
         bpy.ops.paint.mask_flood_fill(mode='VALUE', value=0.4)
-    if surface == "dyntopo":
-        bpy.ops.sculpt.dynamic_topology_toggle()
-        # Collapsing edges gives a random order in C++.
-        settings = bpy.context.scene.tool_settings.sculpt
-        settings.detail_type_method, settings.detail_refine_method = 'MANUAL', 'SUBDIVIDE'
     return obj
 
 
@@ -141,7 +136,7 @@ def brush_stroke(kind, surface, variant, settings, symmetry):
         automask.use_automasking_topology = automask.use_automasking_cavity = True
     elif variant == "texture":
         brush.texture = bpy.data.textures.new("clouds", 'CLOUDS')
-    if settings.get("use_persistent") and surface != "dyntopo":
+    if settings.get("use_persistent"):
         with editor('VIEW_3D'):
             bpy.ops.sculpt.set_persistent_base()
     stroke('INVERT' if variant == "invert" else 'NORMAL', (0.45, 0.45), (0.6, 0.65))

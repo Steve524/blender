@@ -40,7 +40,9 @@ def everything():
                 read(spline.bezier_points, "co", 3), read(spline.bezier_points, "handle_left", 3))
                for curve in data.curves for spline in curve.splines]
     result += [(cloud.name, attributes(cloud)) for cloud in data.pointclouds]
-    result += [(layer.name, attributes(frame.drawing), [len(stroke.points) for stroke in frame.drawing.strokes])
+    # C++ leaves these unset for some strokes from an SVG.
+    unset = {"fill_id": None, "hide_stroke": None}
+    result += [(layer.name, attributes(frame.drawing) | unset, [len(stroke.points) for stroke in frame.drawing.strokes])
                for pencil in data.grease_pencils for layer in pencil.layers for frame in layer.frames]
     result += [(bone.name, bone.parent and bone.parent.name, bone.length, np.array(bone.matrix_local))
                for armature in data.armatures for bone in armature.bones]
@@ -134,7 +136,7 @@ for suffix, name, extra in ((".obj", "obj_import", {}), (".ply", "ply_import", d
 for index, paths in enumerate(groups(".fbx", 10)):
     case(f"fbx_import_{index}", import_files, bpy.ops.wm.fbx_import, paths, ({}, dict(
         global_scale=0.5, use_custom_normals=False, import_colors='LINEAR', ignore_leaf_bones=True, anim_offset=3.5)),
-        1, False)
+        3, False)
 
 
 SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100">

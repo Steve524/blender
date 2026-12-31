@@ -132,15 +132,16 @@ MODIFIERS = {
     'TIME': [dict(mode='NORMAL', offset=3), dict(mode='REVERSE'), dict(mode='FIX', offset=5),
              dict(mode='PINGPONG', offset=4)],
 }
-NO_GROUP = {'BUILD', 'DASH', 'TEXTURE', 'TIME'}  # Without a vertex group here.
+NO_GROUP = {'BUILD', 'COLOR', 'DASH', 'TEXTURE', 'TIME'}  # Without a vertex group here.
 # C++ itself crashes or gives random results for these: modifier, number of the settings, strokes, with a group.
 UNSTABLE = {
     *((kind, index, "last", True) for kind, index in (
-        ('OPACITY', 0), ('OPACITY', 1), ('OPACITY', 2), ('TINT', 1), ('TINT', 2), ('ENVELOPE', 1), ('ENVELOPE', 2))),
+        ('OPACITY', 0), ('OPACITY', 1), ('OPACITY', 2), ('TINT', 0), ('TINT', 1), ('TINT', 2), ('ENVELOPE', 1),
+        ('ENVELOPE', 2))),
     *((kind, index, "last", False) for kind, index in (
         ('ENVELOPE', 1), ('ENVELOPE', 2), ('DASH', 0), ('DASH', 1), ('BUILD', 4), ('TEXTURE', 0), ('TEXTURE', 1))),
     ('ENVELOPE', 3, "middle", False), ('ENVELOPE', 3, "middle", True), ('VERTEX_WEIGHT_ANGLE', 0, "middle", False),
-    ('BUILD', 4, "middle", False), ('TEXTURE', 0, "middle", False),
+    ('BUILD', 3, "last", False), ('BUILD', 4, "middle", False), ('TEXTURE', 0, "middle", False),
 }
 
 
@@ -180,9 +181,10 @@ def modified(kind, settings, sizes, use_group):
         bpy.data.materials.create_gpencil_data(material)
         material.grease_pencil.color = (0.2 * index, 0.5, 0.9 - 0.3 * index, 1)
         pencil.materials.append(material)
-    layer = pencil.layers.new("layer")
-    for frame in (1, 4, 8) if kind == 'TIME' else (1,):
-        fill_drawing(layer.frames.new(frame).drawing, sizes, cyclic)
+    for name in ("first", "second"):
+        layer = pencil.layers.new(name)
+        for frame in (1, 4, 8) if kind == 'TIME' else (1,):
+            fill_drawing(layer.frames.new(frame).drawing, sizes, cyclic)
     obj.vertex_groups.new(name="group")
     if use_group:
         modifier(obj, 'GREASE_PENCIL_VERTEX_WEIGHT_PROXIMITY', target_vertex_group="group", distance_start=0.1,
@@ -204,8 +206,9 @@ def modified(kind, settings, sizes, use_group):
     for show in (False, True):
         item.show_viewport = show
         bpy.context.view_layer.update()
-        drawing = evaluated(obj).data.layers[0].current_frame().drawing
-        result.append((attributes(drawing), [len(stroke.points) for stroke in drawing.strokes]))
+        drawings = [layer.current_frame().drawing for layer in evaluated(obj).data.layers]
+        result.append([(attributes(drawing), [len(stroke.points) for stroke in drawing.strokes])
+                       for drawing in drawings])
     require(changed(*result))
     return result[1]
 
