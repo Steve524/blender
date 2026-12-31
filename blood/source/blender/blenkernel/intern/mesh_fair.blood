@@ -1,0 +1,190 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenkernel/intern/mesh_fair.cc@7ff29a8eb56e3183c6de3be6903f2e55baf41643
+// port-uses: source/blender/blenlib/intern/math_vector.cc@e9e556092168708ac542509aa097be61785fc2a5
+// port-uses: source/blender/blenlib/intern/math_geom.cc@18e763eadcaa9fb8e9cdccab7c145f61647707d0
+// port-uses: source/blender/blenkernel/BKE_mesh.hh@b3741c8c287bb6b968b4457e8592ca2460a52ecd
+// port-uses: intern/eigen/intern/linear_solver.h@c9526e88d2e216504fecd45fb35970fdb4eba97b
+
+// Mesh Fairing algorithm designed by Brett Fedack, used in the addon "Mesh Fairing":
+// https://github.com/fedackb/mesh-fairing.
+//
+// Moves vertices so that the surface through them is smooth. The linear solver stays in C++.
+
+namespace blender.mesh_fair
+
+const PI: f32 = 3.14159265358979323846
+
+@repr(C)
+@derive(Copy)
+pub struct Solver {
+    /// `EIG_linear_solver_matrix_add`
+    matrix_add: u64
+    /// `EIG_linear_solver_right_hand_side_add`
+    side_add: u64
+    /// `LinearSolver *`
+    context: u64
+    /// `eMeshFairingDepth`
+    depth: i32
+    /// Use the area around each vertex, instead of the number of corners.
+    use_area: i32
+}
+
+extern service FairSolver {
+    @indirect fn matrix_add(fp: u64, context: u64, row: i32, column: i32, value: f64);
+    @indirect fn side_add(fp: u64, context: u64, axis: i32, row: i32, value: f64);
+}
+
+/// Vertex `i` is used by the corners `map_corners[map_offsets[i]..map_offsets[i + 1]]`.
+@derive(Copy)
+priv struct Mesh {
+    edges: [[i32; 2]]
+    offsets: [i32]
+    corner_verts: [i32]
+    corner_edges: [i32]
+    map_offsets: [i32]
+    map_corners: [i32]
+}
+
+@inline
+priv fn Mesh.corners_of(m: Mesh, vert: u64) -> [i32] {
+    m.map_corners[m.map_offsets[vert].to_u64()..m.map_offsets[vert + 1].to_u64()]
+}
+
+priv fn safe_asin(v: f32) -> f32 needs { blender.libm.F32 } {
+    blender.libm.F32.asin(if v < -1.0 { -1.0 } else if v > 1.0 { 1.0 } else { v })
+}
+
+/// `angle_v3v3v3`
+priv fn angle_at(a: blender.vec3.V3, center: blender.vec3.V3, b: blender.vec3.V3) -> f32 needs { blender.libm.F32 } {
+    let v1 = center.sub(a).normalized()
+    let v2 = center.sub(b).normalized()
+    if v1.dot(v2) >= 0.0 {
+        return 2.0 * safe_asin(v1.distance(v2) / 2.0)
+    }
+    PI - 2.0 * safe_asin(v1.distance(v2.neg()) / 2.0)
+}
+
+/// `area_tri_v3`
+@inline
+priv fn tri_area(a: blender.vec3.V3, b: blender.vec3.V3, c: blender.vec3.V3) -> f32 {
+    a.sub(b).cross(b.sub(c)).length() * 0.5
+}
+
+priv fn circumcenter(a: blender.vec3.V3, b: blender.vec3.V3, c: blender.vec3.V3) -> blender.vec3.V3 {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let no = ab.cross(ac)
+    let no_sq = no.dot(no)
+    if !(no_sq > 0.0) {
+        return a
+    }
+    let d = no.cross(ab).scale(ac.dot(ac)).add(ac.cross(no).scale(ab.dot(ab)))
+    a.add(d.scale(1.0 / (2.0 * no_sq)))
+}
+
+/// One divided by the number of corners.
+priv fn uniform_weights(m: Mesh) -> Vec<f32> {
+    let num = m.map_offsets.len() - 1
+    let result: Vec<f32> = Vec.with_capacity(num)
+    for i in 0..num {
+        let corners = m.corners_of(i).len()
+        result.push(if corners != 0 { 1.0 / corners.to_f32() } else { std.f32.MAX })
+    }
+    result
+}
+
+/// One divided by the area around the vertex.
+priv fn area_weights(m: Mesh, coords: [blender.vec3.V3]) -> Vec<f32> needs { blender.libm.F32 } {
+    let corner_faces: Vec<i32> = Vec.filled(m.corner_verts.len(), 0)
+    for face in 1..m.offsets.len() {
+        for corner in m.offsets[face - 1].to_u64()..m.offsets[face].to_u64() {
+            corner_faces[corner] = (face - 1).to_i32()
+        }
+    }
+
+    let result: Vec<f32> = Vec.with_capacity(coords.len())
+    for i in 0..coords.len() {
+        let a = coords[i]
+        let area: f32 = 0.0
+        for corner in m.corners_of(i) {
+            // The first corner of the face that uses the vertex.
+            let face = corner_faces[corner.to_u64()].to_u64()
+            let first = m.offsets[face].to_u64()
+            let last = m.offsets[face + 1].to_u64() - 1
+            let at = first
+            while m.corner_verts[at] != i.to_i32() {
+                at += 1
+            }
+            let b = coords[m.corner_verts[if at == first { last } else { at - 1 }].to_u64()]
+            let c = coords[m.corner_verts[if at == last { first } else { at + 1 }].to_u64()]
+            let d = if angle_at(c, a, b) < PI / 2.0 { circumcenter(a, b, c) } else { b.add(c).scale(0.5) }
+            area = area + tri_area(a, a.add(b).scale(0.5), d)
+            area = area + tri_area(a, d, a.add(c).scale(0.5))
+        }
+        result.push(if area != 0.0 { 1.0 / area } else { 1.0e12 })
+    }
+    result
+}
+
+/// `columns` has the column of each vertex that moves in the matrix, or -1.
+priv fn add_row(s: Solver, m: Mesh, coords: [blender.vec3.V3], columns: [i32], weights: Vec<f32>, vert: u64, row: i32, multiplier: f32, depth: i32) needs { FairSolver } {
+    if depth == 0 {
+        if columns[vert] != -1 {
+            FairSolver.matrix_add(s.matrix_add, s.context, row, columns[vert], (-multiplier).to_f64())
+            return
+        }
+        let co = coords[vert]
+        FairSolver.side_add(s.side_add, s.context, 0, row, (multiplier * co.x).to_f64())
+        FairSolver.side_add(s.side_add, s.context, 1, row, (multiplier * co.y).to_f64())
+        FairSolver.side_add(s.side_add, s.context, 2, row, (multiplier * co.z).to_f64())
+        return
+    }
+    let weight = weights[vert]
+    let sum: f32 = 0.0
+    for corner in m.corners_of(vert) {
+        let e = m.edges[m.corner_edges[corner.to_u64()].to_u64()]
+        let other = if e[0].to_u64() == vert { e[1] } else { e[0] }
+        sum = sum + 1.0
+        add_row(s, m, coords, columns, weights, other.to_u64(), row, weight * multiplier, depth - 1)
+    }
+    add_row(s, m, coords, columns, weights, vert, row, -1.0 * weight * sum * multiplier, depth - 1)
+}
+
+// -----------------------------------------------------------------------------
+// C++ interface.
+
+/// Adds the matrix of the linear system.
+@export("bld_mesh_fair_matrix")
+pub fn c_matrix(
+    solver: Solver,
+    coords: [blender.vec3.V3],
+    edges: [[i32; 2]],
+    offsets: [i32],
+    corner_verts: [i32],
+    corner_edges: [i32],
+    map_offsets: [i32],
+    map_corners: [i32],
+    columns: [i32]
+) {
+    let m = Mesh { edges, offsets, corner_verts, corner_edges, map_offsets, map_corners }
+    let weights: Vec<f32> = Vec.new()
+    if solver.use_area != 0 {
+        provide { blender.libm.F32 } {
+            weights = area_weights(m, coords)
+        }
+    } else {
+        weights = uniform_weights(m)
+    }
+    provide { std.Unsafe } {
+        provide { FairSolver } {
+            for i in 0..columns.len() {
+                if columns[i] != -1 {
+                    add_row(solver, m, coords, columns, weights, i, columns[i], 1.0, solver.depth)
+                }
+            }
+        }
+    }
+}
