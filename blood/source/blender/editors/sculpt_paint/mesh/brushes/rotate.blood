@@ -1,0 +1,49 @@
+// SPDX-FileCopyrightText: 2024 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/editors/sculpt_paint/mesh/brushes/rotate.cc@e9225eb961c597bff7ab36d95fc903e33674c31a
+// port-uses: source/blender/editors/sculpt_paint/mesh/sculpt.cc@09097240a2bfeed3c45fbc1997541c9067569cf2
+// port-uses: source/blender/blenlib/BLI_math_matrix.hh@fd1323318a926538dc9c5910d78ca85fa08827cb
+
+/// Rotates around the middle of the brush.
+namespace blender.sculpt_rotate
+
+/// Rotates `p` around an axis with a length of one.
+@inline(always)
+fn rotate(p: blender.geom.V3, axis: blender.geom.V3, angle: f32) -> blender.geom.V3 needs { blender.libm.F32 } {
+    let s = blender.libm.F32.sin(angle)
+    let c = blender.libm.F32.cos(angle)
+    let ico = 1.0 - c
+    let nsi = axis.scale(s)
+    let n01 = axis.x * axis.y * ico
+    let n02 = axis.x * axis.z * ico
+    let n12 = axis.y * axis.z * ico
+    let x = blender.geom.v3(axis.x * axis.x * ico + c, n01 + nsi.z, n02 - nsi.y)
+    let y = blender.geom.v3(n01 - nsi.z, axis.y * axis.y * ico + c, n12 + nsi.x)
+    let z = blender.geom.v3(n02 + nsi.y, n12 - nsi.x, axis.z * axis.z * ico + c)
+    x.scale(p.x).add(y.scale(p.y)).add(z.scale(p.z))
+}
+
+/// `positions` are for the limits.
+@export("bld_rotate_translations")
+pub fn export_translations(
+    axis: blender.geom.V3,
+    center: blender.geom.V3,
+    angle: f32,
+    limits: blender.sculpt.Limits,
+    positions: [blender.geom.V3],
+    orig_positions: [blender.geom.V3],
+    factors: [f32],
+    mut translations: [blender.geom.V3]
+) {
+    provide { std.Unsafe } {
+        provide { blender.libm.F32 } {
+            for i in 0..translations.len() {
+                let p = orig_positions[i]
+                translations[i] = rotate(p.sub(center), axis, factors[i] * angle).add(center).sub(p)
+            }
+        }
+    }
+    blender.sculpt.limit(limits, positions, mut translations)
+}

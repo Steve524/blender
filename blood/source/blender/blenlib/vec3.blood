@@ -1,0 +1,177 @@
+// SPDX-FileCopyrightText: 2026 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-uses: source/blender/blenlib/intern/math_vector_inline.cc@324f696b11cd5a226207164705c9d19b48dc0814
+// port-uses: source/blender/blenlib/intern/math_vector.cc@e9e556092168708ac542509aa097be61785fc2a5
+// port-uses: source/blender/blenlib/intern/math_matrix_c.cc@3fc9daf0844fdfb52e5f853a1768f5558259bb02
+
+/// `float[3]` and `float[4][4]`, with the same rounding as the C++ functions named in the comments.
+namespace blender.vec3
+
+@repr(C)
+@derive(Copy)
+pub struct V3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+/// `float[4][4]`
+@repr(C)
+@derive(Copy)
+pub struct M4 {
+    pub x: V3
+    pub xw: f32
+    pub y: V3
+    pub yw: f32
+    pub z: V3
+    pub zw: f32
+    pub w: V3
+    pub ww: f32
+}
+
+pub const ZERO: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+
+/// `min_ff`
+@inline
+pub fn min_f(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+/// `max_ff`
+@inline
+pub fn max_f(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+@inline
+pub fn splat(f: f32) -> V3 {
+    V3 { x: f, y: f, z: f }
+}
+
+@inline
+pub fn V3.add(a: V3, b: V3) -> V3 {
+    V3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+@inline
+pub fn V3.sub(a: V3, b: V3) -> V3 {
+    V3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+@inline
+pub fn V3.scale(a: V3, f: f32) -> V3 {
+    V3 { x: a.x * f, y: a.y * f, z: a.z * f }
+}
+
+/// `madd_v3_v3fl`
+@inline
+pub fn V3.madd(a: V3, b: V3, f: f32) -> V3 {
+    V3 { x: a.x + b.x * f, y: a.y + b.y * f, z: a.z + b.z * f }
+}
+
+@inline
+pub fn V3.neg(a: V3) -> V3 {
+    V3 { x: -a.x, y: -a.y, z: -a.z }
+}
+
+@inline
+pub fn V3.dot(a: V3, b: V3) -> f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+@inline
+pub fn V3.cross(a: V3, b: V3) -> V3 {
+    V3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+
+@inline
+pub fn V3.length(a: V3) -> f32 {
+    a.dot(a).sqrt()
+}
+
+/// `len_v3v3`
+@inline
+pub fn V3.distance(a: V3, b: V3) -> f32 {
+    b.sub(a).length()
+}
+
+/// `mid_v3_v3v3`
+@inline
+pub fn V3.mid(a: V3, b: V3) -> V3 {
+    V3 { x: 0.5 * (a.x + b.x), y: 0.5 * (a.y + b.y), z: 0.5 * (a.z + b.z) }
+}
+
+/// `interp_v3_v3v3`
+@inline
+pub fn V3.interp(a: V3, b: V3, t: f32) -> V3 {
+    let s = 1.0 - t
+    V3 { x: s * a.x + t * b.x, y: s * a.y + t * b.y, z: s * a.z + t * b.z }
+}
+
+@inline
+pub fn V3.is_zero(a: V3) -> bool {
+    a.x == 0.0 && a.y == 0.0 && a.z == 0.0
+}
+
+/// Each component is the smallest, as `std::min(a, b)` picks it.
+@inline
+pub fn V3.min(a: V3, b: V3) -> V3 {
+    V3 {
+        x: if b.x < a.x { b.x } else { a.x },
+        y: if b.y < a.y { b.y } else { a.y },
+        z: if b.z < a.z { b.z } else { a.z },
+    }
+}
+
+/// Each component is the largest, as `std::max(a, b)` picks it.
+@inline
+pub fn V3.max(a: V3, b: V3) -> V3 {
+    V3 {
+        x: if a.x < b.x { b.x } else { a.x },
+        y: if a.y < b.y { b.y } else { a.y },
+        z: if a.z < b.z { b.z } else { a.z },
+    }
+}
+
+@derive(Copy)
+pub struct Unit {
+    pub v: V3
+    pub length: f32
+}
+
+/// `normalize_v3`: the vector and the length it had. Both are zero for a very short vector.
+@inline
+pub fn V3.normalize(a: V3) -> Unit {
+    let d = a.dot(a)
+    if d > 1.0e-35 {
+        let length = d.sqrt()
+        return Unit { v: a.scale(1.0 / length), length }
+    }
+    Unit { v: ZERO, length: 0.0 }
+}
+
+@inline
+pub fn V3.normalized(a: V3) -> V3 {
+    a.normalize().v
+}
+
+/// `project_v3_v3v3`
+@inline
+pub fn V3.project(p: V3, on: V3) -> V3 {
+    if on.is_zero() {
+        return ZERO
+    }
+    on.scale(p.dot(on) / on.dot(on))
+}
+
+/// `mul_m4_v3`
+@inline
+pub fn M4.point(m: M4, v: V3) -> V3 {
+    V3 {
+        x: v.x * m.x.x + v.y * m.y.x + m.z.x * v.z + m.w.x,
+        y: v.x * m.x.y + v.y * m.y.y + m.z.y * v.z + m.w.y,
+        z: v.x * m.x.z + v.y * m.y.z + m.z.z * v.z + m.w.z,
+    }
+}

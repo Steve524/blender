@@ -1,0 +1,721 @@
+// SPDX-FileCopyrightText: 2019 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenkernel/intern/curveprofile.cc@21ffc9b359b16d6073a6b162ef4faed654b490c0
+// port-uses: source/blender/blenkernel/intern/curve.cc@7a4a04c0fcf2f680101634e389157b65d1f1bb3b
+// port-uses: source/blender/blenlib/intern/math_geom.cc@18e763eadcaa9fb8e9cdccab7c145f61647707d0
+// port-uses: source/blender/makesdna/DNA_curveprofile_types.h@23e8b02e9e3f07676860c758d2a7f8ef3078619b
+
+// Editing and sampling of the custom profiles of bevels.
+
+namespace blender.curveprofile
+
+const PI: f32 = 3.14159265358979323846
+const HALF_PI: f32 = 1.57079632679489661923
+
+/// Number of points in the high resolution table is dynamic up to a maximum.
+const TABLE_MAX: i32 = 512
+
+// `eBezTriple_Handle`
+const FREE: u8 = 0
+const AUTO: u8 = 1
+const VECT: u8 = 2
+const ALIGN: u8 = 3
+
+// `CurveProfilePoint.flag`
+const SELECT: i16 = 1 << 0
+const H1_SELECT: i16 = 1 << 1
+const H2_SELECT: i16 = 1 << 2
+const ACTIVE: i16 = 1 << 3
+const H1_ACTIVE: i16 = 1 << 4
+const H2_ACTIVE: i16 = 1 << 5
+
+// `eCurveProfilePresets`
+const PRESET_LINE: i32 = 0
+const PRESET_SUPPORTS: i32 = 1
+const PRESET_CORNICE: i32 = 2
+const PRESET_CROWN: i32 = 3
+const PRESET_STEPS: i32 = 4
+
+@repr(C)
+@derive(Copy)
+pub struct Vec2 {
+    x: f32
+    y: f32
+}
+
+/// `CurveProfilePoint`
+@repr(C)
+@derive(Copy)
+pub struct Point {
+    co: Vec2
+    flag: i16
+    h1: u8
+    h2: u8
+    h1_co: Vec2
+    h2_co: Vec2
+    pad: [u8; 4]
+    /// `CurveProfile *`, set by C++.
+    profile: u64
+}
+
+/// Limits for points.
+@repr(C)
+@derive(Copy)
+pub struct Clip {
+    enabled: bool
+    min: Vec2
+    max: Vec2
+}
+
+@inline
+priv fn Vec2.sub(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x - b.x, y: a.y - b.y } }
+
+@inline
+priv fn Vec2.madd(a: Vec2, b: Vec2, f: f32) -> Vec2 { Vec2 { x: a.x + b.x * f, y: a.y + b.y * f } }
+
+@inline
+priv fn Vec2.dot(a: Vec2, b: Vec2) -> f32 { a.x * b.x + a.y * b.y }
+
+@inline
+priv fn Vec2.length(a: Vec2) -> f32 { a.dot(a).sqrt() }
+
+@inline
+priv fn Vec2.distance(a: Vec2, b: Vec2) -> f32 { a.sub(b).length() }
+
+@inline
+priv fn Vec2.interpolate(a: Vec2, b: Vec2, t: f32) -> Vec2 {
+    Vec2 { x: a.x * (1.0 - t) + b.x * t, y: a.y * (1.0 - t) + b.y * t }
+}
+
+@inline
+priv fn Vec2.normalized(a: Vec2) -> Vec2 {
+    let d = a.dot(a)
+    if d > 1.0e-35 {
+        let f = 1.0 / d.sqrt()
+        return Vec2 { x: a.x * f, y: a.y * f }
+    }
+    Vec2 { x: 0.0, y: 0.0 }
+}
+
+/// Rounds to 1/8. `roundf` rounds halves away from zero.
+@inline
+priv fn snap_value(v: f32) -> f32 {
+    let f = 8.0 * v
+    let t = f.trunc()
+    let d = f - t
+    0.125 * (if d >= 0.5 { t + 1.0 } else if d <= -0.5 { t - 1.0 } else { t })
+}
+
+@inline
+priv fn is_movable(handle: u8) -> bool { handle == FREE || handle == ALIGN }
+
+// -----------------------------------------------------------------------------
+// Editing.
+
+/// Returns true if the handle moved.
+priv fn Point.move_handle(mut p: Point, first: bool, snap: bool, delta: Vec2) -> bool {
+    let kind = if first { p.h1 } else { p.h2 }
+    if !is_movable(kind) {
+        return false
+    }
+    let start = if first { p.h1_co } else { p.h2_co }
+    let co = Vec2 { x: start.x + delta.x, y: start.y + delta.y }
+    if snap {
+        co = Vec2 { x: snap_value(co.x), y: snap_value(co.y) }
+    }
+    let both_aligned = p.h1 == ALIGN && p.h2 == ALIGN
+    let other = Vec2 { x: 2.0 * p.co.x - co.x, y: 2.0 * p.co.y - co.y }
+    if first {
+        p.h1_co = co
+        if both_aligned {
+            p.h2_co = other
+        }
+    } else {
+        p.h2_co = co
+        if both_aligned {
+            p.h1_co = other
+        }
+    }
+    co.x != start.x || co.y != start.y
+}
+
+/// Returns true if the point moved.
+priv fn Point.move_by(mut p: Point, snap: bool, delta: Vec2, clip: Clip) -> bool {
+    let start = p.co
+    let co = Vec2 { x: start.x + delta.x, y: start.y + delta.y }
+    if snap {
+        co = Vec2 { x: snap_value(co.x), y: snap_value(co.y) }
+    }
+    // Clip here instead of later to stop handles from moving too.
+    if clip.enabled {
+        co.x = blender.vec3.min_f(blender.vec3.max_f(co.x, clip.min.x), clip.max.x)
+        co.y = blender.vec3.min_f(blender.vec3.max_f(co.y, clip.min.y), clip.max.y)
+    }
+    p.co = co
+    // Also move free handles even when they aren't selected.
+    let d = co.sub(start)
+    if is_movable(p.h1) {
+        p.h1_co = Vec2 { x: p.h1_co.x + d.x, y: p.h1_co.y + d.y }
+    }
+    if is_movable(p.h2) {
+        p.h2_co = Vec2 { x: p.h2_co.x + d.x, y: p.h2_co.y + d.y }
+    }
+    co.x != start.x || co.y != start.y
+}
+
+/// `dist_squared_to_line_segment_v2`
+priv fn distance_to_segment(p: Vec2, a: Vec2, b: Vec2) -> f32 {
+    let u = b.sub(a)
+    let denom = u.dot(u)
+    let lambda: f32 = if denom == 0.0 { 0.0 } else { u.dot(p.sub(a)) / denom }
+    let close = if lambda <= 0.0 { a } else if lambda >= 1.0 { b } else { a.madd(u, lambda) }
+    let d = p.sub(close)
+    d.dot(d)
+}
+
+@inline
+priv fn Point.init(mut p: Point, x: f32, y: f32, kind: u8) {
+    p.co = Vec2 { x, y }
+    p.flag = 0
+    p.h1 = kind
+    p.h2 = kind
+}
+
+@derive(Copy)
+priv struct Preset {
+    x: f32
+    y: f32
+    kind: u8
+}
+
+const CORNICE: [Preset; 13] = [
+    Preset { x: 1.0, y: 0.0, kind: VECT },
+    Preset { x: 1.0, y: 0.125, kind: VECT },
+    Preset { x: 0.92, y: 0.16, kind: AUTO },
+    Preset { x: 0.875, y: 0.25, kind: VECT },
+    Preset { x: 0.8, y: 0.25, kind: VECT },
+    Preset { x: 0.733, y: 0.433, kind: AUTO },
+    Preset { x: 0.582, y: 0.522, kind: AUTO },
+    Preset { x: 0.4, y: 0.6, kind: AUTO },
+    Preset { x: 0.289, y: 0.727, kind: AUTO },
+    Preset { x: 0.25, y: 0.925, kind: VECT },
+    Preset { x: 0.175, y: 0.925, kind: VECT },
+    Preset { x: 0.175, y: 1.0, kind: VECT },
+    Preset { x: 0.0, y: 1.0, kind: VECT },
+]
+
+const CROWN: [Preset; 11] = [
+    Preset { x: 1.0, y: 0.0, kind: VECT },
+    Preset { x: 1.0, y: 0.25, kind: VECT },
+    Preset { x: 0.75, y: 0.25, kind: VECT },
+    Preset { x: 0.75, y: 0.325, kind: VECT },
+    Preset { x: 0.925, y: 0.4, kind: AUTO },
+    Preset { x: 0.975, y: 0.5, kind: AUTO },
+    Preset { x: 0.94, y: 0.65, kind: AUTO },
+    Preset { x: 0.85, y: 0.75, kind: AUTO },
+    Preset { x: 0.75, y: 0.875, kind: AUTO },
+    Preset { x: 0.7, y: 1.0, kind: VECT },
+    Preset { x: 0.0, y: 1.0, kind: VECT },
+]
+
+/// A quarter circle with space on each side for "support loops".
+priv fn supports(mut points: [Point]) needs { blender.libm.F32 } {
+    let n = points.len()
+    points[0].init(1.0, 0.0, VECT)
+    points[1].init(1.0, 0.5, VECT)
+    for i in 1..n - 2 {
+        let angle = ((i.to_f32() / (n - 3).to_f32()).to_f64() * 1.57079632679489661923).to_f32()
+        points[i].init(1.0 - 0.5 * (1.0 - blender.libm.F32.cos(angle)), 0.5 + 0.5 * blender.libm.F32.sin(angle), AUTO)
+    }
+    points[n - 2].init(0.5, 1.0, VECT)
+    points[n - 1].init(0.0, 1.0, VECT)
+}
+
+priv fn steps(mut points: [Point]) {
+    let n = points.len().to_i32()
+    // Avoid dividing by zero below.
+    if n == 2 {
+        points[0].init(0.0, 1.0, VECT)
+        return
+    }
+    let steps_x = (if n % 2 == 0 { n } else { n - 1 }).to_f32()
+    let steps_y = (if n % 2 == 0 { n - 2 } else { n - 1 }).to_f32()
+    for i in 0..n {
+        let x = 1.0 - ((i + 1) / 2 * 2).to_f32() / steps_x
+        points[i.to_u64()].init(x, (i / 2 * 2).to_f32() / steps_y, VECT)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Sampling.
+
+/// Calculates the handles of a point that depend on its neighbors.
+/// Reduced copy of `calchandleNurb_intern` in `curve.cc`, mostly changed by removing the third dimension.
+priv fn Point.calculate_handles(mut p: Point, prev: Vec2, next: Vec2) {
+    if p.h1 == FREE && p.h2 == FREE {
+        return
+    }
+    let a = p.co.sub(prev)
+    let b = next.sub(p.co)
+    let len_a = a.length()
+    let len_b = b.length()
+    if len_a == 0.0 {
+        len_a = 1.0
+    }
+    if len_b == 0.0 {
+        len_b = 1.0
+    }
+    if p.h1 == AUTO || p.h2 == AUTO {
+        let dir = Vec2 { x: b.x / len_b + a.x / len_a, y: b.y / len_b + a.y / len_a }
+        let len = dir.length() * 2.5614
+        if len != 0.0 {
+            if p.h1 == AUTO {
+                p.h1_co = p.co.madd(dir, -(len_a / len))
+            }
+            if p.h2 == AUTO {
+                p.h2_co = p.co.madd(dir, len_b / len)
+            }
+        }
+    }
+    if p.h1 == VECT {
+        p.h1_co = p.co.madd(a, -1.0 / 3.0)
+    }
+    if p.h2 == VECT {
+        p.h2_co = p.co.madd(b, 1.0 / 3.0)
+    }
+}
+
+/// The point on the other side of `a`.
+@inline
+priv fn mirrored(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: 2.0 * a.x - b.x, y: 2.0 * a.y - b.y } }
+
+@inline
+priv fn safe_asin(v: f32) -> f32 needs { blender.libm.F32 } {
+    if v <= -1.0 { -HALF_PI } else if v >= 1.0 { HALF_PI } else { blender.libm.F32.asin(v) }
+}
+
+/// `angle_v2v2`
+priv fn angle(a: Vec2, b: Vec2) -> f32 needs { blender.libm.F32 } {
+    let u = a.normalized()
+    let v = b.normalized()
+    // The same as `acos` of the dot product, but more accurate.
+    if u.dot(v) >= 0.0 {
+        return 2.0 * safe_asin(u.distance(v) / 2.0)
+    }
+    PI - 2.0 * safe_asin(u.distance(Vec2 { x: -v.x, y: -v.y }) / 2.0)
+}
+
+/// Both handles of the edge aren't vector handles.
+@inline
+priv fn is_curved(points: [Point], edge: u64) -> bool {
+    points[edge].h2 != VECT || points[edge + 1].h1 != VECT
+}
+
+/// An edge, and the angle between its handles. A larger angle means that it is more curved.
+@derive(Copy)
+priv struct EdgeAngle {
+    edge: u64
+    angle: f32
+}
+
+/// `BKE_curve_forward_diff_bezier`, returns the differences.
+@inline
+priv fn forward_diff(q0: f32, q1: f32, q2: f32, q3: f32, num: i32) -> [f32; 4] {
+    let f = num.to_f32()
+    let r1 = 3.0 * (q1 - q0) / f
+    f = f * f
+    let r2 = 3.0 * (q0 - 2.0 * q1 + q2) / f
+    f = f * num.to_f32()
+    let r3 = (q3 - q0 + 3.0 * (q1 - q2)) / f
+    [q0, r1 + r2 + r3, 2.0 * r2 + 6.0 * r3, 6.0 * r3]
+}
+
+@inline
+priv fn step(mut d: [f32; 4]) -> f32 {
+    let result = d[0]
+    d[0] = d[0] + d[1]
+    d[1] = d[1] + d[2]
+    d[2] = d[2] + d[3]
+    result
+}
+
+/// How many samples each edge gets.
+priv fn samples_per_edge(points: [Point], segments: i32, use_straight: bool) -> Vec<i32> needs { blender.libm.F32 } {
+    let edges = points.len() - 1
+    let edges_num = edges.to_i32()
+    let result: Vec<i32> = Vec.filled(edges, 0)
+    // Not enough for all edges, so only the most curved ones get some.
+    let left = segments
+    if segments >= edges_num {
+        if use_straight {
+            left = segments % edges_num
+            for i in 0..edges {
+                result[i] = segments / edges_num
+            }
+        } else {
+            let curved: i32 = 0
+            for i in 0..edges {
+                if is_curved(points, i) {
+                    curved += 1
+                }
+            }
+            // Sample all of the edges if there are no curved ones.
+            if curved == 0 {
+                curved = edges_num
+            }
+            // One for each straight edge, and the same number for all curved edges.
+            left = segments - (edges_num - curved)
+            let common = left / curved
+            if common > 0 {
+                for i in 0..edges {
+                    result[i] = if is_curved(points, i) || curved == edges_num { common } else { 1 }
+                }
+            }
+            left -= common * curved
+        }
+    }
+    if left <= 0 {
+        return result
+    }
+
+    // The most curved edges get what is left.
+    let order: Vec<EdgeAngle> = Vec.with_capacity(edges)
+    for i in 0..edges {
+        let start = points[i].h2_co.sub(points[i].co)
+        let end = points[i + 1].co.sub(points[i + 1].h1_co)
+        order.push(EdgeAngle { edge: i, angle: angle(start, end) })
+    }
+    order.sort_by() { a, b =>
+        if a.angle > b.angle || a.angle == b.angle && a.edge < b.edge { .Less } else { .Greater }
+    }
+    for i in 0..left.to_u64() {
+        result[order[i].edge] = result[order[i].edge] + 1
+    }
+    result
+}
+
+priv fn total_length(table: [Point]) -> f32 {
+    let length: f32 = 0.0
+    for i in 1..table.len() {
+        length = length + table[i - 1].co.distance(table[i].co)
+    }
+    length
+}
+
+// -----------------------------------------------------------------------------
+// C++ interface.
+
+@export("bld_curveprofile_move_handle")
+pub fn c_move_handle(mut point: Point, first: bool, snap: bool, delta: Vec2) -> bool {
+    point.move_handle(first, snap, delta)
+}
+
+@export("bld_curveprofile_move_point")
+pub fn c_move_point(mut point: Point, snap: bool, delta: Vec2, clip: Clip) -> bool {
+    point.move_by(snap, delta, clip)
+}
+
+/// Moves selected points and handles, but not the first and last point.
+@export("bld_curveprofile_move_selected")
+pub fn c_move_selected(mut points: [Point], delta: Vec2, clip: Clip) {
+    let num = points.len()
+    for i in 0..num {
+        let p = points[i]
+        let both = H1_SELECT | H2_SELECT
+        // The point is selected, or both handles are and they are aligned.
+        if (p.flag & SELECT) != 0 || (p.flag & both) == both && p.h1 == ALIGN && p.h2 == ALIGN {
+            if i != 0 && i != num - 1 {
+                let _ = points[i].move_by(false, delta, clip)
+            }
+            continue
+        }
+        if (p.flag & H1_SELECT) != 0 {
+            let _ = points[i].move_handle(true, false, delta)
+        }
+        if (p.flag & H2_SELECT) != 0 {
+            let _ = points[i].move_handle(false, false, delta)
+        }
+    }
+}
+
+/// Copies points without `flag`, and always the first and the last one. Returns how many there are.
+@export("bld_curveprofile_remove_flagged")
+pub fn c_remove_flagged(points: [Point], flag: i16, mut r_points: [Point]) -> i32 {
+    let num: u64 = 0
+    for i in 0..points.len() {
+        if i == 0 || i == points.len() - 1 || (points[i].flag & flag) == 0 {
+            r_points[num] = points[i]
+            num += 1
+        }
+    }
+    num.to_i32()
+}
+
+/// Copies the points with a new one on the closest segment. Returns its index.
+@export("bld_curveprofile_insert")
+pub fn c_insert(points: [Point], co: Vec2, mut r_points: [Point]) -> i32 {
+    let best = std.f32.MAX
+    let insert: u64 = 1
+    for i in 1..points.len() {
+        let distance = distance_to_segment(co, points[i - 1].co, points[i].co)
+        if distance < best {
+            best = distance
+            insert = i
+        }
+    }
+    for i in 0..points.len() {
+        let to = if i < insert { i } else { i + 1 }
+        r_points[to] = points[i]
+        // Deselect old points.
+        r_points[to].flag = points[i].flag & ~(SELECT | H1_SELECT | H2_SELECT | ACTIVE | H1_ACTIVE | H2_ACTIVE)
+    }
+    let kind = if points[insert - 1].h2 == VECT && points[insert].h1 == VECT { VECT } else { AUTO }
+    r_points[insert].init(co.x, co.y, kind)
+    r_points[insert].flag = SELECT
+    insert.to_i32()
+}
+
+/// Sets the handle types of selected points.
+@export("bld_curveprofile_set_handles")
+pub fn c_set_handles(mut points: [Point], h1: u8, h2: u8) {
+    for i in 0..points.len() {
+        let flag = points[i].flag
+        if (flag & (SELECT | H1_SELECT | H2_SELECT)) == 0 {
+            continue
+        }
+        points[i].h1 = h1
+        points[i].h2 = h2
+        if h1 == ALIGN && h2 == ALIGN {
+            // Keep the active (or only selected) handle in place and align the other one to it, otherwise
+            // keep `h2`. Points run bottom-right to top-left, so that is usually the left-hand handle.
+            let keep_h1 = (flag & H1_ACTIVE) != 0 || (flag & H1_SELECT) != 0 && (flag & (H2_SELECT | H2_ACTIVE)) == 0
+            let _ = points[i].move_handle(keep_h1, false, Vec2 { x: 0.0, y: 0.0 })
+        }
+        if h1 == AUTO || h1 == VECT {
+            // These handles can't be selected, so pass their selection on to the point.
+            if (flag & (H1_ACTIVE | H2_ACTIVE)) != 0 {
+                flag = flag | ACTIVE
+            }
+            points[i].flag = (flag | SELECT) & ~(H1_SELECT | H2_SELECT | H1_ACTIVE | H2_ACTIVE)
+        }
+    }
+}
+
+/// Mirrors the points across the `y = x` line.
+@export("bld_curveprofile_reverse")
+pub fn c_reverse(points: [Point], mut r_points: [Point]) {
+    for i in 0..points.len() {
+        let p = points[i]
+        let new = p
+        new.co = Vec2 { x: p.co.y, y: p.co.x }
+        new.h1 = p.h2
+        new.h2 = p.h1
+        // Mirror free handles, they can't be recalculated.
+        if is_movable(p.h1) {
+            new.h1_co = Vec2 { x: p.h2_co.y, y: p.h2_co.x }
+        }
+        if is_movable(p.h2) {
+            new.h2_co = Vec2 { x: p.h1_co.y, y: p.h1_co.x }
+        }
+        r_points[points.len() - 1 - i] = new
+    }
+}
+
+/// How many points a preset has. Some use the number of segments, which can be zero.
+@export("bld_curveprofile_preset_size")
+pub fn c_preset_size(preset: i32, segments: i32) -> i32 {
+    if preset == PRESET_SUPPORTS {
+        // Always enough for the support points.
+        return if segments < 4 { 5 } else { segments + 1 }
+    }
+    if preset == PRESET_STEPS {
+        // 8 steps by default.
+        return if segments == 0 { 17 } else { segments + 1 }
+    }
+    if preset == PRESET_CORNICE { 13 } else if preset == PRESET_CROWN { 11 } else { 2 }
+}
+
+@export("bld_curveprofile_preset")
+pub fn c_preset(preset: i32, mut points: [Point]) {
+    if preset == PRESET_LINE {
+        points[0].init(1.0, 0.0, AUTO)
+        points[1].init(0.0, 1.0, AUTO)
+    } else if preset == PRESET_SUPPORTS {
+        provide { blender.libm.F32 } {
+            supports(mut points)
+        }
+    } else if preset == PRESET_CORNICE {
+        for i in 0..CORNICE.len() {
+            points[i].init(CORNICE[i].x, CORNICE[i].y, CORNICE[i].kind)
+        }
+    } else if preset == PRESET_CROWN {
+        for i in 0..CROWN.len() {
+            points[i].init(CROWN[i].x, CROWN[i].y, CROWN[i].kind)
+        }
+    } else if preset == PRESET_STEPS {
+        steps(mut points)
+    }
+}
+
+/// Makes the selected point or handle closest to `last` active, in the order of the points.
+@export("bld_curveprofile_activate_nearest")
+pub fn c_activate_nearest(mut points: [Point], last: i32) {
+    let num = points.len().to_i32()
+    let k: i32 = 1
+    while last - k >= 0 || last + k < num {
+        for i in [last - k, last + k] {
+            if i < 0 || i >= num {
+                continue
+            }
+            let flag = points[i.to_u64()].flag
+            let active = if (flag & SELECT) != 0 { ACTIVE } else if (flag & H1_SELECT) != 0 { H1_ACTIVE } else if (flag & H2_SELECT) != 0 { H2_ACTIVE } else { 0 }
+            if active != 0 {
+                points[i.to_u64()].flag = flag | active
+                return
+            }
+        }
+        k += 1
+    }
+}
+
+/// Index of the active point, or else of the last selected one. -1 if there is none.
+@export("bld_curveprofile_active")
+pub fn c_active(points: [Point]) -> i32 {
+    let result: i32 = -1
+    for i in 0..points.len() {
+        if (points[i].flag & (SELECT | H1_SELECT | H2_SELECT)) != 0 {
+            result = i.to_i32()
+            if (points[i].flag & (ACTIVE | H1_ACTIVE | H2_ACTIVE)) != 0 {
+                break
+            }
+        }
+    }
+    result
+}
+
+@export("bld_curveprofile_clip")
+pub fn c_clip(mut points: [Point], clip: Clip) {
+    for i in 0..points.len() {
+        let co = points[i].co
+        points[i].co = Vec2 {
+            x: if co.x > clip.max.x { clip.max.x } else if co.x < clip.min.x { clip.min.x } else { co.x },
+            y: if co.y > clip.max.y { clip.max.y } else if co.y < clip.min.y { clip.min.y } else { co.y },
+        }
+    }
+}
+
+/// Finds a point that is too close to the next one, and passes its selection on.
+/// Returns the index of the one to remove, or -1.
+@export("bld_curveprofile_find_double")
+pub fn c_find_double(mut points: [Point], threshold_sq: f32) -> i32 {
+    for i in 1..points.len() {
+        let d = points[i].co.sub(points[i - 1].co)
+        if d.dot(d) < threshold_sq {
+            // The first point always stays.
+            let remove = if i == 1 { 1 } else { i - 1 }
+            let keep = if i == 1 { 0 } else { i }
+            points[keep].flag = points[keep].flag | points[remove].flag & (SELECT | ACTIVE)
+            return remove.to_i32()
+        }
+    }
+    -1
+}
+
+/// Size of the table with samples in a higher resolution.
+@export("bld_curveprofile_table_size")
+pub fn c_table_size(points_num: i32) -> i32 {
+    // Make sure there is always one sample, even if there are no control points.
+    let size = (points_num - 1) * 16 + 1
+    if size < 1 { 1 } else if size > TABLE_MAX { TABLE_MAX } else { size }
+}
+
+/// Updates the handles of the points, and samples the curve. Points that don't fit evenly are given to
+/// the most curved edges. `r_samples` has a point more than there are segments, for the end.
+/// `use_straight` also puts samples between points with vector handles, that also happens if there are
+/// only straight edges.
+@export("bld_curveprofile_sample")
+pub fn c_sample(mut points: [Point], use_straight: bool, mut r_samples: [Point]) {
+    let edges = points.len() - 1
+    for i in 0..edges + 1 {
+        let co = points[i].co
+        let prev = if i == 0 { mirrored(co, points[1].co) } else { points[i - 1].co }
+        let next = if i == edges { mirrored(co, points[i - 1].co) } else { points[i + 1].co }
+        points[i].calculate_handles(prev, next)
+    }
+
+    let counts: Vec<i32> = Vec.new()
+    provide { blender.libm.F32 } {
+        counts = samples_per_edge(points, r_samples.len().to_i32() - 1, use_straight)
+    }
+    let start: u64 = 0
+    for i in 0..edges {
+        if counts[i] <= 0 {
+            continue
+        }
+        let a = points[i]
+        let b = points[i + 1]
+        let num = counts[i].to_u64()
+        let x = forward_diff(a.co.x, a.h2_co.x, b.h1_co.x, b.co.x, counts[i])
+        let y = forward_diff(a.co.y, a.h2_co.y, b.h1_co.y, b.co.y, counts[i])
+        for k in 0..num {
+            r_samples[start + k].co = Vec2 { x: step(mut x), y: step(mut y) }
+            if k != 0 {
+                r_samples[start + k].flag = 0
+            }
+            // The first sample gets the handle types of the control point.
+            r_samples[start + k].h1 = if k == 0 { a.h1 } else { AUTO }
+            r_samples[start + k].h2 = if k == 0 { a.h2 } else { AUTO }
+        }
+        start += num
+        // Replaced by the next edge.
+        r_samples[start].co = Vec2 { x: step(mut x), y: step(mut y) }
+    }
+}
+
+/// Samples evenly spaced positions along the table. This can't be used together with `use_straight`.
+@export("bld_curveprofile_sample_even")
+pub fn c_sample_even(table: [Point], mut r_samples: [Point]) {
+    let segments = r_samples.len() - 1
+    let segment_length = total_length(table) / segments.to_f32()
+    let to_next = table[0].co.distance(table[1].co)
+    let from_previous: f32 = 0.0
+    let at: u64 = 0
+    r_samples[0].co = table[0].co
+
+    // Travel along the path, recording the locations of segments as we pass them.
+    let left = segment_length
+    for i in 1..segments {
+        while to_next < left && at + 2 < table.len() {
+            left = left - to_next
+            at += 1
+            to_next = table[at].co.distance(table[at + 1].co)
+            from_previous = 0.0
+        }
+        let factor = (from_previous + left) / (from_previous + to_next)
+        r_samples[i].co = table[at].co.interpolate(table[at + 1].co, factor)
+        // The next step is smaller.
+        to_next = to_next - left
+        from_previous = from_previous + left
+        left = segment_length
+    }
+}
+
+/// Location at a fraction of the length.
+@export("bld_curveprofile_evaluate")
+pub fn c_evaluate(table: [Point], portion: f32) -> Vec2 {
+    let requested = portion * total_length(table)
+    let at: u64 = 0
+    let traveled: f32 = 0.0
+    while traveled < requested && at + 2 != table.len() {
+        let length = traveled + table[at].co.distance(table[at + 1].co)
+        if length >= requested {
+            break
+        }
+        traveled = length
+        at += 1
+    }
+    let factor = (requested - traveled) / table[at].co.distance(table[at + 1].co)
+    table[at].co.interpolate(table[at + 1].co, factor)
+}

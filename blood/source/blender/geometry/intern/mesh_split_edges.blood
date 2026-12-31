@@ -1,0 +1,434 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/geometry/intern/mesh_split_edges.cc@794cdc2c33e055bf66d6bd554caa05a676cffe4f
+// port-uses: source/blender/blenlib/BLI_ranked_bit_span.hh@901a0315fc6da92bbaa996e3968fb0f76482ac18
+// port-uses: source/blender/blenlib/BLI_ordered_edge.hh@12baf5ed320d578262fc2048c05b4724557a577b
+
+// Every vertex of a split edge gets one new vertex for each fan of faces that is still connected after the split.
+// The corners then move to the new vertices, and the edges follow the corners.
+//
+// The C++ side owns the mesh and its attributes, and splits the work over threads. Most functions here work on
+// a part of an `IndexMask`: the indices are `base + mask[i]`, and per-index arrays start at the same `i`.
+//
+// "Offsets" are the starts of groups in another array, with one more at the end. The offsets of a part of the
+// mask are cut from a larger array, so they do not start at zero.
+
+namespace blender.mesh_split_edges
+
+@repr(C)
+@derive(Copy, Eq)
+pub struct Edge {
+    pub a: i32
+    pub b: i32
+}
+
+/// `OrderedEdge`: the lower vertex first.
+@inline
+priv fn ordered(a: i32, b: i32) -> Edge {
+    if a < b { Edge { a, b } } else { Edge { a: b, b: a } }
+}
+
+@inline
+priv fn bit(bits: [u64], i: i32) -> bool {
+    (bits[(i >> 6).to_u64()] >> (i & 63).to_u64()) & 1 == 1
+}
+
+/// The number of set bits before bit `i`. `ranks` has the number of set bits before each integer.
+@inline
+@overflow(wrap)
+priv fn rank(bits: [u64], ranks: [i32], i: i32) -> i32 {
+    let word = (i >> 6).to_u64()
+    let below: u64 = (1 << (i & 63).to_u64()) - 1
+    ranks[word] + (bits[word] & below).popcount().to_i32()
+}
+
+/// Fills in the number of set bits before each integer, for `rank`.
+@export("bld_mesh_split_edges_bit_ranks")
+@overflow(wrap)
+pub fn bit_ranks(bits: [u64], mut ranks: [i32]) {
+    let total: i32 = 0
+    for i in 0..bits.len() {
+        ranks[i] = total
+        total += bits[i].popcount().to_i32()
+    }
+}
+
+/// The corners from `start` up to `end`.
+@derive(Copy)
+priv struct Face {
+    start: i32
+    end: i32
+}
+
+/// `face_bits` has a bit for the last corner of each face.
+@inline
+priv fn face_of(face_offsets: [i32], face_bits: [u64], face_ranks: [i32], corner: i32) -> Face {
+    let face = rank(face_bits, face_ranks, corner).to_u64()
+    Face { start: face_offsets[face], end: face_offsets[face + 1] }
+}
+
+@inline
+@overflow(wrap)
+priv fn Face.prev(f: Face, corner: i32) -> i32 {
+    if corner == f.start { f.end - 1 } else { corner - 1 }
+}
+
+@inline
+@overflow(wrap)
+priv fn Face.next(f: Face, corner: i32) -> i32 {
+    if corner == f.end - 1 { f.start } else { corner + 1 }
+}
+
+@inline
+priv fn group(offsets: [i32], data: [i32], i: i32) -> [i32] {
+    let g = i.to_u64()
+    data[offsets[g].to_u64()..offsets[g + 1].to_u64()]
+}
+
+// -----------------------------------------------------------------------------
+// Vertices.
+
+/// Groups the corners of a vertex by connected fans of faces, with boundary edges or split edges between them.
+/// Returns the number of groups.
+///
+/// Every face that uses an edge has a corner at both vertices of the edge. So the neighbors of a corner across
+/// one of its edges are among the other corners of the same vertex.
+@overflow(wrap)
+priv fn group_corners(
+    face_offsets: [i32], face_bits: [u64], face_ranks: [i32], corner_edges: [i32], split_edges: [u64]
+    corners: [i32], mut groups: [i32], mut vert_edges: Vec<Edge>, mut stack: Vec<u64>
+) -> i32 {
+    // The two edges of each corner that use the vertex.
+    vert_edges.clear()
+    for i in 0..corners.len() {
+        let corner = corners[i]
+        let prev = face_of(face_offsets, face_bits, face_ranks, corner).prev(corner)
+        vert_edges.push(Edge { a: corner_edges[corner.to_u64()], b: corner_edges[prev.to_u64()] })
+        groups[i] = -1
+    }
+
+    let groups_num: i32 = 0
+    for start in 0..corners.len() {
+        if groups[start] != -1 {
+            continue
+        }
+        groups[start] = groups_num
+        stack.push(start)
+        while (try stack.pop()).ok() is .Some(i) {
+            let pair = vert_edges[i]
+            for side in 0..2 {
+                let edge = if side == 0 { pair.a } else { pair.b }
+                if bit(split_edges, edge) {
+                    continue
+                }
+                for other in 0..corners.len() {
+                    if groups[other] == -1 && (vert_edges[other].a == edge || vert_edges[other].b == edge) {
+                        groups[other] = groups_num
+                        stack.push(other)
+                    }
+                }
+            }
+        }
+        groups_num += 1
+    }
+    groups_num
+}
+
+/// Groups the corners of each vertex in the mask. `corner_groups` is in the order of `vert_corners`.
+@export("bld_mesh_split_edges_corner_groups")
+pub fn corner_groups(
+    base: i64, mask: [i16], face_offsets: [i32], face_bits: [u64], face_ranks: [i32], corner_edges: [i32]
+    vert_corner_offsets: [i32], vert_corners: [i32], split_edges: [u64], mut corner_groups: [i32]
+    mut groups_num: [i32]
+) {
+    let vert_edges: Vec<Edge> = []
+    let stack: Vec<u64> = []
+    for i in 0..mask.len() {
+        let vert = (base + mask[i].to_i64()).to_u64()
+        let start = vert_corner_offsets[vert].to_u64()
+        let end = vert_corner_offsets[vert + 1].to_u64()
+        groups_num[i] = group_corners(
+            face_offsets, face_bits, face_ranks, corner_edges, split_edges, vert_corners[start..end]
+            mut corner_groups[start..end], mut vert_edges, mut stack
+        )
+    }
+}
+
+/// Counts the new vertices for each vertex in the mask. The original vertex is used again for the first of:
+///  1. The last group of corners.
+///  2. The last selected loose edge.
+///  3. All loose edges that are not selected.
+///
+/// `loose_edges` is empty if there are none. Then the vertex to edge map is not used.
+@export("bld_mesh_split_edges_count_new_verts")
+@overflow(wrap)
+pub fn count_new_verts(
+    base: i64, mask: [i16], corner_groups_num: [i32], vert_edge_offsets: [i32], vert_edges: [i32]
+    loose_edges: [u64], split_edges: [u64], mut new_verts_num: [i32]
+) {
+    for i in 0..mask.len() {
+        let num = corner_groups_num[i] - 1
+        if loose_edges.len() > 0 {
+            let vert = (base + mask[i].to_i64()).to_i32()
+            let has_unselected = false
+            for edge in group(vert_edge_offsets, vert_edges, vert) {
+                if bit(loose_edges, edge) {
+                    if bit(split_edges, edge) {
+                        num += 1
+                    } else {
+                        has_unselected = true
+                    }
+                }
+            }
+            // Loose edges share their vertex with a group of corners if possible.
+            if corner_groups_num[i] == 0 && has_unselected {
+                num += 1
+            }
+        }
+        new_verts_num[i] = num
+    }
+}
+
+/// Moves each group of corners to its own vertex. The last group keeps the original one.
+/// `new_vert_offsets` starts at the mask, and has one more value than it.
+@export("bld_mesh_split_edges_update_corner_verts")
+@overflow(wrap)
+pub fn update_corner_verts(
+    orig_verts_num: i32, base: i64, mask: [i16], vert_corner_offsets: [i32], vert_corners: [i32]
+    corner_groups: [i32], corner_groups_num: [i32], new_vert_offsets: [i32], mut corner_verts: [i32]
+) {
+    for i in 0..mask.len() {
+        let vert = (base + mask[i].to_i64()).to_i32()
+        let corners = group(vert_corner_offsets, vert_corners, vert)
+        let groups = group(vert_corner_offsets, corner_groups, vert)
+        let reused = corner_groups_num[i] - 1
+        for j in 0..corners.len() {
+            if groups[j] != reused {
+                corner_verts[corners[j].to_u64()] = orig_verts_num + new_vert_offsets[i] + groups[j]
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Edges.
+
+/// Finds the corners that use an edge, from the corners of one of its vertices. Call `next` until it returns -1.
+///
+/// The face's corner that uses the edge is either the corner at the vertex or the one before it, depending on
+/// the direction of the face.
+@derive(Copy)
+priv struct EdgeCorners {
+    edge: i32
+    /// The next one to look at, and the end, in the corners of all vertices.
+    i: u64
+    end: u64
+}
+
+priv fn EdgeCorners.new(vert_corner_offsets: [i32], verts: Edge, edge: i32) -> EdgeCorners {
+    let start_a = vert_corner_offsets[verts.a.to_u64()]
+    let end_a = vert_corner_offsets[verts.a.to_u64() + 1]
+    let start_b = vert_corner_offsets[verts.b.to_u64()]
+    let end_b = vert_corner_offsets[verts.b.to_u64() + 1]
+    // The vertex with fewer corners is faster. This matters for the pole of a UV sphere, for example.
+    if end_a - start_a <= end_b - start_b {
+        EdgeCorners { edge, i: start_a.to_u64(), end: end_a.to_u64() }
+    } else {
+        EdgeCorners { edge, i: start_b.to_u64(), end: end_b.to_u64() }
+    }
+}
+
+priv fn EdgeCorners.next(
+    mut e: EdgeCorners, face_offsets: [i32], face_bits: [u64], face_ranks: [i32], corner_edges: [i32]
+    vert_corners: [i32]
+) -> i32 {
+    while e.i < e.end {
+        let corner = vert_corners[e.i]
+        e.i += 1
+        if corner_edges[corner.to_u64()] == e.edge {
+            return corner
+        }
+        let prev = face_of(face_offsets, face_bits, face_ranks, corner).prev(corner)
+        if corner_edges[prev.to_u64()] == e.edge {
+            return prev
+        }
+    }
+    -1
+}
+
+/// The edge from a corner to the next one in its face.
+priv fn edge_from_corner(
+    face_offsets: [i32], face_bits: [u64], face_ranks: [i32], corner_verts: [i32], corner: i32
+) -> Edge {
+    let next = face_of(face_offsets, face_bits, face_ranks, corner).next(corner)
+    ordered(corner_verts[corner.to_u64()], corner_verts[next.to_u64()])
+}
+
+/// Finds the different edges that a split edge becomes, now that the corners have new vertices. Most of the time
+/// each face gets its own, but at an isolated split edge several faces can still share one.
+priv fn unique_split_edges(
+    face_offsets: [i32], face_bits: [u64], face_ranks: [i32], corner_verts: [i32], corner_edges: [i32]
+    vert_corner_offsets: [i32], vert_corners: [i32], verts: Edge, edge: i32, mut unique: Vec<Edge>
+) {
+    unique.clear()
+    let corners = EdgeCorners.new(vert_corner_offsets, verts, edge)
+    loop {
+        let corner = corners.next(face_offsets, face_bits, face_ranks, corner_edges, vert_corners)
+        if corner == -1 {
+            return
+        }
+        let new_edge = edge_from_corner(face_offsets, face_bits, face_ranks, corner_verts, corner)
+        if !unique.contains(new_edge) {
+            unique.push(new_edge)
+        }
+    }
+}
+
+/// Counts the new edges for each selected edge. The first one takes the place of the original.
+@export("bld_mesh_split_edges_count_new_edges")
+pub fn count_new_edges(
+    base: i64, mask: [i16], face_offsets: [i32], face_bits: [u64], face_ranks: [i32], edges: [Edge]
+    corner_verts: [i32], corner_edges: [i32], vert_corner_offsets: [i32], vert_corners: [i32]
+    mut new_edges_num: [i32]
+) {
+    let unique: Vec<Edge> = []
+    for i in 0..mask.len() {
+        let edge = (base + mask[i].to_i64()).to_i32()
+        unique_split_edges(
+            face_offsets, face_bits, face_ranks, corner_verts, corner_edges, vert_corner_offsets, vert_corners
+            edges[edge.to_u64()], edge, mut unique
+        )
+        new_edges_num[i] = if unique.len() > 0 { unique.len().to_i32() - 1 } else { 0 }
+    }
+}
+
+/// Moves each selected edge to its new vertices, and fills in the new edges after the original ones.
+@export("bld_mesh_split_edges_update_selected")
+pub fn update_selected(
+    base: i64, mask: [i16], face_offsets: [i32], face_bits: [u64], face_ranks: [i32], corner_verts: [i32]
+    corner_edges: [i32], vert_corner_offsets: [i32], vert_corners: [i32], new_edge_offsets: [i32]
+    orig_edges_num: i32, mut edges: [Edge]
+) {
+    let unique: Vec<Edge> = []
+    for i in 0..mask.len() {
+        let edge = (base + mask[i].to_i64()).to_i32()
+        unique_split_edges(
+            face_offsets, face_bits, face_ranks, corner_verts, corner_edges, vert_corner_offsets, vert_corners
+            edges[edge.to_u64()], edge, mut unique
+        )
+        if unique.len() == 0 {
+            continue
+        }
+        edges[edge.to_u64()] = unique[0]
+        let start = (orig_edges_num + new_edge_offsets[i]).to_u64()
+        for j in 1..unique.len() {
+            edges[start + j - 1] = unique[j]
+        }
+    }
+}
+
+/// Moves each edge in the mask to the new vertices of the first corner that uses it.
+@export("bld_mesh_split_edges_update_unselected")
+pub fn update_unselected(
+    base: i64, mask: [i16], face_offsets: [i32], face_bits: [u64], face_ranks: [i32], corner_verts: [i32]
+    corner_edges: [i32], vert_corner_offsets: [i32], vert_corners: [i32], mut edges: [Edge]
+) {
+    for i in 0..mask.len() {
+        let edge = (base + mask[i].to_i64()).to_i32()
+        let corners = EdgeCorners.new(vert_corner_offsets, edges[edge.to_u64()], edge)
+        let corner = corners.next(face_offsets, face_bits, face_ranks, corner_edges, vert_corners)
+        if corner != -1 {
+            edges[edge.to_u64()] = edge_from_corner(face_offsets, face_bits, face_ranks, corner_verts, corner)
+        }
+    }
+}
+
+/// Links the corners of split edges to the new edges. Only corners of the vertices in the mask can use one.
+/// `new_edge_offsets` is for all selected edges, and `split_ranks` comes from `bit_ranks`.
+@export("bld_mesh_split_edges_update_corner_edges")
+pub fn update_corner_edges(
+    base: i64, mask: [i16], face_offsets: [i32], face_bits: [u64], face_ranks: [i32], corner_verts: [i32]
+    vert_corner_offsets: [i32], vert_corners: [i32], split_edges: [u64], split_ranks: [i32]
+    new_edge_offsets: [i32], orig_edges_num: i32, edges: [Edge], mut corner_edges: [i32]
+) {
+    for i in 0..mask.len() {
+        let vert = (base + mask[i].to_i64()).to_i32()
+        for corner in group(vert_corner_offsets, vert_corners, vert) {
+            let edge = corner_edges[corner.to_u64()]
+            if !bit(split_edges, edge) {
+                continue
+            }
+            let new_edge = edge_from_corner(face_offsets, face_bits, face_ranks, corner_verts, corner)
+            let kept = edges[edge.to_u64()]
+            if new_edge == ordered(kept.a, kept.b) {
+                continue
+            }
+            let j = orig_edges_num + new_edge_offsets[rank(split_edges, split_ranks, edge).to_u64()]
+            while edges[j.to_u64()] != new_edge {
+                j += 1
+            }
+            corner_edges[corner.to_u64()] = j
+        }
+    }
+}
+
+@inline
+priv fn swap_vert(mut edge: Edge, old_vert: i32, new_vert: i32) {
+    if edge.a == old_vert {
+        edge.a = new_vert
+    } else if edge.b == old_vert {
+        edge.b = new_vert
+    }
+}
+
+/// Gives a new vertex to each split loose edge of the vertices in the mask. Loose edges that are not split share
+/// the original vertex.
+@export("bld_mesh_split_edges_reassign_loose")
+@overflow(wrap)
+pub fn reassign_loose(
+    orig_verts_num: i32, base: i64, mask: [i16], vert_edge_offsets: [i32], vert_edges: [i32], loose_edges: [u64]
+    split_edges: [u64], corner_groups_num: [i32], new_vert_offsets: [i32], mut edges: [Edge]
+) {
+    for i in 0..mask.len() {
+        let vert = (base + mask[i].to_i64()).to_i32()
+        // The groups of corners already took the first new vertices, except for the last group, which took the
+        // original one. `count_new_verts` reserved the exact number that is needed here.
+        let taken = if corner_groups_num[i] > 1 { corner_groups_num[i] - 1 } else { 0 }
+        let new_vert = orig_verts_num + new_vert_offsets[i] + taken
+        let end = orig_verts_num + new_vert_offsets[i + 1]
+        if new_vert == end {
+            continue
+        }
+        let edges_here = group(vert_edge_offsets, vert_edges, vert)
+        for edge in edges_here {
+            if bit(loose_edges, edge) && bit(split_edges, edge) {
+                swap_vert(mut edges[edge.to_u64()], vert, new_vert)
+                new_vert += 1
+                if new_vert == end {
+                    break
+                }
+            }
+        }
+        if new_vert == end {
+            continue
+        }
+        for edge in edges_here {
+            if bit(loose_edges, edge) && !bit(split_edges, edge) {
+                swap_vert(mut edges[edge.to_u64()], vert, new_vert)
+            }
+        }
+    }
+}
+
+/// Fills in the index in the mask that each new element comes from. `map` is for all new elements.
+@export("bld_mesh_split_edges_offsets_to_map")
+pub fn offsets_to_map(base: i64, mask: [i16], offsets: [i32], mut map: [i32]) {
+    for i in 0..mask.len() {
+        let index = (base + mask[i].to_i64()).to_i32()
+        for j in offsets[i].to_u64()..offsets[i + 1].to_u64() {
+            map[j] = index
+        }
+    }
+}

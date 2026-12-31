@@ -1,0 +1,50 @@
+// SPDX-FileCopyrightText: 2024 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/editors/sculpt_paint/mesh/brushes/layer.cc@0de98bdef1f2c80aa25b03f6fca9de73ed9269f5
+// port-uses: source/blender/editors/sculpt_paint/mesh/sculpt.cc@09097240a2bfeed3c45fbc1997541c9067569cf2
+
+/// Moves everything to the same height above where it was.
+namespace blender.sculpt_layer
+
+@repr(C)
+@derive(Copy)
+pub struct Settings {
+    strength: f32
+    height: f32
+    /// Moves the layer back to zero instead.
+    reset: bool
+}
+
+/// Updates `displacement`, which is how much of the height each vertex has. `base` is where the
+/// vertices were before the layer.
+@export("bld_layer_translations")
+pub fn export_translations(
+    s: Settings,
+    limits: blender.sculpt.Limits,
+    base_positions: [blender.geom.V3],
+    base_normals: [blender.geom.V3],
+    positions: [blender.geom.V3],
+    masks: [f32],
+    factors: [f32],
+    mut displacement: [f32],
+    mut translations: [blender.geom.V3]
+) {
+    for i in 0..displacement.len() {
+        let d = displacement[i]
+        let f = factors[i]
+        let moved = if s.reset {
+            d + (f * s.strength * d).abs() * (if d > 0.0 { -1.0 } else { 1.0 })
+        } else {
+            d + f * s.strength * (1.05 - d.abs())
+        }
+        let limit = if masks.is_empty() { 1.0 } else { 1.0 - masks[i] }
+        displacement[i] = if moved < -limit { -limit } else if limit < moved { limit } else { moved }
+    }
+    for i in 0..translations.len() {
+        let offset = base_normals[i].scale(s.height).scale(displacement[i])
+        translations[i] = base_positions[i].add(offset).sub(positions[i]).scale(factors[i])
+    }
+    blender.sculpt.limit(limits, positions, mut translations)
+}

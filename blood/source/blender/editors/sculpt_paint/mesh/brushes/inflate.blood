@@ -1,0 +1,27 @@
+// SPDX-FileCopyrightText: 2024 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/editors/sculpt_paint/mesh/brushes/inflate.cc@ff5b57378ce9c4d624106e9119ce97f149994602
+// port-uses: source/blender/editors/sculpt_paint/mesh/sculpt.cc@09097240a2bfeed3c45fbc1997541c9067569cf2
+
+/// Moves along the normals.
+namespace blender.sculpt_inflate
+
+/// `verts` are for the normals, when there are more of them.
+@export("bld_inflate_translations")
+pub fn export_translations(
+    scale: blender.geom.V3,
+    limits: blender.sculpt.Limits,
+    positions: [blender.geom.V3],
+    normals: [blender.geom.V3],
+    normal_verts: [u32],
+    factors: [f32],
+    mut translations: [blender.geom.V3]
+) {
+    for i in 0..translations.len() {
+        let n = normals[if normal_verts.is_empty() { i } else { normal_verts[i].to_u64() }]
+        translations[i] = blender.geom.v3(n.x * scale.x, n.y * scale.y, n.z * scale.z).scale(factors[i])
+    }
+    blender.sculpt.limit(limits, positions, mut translations)
+}

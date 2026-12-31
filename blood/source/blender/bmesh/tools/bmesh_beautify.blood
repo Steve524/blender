@@ -1,0 +1,225 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/bmesh/tools/bmesh_beautify.cc@90ad6dfcb670aff8d68a72e2c5eccf3bdaec7ce6
+// port-uses: source/blender/bmesh/tools/bmesh_beautify.hh@7dabbf1426b0ae06528b78d70964a86232e10c67
+// port-uses: source/blender/blenlib/intern/math_vector.cc@e9e556092168708ac542509aa097be61785fc2a5
+// port-uses: source/blender/blenlib/intern/math_geom.cc@18e763eadcaa9fb8e9cdccab7c145f61647707d0
+
+// Beautify the mesh by rotating edges between triangles
+// to more attractive positions until no more rotations can be made.
+//
+// In principle this is very simple however there is the possibility of
+// going into an eternal loop where edges keep rotating.
+// To avoid this - each edge stores its previous states so as not to rotate back.
+//
+// The mesh stays in C++, which rotates the edges.
+
+namespace blender.bmesh_beautify
+
+const PI: f32 = 3.14159265358979323846
+
+/// `VERT_RESTRICT_TAG` and `EDGE_RESTRICT_DEGENERATE`
+const VERT_RESTRICT_TAG: i32 = 1
+const EDGE_RESTRICT_DEGENERATE: i32 = 2
+
+/// The two triangles at an edge.
+///
+/// ```text
+///       v1
+///      /  \
+///    v2 -- v4   the edge is between `v2` and `v4`
+///      \  /
+///       v3
+/// ```
+@repr(C)
+@derive(Copy)
+pub struct Quad {
+    co: [blender.vec3.V3; 4]
+    /// Indices of the vertices.
+    verts: [i32; 4]
+    /// The edges around the quad, or -1 for those that can't rotate.
+    edges: [i32; 4]
+    /// `v1` and `v3` are the same vertex.
+    is_folded: i32
+    /// `v1` and `v3` are both tagged, or both not.
+    same_tag: i32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Callbacks {
+    quad: u64
+    rotate: u64
+    userdata: u64
+}
+
+extern service BeautifyCallbacks {
+    /// Gets the triangles at an edge.
+    @indirect fn quad(fp: u64, userdata: u64, edge: i32, mut r_quad: Quad);
+    /// Rotates an edge and gets its new triangles. Returns false if it can't be rotated.
+    @indirect fn rotate(fp: u64, userdata: u64, edge: i32, mut r_quad: Quad) -> bool;
+}
+
+/// The vertices of an edge, and the vertices opposite of it. Both have the smallest index first.
+@derive(Copy)
+priv struct State {
+    edge: [i32; 2]
+    opposite: [i32; 2]
+    /// Another state the same edge was in, or -1.
+    next: i32
+}
+
+@inline
+priv fn ordered(a: i32, b: i32) -> [i32; 2] {
+    if a > b { [b, a] } else { [a, b] }
+}
+
+/// The states of all edges as linked lists.
+priv struct States {
+    all: Vec<State>
+    /// The first state of each edge, or -1.
+    first: Vec<i32>
+}
+
+priv fn States.add(mut s: States, edge: u64, q: Quad) {
+    let next = s.first[edge]
+    s.first[edge] = s.all.len().to_i32()
+    s.all.push(State { edge: ordered(q.verts[1], q.verts[3]), opposite: ordered(q.verts[0], q.verts[2]), next })
+}
+
+/// If rotating the edge moves it back into a state it has been in before.
+priv fn States.has_rotated(s: States, edge: u64, q: Quad) -> bool {
+    let i = s.first[edge]
+    if i == -1 {
+        return false
+    }
+    let new_edge = ordered(q.verts[0], q.verts[2])
+    let new_opposite = ordered(q.verts[1], q.verts[3])
+    while i != -1 {
+        let state = s.all[i.to_u64()]
+        if state.edge[0] == new_edge[0] && state.edge[1] == new_edge[1] && state.opposite[0] == new_opposite[0] && state.opposite[1] == new_opposite[1] {
+            return true
+        }
+        i = state.next
+    }
+    false
+}
+
+priv fn safe_asin(v: f32) -> f32 needs { blender.libm.F32 } {
+    blender.libm.F32.asin(if v < -1.0 { -1.0 } else if v > 1.0 { 1.0 } else { v })
+}
+
+/// `angle_normalized_v3v3`
+priv fn angle_normalized(a: blender.vec3.V3, b: blender.vec3.V3) -> f32 needs { blender.libm.F32 } {
+    if a.dot(b) >= 0.0 {
+        return 2.0 * safe_asin(a.distance(b) / 2.0)
+    }
+    PI - 2.0 * safe_asin(a.distance(b.neg()) / 2.0)
+}
+
+/// `normal_tri_v3`
+@inline
+priv fn tri_normal(a: blender.vec3.V3, b: blender.vec3.V3, c: blender.vec3.V3) -> blender.vec3.Unit {
+    a.sub(b).cross(b.sub(c)).normalize()
+}
+
+/// How much flatter the two triangles are with the edge as it is, compared to rotating it.
+priv fn cost_by_angle(v1: blender.vec3.V3, v2: blender.vec3.V3, v3: blender.vec3.V3, v4: blender.vec3.V3) -> f32 needs { blender.libm.F32 } {
+    // Edge (1-3), new state. Only check that one for degenerate outcome.
+    let new_a = tri_normal(v1, v2, v3)
+    let new_b = tri_normal(v1, v3, v4)
+    if new_a.length == 0.0 || new_b.length == 0.0 {
+        return std.f32.MAX
+    }
+    // Edge (2-4), current state.
+    let angle_24 = angle_normalized(tri_normal(v2, v3, v4).v, tri_normal(v2, v4, v1).v)
+    let angle_13 = angle_normalized(new_a.v, new_b.v)
+    angle_13 - angle_24
+}
+
+@inline
+priv fn tidy(v: blender.vec3.V3) -> blender.polyfill_2d_beautify.TidyVec3 {
+    blender.polyfill_2d_beautify.TidyVec3 { x: v.x, y: v.y, z: v.z }
+}
+
+/// The improvement of rotating the edge, negative if that's better.
+priv fn cost(q: Quad, flag: i32, method: i32) -> f32 needs { blender.libm.F32 } {
+    if flag & VERT_RESTRICT_TAG != 0 && q.same_tag != 0 {
+        return std.f32.MAX
+    }
+    // This should never happen, but does sometimes!
+    if q.is_folded != 0 {
+        return std.f32.MAX
+    }
+    if method == 0 {
+        return blender.polyfill_2d_beautify.edge_rotate_cost(tidy(q.co[0]), tidy(q.co[1]), tidy(q.co[2]), tidy(q.co[3]), flag & EDGE_RESTRICT_DEGENERATE != 0)
+    }
+    cost_by_angle(q.co[0], q.co[1], q.co[2], q.co[3])
+}
+
+priv fn beautify(edges_num: u64, flag: i32, method: i32, callbacks: Callbacks) needs { blender.libm.F32, BeautifyCallbacks } {
+    let heap = blender.heap.new(edges_num)
+    let states = States { all: Vec.new(), first: Vec.filled(edges_num, -1) }
+    let q = Quad { co: [blender.vec3.ZERO; 4], verts: [0; 4], edges: [0; 4], is_folded: 0, same_tag: 0 }
+
+    for i in 0..edges_num {
+        BeautifyCallbacks.quad(callbacks.quad, callbacks.userdata, i.to_i32(), mut q)
+        let value = cost(q, flag, method)
+        if value < 0.0 {
+            heap.insert(i, value)
+        }
+    }
+
+    while !heap.is_empty() {
+        let edge = heap.pop()
+        if !BeautifyCallbacks.rotate(callbacks.rotate, callbacks.userdata, edge.to_i32(), mut q) {
+            continue
+        }
+        // Remember the new state so the edge doesn't move into it again.
+        // The previous state could be added too, but this isn't essential for avoiding eternal loops.
+        states.add(edge, q)
+
+        // The surrounding edges have a new triangle.
+        let around = q.edges
+        for k in 0..4 {
+            if around[k] == -1 {
+                continue
+            }
+            let other = around[k].to_u64()
+            heap.remove(other)
+            BeautifyCallbacks.quad(callbacks.quad, callbacks.userdata, around[k], mut q)
+            if states.has_rotated(other, q) {
+                continue
+            }
+            let value = cost(q, flag, method)
+            if value < 0.0 {
+                heap.insert(other, value)
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// C++ interface.
+
+/// `edges_num` is how many edges can rotate. The callbacks get their index.
+@export("bld_bmesh_beautify_fill")
+pub fn c_fill(edges_num: i32, flag: i32, method: i32, callbacks: Callbacks) {
+    if edges_num > 0 {
+        provide { std.Unsafe } {
+            provide { blender.libm.F32, BeautifyCallbacks } {
+                beautify(edges_num.to_u64(), flag, method, callbacks)
+            }
+        }
+    }
+}
+
+/// `method` is 0 to compare areas, or 1 to compare angles.
+@export("bld_bmesh_beautify_cost")
+pub fn c_cost(quad: Quad, flag: i32, method: i32) -> f32 {
+    provide { blender.libm.F32 } {
+        cost(quad, flag, method)
+    }
+}
