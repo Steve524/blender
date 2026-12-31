@@ -78,50 +78,10 @@ priv fn axis_segments(distances: [f32], values: [f32], is_closed: bool) -> Vec<S
     out
 }
 
-/// A place on the line: a segment, and how far on it.
-@derive(Copy)
-priv struct Sample {
-    segment: u64
-    factor: f32
-}
-
-/// `length_parameterize::sample_at_lengths`. Both must be sorted.
-priv fn find_samples(ends: [f32], distances: [f32]) -> Vec<Sample> {
-    let out: Vec<Sample> = Vec.with_capacity(distances.len())
-    let last = ends.len() - 1
-    let segment: u64 = 0
-    let start: f32 = 0.0
-    let inverse_length: f32 = 0.0
-    let has_segment = false
-    for distance in distances {
-        // Most are on the same segment as the one before.
-        let factor = (distance - start) * inverse_length
-        if has_segment && factor >= 0.0 && factor < 1.0 {
-            out.push(Sample { segment, factor })
-            continue
-        }
-        if distance >= ends[last] {
-            out.push(Sample { segment: last, factor: 1.0 })
-            continue
-        }
-        // The first that ends after it.
-        let low: u64 = 0
-        let high = ends.len()
-        while low < high {
-            let middle = (low + high) / 2
-            if distance < ends[middle] {
-                high = middle
-            } else {
-                low = middle + 1
-            }
-        }
-        segment = low
-        start = if low == 0 { 0.0 } else { ends[low - 1] }
-        inverse_length = blender.math3.safe_divide(1.0, ends[low] - start)
-        has_segment = true
-        out.push(Sample { segment, factor: (distance - start) * inverse_length })
-    }
-    out
+pub extern service Sampling {
+    /// `length_parameterize::sample_at_lengths`. That starts again at places in long loops, which can change the last bit
+    /// of a factor. So this needs the C++ function itself.
+    @indirect fn sample_at_lengths(fp: u64, ends: [f32], distances: [f32], mut segments: [i32], mut factors: [f32])
 }
 
 /// `math::interpolate`
@@ -129,17 +89,25 @@ priv fn find_samples(ends: [f32], distances: [f32]) -> Vec<Sample> {
 pub fn mix(a: blender.vec3.V3, b: blender.vec3.V3, t: f32) -> blender.vec3.V3 { a.scale(1.0 - t).add(b.scale(t)) }
 
 /// Finds positions on the line through `knots`. `knot_distances` are how far they are along the loop. If it is closed,
-/// there is one more for the way back to the first one, that isn't in `knots`.
+/// there is one more for the way back to the first one, that isn't in `knots`. `sample_at_lengths` is for `Sampling`.
 pub fn sample(
-    knots: [blender.vec3.V3], knot_distances: [f32], is_closed: bool, is_linear: bool, distances: [f32]
-) -> Vec<blender.vec3.V3> {
-    let samples = find_samples(knot_distances[1..knot_distances.len()], distances)
-    let out: Vec<blender.vec3.V3> = Vec.with_capacity(samples.len())
+    sample_at_lengths: u64,
+    knots: [blender.vec3.V3],
+    knot_distances: [f32],
+    is_closed: bool,
+    is_linear: bool,
+    distances: [f32]
+) -> Vec<blender.vec3.V3> needs { Sampling } {
+    let samples_num = distances.len()
+    let segments: Vec<i32> = Vec.filled(samples_num, 0)
+    let factors: Vec<f32> = Vec.filled(samples_num, 0.0)
+    Sampling.sample_at_lengths(sample_at_lengths, knot_distances[1..knot_distances.len()], distances, mut segments, mut factors)
+    let out: Vec<blender.vec3.V3> = Vec.with_capacity(samples_num)
     let num = knots.len()
     if is_linear {
-        for i in 0..samples.len() {
-            let k = samples[i].segment
-            out.push(mix(knots[k], if k + 1 == num { knots[0] } else { knots[k + 1] }, samples[i].factor))
+        for i in 0..samples_num {
+            let k = segments[i].to_u64()
+            out.push(mix(knots[k], if k + 1 == num { knots[0] } else { knots[k + 1] }, factors[i]))
         }
         return out
     }
@@ -154,8 +122,8 @@ pub fn sample(
     let sx = axis_segments(knot_distances, x, is_closed)
     let sy = axis_segments(knot_distances, y, is_closed)
     let sz = axis_segments(knot_distances, z, is_closed)
-    for i in 0..samples.len() {
-        let k = samples[i].segment
+    for i in 0..samples_num {
+        let k = segments[i].to_u64()
         out.push(blender.vec3.V3 {
             x: sx[k].value(distances[i]), y: sy[k].value(distances[i]), z: sz[k].value(distances[i])
         })

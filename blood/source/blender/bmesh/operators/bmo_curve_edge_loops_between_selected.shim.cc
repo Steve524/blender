@@ -14,6 +14,7 @@
 #include "bmesh.hh"
 
 #include "blender_blood.h"
+#include "edge_loop_spline.hh"
 
 namespace blender {
 
@@ -255,6 +256,7 @@ static void execute_curve_chain(const CurveChainData &chain,
                                  num,
                                  chain.is_closed,
                                  &settings,
+                                 uint64_t(blood::sample_at_lengths),
                                  reinterpret_cast<blender_vec3_V3 *>(positions.data()),
                                  num);
   for (const int i : verts.index_range()) {

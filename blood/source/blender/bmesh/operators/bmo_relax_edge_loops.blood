@@ -63,7 +63,15 @@ priv fn find_phase(num: u64, is_closed: bool, second: bool) -> Phase {
 }
 
 /// Sets `moved` for the vertices of the phase that move.
-priv fn relax_phase(positions: [blender.vec3.V3], phase: Phase, is_closed: bool, is_linear: bool, is_even: bool, mut moved: [blender.vec3.V3]) {
+priv fn relax_phase(
+    sample_at_lengths: u64,
+    positions: [blender.vec3.V3],
+    phase: Phase,
+    is_closed: bool,
+    is_linear: bool,
+    is_even: bool,
+    mut moved: [blender.vec3.V3]
+) needs { blender.edge_loop_spline.Sampling } {
     if phase.points.len() == 0 {
         return
     }
@@ -103,7 +111,7 @@ priv fn relax_phase(positions: [blender.vec3.V3], phase: Phase, is_closed: bool,
     for i in 0..knots_num {
         knots.push(positions[phase.knots[i]])
     }
-    let samples = blender.edge_loop_spline.sample(knots, knot_distances, is_closed, is_linear, point_distances)
+    let samples = blender.edge_loop_spline.sample(sample_at_lengths, knots, knot_distances, is_closed, is_linear, point_distances)
     for i in 0..phase.points.len() {
         let vert = phase.points[i]
         moved[vert] = half(positions[vert].add(samples[i]))
@@ -117,10 +125,15 @@ priv fn half(p: blender.vec3.V3) -> blender.vec3.V3 {
 }
 
 /// Moves the vertices of an edge loop with at least three of them. `is_even` puts them in the middle between the
-/// ones beside them.
+/// ones beside them. `sample_at_lengths` is for `blender.edge_loop_spline.Sampling`.
 @export("bld_bmo_relax_edge_loops")
 pub fn export_relax(
-    iterations: i32, is_closed: bool, is_linear: bool, is_even: bool, mut positions: [blender.vec3.V3]
+    iterations: i32,
+    is_closed: bool,
+    is_linear: bool,
+    is_even: bool,
+    sample_at_lengths: u64,
+    mut positions: [blender.vec3.V3]
 ) {
     let num = positions.len()
     let first = find_phase(num, is_closed, false)
@@ -129,11 +142,15 @@ pub fn export_relax(
     for p in positions {
         moved.push(p)
     }
-    for i in 0..iterations {
-        relax_phase(positions, first, is_closed, is_linear, is_even, mut moved[0..num])
-        relax_phase(positions, second, is_closed, is_linear, is_even, mut moved[0..num])
-        for k in 0..num {
-            positions[k] = moved[k]
+    provide { std.Unsafe } {
+        provide { blender.edge_loop_spline.Sampling } {
+            for i in 0..iterations {
+                relax_phase(sample_at_lengths, positions, first, is_closed, is_linear, is_even, mut moved[0..num])
+                relax_phase(sample_at_lengths, positions, second, is_closed, is_linear, is_even, mut moved[0..num])
+                for k in 0..num {
+                    positions[k] = moved[k]
+                }
+            }
         }
     }
 }
