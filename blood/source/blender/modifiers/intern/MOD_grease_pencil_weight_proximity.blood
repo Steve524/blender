@@ -1,0 +1,67 @@
+// SPDX-FileCopyrightText: 2024 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/modifiers/intern/MOD_grease_pencil_weight_proximity.cc@7a6717b3f979c036e56b17e8921cb6bfa440c8b8
+
+namespace blender.mod_grease_pencil_weight_proximity
+
+@repr(C)
+@derive(Copy)
+pub struct Settings {
+    pub object_mat: blender.mod_math.M4
+    pub target: blender.mod_math.V3
+    pub start: f32
+    pub end: f32
+    pub min_weight: f32
+    pub invert: bool
+    pub multiply: bool
+}
+
+priv fn distance_factor(dist: f32, start: f32, end: f32) -> f32 {
+    if end > start {
+        if dist > end {
+            1.0
+        } else if dist <= end && dist > start {
+            1.0 - (end - dist) / blender.mod_math.max_ff(end - start, 0.0001)
+        } else {
+            0.0
+        }
+    } else if end < start {
+        if dist > start {
+            0.0
+        } else if dist <= start && dist > end {
+            (start - dist) / blender.mod_math.max_ff(start - end, 0.0001)
+        } else {
+            1.0
+        }
+    } else if dist > end {
+        0.0
+    } else {
+        1.0
+    }
+}
+
+/// Sets the weights by the distance to the target. `influence` is per point.
+pub fn weigh(s: Settings, influence: [f32], positions: [blender.mod_math.V3], mut weights: [f32]) {
+    // A weight of zero would remove the point from the group.
+    let low: f32 = if s.min_weight < 1.0e-5 { 1.0e-5 } else { s.min_weight }
+    for i in 0..positions.len() {
+        if influence[i] <= 0.0 {
+            continue
+        }
+        let w = distance_factor(s.target.sub(s.object_mat.apply(positions[i])).length(), s.start, s.end)
+        if s.invert {
+            w = 1.0 - w
+        }
+        if s.multiply {
+            w = weights[i] * w
+        }
+        weights[i] = blender.mod_math.clamp_f(w, low, 1.0)
+    }
+}
+
+@export("bld_gp_weight_proximity")
+pub fn export_weigh(s: Settings, influence: [f32], positions: [blender.mod_math.V3], mut weights: [f32]) {
+    weigh(s, influence, positions, mut weights)
+}
