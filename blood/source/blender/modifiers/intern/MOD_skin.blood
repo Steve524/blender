@@ -4,6 +4,7 @@
 
 // port-of: source/blender/modifiers/intern/MOD_skin.cc@477cbaa68489af3e61277fc7eb5a86f7276d570a
 // port-uses: source/blender/bmesh/intern/bmesh_polygon.cc@e995f0d0f0f16dc9f922afec1136ccdc54e3db2e
+// port-uses: source/blender/blenlib/intern/math_geom.cc@18e763eadcaa9fb8e9cdccab7c145f61647707d0
 
 // Implementation based in part off the paper "B-Mesh: A Fast Modeling System for Base Meshes of 3D
 // Articulated Shapes" (Zhongping Ji, Ligang Liu, Yigang Wang). See `MOD_skin.cc` for what differs.
