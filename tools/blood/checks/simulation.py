@@ -375,7 +375,7 @@ def fluid_grids(folder):
     return result
 
 
-def fluid(kind, flow={}, obstacle=False, particles=(), **settings):
+def fluid(kind, flow={}, obstacle=None, particles=(), **settings):
     scene = bpy.context.scene
     scene.frame_end = 10
     folder = TMP / f"fluid{time.monotonic_ns()}"
@@ -390,7 +390,7 @@ def fluid(kind, flow={}, obstacle=False, particles=(), **settings):
     set_all(modifier(source, 'FLUID', fluid_type='FLOW').flow_settings, flow)
     if obstacle:
         cube = primitive("cube", size=1, location=(0.3, 0, 0.9), rotation=(0.3, 0.4, 0.1))
-        modifier(cube, 'FLUID', fluid_type='EFFECTOR').effector_settings.effector_type = 'COLLISION'
+        modifier(cube, 'FLUID', fluid_type='EFFECTOR').effector_settings.effector_type = obstacle
         cube.keyframe_insert("location", frame=1)
         cube.location.x -= 0.8
         cube.keyframe_insert("location", frame=10)
@@ -404,6 +404,8 @@ def fluid(kind, flow={}, obstacle=False, particles=(), **settings):
               for system in evaluated(box).particle_systems}
     for name in particles:
         require(len(points.get(name, ())) > 0, f"no {name} particles, only {sorted(points)}")
+    if settings.get("use_guide"):
+        require(list(folder.glob("guiding/*")), "not guided")
     if settings.get("use_mesh"):
         require(any("mesh" in item[0] and isinstance(item[1], bytes) and len(item[1]) > 1000 for item in grids),
                 "no mesh")
@@ -416,9 +418,12 @@ FLUIDS = {
     "fire_noise": dict(kind='GAS', flow=FIRE, burning_rate=0.9, flame_smoke=1, flame_vorticity=0.6, use_noise=True,
                        noise_scale=2,
                        vorticity=0.3),
-    "liquid_mesh": dict(kind='LIQUID', flow=LIQUID, obstacle=True, particles=['FLIP'],
+    "liquid_mesh": dict(kind='LIQUID', flow=LIQUID, obstacle='COLLISION', particles=['FLIP'],
                         use_mesh=True,
                         mesh_generator='UNION', use_fractions=True),
+    "liquid_apic": dict(kind='LIQUID', flow=LIQUID, obstacle='COLLISION', particles=['FLIP'],
+                        simulation_method='APIC'),
+    "smoke_guided": dict(kind='GAS', flow=FIRE, obstacle='GUIDE', use_guide=True, guide_source='EFFECTOR'),
     "liquid_viscous": dict(kind='LIQUID', flow=LIQUID, particles=['FLIP'], use_viscosity=True,
                            viscosity_value=0.3),
     "liquid_spray": dict(kind='LIQUID', flow=LIQUID, particles=['SPRAY'], use_spray_particles=True,

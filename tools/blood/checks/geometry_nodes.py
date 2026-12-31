@@ -316,15 +316,16 @@ def uv_tangent(method):
     return result
 
 
-def interpolate_curves(even, groups, neighbors):
+def interpolate_curves(even, groups, neighbors, counts=(1, 2, 5, 9), wobble=0.1):
     guides = bpy.data.hair_curves.new("guides")
-    sizes = [8 if even else choice((1, 2, 5, 9)) for _ in range(30)]
+    sizes = [counts[-1] if even else choice(counts) for _ in range(30)]
     guides.add_curves(sizes)
     points = iter(guides.points)
     for size in sizes:
         x, y, _ = uniform(0, 6)
         for index in range(size):
-            next(points).position = (x + random.uniform(-0.1, 0.1), y + random.uniform(-0.1, 0.1), index * 0.1)
+            next(points).position = (x + random.uniform(-wobble, wobble), y + random.uniform(-wobble, wobble),
+                                     index * 0.1)
     guides_object = add(guides)
     tree = Tree(new_object("grid"))
     info = tree.node('GeometryNodeObjectInfo', {"Object": guides_object})
@@ -338,6 +339,7 @@ def interpolate_curves(even, groups, neighbors):
     result = tree.store(node.outputs["Curves"], "index", 'INT', 'CURVE', node.outputs["Closest Index"])
     result = tree.evaluate(tree.store(result, "weight", 'FLOAT', 'CURVE', node.outputs["Closest Weight"]))
     require(len(result["curves"][1]) > 5, "no curves")
+    require(max(result["curves"][1]) >= counts[-2], "only short curves")
     return result
 
 
@@ -413,6 +415,11 @@ for method in ('Fast', 'Exact'):
 for index, settings in enumerate(((True, False, 4), (False, False, 4), (True, True, 2), (False, True, 6),
                                   (False, False, 1))):
     case(f"interpolate_curves_{index}", interpolate_curves, *settings)
+# Curves with more than 512 points are sampled in several parts. On straight ones, samples land right on a point.
+for even in (False, True):
+    for wobble in (0, 0.1):
+        case(f"interpolate_curves_long_{even:d}{'_straight' if not wobble else ''}", interpolate_curves, even, False, 4,
+             (3, 600, 1025, 1537), wobble)
 for kind in ("mesh", "curves"):
     for collide in (False, True):
         for variant in range(4):

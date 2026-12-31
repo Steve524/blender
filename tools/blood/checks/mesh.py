@@ -490,11 +490,11 @@ def random_decimate():
     return result
 
 
-def edge_loops(relax):
+def edge_loops(relax, counts=(3, 5, 12, 40), repeats=40):
     result = []
-    for _ in range(40):
+    for _ in range(repeats):
         bm = bmesh.new()
-        count = choice((3, 5, 12, 40))
+        count = choice(counts)
         verts = [bm.verts.new((i * 0.3, *uniform(-1, 1, 2))) for i in range(count)]
         edges = [bm.edges.new((verts[i], verts[i + 1])) for i in range(count - 1)]
         if random.random() < 0.5:
@@ -515,6 +515,33 @@ case("random_decimate_0", random_decimate)
 case("random_decimate_1", random_decimate)
 case("relax_edge_loops", edge_loops, True)
 case("space_edge_loops", edge_loops, False)
+# Loops with more than 512 points are sampled in several parts.
+for name, relax in (("relax", True), ("space", False)):
+    case(f"{name}_edge_loops_long", edge_loops, relax, (513, 700, 1537, 3000), 12)
+
+
+def transform(name, base="monkey", rotation=(0, 0, 0), **settings):
+    """A transform tool, on a part of a mesh."""
+    obj = primitive(base, location=(1, 0.5, 0), rotation=rotation)
+    before = coords(obj)
+    edit_mode(obj)
+    bpy.ops.mesh.select_mode(type='VERT')
+    bpy.ops.mesh.select_random(ratio=0.6, seed=3)
+    with editor('VIEW_3D'):
+        getattr(bpy.ops.transform, name)(**settings)
+    object_mode()
+    require(moved(before, coords(obj)))
+    return coords(obj)
+
+
+PROPORTIONAL = dict(use_proportional_edit=True, proportional_size=0.7, proportional_edit_falloff='SPHERE')
+for name, variants in {
+        "tosphere": [dict(value=1), dict(value=0.4, rotation=(0.3, 0.2, 0.1)), dict(value=0.7, **PROPORTIONAL)],
+        "shear": [dict(angle=0.5), dict(angle=-0.8, orient_axis='X', orient_axis_ortho='Z', rotation=(0.3, 0.2, 0.1)),
+                  dict(angle=0.4, orient_type='LOCAL', rotation=(0.3, 0.2, 0.1)),
+                  dict(angle=0.6, **PROPORTIONAL)]}.items():
+    for index, settings in enumerate(variants):
+        case(f"{name}_{index}", transform, name, **settings)
 
 
 def quadriflow(base, **settings):

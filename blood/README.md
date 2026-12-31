@@ -114,9 +114,7 @@ add `--log-traps` to list the refused calls. It rebuilds all shims.
   - Drawing meshes in the viewport (`mesh_extractors`, `gpu_vertex_format_normals`) and annotations (`annotations_geom`).
   - Painting on textures (`pbvh_pixels_copy`, `pbvh_uv_islands`), and sculpting with dynamic topology, where C++ itself
     is random.
-  - The shear and "to sphere" tools, extruding hair curves (`curves_extrude`), and adding them with a brush
-    (`add_curves_on_mesh`).
-  - Automatic bone weights (half of `meshlaplacian`), and fluids with APIC or guiding.
+  - Adding hair curves with a brush (`add_curves_on_mesh`), and automatic bone weights (half of `meshlaplacian`).
   - The scopes of the video editor (`sequencer_scopes`), and `md4c`.
 - Compositor shims also start GPU shaders. The `compositor` check runs each node on the GPU too, but says `SKIPPED`
   on a computer without one. Then someone has to try the changed node with the GPU compositor.
