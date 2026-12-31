@@ -6,6 +6,7 @@
 // port-uses: source/blender/blenlib/BLI_map.hh@72ef2e85f121a4c43b6232cd830e8a8aef3a9677
 // port-uses: source/blender/blenlib/BLI_set.hh@ba0c9a0b81d6fc0a66dbf3788d4e7e24450029da
 // port-uses: source/blender/blenlib/BLI_probing_strategies.hh@88be37582ac67a6d068ac3701ee5318534b866e9
+// port-uses: source/blender/blenlib/BLI_math_vector.hh@efae354f17f64ace2a1e02b7425aec06a12cfc17
 
 // Finds the outlines of the area to fill, in two ways: in an image of the strokes, or in a triangulation of them.
 

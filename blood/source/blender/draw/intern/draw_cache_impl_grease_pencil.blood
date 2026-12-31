@@ -6,6 +6,9 @@
 // port-uses: source/blender/draw/engines/gpencil/gpencil_shader_shared.hh@c0d66fbe882c2d37d2969e95f2dd8776671a6490
 // port-uses: source/blender/draw/engines/gpencil/gpencil_defines.hh@864ec6877af71eec92f245c01729e0742fc7ff7c
 // port-uses: source/blender/blenlib/intern/math_base_inline.cc@ccc897c0bd5d3b4497a7b39fe5fea3f17304ac8e
+// port-uses: source/blender/makesdna/DNA_curves_types.h@d33bcef14e39eff7f837c6e77282e2d685bafdb1
+// port-uses: source/blender/makesdna/DNA_grease_pencil_types.h@b7b69dff0978f2de93f0d9bf600f0838eeeab5f5
+// port-uses: source/blender/blenkernel/BKE_curves.hh@861591824c955d4afe98d53ad6e471fa00e33c6b
 
 // Fills the buffers to draw the strokes.
 //

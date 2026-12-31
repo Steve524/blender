@@ -683,6 +683,11 @@ static void surfaceGenerateGrid(DynamicPaintSurface *surface)
   if (bData->grid) {
     freeGrid(sData);
   }
+  /* An image surface has no points when no face is inside the image. */
+  if (total_points < 1) {
+    zero_v3(bData->dim);
+    return;
+  }
 
   const Span<int> s_pos(bData->s_pos, total_points);
   const Span<blood::V3> coords(blood::as<blood::V3>(bData->realCoord),
@@ -2724,7 +2729,8 @@ static bool dynamicPaint_paintParticles(DynamicPaintSurface *surface,
   const float smooth = brush->particle_smooth * surface->radius_scale;
   const float range = solidradius + smooth;
 
-  if (psys->totpart < 1) {
+  /* There is no grid when the canvas has no size. */
+  if (psys->totpart < 1 || !grid) {
     return true;
   }
 
