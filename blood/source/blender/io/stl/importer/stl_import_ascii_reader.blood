@@ -1,0 +1,88 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/io/stl/importer/stl_import_ascii_reader.cc@58bb3a2afc1a21a3365939b2dda5adb022b45bac
+// port-uses: source/blender/io/stl/intern/stl_data.hh@537815621a762bef14cc6ec52924d282d74eff28
+
+/// Reads triangles from ASCII STL files.
+namespace blender.io.stl_reader
+
+/// Bytes of a `PackedTriangle`: the normal, 3 vertices and 2 bytes that are zero.
+const TRIANGLE_SIZE: u64 = 50
+
+/// Where to continue, kept by the caller between calls.
+@repr(C)
+@derive(Copy)
+pub struct Progress {
+    at: u64
+    triangles_num: u64
+    /// The normal and vertices of the last triangle. A missing vertex keeps the old one.
+    values: [f32; 12]
+}
+
+/// Steps over `word` and the character after it, if that is next.
+priv fn read_word(data: [u8], mut at: u64, word: [u8]) -> bool {
+    at = blender.io.numbers.skip_whitespace(data, at)
+    let end = at + word.len()
+    if end >= data.len() || !data[at..end].eq(word) || !blender.io.numbers.is_whitespace(data[end]) {
+        return false
+    }
+    at = end + 1
+    true
+}
+
+priv fn skip_word(data: [u8], at: u64) -> u64 {
+    blender.io.numbers.skip_whitespace(data, blender.io.numbers.skip_non_whitespace(data, at))
+}
+
+/// Reads 3 numbers. Those that are missing or don't fit are zero.
+priv fn read_vector(data: [u8], mut at: u64, mut values: [f32; 12], first: u64) {
+    for i in first..first + 3 {
+        let r = blender.io.numbers.read_f32(data, at, true, true)
+        values[i] = if r.ok { r.value } else { 0.0 }
+        at = r.next
+    }
+}
+
+/// Reads triangles until the end, or until `triangles` is full. Returns whether it is done.
+@export("bld_stl_reader_read")
+pub fn read(data: [u8], mut triangles: [u8], mut progress: Progress) -> bool {
+    let at = progress.at
+    let n = progress.triangles_num
+    let values = progress.values
+    if at == 0 {
+        // Skip the header line.
+        at = std.bytes.find_byte(data, 0, data.len(), '\n')
+    }
+    while at < data.len() {
+        if (n + 1) * TRIANGLE_SIZE > triangles.len() {
+            progress = Progress { at, triangles_num: n, values }
+            return false
+        }
+        if read_word(data, mut at, b"vertex") {
+            read_vector(data, mut at, mut values, 3)
+            if read_word(data, mut at, b"vertex") {
+                read_vector(data, mut at, mut values, 6)
+            }
+            if read_word(data, mut at, b"vertex") {
+                read_vector(data, mut at, mut values, 9)
+            }
+            let start = n * TRIANGLE_SIZE
+            for i in 0..12 {
+                std.bytes.store_u32_le_slice(mut triangles, start + i * 4, values[i].to_bits())
+            }
+            triangles[start + 48] = 0
+            triangles[start + 49] = 0
+            n += 1
+        } else if read_word(data, mut at, b"facet") {
+            // This is "normal".
+            at = skip_word(data, at)
+            read_vector(data, mut at, mut values, 0)
+        } else {
+            at = skip_word(data, at)
+        }
+    }
+    progress = Progress { at, triangles_num: n, values }
+    true
+}

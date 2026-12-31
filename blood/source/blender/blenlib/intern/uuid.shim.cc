@@ -23,7 +23,7 @@ static_assert(sizeof(blender_uuid_Id) == sizeof(bUUID));
 
 static blender_uuid_Id to_blood(const bUUID &uuid)
 {
-  blender_uuid_Id id;
+  blender_uuid_Id id = {};
   memcpy(&id, &uuid, sizeof(id));
   return id;
 }
@@ -39,7 +39,7 @@ struct Halves {
 bUUID BLI_uuid_generate_random()
 {
   static blender_uuid_Rng rng = []() {
-    blender_uuid_Rng rng;
+    blender_uuid_Rng rng = {};
     timespec ts;
     timespec_get(&ts, TIME_UTC);
     /* XOR the nanosecond and second fields, just in case the clock only has seconds resolution. */
@@ -47,7 +47,7 @@ bUUID BLI_uuid_generate_random()
     return rng;
   }();
 
-  uint64_t halves[2];
+  uint64_t halves[2] = {};
   bld_uuid_generate_random(&rng, &halves[0], &halves[1]);
   bUUID uuid;
   memcpy(&uuid, halves, sizeof(uuid));

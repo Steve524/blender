@@ -1,0 +1,352 @@
+// SPDX-FileCopyrightText: 2009-2015 Artyom Beilis (Tonkikh)
+// SPDX-FileCopyrightText: 2021-2023 Alexander Grund
+// SPDX-FileCopyrightText: 2025 Blender Authors
+//
+// SPDX-License-Identifier: BSL-1.0
+//
+// Adapted from boost::locale
+
+// port-of: source/blender/blentranslation/intern/messages.cc@5f53fc63f060be7b38a679bb707524c18db54378
+
+/// Locale names and `.mo` translation files. C++ reads the files and keeps the messages in a map,
+/// which it looks up for every label it draws.
+namespace blender.messages
+
+priv fn is_upper(c: u8) -> bool { c >= 'A' && c <= 'Z' }
+
+priv fn is_lower(c: u8) -> bool { c >= 'a' && c <= 'z' }
+
+priv fn is_letter(c: u8) -> bool { is_upper(c) || is_lower(c) }
+
+priv fn to_upper(c: u8) -> u8 { if is_lower(c) { c - 32 } else { c } }
+
+/// A part of the text, from `start` to `end`.
+@repr(C)
+@derive(Copy)
+pub struct Part {
+    start: u64
+    end: u64
+}
+
+/// The parts of a name such as `zh_HANS_CN.UTF-8@variant`. Empty parts are not present.
+/// `is_c` is set for the default locale, where `language` is not used.
+@repr(C)
+@derive(Copy)
+pub struct Info {
+    is_c: bool
+    language: Part
+    script: Part
+    country: Part
+    variant: Part
+}
+
+priv fn set_lower(mut text: [u8], start: u64, end: u64) {
+    for i in start..end {
+        text[i] = blender.text.to_lower(text[i])
+    }
+}
+
+priv fn contains(chars: [u8], c: u8) -> bool {
+    for x in chars {
+        if x == c {
+            return true
+        }
+    }
+    false
+}
+
+/// The end of the part that begins at `start`, before one of the characters in `stops`.
+priv fn part_end(text: [u8], start: u64, stops: [u8]) -> u64 {
+    let i = start
+    while i < text.len() && !contains(stops, text[i]) {
+        i += 1
+    }
+    i
+}
+
+priv fn parse_variant(mut text: [u8], start: u64, mut info: Info) {
+    if info.is_c || start >= text.len() {
+        return
+    }
+    // No assumptions, just make it lower case.
+    set_lower(mut text, start, text.len())
+    info.variant = Part { start, end: text.len() }
+}
+
+/// The encoding itself is ignored.
+priv fn parse_encoding(mut text: [u8], start: u64, mut info: Info) {
+    let end = part_end(text, start, b"@")
+    if end > start && end < text.len() {
+        parse_variant(mut text, end + 1, mut info)
+    }
+}
+
+priv fn parse_after(mut text: [u8], end: u64, mut info: Info) {
+    if end >= text.len() {
+        return
+    }
+    if text[end] == '.' {
+        parse_encoding(mut text, end + 1, mut info)
+    } else {
+        parse_variant(mut text, end + 1, mut info)
+    }
+}
+
+priv fn parse_country(mut text: [u8], start: u64, mut info: Info) {
+    if info.is_c {
+        return
+    }
+    let end = part_end(text, start, b"@.")
+    if end == start {
+        return
+    }
+    let all_upper = true
+    let all_digits = true
+    for i in start..end {
+        text[i] = to_upper(text[i])
+        all_upper = all_upper && is_upper(text[i])
+        all_digits = all_digits && blender.text.is_digit(text[i])
+    }
+    // All letters is an ISO 3166 country id, 3 digits is a M49 country code.
+    if all_upper || (all_digits && end - start == 3) {
+        info.country = Part { start, end }
+    } else if text[info.language.start..info.language.end].eq(b"en") && text[start..end].eq(b"US_POSIX") {
+        // `en_US_POSIX` is an alias for C.
+        info.is_c = true
+    } else {
+        return
+    }
+    parse_after(mut text, end, mut info)
+}
+
+priv fn parse_script(mut text: [u8], start: u64, mut info: Info) {
+    let end = part_end(text, start, b"-_@.")
+    // A script has exactly 4 letters, otherwise it is not present.
+    let is_script = end - start == 4
+    for i in start..end {
+        is_script = is_script && is_letter(text[i])
+    }
+    if !is_script {
+        parse_country(mut text, start, mut info)
+        return
+    }
+    set_lower(mut text, start, end)
+    text[start] = to_upper(text[start])
+    info.script = Part { start, end }
+    if end < text.len() && (text[end] == '-' || text[end] == '_') {
+        parse_country(mut text, end + 1, mut info)
+    } else {
+        parse_after(mut text, end, mut info)
+    }
+}
+
+/// Parses a locale name. Also changes the case of its parts to the usual one.
+@export("bld_messages_parse_locale")
+pub fn parse_locale(mut text: [u8], mut info: Info) {
+    let none = Part { start: 0, end: 0 }
+    info = Info { is_c: true, language: none, script: none, country: none, variant: none }
+    let end = part_end(text, 0, b"-_@.")
+    if end == 0 {
+        return
+    }
+    for i in 0..end {
+        if !is_letter(text[i]) {
+            return
+        }
+    }
+    set_lower(mut text, 0, end)
+    if !text[0..end].eq(b"c") && !text[0..end].eq(b"posix") {
+        info.is_c = false
+        info.language = Part { start: 0, end }
+    }
+    if end < text.len() && (text[end] == '-' || text[end] == '_') {
+        parse_script(mut text, end + 1, mut info)
+    } else {
+        parse_after(mut text, end, mut info)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Names.
+
+priv fn push_part(mut out: std.bytes.Bytes, before: u8, text: [u8]) {
+    if text.len() > 0 {
+        out.push_byte(before)
+        out.push_bytes(text)
+    }
+}
+
+priv fn write(mut out: [u8], text: std.bytes.Bytes) -> u64 {
+    if text.len() <= out.len() {
+        let _ = std.slice.copy_bytes(mut out, text.view_of())
+    }
+    text.len()
+}
+
+/// Writes the full name, and returns its length. If that does not fit in `out`, nothing is written.
+@export("bld_messages_full_name")
+pub fn full_name(language: [u8], script: [u8], country: [u8], variant: [u8], mut out: [u8]) -> u64 {
+    let name = std.bytes.Bytes.new()
+    name.push_bytes(language)
+    push_part(mut name, '_', script)
+    push_part(mut name, '_', country)
+    push_part(mut name, '@', variant)
+    write(mut out, name)
+}
+
+/// Writes the names of the folders to look for translations in, each followed by a zero. The most
+/// specific one is first. Returns the length like `full_name`.
+@export("bld_messages_folders")
+pub fn folders(language: [u8], script: [u8], country: [u8], variant: [u8], mut out: [u8]) -> u64 {
+    let names = std.bytes.Bytes.new()
+    // Blender uses the upper case script `zh_HANS` instead of `zh_Hans`, try both.
+    for uppercase in 0..2 {
+        if uppercase == 1 && script.len() == 0 {
+            break
+        }
+        let base = std.bytes.Bytes.new()
+        base.push_bytes(language)
+        if script.len() > 0 {
+            base.push_byte('_')
+            for c in script {
+                base.push_byte(if uppercase == 1 { to_upper(c) } else { c })
+            }
+        }
+        // With the country and variant, only the variant, only the country, and neither.
+        for kind in 0..4 {
+            let use_country = kind == 0 || kind == 2
+            let use_variant = kind == 0 || kind == 1
+            if (use_country && country.len() == 0) || (use_variant && variant.len() == 0) {
+                continue
+            }
+            names.push_bytes(base.view_of())
+            if use_country {
+                push_part(mut names, '_', country)
+            }
+            if use_variant {
+                push_part(mut names, '@', variant)
+            }
+            names.push_byte(0)
+        }
+    }
+    write(mut out, names)
+}
+
+// ---------------------------------------------------------------------------
+// `.mo` files.
+
+const OK: i32 = 0
+const EMPTY: i32 = 1
+const ERROR_TOO_SHORT: i32 = 2
+const ERROR_MAGIC: i32 = 3
+const ERROR_NO_ENCODING: i32 = 4
+const ERROR_ENCODING: i32 = 5
+const ERROR_BAD_FORMAT: i32 = 6
+
+/// Where the tables are in a file.
+@repr(C)
+@derive(Copy)
+pub struct Catalog {
+    native_order: bool
+    size: u32
+    keys: u32
+    translations: u32
+}
+
+/// One message. The context and key are separate, and all of them are parts of the file.
+@repr(C)
+@derive(Copy)
+pub struct Message {
+    context: Part
+    key: Part
+    translation: Part
+}
+
+/// Reads a number, or zero when it is not in the file. As in C++, the offset is an `int`, and a
+/// negative one is not in the file.
+@overflow(wrap)
+priv fn read_u32(data: [u8], offset: u32, native_order: bool) -> u32 {
+    if offset >= 0x80000000 || offset.to_u64() + 4 > data.len() {
+        return 0
+    }
+    let x = std.bytes.load_u32_le(data, offset.to_u64())
+    if native_order { x } else { x.swap_bytes() }
+}
+
+priv fn empty_part() -> Part { Part { start: 0, end: 0 } }
+
+@overflow(wrap)
+priv fn translation_at(data: [u8], c: Catalog, id: u32) -> Part {
+    let len = read_u32(data, c.translations + id * 8, c.native_order).to_u64()
+    let start = read_u32(data, c.translations + id * 8 + 4, c.native_order).to_u64()
+    if len > data.len() || start > data.len() - len { empty_part() } else { Part { start, end: start + len } }
+}
+
+/// Checks the header and the encoding.
+@export("bld_messages_open")
+pub fn open(data: [u8], mut catalog: Catalog) -> i32 {
+    catalog = Catalog { native_order: false, size: 0, keys: 0, translations: 0 }
+    if data.len() < 4 {
+        return ERROR_TOO_SHORT
+    }
+    let magic = std.bytes.load_u32_le(data, 0)
+    if magic != 0x950412de && magic != 0xde120495 {
+        return ERROR_MAGIC
+    }
+    if data.len() < 20 {
+        return ERROR_BAD_FORMAT
+    }
+    let native = magic == 0x950412de
+    catalog = Catalog {
+        native_order: native,
+        size: read_u32(data, 8, native),
+        keys: read_u32(data, 12, native),
+        translations: read_u32(data, 16, native),
+    }
+    if catalog.size == 0 {
+        return EMPTY
+    }
+    // Only UTF-8 files are supported, as created by our msgfmt tool.
+    let first = translation_at(data, catalog, 0)
+    let meta = data[first.start..first.end]
+    let name: [u8] = b"charset="
+    let found = std.bytes.find(meta, 0, meta.len(), name)
+    if found >= meta.len() {
+        return ERROR_NO_ENCODING
+    }
+    let start = found + name.len()
+    let end = part_end(meta, start, b" \r\n;")
+    if end == start {
+        return ERROR_NO_ENCODING
+    }
+    if meta[start..end].eq(b"UTF-8") { OK } else { ERROR_ENCODING }
+}
+
+/// Gets messages from `first` on, as many as fit in `messages`.
+@export("bld_messages_read")
+@overflow(wrap)
+pub fn read(data: [u8], catalog: Catalog, first: u32, mut messages: [Message]) {
+    for i in 0..messages.len() {
+        let id = first + i.to_u32()
+        // The key ends at a zero, C++ would go on past the end of the file.
+        let start = std.num.min(read_u32(data, catalog.keys + id * 8 + 4, catalog.native_order).to_u64(), data.len())
+        let end = std.bytes.find_byte(data, start, data.len(), 0)
+        let split = std.bytes.find_byte(data, start, end, 4)
+        let has_context = split < end
+        messages[i] = Message {
+            context: if has_context { Part { start, end: split } } else { empty_part() },
+            key: Part { start: if has_context { split + 1 } else { start }, end },
+            translation: translation_at(data, catalog, id),
+        }
+    }
+}
+
+test "locale names" {
+    let text: [u8; 25] = b"ZH-hans_cn.UTF-8@Modifier"
+    let info = Info { is_c: false, language: empty_part(), script: empty_part(), country: empty_part(), variant: empty_part() }
+    parse_locale(mut text, mut info)
+    assert text[info.language.start..info.language.end].eq(b"zh")
+    assert text[info.script.start..info.script.end].eq(b"Hans")
+    assert text[info.country.start..info.country.end].eq(b"CN")
+    assert text[info.variant.start..info.variant.end].eq(b"modifier")
+}

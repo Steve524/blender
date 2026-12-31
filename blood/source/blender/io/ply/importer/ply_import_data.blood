@@ -1,0 +1,762 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/io/ply/importer/ply_import_data.cc@d896635353ed72e03e33f623781d8a48ed292823
+// port-uses: source/blender/io/ply/intern/ply_data.hh@1b540443959d58a99b2f0f6db970818cf09acfd6
+
+/// Reads the elements of a PLY file, text or binary. C++ has the file and the resulting arrays.
+namespace blender.io.ply_reader
+
+/// The file, as functions of the C++ side. `ctx` is passed on to them.
+pub extern service File {
+    /// Goes to the next line. Returns its length, or one of the codes below.
+    @indirect fn next_line(fp: u64, ctx: u64) -> i64;
+    /// Copies the current line.
+    @indirect fn copy_line(fp: u64, ctx: u64, mut out: [u8]);
+    /// Fills `out`. False when the file does not have that many bytes.
+    @indirect fn read_bytes(fp: u64, ctx: u64, mut out: [u8]) -> bool;
+    /// Adds faces to the result. `sizes` has the number of vertices of each one.
+    @indirect fn add_faces(fp: u64, ctx: u64, vertices: [u32], sizes: [u32]);
+    /// Logs that a face is ignored. `size` is zero when it has fewer vertices than it should.
+    @indirect fn ignore_face(fp: u64, ctx: u64, face: i32, size: u32);
+}
+
+const LINE_END_OF_FILE: i64 = -1
+const LINE_EXCEPTION: i64 = -2
+
+/// The addresses of the functions of `File`.
+@repr(C)
+@derive(Copy)
+pub struct Source {
+    ctx: u64
+    next_line: u64
+    copy_line: u64
+    read_bytes: u64
+    add_faces: u64
+    ignore_face: u64
+    /// `PlyFormatType`.
+    format: i32
+}
+
+const FORMAT_ASCII: i32 = 0
+const FORMAT_BINARY_BE: i32 = 2
+
+/// `PlyDataTypes`.
+const TYPE_NONE: i32 = 0
+const TYPE_CHAR: i32 = 1
+const TYPE_UCHAR: i32 = 2
+const TYPE_SHORT: i32 = 3
+const TYPE_USHORT: i32 = 4
+const TYPE_INT: i32 = 5
+const TYPE_UINT: i32 = 6
+const TYPE_FLOAT: i32 = 7
+const TYPE_DOUBLE: i32 = 8
+
+const TYPE_SIZES: [u64; 9] = [0, 1, 1, 2, 2, 4, 4, 4, 8]
+
+/// The largest value of each type, to make colors range from zero to one.
+const TYPE_SCALES: [f32; 9] = [1.0, 127.0, 255.0, 32767.0, 65535.0, 2147483648.0, 4294967296.0, 1.0, 1.0]
+
+@repr(C)
+@derive(Copy)
+pub struct Property {
+    value_type: i32
+    /// `TYPE_NONE` when it is not a list.
+    count_type: i32
+}
+
+// What went wrong. C++ has the messages, in this order.
+const OK: i32 = 0
+/// The file threw an exception, which C++ keeps.
+const ERROR_EXCEPTION: i32 = 1
+const ERROR_ROW_TEXT: i32 = 2
+const ERROR_ROW_BINARY: i32 = 3
+const ERROR_ROW_LIST: i32 = 4
+const ERROR_FACE_PROPERTY: i32 = 5
+const ERROR_FACE_SIZE: i32 = 6
+const ERROR_FACE_SIZE_RANGE: i32 = 7
+const ERROR_FACE_VERTICES: i32 = 8
+const ERROR_STRIP_SIZE: i32 = 9
+const ERROR_STRIP_SIZE_RANGE: i32 = 10
+const ERROR_STRIP: i32 = 11
+const ERROR_ELEMENT: i32 = 12
+
+// ---------------------------------------------------------------------------
+// Text.
+
+/// Reads the next line into `line`. Returns its length or a code.
+priv fn read_line(f: Source, mut line: Vec<u8>) -> i64 needs { File } {
+    let len = File.next_line(f.next_line, f.ctx)
+    if len < 0 {
+        line.clear()
+        return len
+    }
+    let n = len.to_u64()
+    if n > line.len() {
+        let more = n - line.len()
+        for _ in 0..more {
+            line.push(0)
+        }
+    } else {
+        line.truncate(n)
+    }
+    if n > 0 {
+        File.copy_line(f.copy_line, f.ctx, mut line.view_of_mut())
+    }
+    len
+}
+
+/// Reads a whole number, or zero when there is none.
+@inline(always)
+priv fn read_int(line: [u8], mut i: u64) -> i32 {
+    let r = blender.io.numbers.read_i32(line, i, true, true)
+    i = r.next
+    if r.ok { r.value } else { 0 }
+}
+
+priv fn skip_words(line: [u8], start: u64, count: i32) -> u64 {
+    let i = start
+    let k: i32 = 0
+    while k < count && i < line.len() {
+        i = blender.io.numbers.skip_non_whitespace(line, blender.io.numbers.skip_whitespace(line, i))
+        k += 1
+    }
+    i
+}
+
+priv fn read_row_line(f: Source, mut line: Vec<u8>) -> i32 needs { File } {
+    let len = read_line(f, mut line)
+    if len == LINE_EXCEPTION {
+        return ERROR_EXCEPTION
+    }
+    if len <= 0 { ERROR_ROW_TEXT } else { OK }
+}
+
+/// Reads a row of numbers. Lists are skipped and give zero.
+priv fn read_row_text_f32(f: Source, properties: [Property], mut line: Vec<u8>, mut values: [f32]) -> i32 needs { File } {
+    let status = read_row_line(f, mut line)
+    let text = line.view_of()
+    let i: u64 = 0
+    for k in 0..properties.len() {
+        if properties[k].count_type != TYPE_NONE {
+            let count = read_int(text, mut i)
+            i = skip_words(text, i, count)
+            values[k] = 0.0
+            continue
+        }
+        let r = blender.io.numbers.read_f32(text, i, true, true)
+        values[k] = if r.ok { r.value } else { 0.0 }
+        i = r.next
+    }
+    status
+}
+
+priv fn read_row_text_f64(f: Source, properties: [Property], mut line: Vec<u8>, mut values: [f64]) -> i32 needs { File } {
+    let status = read_row_line(f, mut line)
+    let text = line.view_of()
+    let i: u64 = 0
+    for k in 0..properties.len() {
+        if properties[k].count_type != TYPE_NONE {
+            let count = read_int(text, mut i)
+            i = skip_words(text, i, count)
+            values[k] = 0.0
+            continue
+        }
+        let r = blender.io.numbers.read_f64(text, i, true, true)
+        values[k] = if r.ok { r.value } else { 0.0 }
+        i = r.next
+    }
+    status
+}
+
+// ---------------------------------------------------------------------------
+// Binary.
+
+@inline(always)
+priv fn load_u16(data: [u8], i: u64, swap: bool) -> u16 {
+    let x = std.bytes.load_u16_le(data, i)
+    if swap { x.swap_bytes() } else { x }
+}
+
+@inline(always)
+priv fn load_u32(data: [u8], i: u64, swap: bool) -> u32 {
+    let x = std.bytes.load_u32_le(data, i)
+    if swap { x.swap_bytes() } else { x }
+}
+
+@inline(always)
+priv fn load_u64(data: [u8], i: u64, swap: bool) -> u64 {
+    let x = std.bytes.load_u64_le(data, i)
+    if swap { x.swap_bytes() } else { x }
+}
+
+/// Loads a number of a vertex. A float keeps its exact bits.
+@inline(always)
+priv fn load_f32(data: [u8], i: u64, value_type: i32, swap: bool) -> f32 {
+    match value_type {
+        TYPE_CHAR => data[i].to_i8().to_f32()
+        TYPE_UCHAR => data[i].to_f32()
+        TYPE_SHORT => load_u16(data, i, swap).to_i16().to_f32()
+        TYPE_USHORT => load_u16(data, i, swap).to_f32()
+        TYPE_INT => load_u32(data, i, swap).to_i32().to_f32()
+        TYPE_UINT => load_u32(data, i, swap).to_f32()
+        TYPE_FLOAT => std.f32.from_bits(load_u32(data, i, swap))
+        TYPE_DOUBLE => std.f64.from_bits(load_u64(data, i, swap)).to_f32()
+        _ => 0.0
+    }
+}
+
+/// Loads a number of an edge. Every type fits in an `f64` exactly.
+@inline(always)
+priv fn load_f64(data: [u8], i: u64, value_type: i32, swap: bool) -> f64 {
+    match value_type {
+        TYPE_CHAR => data[i].to_i8().to_f64()
+        TYPE_UCHAR => data[i].to_f64()
+        TYPE_SHORT => load_u16(data, i, swap).to_i16().to_f64()
+        TYPE_USHORT => load_u16(data, i, swap).to_f64()
+        TYPE_INT => load_u32(data, i, swap).to_i32().to_f64()
+        TYPE_UINT => load_u32(data, i, swap).to_f64()
+        TYPE_FLOAT => std.f32.from_bits(load_u32(data, i, swap)).to_f64()
+        TYPE_DOUBLE => std.f64.from_bits(load_u64(data, i, swap))
+        _ => 0.0
+    }
+}
+
+/// A number that does not fit becomes the largest one, so that later checks refuse it.
+@inline(always)
+priv fn f64_to_i32(x: f64, limit: f64) -> i32 {
+    if x >= -2147483648.0 && x < limit { x.to_i32() } else { std.i32.MAX }
+}
+
+/// Loads a count or index. The limits are `INT_MAX` or `UINT_MAX`, rounded to the type.
+@inline(always)
+priv fn load_u32_value(data: [u8], i: u64, value_type: i32, swap: bool) -> u32 {
+    match value_type {
+        TYPE_CHAR => data[i].to_i8().to_u32()
+        TYPE_UCHAR => data[i].to_u32()
+        TYPE_SHORT => load_u16(data, i, swap).to_i16().to_u32()
+        TYPE_USHORT => load_u16(data, i, swap).to_u32()
+        TYPE_INT | TYPE_UINT => load_u32(data, i, swap)
+        TYPE_FLOAT => {
+            let x = std.f32.from_bits(load_u32(data, i, swap))
+            if x >= 0.0 && x < 4294967296.0 { x.to_u32() } else { std.u32.MAX }
+        }
+        TYPE_DOUBLE => {
+            let x = std.f64.from_bits(load_u64(data, i, swap))
+            if x >= 0.0 && x < 4294967295.0 { x.to_u32() } else { std.u32.MAX }
+        }
+        _ => 0
+    }
+}
+
+@inline(always)
+priv fn load_i32_value(data: [u8], i: u64, value_type: i32, swap: bool) -> i32 {
+    match value_type {
+        TYPE_FLOAT => f64_to_i32(std.f32.from_bits(load_u32(data, i, swap)).to_f64(), 2147483648.0)
+        TYPE_DOUBLE => f64_to_i32(std.f64.from_bits(load_u64(data, i, swap)), 2147483647.0)
+        _ => load_u32_value(data, i, value_type, swap).to_i32()
+    }
+}
+
+/// Size of a row, or zero when it has lists.
+priv fn row_size(properties: [Property]) -> u64 {
+    let size: u64 = 0
+    for p in properties {
+        if p.count_type != TYPE_NONE {
+            return 0
+        }
+        size += TYPE_SIZES[p.value_type.to_u64()]
+    }
+    size
+}
+
+const CHUNK_SIZE: u64 = 65536
+
+priv fn read_bytes(f: Source, mut out: [u8]) -> bool needs { File } {
+    out.len() == 0 || File.read_bytes(f.read_bytes, f.ctx, mut out)
+}
+
+/// Skips bytes in pieces, since the count of a damaged file can be anything.
+priv fn skip_bytes(f: Source, mut scratch: Vec<u8>, count: u64) -> bool needs { File } {
+    let rest = count
+    while rest > 0 {
+        let n = std.num.min(rest, scratch.len())
+        if !read_bytes(f, mut scratch.slice_mut(0, n)) {
+            return false
+        }
+        rest -= n
+    }
+    true
+}
+
+priv fn read_count(f: Source, p: Property, mut scratch: Vec<u8>, mut count: u32) -> bool needs { File } {
+    let size = TYPE_SIZES[p.count_type.to_u64()]
+    if !read_bytes(f, mut scratch.slice_mut(0, size)) {
+        return false
+    }
+    count = load_u32_value(scratch, 0, p.count_type, f.format == FORMAT_BINARY_BE)
+    true
+}
+
+priv fn skip_property(f: Source, p: Property, mut scratch: Vec<u8>) -> bool needs { File } {
+    let size = TYPE_SIZES[p.value_type.to_u64()]
+    if p.count_type == TYPE_NONE {
+        return skip_bytes(f, mut scratch, size)
+    }
+    let count: u32 = 0
+    read_count(f, p, mut scratch, mut count) && skip_bytes(f, mut scratch, count.to_u64() * size)
+}
+
+/// Reads rows that have the same size, a chunk at a time.
+priv struct Rows {
+    size: u64
+    /// The rows in `scratch` are from `first` to `end`.
+    first: u64
+    end: u64
+    scratch: Vec<u8>
+    line: Vec<u8>
+}
+
+priv fn Rows.new(f: Source, properties: [Property]) -> Rows {
+    let size: u64 = if f.format == FORMAT_ASCII { 0 } else { row_size(properties) }
+    let chunk = if size > 0 { std.num.max(CHUNK_SIZE / size, 1) * size } else { 0 }
+    Rows { size, first: 0, end: 0, scratch: Vec.filled<u8>(chunk, 0), line: [] }
+}
+
+/// Reads the chunk that begins with `row`.
+priv fn read_rows(mut rows: Rows, f: Source, row: u64, count: u64) -> i32 needs { File } {
+    if rows.size == 0 {
+        return ERROR_ROW_LIST
+    }
+    let n = std.num.min(rows.scratch.len() / rows.size, count - row)
+    if !read_bytes(f, mut rows.scratch.slice_mut(0, n * rows.size)) {
+        return ERROR_ROW_BINARY
+    }
+    rows.first = row
+    rows.end = row + n
+    OK
+}
+
+/// Reads row `row` of `count`. The rows have to be read in order.
+@inline
+priv fn read_row_f32(
+    mut rows: Rows, f: Source, properties: [Property], row: u64, count: u64, mut values: [f32]
+) -> i32 needs { File } {
+    if f.format == FORMAT_ASCII {
+        return read_row_text_f32(f, properties, mut rows.line, mut values)
+    }
+    if row >= rows.end {
+        let status = read_rows(mut rows, f, row, count)
+        if status != OK {
+            return status
+        }
+    }
+    let i = (row - rows.first) * rows.size
+    let swap = f.format == FORMAT_BINARY_BE
+    let data = rows.scratch.view_of()
+    for k in 0..properties.len() {
+        let value_type = properties[k].value_type
+        values[k] = load_f32(data, i, value_type, swap)
+        i += TYPE_SIZES[value_type.to_u64()]
+    }
+    OK
+}
+
+/// Reads row `row` of `count`. The rows have to be read in order.
+@inline
+priv fn read_row_f64(
+    mut rows: Rows, f: Source, properties: [Property], row: u64, count: u64, mut values: [f64]
+) -> i32 needs { File } {
+    if f.format == FORMAT_ASCII {
+        return read_row_text_f64(f, properties, mut rows.line, mut values)
+    }
+    if row >= rows.end {
+        let status = read_rows(mut rows, f, row, count)
+        if status != OK {
+            return status
+        }
+    }
+    let i = (row - rows.first) * rows.size
+    let swap = f.format == FORMAT_BINARY_BE
+    let data = rows.scratch.view_of()
+    for k in 0..properties.len() {
+        let value_type = properties[k].value_type
+        values[k] = load_f64(data, i, value_type, swap)
+        i += TYPE_SIZES[value_type.to_u64()]
+    }
+    OK
+}
+
+// ---------------------------------------------------------------------------
+// Vertices.
+
+/// Which properties each part of a vertex is, or -1 for the first one when it is not in the file.
+@repr(C)
+@derive(Copy)
+pub struct VertexLayout {
+    position: [i32; 3]
+    normal: [i32; 3]
+    color: [i32; 3]
+    alpha: i32
+    uv: [i32; 2]
+}
+
+/// An attribute with one value for each vertex: a float when `green` is negative, otherwise 4 bytes
+/// of a color. `alpha` can be negative too.
+@repr(C)
+@derive(Copy)
+pub struct Attribute {
+    data: u64
+    red: i32
+    green: i32
+    blue: i32
+    alpha: i32
+}
+
+@inline(always)
+priv fn value_at(values: [f32], index: i32) -> f32 { values[index.to_u64()] }
+
+priv fn to_byte(x: f32) -> u32 { if x >= 0.0 && x < 255.0 { x.to_u32() } else { 255 } }
+
+priv fn color_scale(properties: [Property], index: i32) -> f32 {
+    if index < 0 { 1.0 } else { TYPE_SCALES[properties[index.to_u64()].value_type.to_u64()] }
+}
+
+priv fn write_attributes(attributes: [Attribute], values: [f32], row: u64) needs { std.Unsafe } {
+    for a in attributes {
+        let r = value_at(values, a.red)
+        let bits = r.to_bits()
+        if a.green >= 0 {
+            bits = to_byte(r) | (to_byte(value_at(values, a.green)) << 8) | (to_byte(value_at(values, a.blue)) << 16)
+            bits = bits | ((if a.alpha < 0 { 255 } else { to_byte(value_at(values, a.alpha)) }) << 24)
+        }
+        let data: std.ffi.MutPtr<u32> = std.ffi.MutPtr.from_raw(a.data)
+        data.write_at(row, bits)
+    }
+}
+
+/// Reads `count` vertices. The arrays have space for that many, or are empty when the file does
+/// not have that part. Sets the number that was read, also when there is an error.
+@export("bld_ply_reader_vertices")
+pub fn read_vertices(
+    source: Source,
+    properties: [Property],
+    layout: VertexLayout,
+    count: u64,
+    mut positions: [f32],
+    mut normals: [f32],
+    mut colors: [f32],
+    mut uvs: [f32],
+    attributes: [Attribute],
+    mut read_num: u64
+) -> i32 {
+    let rows = Rows.new(source, properties)
+    let values = Vec.filled<f32>(properties.len(), 0.0)
+    let scales: [f32; 4] = [
+        color_scale(properties, layout.color[0]), color_scale(properties, layout.color[1]),
+        color_scale(properties, layout.color[2]), color_scale(properties, layout.alpha)
+    ]
+    provide { std.Unsafe } {
+        provide { File } {
+            for row in 0..count {
+                read_num = row
+                let status = read_row_f32(mut rows, source, properties, row, count, mut values.view_of_mut())
+                if status != OK {
+                    return status
+                }
+                for k in 0..3 {
+                    positions[row * 3 + k] = value_at(values, layout.position[k])
+                }
+                if normals.len() > 0 {
+                    for k in 0..3 {
+                        normals[row * 3 + k] = value_at(values, layout.normal[k])
+                    }
+                }
+                if colors.len() > 0 {
+                    for k in 0..3 {
+                        colors[row * 4 + k] = value_at(values, layout.color[k]) / scales[k]
+                    }
+                    colors[row * 4 + 3] = if layout.alpha < 0 { 1.0 } else { value_at(values, layout.alpha) / scales[3] }
+                }
+                if uvs.len() > 0 {
+                    uvs[row * 2] = value_at(values, layout.uv[0])
+                    uvs[row * 2 + 1] = value_at(values, layout.uv[1])
+                }
+                if attributes.len() > 0 {
+                    write_attributes(attributes, values, row)
+                }
+            }
+            read_num = count
+        }
+    }
+    OK
+}
+
+/// Reads `count` edges to pairs of vertex indices. Sets the number that was read like above.
+@export("bld_ply_reader_edges")
+pub fn read_edges(
+    source: Source, properties: [Property], vertex1: i32, vertex2: i32, count: u64, mut edges: [i32], mut read_num: u64
+) -> i32 {
+    let rows = Rows.new(source, properties)
+    let values = Vec.filled<f64>(properties.len(), 0.0)
+    provide { std.Unsafe } {
+        provide { File } {
+            for row in 0..count {
+                read_num = row
+                let status = read_row_f64(mut rows, source, properties, row, count, mut values.view_of_mut())
+                if status != OK {
+                    return status
+                }
+                edges[row * 2] = f64_to_i32(values[vertex1.to_u64()], 2147483647.0)
+                edges[row * 2 + 1] = f64_to_i32(values[vertex2.to_u64()], 2147483647.0)
+            }
+            read_num = count
+        }
+    }
+    OK
+}
+
+// ---------------------------------------------------------------------------
+// Faces.
+
+/// Faces that are not in the C++ arrays yet.
+priv struct Faces {
+    vertices: Vec<u32>
+    sizes: Vec<u32>
+}
+
+priv fn flush(mut faces: Faces, f: Source) needs { File } {
+    if faces.sizes.len() > 0 {
+        File.add_faces(f.add_faces, f.ctx, faces.vertices, faces.sizes)
+        faces.vertices.clear()
+        faces.sizes.clear()
+    }
+}
+
+priv fn add_size(mut faces: Faces, f: Source, size: u32) needs { File } {
+    faces.sizes.push(size)
+    if faces.sizes.len() >= 16384 {
+        flush(mut faces, f)
+    }
+}
+
+/// Reads a face from a line of text.
+priv fn read_face_text(
+    f: Source, properties: [Property], list: u64, face: i32, mut line: Vec<u8>, mut faces: Faces
+) -> i32 needs { File } {
+    if read_line(f, mut line) == LINE_EXCEPTION {
+        return ERROR_EXCEPTION
+    }
+    let text = line.view_of()
+    let i: u64 = 0
+    for k in 0..list {
+        i = blender.io.numbers.skip_whitespace(text, i)
+        if properties[k].count_type == TYPE_NONE {
+            i = blender.io.numbers.skip_non_whitespace(text, i)
+        } else {
+            let count = read_int(text, mut i)
+            i = skip_words(text, i, count)
+        }
+    }
+    let count = read_int(text, mut i)
+    if count < 1 || count > 255 {
+        return ERROR_FACE_SIZE_RANGE
+    }
+    // Faces with fewer than 3 vertices are dropped, as the old Python importer did.
+    if count < 3 {
+        File.ignore_face(f.ignore_face, f.ctx, face, count.to_u32())
+        return OK
+    }
+    let start = faces.vertices.len()
+    for _ in 0..count {
+        i = blender.io.numbers.skip_whitespace(text, i)
+        if i == text.len() {
+            faces.vertices.truncate(start)
+            File.ignore_face(f.ignore_face, f.ctx, face, 0)
+            return OK
+        }
+        faces.vertices.push(read_int(text, mut i).to_u32())
+    }
+    add_size(mut faces, f, count.to_u32())
+    OK
+}
+
+priv fn read_face_binary(
+    f: Source, properties: [Property], list: u64, face: i32, mut scratch: Vec<u8>, mut faces: Faces
+) -> i32 needs { File } {
+    for k in 0..list {
+        if !skip_property(f, properties[k], mut scratch) {
+            return ERROR_FACE_PROPERTY
+        }
+    }
+    let count: u32 = 0
+    if !read_count(f, properties[list], mut scratch, mut count) {
+        return ERROR_FACE_SIZE
+    }
+    if count < 1 || count > 255 {
+        return ERROR_FACE_SIZE_RANGE
+    }
+    let value_type = properties[list].value_type
+    let size = TYPE_SIZES[value_type.to_u64()]
+    if !read_bytes(f, mut scratch.slice_mut(0, count.to_u64() * size)) {
+        return ERROR_FACE_VERTICES
+    }
+    if count < 3 {
+        File.ignore_face(f.ignore_face, f.ctx, face, count)
+    } else {
+        let swap = f.format == FORMAT_BINARY_BE
+        let data = scratch.view_of()
+        for k in 0..count.to_u64() {
+            faces.vertices.push(load_u32_value(data, k * size, value_type, swap))
+        }
+        add_size(mut faces, f, count)
+    }
+    for k in list + 1..properties.len() {
+        if !skip_property(f, properties[k], mut scratch) {
+            return ERROR_FACE_PROPERTY
+        }
+    }
+    OK
+}
+
+/// Reads `count` faces. The property at `list` has the vertices.
+@export("bld_ply_reader_faces")
+pub fn read_faces(source: Source, properties: [Property], list: u64, count: i32) -> i32 {
+    let faces = Faces { vertices: [], sizes: [] }
+    let line: Vec<u8> = []
+    let scratch = Vec.filled<u8>(CHUNK_SIZE, 0)
+    let status = OK
+    provide { std.Unsafe } {
+        provide { File } {
+            for face in 0..count {
+                status = if source.format == FORMAT_ASCII {
+                    read_face_text(source, properties, list, face, mut line, mut faces)
+                } else {
+                    read_face_binary(source, properties, list, face, mut scratch, mut faces)
+                }
+                if status != OK {
+                    break
+                }
+            }
+            flush(mut faces, source)
+        }
+    }
+    status
+}
+
+priv fn read_strip_text(f: Source, mut strip: Vec<i32>) -> i32 needs { File } {
+    let line: Vec<u8> = []
+    if read_line(f, mut line) == LINE_EXCEPTION {
+        return ERROR_EXCEPTION
+    }
+    let text = line.view_of()
+    let i: u64 = 0
+    let count = read_int(text, mut i)
+    if count < 0 {
+        return ERROR_STRIP_SIZE_RANGE
+    }
+    for _ in 0..count {
+        i = blender.io.numbers.skip_whitespace(text, i)
+        let start = i
+        let index = read_int(text, mut i)
+        // The end of the line, or not a number.
+        if i == start {
+            return ERROR_STRIP
+        }
+        strip.push(index)
+    }
+    OK
+}
+
+priv fn read_strip_binary(f: Source, p: Property, mut strip: Vec<i32>) -> i32 needs { File } {
+    let scratch = Vec.filled<u8>(CHUNK_SIZE, 0)
+    let count: u32 = 0
+    if !read_count(f, p, mut scratch, mut count) {
+        return ERROR_STRIP_SIZE
+    }
+    if count > 0x7fffffff {
+        return ERROR_STRIP_SIZE_RANGE
+    }
+    let size = TYPE_SIZES[p.value_type.to_u64()]
+    let swap = f.format == FORMAT_BINARY_BE
+    let rest = count.to_u64()
+    while rest > 0 {
+        let n = std.num.min(rest, CHUNK_SIZE / size)
+        if !read_bytes(f, mut scratch.slice_mut(0, n * size)) {
+            return ERROR_STRIP
+        }
+        let data = scratch.view_of()
+        for k in 0..n {
+            strip.push(load_i32_value(data, k * size, p.value_type, swap))
+        }
+        rest -= n
+    }
+    OK
+}
+
+/// Reads one triangle strip, where -1 starts a new one, and adds its triangles.
+@export("bld_ply_reader_strip")
+pub fn read_strip(source: Source, property: Property) -> i32 {
+    let strip: Vec<i32> = []
+    provide { std.Unsafe } {
+        provide { File } {
+            let status = if source.format == FORMAT_ASCII {
+                read_strip_text(source, mut strip)
+            } else {
+                read_strip_binary(source, property, mut strip)
+            }
+            if status != OK {
+                return status
+            }
+            let faces = Faces { vertices: [], sizes: [] }
+            let start: u64 = 0
+            for i in 0..strip.len() {
+                if strip[i] == -1 {
+                    start = i + 1
+                } else if i >= start + 2 {
+                    let a = strip[i - 2]
+                    let b = strip[i - 1]
+                    let c = strip[i]
+                    if a == b || a == c || b == c {
+                        continue
+                    }
+                    // Flip odd triangles.
+                    let is_odd = ((i - start) & 1) == 1
+                    faces.vertices.push((if is_odd { b } else { a }).to_u32())
+                    faces.vertices.push((if is_odd { a } else { b }).to_u32())
+                    faces.vertices.push(c.to_u32())
+                    add_size(mut faces, source, 3)
+                }
+            }
+            flush(mut faces, source)
+        }
+    }
+    OK
+}
+
+/// Skips an element that is not used.
+@export("bld_ply_reader_skip")
+pub fn skip_element(source: Source, properties: [Property], count: i32) -> i32 {
+    let scratch = Vec.filled<u8>(CHUNK_SIZE, 0)
+    provide { std.Unsafe } {
+        provide { File } {
+            for _ in 0..count {
+                if source.format == FORMAT_ASCII {
+                    // An empty line is a valid row without properties.
+                    let len = File.next_line(source.next_line, source.ctx)
+                    if len < 0 {
+                        return if len == LINE_EXCEPTION { ERROR_EXCEPTION } else { ERROR_ELEMENT }
+                    }
+                } else {
+                    for p in properties {
+                        if !skip_property(source, p, mut scratch) {
+                            return ERROR_ELEMENT
+                        }
+                    }
+                }
+            }
+        }
+    }
+    OK
+}

@@ -1,0 +1,47 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/io/ply/exporter/ply_file_buffer_ascii.cc@dd1fc72bf069ab5aaa610c6eb7a1cd30a60b2f5f
+
+/// Writes the numbers of text PLY files. C++ collects the text and writes it to the file.
+namespace blender.io.ply_writer
+
+/// Writes the numbers with spaces between them. `space_first` also puts one before the first.
+/// `out` has space for 16 bytes for each number. Returns the length.
+@export("bld_ply_writer_floats")
+pub fn write_floats(values: [f32], space_first: bool, mut out: [u8]) -> u64 {
+    let text = std.bytes.Bytes.with_capacity(values.len() * 16)
+    for i in 0..values.len() {
+        if i > 0 || space_first {
+            text.push_byte(' ')
+        }
+        blender.io.numbers.write_f32(mut text, values[i])
+    }
+    std.slice.copy_bytes(mut out, text.view_of())
+}
+
+@export("bld_ply_writer_ints")
+pub fn write_ints(values: [i32], space_first: bool, mut out: [u8]) -> u64 {
+    let text = std.bytes.Bytes.with_capacity(values.len() * 16)
+    for i in 0..values.len() {
+        if i > 0 || space_first {
+            text.push_byte(' ')
+        }
+        text.push_i64(values[i].to_i64())
+    }
+    std.slice.copy_bytes(mut out, text.view_of())
+}
+
+/// Writes a line with the number of vertices and their indices.
+@export("bld_ply_writer_face")
+pub fn write_face(count: u32, indices: [u32], mut out: [u8]) -> u64 {
+    let text = std.bytes.Bytes.with_capacity(indices.len() * 16 + 16)
+    text.push_u64(count.to_u64())
+    for index in indices {
+        text.push_byte(' ')
+        text.push_u64(index.to_u64())
+    }
+    text.push_byte('\n')
+    std.slice.copy_bytes(mut out, text.view_of())
+}
