@@ -1,0 +1,253 @@
+// SPDX-FileCopyrightText: 2008-2022 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/freestyle/intern/geometry/FitCurve.cpp@7ce48fca736a4084e38ab411f084c39eaf01b487
+// port-uses: source/blender/freestyle/intern/system/Precision.h@72943737a60a01e739476a81b3a0460bbda713b7
+
+// An Algorithm for Automatically Fitting Digitized Curves by Philip J. Schneider,
+// from "Graphics Gems", Academic Press, 1990.
+
+namespace blender.fit_curve
+
+/// `Vec2d`
+@repr(C)
+@derive(Copy)
+pub struct Vec2 {
+    x: f64
+    y: f64
+}
+
+/// The control points of a cubic curve.
+@derive(Copy)
+priv struct Cubic {
+    p0: Vec2
+    p1: Vec2
+    p2: Vec2
+    p3: Vec2
+}
+
+const EPSILON: f64 = 0.00000001
+const MAX_ITERATIONS: u64 = 4
+
+@inline(always)
+priv fn vec2(x: f64, y: f64) -> Vec2 { Vec2 { x, y } }
+
+@inline(always)
+priv fn Vec2.add(a: Vec2, b: Vec2) -> Vec2 { vec2(a.x + b.x, a.y + b.y) }
+
+@inline(always)
+priv fn Vec2.sub(a: Vec2, b: Vec2) -> Vec2 { vec2(a.x - b.x, a.y - b.y) }
+
+@inline(always)
+priv fn Vec2.scale(a: Vec2, f: f64) -> Vec2 { vec2(a.x * f, a.y * f) }
+
+@inline(always)
+priv fn Vec2.dot(a: Vec2, b: Vec2) -> f64 { a.x * b.x + a.y * b.y }
+
+@inline(always)
+priv fn Vec2.length(a: Vec2) -> f64 { a.dot(a).sqrt() }
+
+/// Changes the length. A zero vector stays the same.
+@inline(always)
+priv fn Vec2.with_length(a: Vec2, length: f64) -> Vec2 {
+    let old = a.length()
+    if old != 0.0 { a.scale(length / old) } else { a }
+}
+
+@inline(always)
+priv fn Vec2.normalized(a: Vec2) -> Vec2 {
+    let length = a.length()
+    if length != 0.0 { vec2(a.x / length, a.y / length) } else { a }
+}
+
+@inline(always)
+priv fn mix(a: Vec2, b: Vec2, t: f64) -> Vec2 {
+    let s = 1.0 - t
+    vec2(s * a.x + t * b.x, s * a.y + t * b.y)
+}
+
+@inline(always)
+priv fn Cubic.at(c: Cubic, t: f64) -> Vec2 {
+    let a = mix(c.p0, c.p1, t)
+    let b = mix(c.p1, c.p2, t)
+    let d = mix(c.p2, c.p3, t)
+    mix(mix(a, b, t), mix(b, d, t), t)
+}
+
+/// Ends at the first and the last point, with handles of the given lengths along the tangents.
+@inline(always)
+priv fn with_handles(points: [Vec2], start: Vec2, end: Vec2, start_length: f64, end_length: f64) -> Cubic {
+    let first = points[0]
+    let last = points[points.len() - 1]
+    Cubic {
+        p0: first,
+        p1: first.add(start.with_length(start_length)),
+        p2: last.add(end.with_length(end_length)),
+        p3: last,
+    }
+}
+
+/// The curve for handles at a third of the distance, a heuristic by Wu and Barsky.
+priv fn simple_curve(points: [Vec2], start: Vec2, end: Vec2) -> Cubic {
+    let length = points[points.len() - 1].sub(points[0]).length() / 3.0
+    with_handles(points, start, end, length, length)
+}
+
+/// Finds a curve with the least squares method. `params` tells where each point is on the curve.
+priv fn generate(points: [Vec2], params: [f64], start: Vec2, end: Vec2) -> Cubic {
+    let first = points[0]
+    let last = points[points.len() - 1]
+    let c00: f64 = 0.0
+    let c01: f64 = 0.0
+    let c11: f64 = 0.0
+    let x0: f64 = 0.0
+    let x1: f64 = 0.0
+    for i in 0..points.len() {
+        let u = params[i]
+        let s = 1.0 - u
+        let b0 = s * s * s
+        let b1 = 3.0 * u * (s * s)
+        let b2 = 3.0 * u * u * s
+        let b3 = u * u * u
+        let a0 = start.with_length(b1)
+        let a1 = end.with_length(b2)
+        c00 += a0.dot(a0)
+        c01 += a0.dot(a1)
+        c11 += a1.dot(a1)
+        let on_curve = first.scale(b0).add(first.scale(b1).add(last.scale(b2).add(last.scale(b3))))
+        let offset = points[i].sub(on_curve)
+        x0 += a0.dot(offset)
+        x1 += a1.dot(offset)
+    }
+    let det_c = c00 * c11 - c01 * c01
+    let det_c0_x = c00 * x1 - c01 * x0
+    let det_x_c1 = x0 * c11 - x1 * c01
+    if det_c == 0.0 {
+        det_c = c00 * c11 * 10.0e-12
+    }
+    let start_length = det_x_c1 / det_c
+    let end_length = det_c0_x / det_c
+    // Zero would put control points at the same place, and then `improve` divides by zero.
+    if start_length < 1.0e-6 || end_length < 1.0e-6 {
+        return simple_curve(points, start, end)
+    }
+    with_handles(points, start, end, start_length, end_length)
+}
+
+/// One step of Newton's method, to find the place on the curve closest to `p`.
+priv fn improve(c: Cubic, p: Vec2, u: f64) -> f64 {
+    let d0 = c.p1.sub(c.p0).scale(3.0)
+    let d1 = c.p2.sub(c.p1).scale(3.0)
+    let d2 = c.p3.sub(c.p2).scale(3.0)
+    let offset = c.at(u).sub(p)
+    let slope = mix(mix(d0, d1, u), mix(d1, d2, u), u)
+    let bend = mix(d1.sub(d0).scale(2.0), d2.sub(d1).scale(2.0), u)
+    let numerator = offset.x * slope.x + offset.y * slope.y
+    let denominator = slope.x * slope.x + slope.y * slope.y + offset.x * bend.x + offset.y * bend.y
+    if denominator == 0.0 { u } else { u - numerator / denominator }
+}
+
+/// Places the points by their distances.
+priv fn chord_lengths(points: [Vec2]) -> Vec<f64> {
+    let params = Vec.filled<f64>(points.len(), 0.0)
+    let total: f64 = 0.0
+    for i in 1..points.len() {
+        total += points[i].sub(points[i - 1]).length()
+        params[i] = total
+    }
+    for i in 1..points.len() {
+        params[i] = params[i] / total
+    }
+    params
+}
+
+@derive(Copy)
+priv struct Error {
+    /// The largest squared distance between a point and the curve.
+    max: f64
+    at: u64
+}
+
+priv fn max_error(points: [Vec2], c: Cubic, params: [f64]) -> Error {
+    let e = Error { max: 0.0, at: points.len() / 2 }
+    for i in 1..points.len() - 1 {
+        let v = c.at(params[i]).sub(points[i])
+        let d = v.dot(v)
+        if d >= e.max {
+            e = Error { max: d, at: i }
+        }
+    }
+    e
+}
+
+/// The direction at a point where two curves meet.
+priv fn center_tangent(before: Vec2, center: Vec2, after: Vec2) -> Vec2 {
+    let a = before.sub(center)
+    let b = center.sub(after)
+    let t = vec2((a.x + b.x) / 2.0, (a.y + b.y) / 2.0).normalized()
+    // The directions can be opposite.
+    if t.length() < EPSILON { a.normalized() } else { t }
+}
+
+/// Fits curves to all points, at least two. `start` and `end` point into the curve.
+priv fn fit_cubic(points: [Vec2], start: Vec2, end: Vec2, error: f64, mut out: Vec<Cubic>) {
+    if points.len() == 2 {
+        out.push(simple_curve(points, start, end))
+        return
+    }
+    let params = chord_lengths(points)
+    let curve = generate(points, params, start, end)
+    let e = max_error(points, curve, params)
+    // Move the points along the curve when it is almost good enough.
+    if !(e.max < error) && e.max < error * error {
+        for _ in 0..MAX_ITERATIONS {
+            for i in 0..points.len() {
+                params[i] = improve(curve, points[i], params[i])
+            }
+            curve = generate(points, params, start, end)
+            e = max_error(points, curve, params)
+            if e.max < error {
+                break
+            }
+        }
+    }
+    if e.max < error {
+        out.push(curve)
+        return
+    }
+    let at = e.at
+    let tangent = center_tangent(points[at - 1], points[at], points[at + 1])
+    fit_cubic(points[..at + 1], start, tangent, error, mut out)
+    fit_cubic(points[at..], vec2(-tangent.x, -tangent.y), end, error, mut out)
+}
+
+/// Writes four control points per curve to `out`, and returns how many points. There is at most one
+/// curve per point.
+@export("bld_FitCurve_fit")
+pub fn export_fit(points: [Vec2], error: f64, mut out: [Vec2]) -> u64 {
+    let n = points.len()
+    if n == 0 {
+        return 0
+    }
+    if n == 1 {
+        // C++ reads past the end here.
+        for i in 0..4 {
+            out[i] = points[0]
+        }
+        return 4
+    }
+    let start = points[1].sub(points[0]).normalized()
+    let end = points[n - 2].sub(points[n - 1]).normalized()
+    let curves: Vec<Cubic> = []
+    fit_cubic(points, start, end, error, mut curves)
+    let next: u64 = 0
+    for c in curves {
+        out[next] = c.p0
+        out[next + 1] = c.p1
+        out[next + 2] = c.p2
+        out[next + 3] = c.p3
+        next += 4
+    }
+    next
+}
