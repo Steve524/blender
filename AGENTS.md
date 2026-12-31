@@ -47,6 +47,34 @@ Run these from the top folder. Building and comparing with C++ are in `blood/REA
 - Quick check of Blood code: `blood check`, inside `blood/`
 - Build only the Blood library: `ninja -C <build folder> blender_blood_build`
 
+## Render settings for agents
+
+For a final Cycles render from a script, run this first. It picks the graphics card, because Cycles otherwise uses the processor without saying so. On our 8 test scenes this took 33 s instead of 117 s and looked the same.
+
+```python
+import bpy
+
+scene = bpy.context.scene
+prefs = bpy.context.preferences.addons["cycles"].preferences
+prefs.refresh_devices()
+kind = next((d.type for t in ("OPTIX", "CUDA", "HIP", "ONEAPI", "METAL") for d in prefs.devices if d.type == t), None)
+if kind:
+    prefs.compute_device_type = kind
+    for d in prefs.devices:
+        d.use = d.type == kind
+
+scene.render.engine = "CYCLES"
+scene.render.use_persistent_data = True  # Later renders in the same session start faster.
+scene.cycles.device = "GPU" if kind else "CPU"
+scene.cycles.samples = 64 if kind else 16  # 16 is softer, and smears hair.
+scene.cycles.use_denoising = True
+scene.cycles.denoiser = "OPENIMAGEDENOISE"
+scene.cycles.denoising_use_gpu = bool(kind)
+print("Rendering on", kind or "the processor")
+```
+
+If the user asks for other settings, theirs win.
+
 ## Hit every surface
 
 Before calling a port done, walk this list and say which entries applied:
