@@ -82,7 +82,7 @@ bool BLI_uuid_parse_string(bUUID *uuid, const char *buffer)
   blender_uuid_Id id = to_blood(*uuid);
   const bool ok = bld_uuid_parse(
       reinterpret_cast<const uint8_t *>(buffer), strlen(buffer), &id);
-  memcpy(uuid, &id, sizeof(*uuid));
+  memcpy(static_cast<void *>(uuid), &id, sizeof(*uuid));
   return ok;
 }
 

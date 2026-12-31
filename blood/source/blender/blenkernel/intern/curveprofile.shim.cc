@@ -40,11 +40,6 @@ static BloodPoint *ptr(CurveProfilePoint *points)
   return reinterpret_cast<BloodPoint *>(points);
 }
 
-static const BloodPoint *ptr(const CurveProfilePoint *points)
-{
-  return reinterpret_cast<const BloodPoint *>(points);
-}
-
 static blender_curveprofile_Clip get_clip(const CurveProfile *profile)
 {
   const rctf &rect = profile->clip_rect;

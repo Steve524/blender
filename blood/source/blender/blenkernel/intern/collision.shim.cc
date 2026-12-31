@@ -53,11 +53,6 @@ static_assert(sizeof(BVHTreeOverlap) == sizeof(BloodOverlap));
 static_assert(COLLISION_IN_FUTURE == 1 << 1 && COLLISION_INACTIVE == 1 << 4);
 static_assert(CLOTH_VERT_FLAG_PINNED == 1);
 
-static const BloodVec *vec3_ptr(const float (*v)[3])
-{
-  return reinterpret_cast<const BloodVec *>(v);
-}
-
 static BloodVec *vec3_ptr(float (*v)[3])
 {
   return reinterpret_cast<BloodVec *>(v);

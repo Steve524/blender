@@ -807,7 +807,7 @@ static void extrude_mesh_face_regions(Mesh &mesh,
   /* All of the faces (selected and deselected) connected to each edge. */
   Array<int> edge_to_face_offsets;
   Array<int> edge_to_face_indices;
-  const GroupedSpan<int> edge_to_face_map = bke::mesh::build_edge_to_face_map(
+  bke::mesh::build_edge_to_face_map(
       orig_faces, mesh.corner_edges(), mesh.edges_num, edge_to_face_offsets, edge_to_face_indices);
 
   /* All vertices that are connected to the selected faces. */

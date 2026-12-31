@@ -161,7 +161,7 @@ static uint maskrasterize_layer_fill_open_spline_feather_quads(
     uint *face,
     const uint vert_num)
 {
-  UNUSED_VARS_NDEBUG(vert_num);
+  UNUSED_VARS(vert_num);
   /* A cyclic spline has two quads per point, others also have up to 64 for each cap. */
   size_t face_num = 0;
   for (uint i = 0; i < open_spline_index; i++) {
