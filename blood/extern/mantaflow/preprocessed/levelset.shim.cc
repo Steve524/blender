@@ -383,8 +383,9 @@ Real LevelsetGrid::invalidTimeValue()
 //! Kernel: perform levelset union
 static void KnJoin(Grid<Real> &a, const Grid<Real> &b)
 {
+  const SeparateGrid<Real> other(&b, &a);
   IndexKernel("KnJoin", a, [&](const size_t begin, const size_t num) {
-    bld_grid_join_real(PART(a), PART(b), false);
+    bld_grid_join_real(PART(a), PART(*other), false);
   });
 }
 void LevelsetGrid::join(const LevelsetGrid &o)
@@ -395,8 +396,9 @@ void LevelsetGrid::join(const LevelsetGrid &o)
 //! subtract b, note does not preserve SDF!
 static void KnSubtract(Grid<Real> &a, const Grid<Real> &b, const FlagGrid *flags, int subtractType)
 {
+  const SeparateGrid<Real> other(&b, &a);
   IndexKernel("KnSubtract", a, [&](const size_t begin, const size_t num) {
-    bld_levelset_subtract(PART(a), PART(b), PART_OR_NONE(flags), subtractType);
+    bld_levelset_subtract(PART(a), PART(*other), PART_OR_NONE(flags), subtractType);
   });
 }
 void LevelsetGrid::subtract(const LevelsetGrid &o, const FlagGrid *flags, const int subtractType)

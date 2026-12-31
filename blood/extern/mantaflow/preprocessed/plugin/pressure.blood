@@ -45,18 +45,64 @@ pub struct Total {
     pub count: i32
 }
 
+/// Adds the surface tension to all empty cells next to a cell.
+@inline(always)
+fn add_tension(
+    s: blender.manta.Size, flags: [i32], phi: [f32], curvature: [f32], at: u64, start: f32, strength: f32, least: f32
+) -> f32 {
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    let sum = start
+    let cells = [at - 1, at + 1, at - row, at + row, at - slab, at + slab]
+    let sides: u64 = if s.is_3d() { 6 } else { 4 }
+    for n in 0..sides {
+        if flags[cells[n]] & blender.manta.EMPTY != 0 {
+            sum += tension(phi, curvature, at, cells[n], strength, least)
+        }
+    }
+    sum
+}
+
+/// The same if `rhs` is one of the other grids, or both.
+fn add_shared(
+    s: blender.manta.Size, flags: [i32], rhs: [f32], phi: [f32], curvature: [f32], at: u64, start: f32
+    strength: f32, least: f32, phi_is_rhs: bool, curvature_is_rhs: bool
+) -> f32 {
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    let sum = start
+    let cells = [at - 1, at + 1, at - row, at + row, at - slab, at + slab]
+    let sides: u64 = if s.is_3d() { 6 } else { 4 }
+    for n in 0..sides {
+        if flags[cells[n]] & blender.manta.EMPTY != 0 {
+            sum += if !phi_is_rhs {
+                tension(phi, rhs, at, cells[n], strength, least)
+            } else if !curvature_is_rhs {
+                tension(rhs, curvature, at, cells[n], strength, least)
+            } else {
+                tension(rhs, rhs, at, cells[n], strength, least)
+            }
+        }
+    }
+    sum
+}
+
 /// Writes how much each cell loses or gains, which is what the pressure has to fix. Grids that are not used are empty.
+/// `phi` and `curvature` are also empty if they are the same grid as `rhs`. Then this reads cells that it already
+/// changed, like C++.
 @export("bld_pressure_make_rhs")
 pub fn make_rhs(
     r: blender.manta.Range, flags: [i32], mut rhs: [f32], vel: [blender.manta.Vec3], correction: [f32]
     fractions: [blender.manta.Vec3]
-    obstacle_vel: [blender.manta.Vec3], phi: [f32], curvature: [f32], strength: f32, least: f32, start: Total
+    obstacle_vel: [blender.manta.Vec3], phi: [f32], curvature: [f32], strength: f32, least: f32
+    start: Total, phi_is_rhs: bool, curvature_is_rhs: bool
 ) -> Total {
     let s = r.size
     let row = s.x.to_u64()
     let slab = s.stride_z.to_u64()
     let total = start
-    let has_tension = phi.len() > 0 && curvature.len() > 0
+    let has_tension = (phi.len() > 0 || phi_is_rhs) && (curvature.len() > 0 || curvature_is_rhs)
+    let is_shared = phi_is_rhs || curvature_is_rhs
     for k in r.first_z()..r.end_z() {
         for j in r.first_y()..r.end_y() {
             for i in r.border..r.max_x {
@@ -91,25 +137,12 @@ pub fn make_rhs(
                     }
                 }
                 if has_tension {
-                    if flags[at - 1] & blender.manta.EMPTY != 0 {
-                        change += tension(phi, curvature, at, at - 1, strength, least)
-                    }
-                    if flags[at + 1] & blender.manta.EMPTY != 0 {
-                        change += tension(phi, curvature, at, at + 1, strength, least)
-                    }
-                    if flags[at - row] & blender.manta.EMPTY != 0 {
-                        change += tension(phi, curvature, at, at - row, strength, least)
-                    }
-                    if flags[at + row] & blender.manta.EMPTY != 0 {
-                        change += tension(phi, curvature, at, at + row, strength, least)
-                    }
-                    if s.is_3d() {
-                        if flags[at - slab] & blender.manta.EMPTY != 0 {
-                            change += tension(phi, curvature, at, at - slab, strength, least)
-                        }
-                        if flags[at + slab] & blender.manta.EMPTY != 0 {
-                            change += tension(phi, curvature, at, at + slab, strength, least)
-                        }
+                    change = if is_shared {
+                        add_shared(
+                            s, flags, rhs, phi, curvature, at, change, strength, least, phi_is_rhs, curvature_is_rhs
+                        )
+                    } else {
+                        add_tension(s, flags, phi, curvature, at, change, strength, least)
                     }
                 }
                 if correction.len() > 0 {

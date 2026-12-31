@@ -16,6 +16,7 @@ fn bend(v: [f32], at: u64, row: u64) -> f64 {
     -4.0 * v[at].to_f64() + v[at - 1].to_f64() + v[at + 1].to_f64() + v[at - row].to_f64() + v[at + row].to_f64()
 }
 
+/// If `v` has no cells, this changes `result` in place, and reads cells that it already changed, like C++.
 @export("bld_waves_second_derivative")
 pub fn second_derivative(r: blender.manta.Range, v: [f32], mut result: [f32]) {
     let s = r.size
@@ -24,7 +25,7 @@ pub fn second_derivative(r: blender.manta.Range, v: [f32], mut result: [f32]) {
         for j in r.first_y()..r.end_y() {
             for i in r.border..r.max_x {
                 let at = s.index(i, j, k)
-                result[at] = bend(v, at, row).to_f32()
+                result[at] = if v.len() == 0 { bend(result, at, row).to_f32() } else { bend(v, at, row).to_f32() }
             }
         }
     }

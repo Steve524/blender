@@ -381,6 +381,10 @@ static void knExtrapolateMACFromWeight(
     MACGrid &vel, Grid<Vec3> &weight, int distance, const int d, const int c)
 {
   CellKernel("knExtrapolateMACFromWeight", vel, 1, [&](const blender_manta_Range &r) {
+    if (is_same_grid(&vel, &weight)) {
+      bld_fastmarch_spread_shared(&r, GRID(vel), d, c);
+      return;
+    }
     bld_fastmarch_spread_weighted(&r, GRID(vel), GRID(weight), d, c);
   });
 }

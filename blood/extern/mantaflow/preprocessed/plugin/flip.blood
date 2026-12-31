@@ -5,6 +5,7 @@
 // port-of: extern/mantaflow/preprocessed/plugin/flip.cpp@b82aa69003b591a1b18edbb0e1161d4656e9afee
 // port-uses: extern/mantaflow/helper/util/matrixbase.h@9875998f0be9a487754b9039dedb55eccd49a7fe
 // port-uses: extern/mantaflow/preprocessed/general.h@8bf1c2e25de8e510f04baa8ea1ae836b20a05768
+// port-uses: extern/mantaflow/preprocessed/grid.h@2c4296e78dd49e7ca80c076c30431161abe3b27d
 // port-uses: extern/mantaflow/preprocessed/particle.h@7e0c64e6d030c2f3c446e0df9d06ad82a276c46b
 
 // Liquids made of particles: marks the cells they are in, finds their surface, and moves velocities between them and
@@ -129,11 +130,18 @@ struct Box {
     z1: i32
 }
 
+/// How many cells to look at in each direction, or less than 0 for none. C++ also looks at none if the radius is not
+/// finite, or too large for an integer.
+fn reach_of(radius: f32) -> i32 {
+    let i = blender.manta.truncate(radius)
+    if i < -1 { -1 } else { i + 1 }
+}
+
 @inline(always)
 fn first(i: i32, radius: i32) -> i32 { if i > radius { i - radius } else { 0 } }
 
 @inline(always)
-fn last(i: i32, radius: i32, size: i32) -> i32 { if i + radius < size - 1 { i + radius } else { size - 1 } }
+fn last(i: i32, radius: i32, size: i32) -> i32 { if radius < size - 1 - i { i + radius } else { size - 1 } }
 
 @inline(always)
 fn Box.new(s: blender.manta.Size, i: i32, j: i32, k: i32, radius: i32) -> Box {
@@ -161,14 +169,14 @@ pub fn union_surface(
     exclude: i32
 ) {
     let s = r.size
-    let reach = radius.to_i32() + 1
+    let reach = reach_of(radius)
     for k in r.first_z()..r.end_z() {
         for j in r.first_y()..r.end_y() {
             for i in r.border..r.max_x {
                 let center = blender.manta.vec3(i.to_f32() + 0.5, j.to_f32() + 0.5, k.to_f32() + 0.5)
                 let nearest = radius
                 let b = Box.new(s, i, j, k, reach)
-                for z in b.z0..b.z1 + 1 {
+                for z in b.z0..(if reach < 0 { b.z0 } else { b.z1 + 1 }) {
                     for y in b.y0..b.y1 + 1 {
                         // The particles in a row of cells are next to each other.
                         let begin = first_in(index, sorted, s.index(b.x0, y, z))
@@ -203,7 +211,7 @@ pub fn mean_surface(
     kinds: [i32], exclude: i32, mut positions: [blender.manta.Vec3], mut radii: [f32]
 ) {
     let s = r.size
-    let reach = radius.to_i32() + 1
+    let reach = reach_of(radius)
     for k in r.first_z()..r.end_z() {
         for j in r.first_y()..r.end_y() {
             for i in r.border..r.max_x {
@@ -213,7 +221,7 @@ pub fn mean_surface(
                 let size: f32 = 0.0
                 let sum = blender.manta.vec3(0.0, 0.0, 0.0)
                 let b = Box.new(s, i, j, k, reach)
-                for z in b.z0..b.z1 + 1 {
+                for z in b.z0..(if reach < 0 { b.z0 } else { b.z1 + 1 }) {
                     for y in b.y0..b.y1 + 1 {
                         let begin = first_in(index, sorted, s.index(b.x0, y, z))
                         let end = first_in(index, sorted, s.index(b.x1, y, z) + 1)

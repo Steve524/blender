@@ -6,6 +6,7 @@
 // port-uses: extern/mantaflow/helper/util/interpolHigh.h@c2a77442b9cf5cf5e2c8d1c56817d93def223c12
 // port-uses: extern/mantaflow/helper/util/vectorbase.h@fbdfd8a4851d1ee674520a5c2cdbe88839136423
 // port-uses: extern/mantaflow/preprocessed/grid.h@2c4296e78dd49e7ca80c076c30431161abe3b27d
+// port-uses: extern/mantaflow/preprocessed/particle.h@7e0c64e6d030c2f3c446e0df9d06ad82a276c46b
 // port-uses: extern/mantaflow/preprocessed/kernel.h@dbcc2342a119abfc8b9604ae5ec6002dd08824c4
 
 // Access to the grids of the Mantaflow solver, shared by the ports of its kernels.

@@ -16,6 +16,54 @@ using namespace std;
 
 namespace Manta {
 
+/** The kernel for grids that are used for more than one thing. The order of the steps matters
+ * then. */
+static void process_burn_shared(const blender_manta_Range &r,
+                                Grid<Real> &fuel,
+                                Grid<Real> &density,
+                                Grid<Real> &react,
+                                Grid<Real> *red,
+                                Grid<Real> *green,
+                                Grid<Real> *blue,
+                                Grid<Real> *heat,
+                                const blender_manta_fire_Burn &b)
+{
+  const IndexInt begin = r.begin, end = r.end;
+  for (int k = r.along_z ? begin : 0; k < (r.along_z ? end : 1); k++) {
+    for (int j = r.along_z ? r.border : begin; j < (r.along_z ? r.max_y : end); j++) {
+      for (int i = r.border; i < r.max_x; i++) {
+        const Real origFuel = fuel(i, j, k);
+        const Real origSmoke = density(i, j, k);
+        Real flame = 0.0f;
+        fuel(i, j, k) -= b.rate * b.dt;
+        if (fuel(i, j, k) < 0.0f)
+          fuel(i, j, k) = 0.0f;
+        if (origFuel > VECTOR_EPSILON) {
+          react(i, j, k) *= fuel(i, j, k) / origFuel;
+          flame = pow(react(i, j, k), 0.5f);
+        }
+        else {
+          react(i, j, k) = 0.0f;
+        }
+        Real smokeEmit = (origFuel < 1.0f) ? (1.0 - origFuel) * 0.5f : 0.0f;
+        smokeEmit = (smokeEmit + 0.5f) * (origFuel - fuel(i, j, k)) * 0.1f * b.smoke;
+        density(i, j, k) += smokeEmit;
+        if (heat && flame)
+          (*heat)(i, j, k) = (1.0f - flame) * b.ignition + flame * b.max_heat;
+        if (smokeEmit > VECTOR_EPSILON) {
+          const float smokeFactor = density(i, j, k) / (origSmoke + smokeEmit);
+          if (red)
+            (*red)(i, j, k) = ((*red)(i, j, k) + b.color.x * smokeEmit) * smokeFactor;
+          if (green)
+            (*green)(i, j, k) = ((*green)(i, j, k) + b.color.y * smokeEmit) * smokeFactor;
+          if (blue)
+            (*blue)(i, j, k) = ((*blue)(i, j, k) + b.color.z * smokeEmit) * smokeFactor;
+        }
+      }
+    }
+  }
+}
+
 static void KnProcessBurn(Grid<Real> &fuel,
                           Grid<Real> &density,
                           Grid<Real> &react,
@@ -30,9 +78,14 @@ static void KnProcessBurn(Grid<Real> &fuel,
                           Real dt,
                           Vec3 flameSmokeColor)
 {
+  const bool is_shared = has_same_grid({&fuel, &density, &react, red, green, blue, heat});
   CellKernel("KnProcessBurn", fuel, 1, [&](const blender_manta_Range &r) {
     const blender_manta_fire_Burn burn = {
         burningRate, flameSmoke, ignitionTemp, maxTemp, dt, blood_vec(flameSmokeColor)};
+    if (is_shared) {
+      process_burn_shared(r, fuel, density, react, red, green, blue, heat, burn);
+      return;
+    }
     bld_fire_burn(&r,
                   GRID(fuel),
                   GRID(density),
@@ -129,8 +182,9 @@ void PbRegister_processBurn()
 
 static void KnUpdateFlame(const Grid<Real> &react, Grid<Real> &flame)
 {
+  const SeparateGrid<Real> from(&react, &flame);
   CellKernel("KnUpdateFlame", react, 1, [&](const blender_manta_Range &r) {
-    bld_fire_update_flame(&r, GRID(react), GRID(flame));
+    bld_fire_update_flame(&r, GRID(*from), GRID(flame));
   });
 }
 

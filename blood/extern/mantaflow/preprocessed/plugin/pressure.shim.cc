@@ -55,6 +55,10 @@ static blender_manta_pressure_Total MakeRhs(const FlagGrid &flags,
                                             const Real gfClamp)
 {
   using Total = blender_manta_pressure_Total;
+  const SeparateGrid<Real> correction(perCellCorr, &rhs);
+  const bool phi_is_rhs = is_same_grid(phi, &rhs), curv_is_rhs = is_same_grid(curv, &rhs);
+  const Grid<Real> *other_phi = phi_is_rhs ? nullptr : phi;
+  const Grid<Real> *other_curv = curv_is_rhs ? nullptr : curv;
   return CellReduce::run(
       "MakeRhs",
       flags,
@@ -65,14 +69,16 @@ static blender_manta_pressure_Total MakeRhs(const FlagGrid &flags,
                                       GRID(flags),
                                       GRID(rhs),
                                       GRID(vel),
-                                      GRID_OR_NONE(perCellCorr),
+                                      GRID_OR_NONE(correction.get()),
                                       GRID_OR_NONE(fractions),
                                       GRID_OR_NONE(obvel),
-                                      GRID_OR_NONE(phi),
-                                      GRID_OR_NONE(curv),
+                                      GRID_OR_NONE(other_phi),
+                                      GRID_OR_NONE(other_curv),
                                       surfTens,
                                       gfClamp,
-                                      &total);
+                                      &total,
+                                      phi_is_rhs,
+                                      curv_is_rhs);
       },
       [](Total &total, const Total &other) {
         total.sum += other.sum;
