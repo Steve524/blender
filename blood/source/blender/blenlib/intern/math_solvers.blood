@@ -137,6 +137,7 @@ priv struct Answer {
 /// in its second half.
 pub fn tridiagonal(a: [f32], b: [f32], c: [f32], d: [f32], mut rows: [f64]) -> bool {
     let n = d.len()
+    if n == 0 { return false }
     eliminate(a, b, c, d, mut rows)
     let x = rows[n * 2 - 1]
     let i = n - 1
