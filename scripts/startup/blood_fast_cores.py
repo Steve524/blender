@@ -6,7 +6,8 @@
 Lets Blender use all cores when it runs without a window on Windows.
 
 Many processors have fast and slow cores. Windows may keep programs without a window on the slow ones, and then
-rendering takes about twice as long. This asks Windows not to do that, for this Blender only.
+rendering takes about twice as long. This asks Windows not to do that, for this Blender only,
+like `--qos high` does. If somebody sets `--qos`, that decides.
 """
 
 import sys
@@ -28,7 +29,10 @@ def use_fast_cores():
 
 
 def register():
-    if sys.platform == "win32" and bpy.app.background and not bpy.app.module:
+    if sys.platform != "win32" or not bpy.app.background or bpy.app.module:
+        return
+    end = sys.argv.index("--") if "--" in sys.argv else None  # What follows is for scripts, not for Blender.
+    if "--qos" not in sys.argv[:end]:
         try:
             use_fast_cores()
         except (AttributeError, OSError):

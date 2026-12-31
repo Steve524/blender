@@ -18,7 +18,8 @@ in the shim wherever one exists, so no `CMakeLists.txt` needs editing to add a p
 `-DWITH_BLOOD=OFF` builds the original C++. `tools/blood/compare.py` compares the two.
 
 One file isn't a port: `scripts/startup/blood_fast_cores.py`. On Windows it asks for the fast cores when Blender runs
-without a window, because Windows may keep it on the slow ones, which made renders take twice as long.
+without a window. Windows may keep it on the slow ones, which made renders take twice as long. If somebody sets
+Blender's own `--qos`, that still decides.
 
 ## Get upstream changes
 
