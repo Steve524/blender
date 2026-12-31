@@ -131,7 +131,10 @@ priv fn wire_offsets(
         edges[i] = edge
         main_indices[i] = i.to_i32()
         let points = end - start
-        edge += points - if main_cyclic[i] != 0 && points > 2 { 0 } else { 1 }
+        // NURBS curves can have no evaluated points.
+        if points > 0 {
+            edge += points - if main_cyclic[i] != 0 && points > 2 { 0 } else { 1 }
+        }
         start = end
     }
     verts[n] = start
@@ -603,4 +606,15 @@ pub fn export_sharp_corners(
             }
         }
     }
+}
+
+test "curves without points have no wire edges" {
+    let main_offsets: [i32; 5] = [0, 0, 3, 3, 5]
+    let main_cyclic: [u8; 4] = [1, 1, 0, 1]
+    let verts: [i32; 5] = [-1; 5]
+    let edges: [i32; 5] = [-1; 5]
+    let main_indices: [i32; 4] = [-1; 4]
+    wire_offsets(main_offsets, main_cyclic, mut verts, mut edges, mut main_indices)
+    assert verts == [0, 0, 3, 3, 5]
+    assert edges == [0, 0, 3, 3, 4]
 }
