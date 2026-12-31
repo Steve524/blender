@@ -131,7 +131,7 @@ priv fn is_clamped(delta: blender.vec3.V3, normal: blender.vec3.V3, clamp: i32) 
     if clamp > 0 { height < -EPSILON } else { height > EPSILON }
 }
 
-/// Wire vertices are never clamped.
+/// Wire vertices are never clamped. `sample_at_lengths` is for `blender.edge_loop_spline.Sampling`.
 @export("bld_bmo_curve_edge_loops_curve")
 pub fn export_curve(
     is_selected: [u8],
@@ -139,6 +139,7 @@ pub fn export_curve(
     normals: [blender.vec3.V3],
     is_closed: bool,
     settings: Settings,
+    sample_at_lengths: u64,
     mut positions: [blender.vec3.V3]
 ) {
     let order = find_order(is_selected, is_closed)
@@ -178,9 +179,14 @@ pub fn export_curve(
         distances.push(if is_regular { points[i].to_f32() * spacing } else { along[points[i]] })
     }
 
-    let samples = blender.edge_loop_spline.sample(
-        knot_positions, knot_distances, order.is_closed, settings.is_linear != 0, distances
-    )
+    let samples: Vec<blender.vec3.V3> = Vec.new()
+    provide { std.Unsafe } {
+        provide { blender.edge_loop_spline.Sampling } {
+            samples = blender.edge_loop_spline.sample(
+                sample_at_lengths, knot_positions, knot_distances, order.is_closed, settings.is_linear != 0, distances
+            )
+        }
+    }
     for i in 0..points.len() {
         let vert = order.verts[points[i]]
         let old = positions[vert]

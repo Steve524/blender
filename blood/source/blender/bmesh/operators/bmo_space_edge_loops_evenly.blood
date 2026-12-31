@@ -53,30 +53,22 @@ priv fn find_segment(knots: [f32], distance: f32) -> u64 {
 // -----------------------------------------------------------------------------
 // C++ interface. A closed chain has as many segments as points. It has one more knot, the total length.
 
-/// Finds where the points go. `knots` gets the distance of every point along the chain, `segments` and `factors`
-/// the places of the evenly spaced points.
+/// `knots` gets the distance of every point along the chain.
 @export("bld_space_edge_loops_measure")
-pub fn c_measure(points: [blender.vec3.V3], mut knots: [f32], mut segments: [i32], mut factors: [f32]) {
+pub fn c_measure(points: [blender.vec3.V3], mut knots: [f32]) {
     let num = points.len()
-    let is_closed = knots.len() > num
     knots[0] = 0.0
     let length: f32 = 0.0
     for i in 1..num {
         length += points[i].distance(points[i - 1])
         knots[i] = length
     }
-    if is_closed {
+    if knots.len() > num {
         knots[num] = length + points[0].distance(points[num - 1])
     }
-    if num == 1 {
-        segments[0] = 0
-        factors[0] = 0.0
-        return
-    }
-    let step = knots[knots.len() - 1] / (if is_closed { num } else { num - 1 }).to_f32()
-    blender.length_parameterize.sample_uniform(knots[1..], step, mut segments, mut factors)
 }
 
+/// `segments` and `factors` are the places of the evenly spaced points.
 @export("bld_space_edge_loops_linear")
 pub fn c_linear(points: [blender.vec3.V3], segments: [i32], factors: [f32], mut result: [blender.vec3.V3]) {
     for i in 0..result.len() {

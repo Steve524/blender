@@ -6,6 +6,7 @@
  */
 
 #include "BLI_array.hh"
+#include "BLI_length_parameterize.hh"
 #include "BLI_listbase.hh"
 #include "BLI_math_solvers.hh"
 #include "BLI_math_vector.hh"
@@ -146,8 +147,9 @@ void bmo_space_edge_loops_evenly_exec(BMesh *bm, BMOperator *op)
     Array<float> knots(num + (chain.is_closed ? 1 : 0));
     Array<int> segments(num);
     Array<float> factors(num);
-    bld_space_edge_loops_measure(
-        points_ptr, num, knots.data(), knots.size(), segments.data(), num, factors.data(), num);
+    bld_space_edge_loops_measure(points_ptr, num, knots.data(), knots.size());
+    length_parameterize::sample_uniform(
+        knots.as_span().drop_front(1), !chain.is_closed, segments, factors);
 
     Array<float3> result(num);
     BloodVec *result_ptr = reinterpret_cast<BloodVec *>(result.data());
