@@ -1,0 +1,79 @@
+// SPDX-FileCopyrightText: 2012-2022 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/freestyle/intern/geometry/GeomCleaner.cpp@8594fbfec911b819a1437a37fe07516e8ec7cf24
+// port-uses: source/blender/freestyle/intern/geometry/GeomCleaner.h@1c2ddf7be24b4e2e33e254b314c3e0bfa19712d8
+
+// Merges vertices at the same position.
+
+namespace blender.freestyle.geom_cleaner
+
+const EMPTY: u32 = 0xffffffff
+
+/// -0 is the same as 0.
+@inline(always)
+priv fn key(x: f32) -> u32 { if x == 0.0 { 0 } else { x.to_bits() } }
+
+@inline(always)
+priv fn hash(a: u32, b: u32, c: u32) -> u64 {
+    let h = a.to_u64().wrapping_mul(0x9e3779b97f4a7c15) ^ b.to_u64().wrapping_mul(0xc2b2ae3d27d4eb4f) ^ c.to_u64().wrapping_mul(0x165667b19e3779f9)
+    (h ^ (h >> 32)).wrapping_mul(0x9e3779b97f4a7c15) >> 20
+}
+
+/// Gives every vertex its index in the list without duplicates. Returns how many are in that list, which has
+/// the vertices in the order they're first used.
+@export("bld_GeomCleaner_unique")
+pub fn c_unique(vertices: [blender.vec3.V3], mut new_indices: [u32]) -> u64 {
+    let size: u64 = 16
+    while size < vertices.len() * 2 {
+        size *= 2
+    }
+    let mask = size - 1
+    // Indices of the first vertex at each position.
+    let table: Vec<u32> = Vec.filled(size, EMPTY)
+    let count: u32 = 0
+    for i in 0..vertices.len() {
+        let v = vertices[i]
+        let a = key(v.x)
+        let b = key(v.y)
+        let c = key(v.z)
+        let slot = hash(a, b, c) & mask
+        loop {
+            let found = table[slot]
+            if found == EMPTY {
+                table[slot] = i.to_u32()
+                new_indices[i] = count
+                count += 1
+                break
+            }
+            let other = vertices[found.to_u64()]
+            if key(other.x) == a && key(other.y) == b && key(other.z) == c {
+                new_indices[i] = new_indices[found.to_u64()]
+                break
+            }
+            slot = (slot + 1) & mask
+        }
+    }
+    count.to_u64()
+}
+
+/// Copies the vertices that are in the list without duplicates.
+@export("bld_GeomCleaner_copy_unique")
+pub fn c_copy_unique(vertices: [blender.vec3.V3], new_indices: [u32], mut result: [blender.vec3.V3]) {
+    let count: u64 = 0
+    for i in 0..vertices.len() {
+        if new_indices[i].to_u64() == count {
+            result[count] = vertices[i]
+            count += 1
+        }
+    }
+}
+
+/// Updates the indices of the faces. Those are of coordinates, so 3 per vertex.
+@export("bld_GeomCleaner_remap")
+pub fn c_remap(indices: [u32], new_indices: [u32], mut result: [u32]) {
+    for i in 0..indices.len() {
+        result[i] = 3 * new_indices[(indices[i] / 3).to_u64()]
+    }
+}

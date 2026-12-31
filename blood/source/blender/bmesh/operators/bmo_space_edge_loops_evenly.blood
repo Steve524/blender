@@ -1,0 +1,154 @@
+// SPDX-FileCopyrightText: 2026 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/bmesh/operators/bmo_space_edge_loops_evenly.cc@7f6f3269e68c0480e164559e65e8c7ddc27483ba
+// port-uses: source/blender/blenlib/BLI_length_parameterize.hh@b675911f8235af37a955aaaa20ed6badc9e4a5a5
+// port-uses: source/blender/blenlib/BLI_binary_search.hh@2794240f5d50e1a083714646ba57c7c22305ba94
+
+// Spaces the points of a chain evenly, along straight lines or a natural cubic spline through them.
+
+namespace blender.bmesh.space_edge_loops
+
+/// Epsilon to prevent zero division.
+const SPACE_EPSILON: f32 = 1e-8
+
+@inline(always)
+priv fn next(i: u64, num: u64) -> u64 { if i + 1 == num { 0 } else { i + 1 } }
+
+@inline(always)
+priv fn previous(i: u64, num: u64) -> u64 { if i == 0 { num - 1 } else { i - 1 } }
+
+/// Length of a segment, never 0.
+@inline(always)
+priv fn segment_length(knots: [f32], i: u64) -> f32 {
+    let length = knots[i + 1] - knots[i]
+    if length > 0.0 { length } else { SPACE_EPSILON }
+}
+
+/// The slope between two points.
+@inline(always)
+priv fn slope(from: blender.vec3.V3, to: blender.vec3.V3, length: f32) -> blender.vec3.V3 {
+    let d = to.sub(from)
+    blender.vec3.V3 { x: d.x / length, y: d.y / length, z: d.z / length }
+}
+
+/// The index of the spline segment that has this distance.
+priv fn find_segment(knots: [f32], distance: f32) -> u64 {
+    // The first knot after it.
+    let first: u64 = 0
+    let num = knots.len()
+    while num > 0 {
+        let half = num / 2
+        if knots[first + half] <= distance {
+            first += half + 1
+            num -= half + 1
+        } else {
+            num = half
+        }
+    }
+    if first == 0 { 0 } else { std.num.min(first - 1, knots.len() - 2) }
+}
+
+// -----------------------------------------------------------------------------
+// C++ interface. A closed chain has as many segments as points. It has one more knot, the total length.
+
+/// Finds where the points go. `knots` gets the distance of every point along the chain, `segments` and `factors`
+/// the places of the evenly spaced points.
+@export("bld_space_edge_loops_measure")
+pub fn c_measure(points: [blender.vec3.V3], mut knots: [f32], mut segments: [i32], mut factors: [f32]) {
+    let num = points.len()
+    let is_closed = knots.len() > num
+    knots[0] = 0.0
+    let length: f32 = 0.0
+    for i in 1..num {
+        length += points[i].distance(points[i - 1])
+        knots[i] = length
+    }
+    if is_closed {
+        knots[num] = length + points[0].distance(points[num - 1])
+    }
+    if num == 1 {
+        segments[0] = 0
+        factors[0] = 0.0
+        return
+    }
+    let step = knots[knots.len() - 1] / (if is_closed { num } else { num - 1 }).to_f32()
+    blender.length_parameterize.c_uniform(knots[1..], step, false, 0, mut segments, mut factors)
+}
+
+@export("bld_space_edge_loops_linear")
+pub fn c_linear(points: [blender.vec3.V3], segments: [i32], factors: [f32], mut result: [blender.vec3.V3]) {
+    for i in 0..result.len() {
+        let segment = segments[i].to_u64()
+        result[i] = points[segment].interp(points[next(segment, points.len())], factors[i])
+    }
+}
+
+/// The equations for the second derivatives of a spline through the points. An open chain only has equations for the
+/// points in between, because it's not curved at the ends. `rhs` has the right sides for X, Y and Z.
+@export("bld_space_edge_loops_equations")
+pub fn c_equations(points: [blender.vec3.V3], knots: [f32], mut lower: [f32], mut diagonal: [f32], mut upper: [f32], mut rhs: [f32]) {
+    let num = points.len()
+    let is_closed = knots.len() > num
+    let count = lower.len()
+    for i in 0..count {
+        let at = if is_closed { i } else { i + 1 }
+        let before = previous(at, num)
+        let after = next(at, num)
+        let length_before = segment_length(knots, before)
+        let length = segment_length(knots, at)
+        lower[i] = length_before
+        diagonal[i] = 2.0 * (length_before + length)
+        upper[i] = length
+        let d = slope(points[at], points[after], length).sub(slope(points[before], points[at], length_before)).scale(3.0)
+        rhs[i] = d.x
+        rhs[count + i] = d.y
+        rhs[count * 2 + i] = d.z
+    }
+}
+
+/// `second` has the answers for X, Y and Z, one for every point.
+@export("bld_space_edge_loops_cubic")
+pub fn c_cubic(points: [blender.vec3.V3], knots: [f32], second: [f32], segments: [i32], factors: [f32], mut result: [blender.vec3.V3]) {
+    let num = points.len()
+    for i in 0..result.len() {
+        let sampled = segments[i].to_u64()
+        let distance = knots[sampled] * (1.0 - factors[i]) + knots[sampled + 1] * factors[i]
+
+        let from = find_segment(knots, distance)
+        let to = next(from, num)
+        let length = segment_length(knots, from)
+        let c = blender.vec3.V3 { x: second[from], y: second[num + from], z: second[num * 2 + from] }
+        let c_next = blender.vec3.V3 { x: second[to], y: second[num + to], z: second[num * 2 + to] }
+        let bend = c_next.add(c.scale(2.0)).scale(length)
+        let b = slope(points[from], points[to], length).sub(blender.vec3.V3 { x: bend.x / 3.0, y: bend.y / 3.0, z: bend.z / 3.0 })
+        let d = slope(c, c_next, 3.0 * length)
+
+        let t = distance - knots[from]
+        result[i] = points[from].add(c.add(d.scale(t)).scale(t).add(b).scale(t))
+    }
+}
+
+/// Moves the points towards the result by `factor`, except on locked axes, and except the ends of an open chain.
+@export("bld_space_edge_loops_blend")
+pub fn c_blend(result: [blender.vec3.V3], is_closed: i32, lock: [i32], factor: f32, mut points: [blender.vec3.V3]) {
+    let num = points.len()
+    for i in 0..num {
+        if is_closed == 0 && (i == 0 || i + 1 == num) {
+            continue
+        }
+        let old = points[i]
+        let new = result[i]
+        if lock[0] != 0 {
+            new.x = old.x
+        }
+        if lock[1] != 0 {
+            new.y = old.y
+        }
+        if lock[2] != 0 {
+            new.z = old.z
+        }
+        points[i] = old.interp(new, factor)
+    }
+}

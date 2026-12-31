@@ -1,0 +1,90 @@
+// SPDX-FileCopyrightText: 2006 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/nodes/composite/nodes/node_composite_tone_map.cc@1b8fcbe81fc790ccd01952438a8c2cb5f9797412
+// port-uses: source/blender/blenlib/BLI_math_vector.hh@efae354f17f64ace2a1e02b7425aec06a12cfc17
+
+/// Maps one set of colors to another to approximate the appearance of high dynamic range.
+namespace blender.node_tone_map
+
+/// Tone mapping based on equation (3) from Reinhard, Erik, et al. "Photographic tone reproduction for
+/// digital images." Proceedings of the 29th annual conference on Computer graphics and interactive
+/// techniques. 2002.
+@export("bld_node_tone_map_simple")
+pub fn simple(input: [f32], scale: f32, blend: f32, inverse_gamma: f32, mut rows: [f32]) {
+    provide { std.Unsafe } {
+        provide { blender.libm.F32 } {
+            for i in 0..rows.len() {
+                if i % 4 == 3 {
+                    rows[i] = input[i]
+                    continue
+                }
+                // Equation (2) from Reinhard's 2002 paper.
+                let c = input[i] * scale
+                // Equation (3) from Reinhard's 2002 paper, but with the 1 replaced with the blend factor
+                // for more flexibility.
+                let d = blend + c
+                let r = if d != 0.0 { c / d } else { 0.0 }
+                if inverse_gamma != 0.0 {
+                    r = blender.libm.F32.pow(if r < 0.0 { 0.0 } else { r }, inverse_gamma)
+                }
+                rows[i] = r
+            }
+        }
+    }
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Photoreceptor {
+    global_adaptation: [f32; 4]
+    luminance: [f32; 3]
+    contrast: f32
+    intensity: f32
+    chromatic_adaptation: f32
+    light_adaptation: f32
+}
+
+@inline(always)
+fn mix(a: f32, b: f32, t: f32) -> f32 { a * (1.0 - t) + b * t }
+
+/// Tone mapping based on equation (1) and the trilinear interpolation between equations (6) and (7) from
+/// Reinhard, Erik, and Kate Devlin. "Dynamic range reduction inspired by photoreceptor physiology." IEEE
+/// transactions on visualization and computer graphics 11.1 (2005): 13-24.
+@export("bld_node_tone_map_photoreceptor")
+pub fn photoreceptor(input: [f32], p: Photoreceptor, mut rows: [f32]) {
+    provide { std.Unsafe } {
+        provide { blender.libm.F32 } {
+            for i in 0..rows.len() / 4 {
+                let at = i * 4
+                let luminance = input[at] * p.luminance[0] + input[at + 1] * p.luminance[1] + input[at + 2] * p.luminance[2]
+                for k in 0u64..3 {
+                    let c = input[at + k]
+                    // Trilinear interpolation between equations (6) and (7) from Reinhard's 2005 paper.
+                    let local = mix(luminance, c, p.chromatic_adaptation)
+                    let level = mix(p.global_adaptation[k], local, p.light_adaptation)
+                    // Equation (1) from Reinhard's 2005 paper, assuming `Vmax` is 1.
+                    let d = c + blender.libm.F32.pow(p.intensity * level, p.contrast)
+                    rows[at + k] = if d != 0.0 { c / d } else { 0.0 }
+                }
+                rows[at + 3] = input[at + 3]
+            }
+        }
+    }
+}
+
+/// Equations (2) and (4) from Reinhard's 2005 paper, for a contrast based on the global range.
+@export("bld_node_tone_map_contrast")
+pub fn contrast(log_maximum: f32, log_minimum: f32, log_average: f32) -> f32 {
+    // This is merely to guard against zero division later.
+    if log_maximum == log_minimum {
+        return 1.0
+    }
+    let key = (log_maximum - log_average) / (log_maximum - log_minimum)
+    provide { std.Unsafe } {
+        provide { blender.libm.F32 } {
+            return 0.3 + 0.7 * blender.libm.F32.pow(key, 1.4)
+        }
+    }
+}

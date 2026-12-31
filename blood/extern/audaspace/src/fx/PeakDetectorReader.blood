@@ -1,0 +1,38 @@
+// SPDX-FileCopyrightText: 2026 Mayank
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// port-of: extern/audaspace/src/fx/PeakDetectorReader.cpp@1f8bfcb1816f4308d14d53fb1bdf83def6701671
+// port-uses: extern/audaspace/include/fx/PeakDetectorReader.h@745779f6e4b67d7c69b0e116d2a24cf3462bc7cf
+
+/// Finds how loud a sound is.
+namespace blender.aud_peak
+
+/// Makes the samples of a sound with one channel positive.
+@export("bld_aud_absolute")
+pub fn make_absolute(mut samples: [f32]) {
+    for i in 0..samples.len() {
+        samples[i] = samples[i].abs()
+    }
+}
+
+@inline
+priv fn louder(a: f32, b: f32) -> f32 { if a < b { b } else { a } }
+
+/// Finds the loudest channel of each frame.
+@export("bld_aud_peaks")
+pub fn find_peaks(samples: [f32], channels: u64, mut r: [f32]) {
+    if channels == 2 {
+        for i in 0..r.len() {
+            r[i] = louder(louder(0.0, samples[2 * i].abs()), samples[2 * i + 1].abs())
+        }
+        return
+    }
+    for i in 0..r.len() {
+        let peak: f32 = 0.0
+        for x in samples[i * channels..(i + 1) * channels] {
+            peak = louder(peak, x.abs())
+        }
+        r[i] = peak
+    }
+}

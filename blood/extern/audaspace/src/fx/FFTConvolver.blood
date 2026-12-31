@@ -1,0 +1,48 @@
+// SPDX-FileCopyrightText: 2015-2016 Juan Francisco Crespo Galán
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// port-of: extern/audaspace/src/fx/FFTConvolver.cpp@cf32b2c4f9a4beac7b27ef532f043fc7a527eac6
+// port-uses: extern/audaspace/include/fx/FFTConvolver.h@62ce1cbf5ad61dda4ba6df69740043b8745bd183
+
+/// Applies the response of a room or filter to a sound. That is a product after a Fourier transform.
+///
+/// Those transforms are up to C++. They make results that are `size` times too large. Complex numbers are
+/// their real and imaginary parts.
+namespace blender.aud_fft_convolver
+
+/// Multiplies `sound` with `response`.
+@export("bld_aud_convolve")
+pub fn convolve(response: [[f32; 2]], size: f32, mut sound: [[f32; 2]]) {
+    let other = response[..sound.len()]
+    for i in 0..sound.len() {
+        let a = sound[i]
+        let b = other[i]
+        sound[i] = [(a[0] * b[0] - a[1] * b[1]) / size, (a[0] * b[1] + a[1] * b[0]) / size]
+    }
+}
+
+/// Adds the product of `sound` and `response` to `sum`.
+@export("bld_aud_convolve_add")
+pub fn convolve_add(sound: [[f32; 2]], response: [[f32; 2]], size: f32, mut sum: [[f32; 2]]) {
+    let from = sound[..sum.len()]
+    let other = response[..sum.len()]
+    for i in 0..sum.len() {
+        let a = from[i]
+        let b = other[i]
+        let s = sum[i]
+        sum[i] = [s[0] + (a[0] * b[0] - a[1] * b[1]) / size, s[1] + (a[0] * b[1] + a[1] * b[0]) / size]
+    }
+}
+
+/// Adds what was left of the last block to a new one, and keeps what comes after `length` for the next.
+@export("bld_aud_convolve_tail")
+pub fn add_tail(length: u64, mut samples: [f32], mut tail: [f32]) {
+    for i in 0..tail.len() {
+        samples[i] += tail[i]
+    }
+    let rest = samples[length..length + tail.len()]
+    for i in 0..tail.len() {
+        tail[i] = rest[i]
+    }
+}

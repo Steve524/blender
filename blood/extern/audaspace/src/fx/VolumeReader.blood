@@ -1,0 +1,12 @@
+// SPDX-FileCopyrightText: 2015-2016 Juan Francisco Crespo Galán
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// port-of: extern/audaspace/src/fx/VolumeReader.cpp@ac1d4882a87442e0f128e83d544f7d384c255ed0
+// port-uses: extern/audaspace/include/fx/VolumeReader.h@13b6845e9311d7136f459d7c7b4f51e91f126f12
+
+/// Changes the volume of a sound.
+namespace blender.aud_volume
+
+@export("bld_aud_volume")
+pub fn change_volume(volume: f32, mut samples: [f32]) { blender.aud_mixer.scale(volume, mut samples) }

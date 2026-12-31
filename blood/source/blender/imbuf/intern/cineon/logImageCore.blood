@@ -1,0 +1,479 @@
+// SPDX-FileCopyrightText: 1999-2001 David Hodson <hodsond@acm.org>.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/imbuf/intern/cineon/logImageCore.cc@ddc4dd013d55b84d3c9960f0b63e457a03cec59f
+// port-uses: source/blender/imbuf/intern/cineon/logImageCore.h@fbc94c9dbe43425402cce6758c1732cd80a627d7
+// port-uses: source/blender/imbuf/intern/cineon/logmemfile.cc@d6ff05f2da8a30b0a4584a608472a14beaf14d1a
+
+// Cineon pixels: unpacks and packs the samples, and converts between film density and light.
+
+namespace blender.imbuf.log_image
+
+/// `descriptor`
+const DESCRIPTOR_LUMINANCE: i32 = 6
+const DESCRIPTOR_RGB: i32 = 50
+
+/// `LogImageElement`
+@repr(C)
+@derive(Copy)
+pub struct Element {
+    depth: i32
+    bits_per_sample: i32
+    data_offset: i32
+    /// 0: samples follow each other. 1: padded to the right. 2: padded to the left.
+    packing: i32
+    transfer: i32
+    descriptor: i32
+    ref_low_data: u32
+    ref_high_data: u32
+    ref_low_quantity: f32
+    ref_high_quantity: f32
+    /// `2^bits_per_sample - 1`
+    max_value: f32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Image {
+    width: i32
+    height: i32
+    is_msb: i32
+    reference_black: f32
+    reference_white: f32
+    gamma: f32
+}
+
+/// `ReadStatus` in the shim.
+const READ_OK: i32 = 0
+const READ_UNSUPPORTED: i32 = 1
+const READ_EOF: i32 = 2
+const READ_BAD_OFFSET: i32 = 3
+
+@repr(C)
+@derive(Copy)
+pub struct ReadResult {
+    status: i32
+    /// The offset that was too large.
+    offset: u32
+}
+
+const OK: ReadResult = ReadResult { status: READ_OK, offset: 0 }
+const EOF: ReadResult = ReadResult { status: READ_EOF, offset: 0 }
+const UNSUPPORTED: ReadResult = ReadResult { status: READ_UNSUPPORTED, offset: 0 }
+
+/// The row length in bytes.
+@overflow(wrap)
+pub fn row_length(width: u64, e: Element) -> u64 {
+    let samples = width * e.depth.to_u64()
+    let is_padded = e.packing == 1 || e.packing == 2
+    match e.bits_per_sample {
+        1 => ((samples - 1) / 32 + 1) * 4,
+        8 => ((samples - 1) / 4 + 1) * 4,
+        10 => {
+            if e.packing == 0 {
+                ((samples * 10 - 1) / 32 + 1) * 4
+            } else if is_padded {
+                ((samples - 1) / 3 + 1) * 4
+            } else {
+                0
+            }
+        }
+        12 => {
+            if e.packing == 0 {
+                ((samples * 12 - 1) / 32 + 1) * 4
+            } else if is_padded {
+                samples * 2
+            } else {
+                0
+            }
+        }
+        16 => samples * 2,
+        _ => 0,
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Reading.
+
+@inline(always)
+priv fn swap_u32(x: u32, swap: bool) -> u32 {
+    if swap { x.swap_bytes() } else { x }
+}
+
+@inline(always)
+priv fn load_u16(file: [u8], at: u64, swap: bool) -> u32 {
+    let a = file[at].to_u32()
+    let b = file[at + 1].to_u32()
+    if swap { (a << 8) | b } else { (b << 8) | a }
+}
+
+/// Bytes from `offset` on. Empty when that's past the end, which counts as an error only when it isn't the end itself.
+@inline
+priv fn has_offset(file: [u8], offset: u64) -> bool { offset <= file.len() }
+
+priv fn bad_offset(offset: u64) -> ReadResult {
+    ReadResult { status: READ_BAD_OFFSET, offset: (offset & 0xffffffff).to_u32() }
+}
+
+/// 1 bit samples, padded to 32 bits.
+priv fn read_1(file: [u8], im: Image, e: Element, mut data: [f32]) -> ReadResult {
+    let at = e.data_offset.to_u64()
+    if !has_offset(file, at) {
+        return bad_offset(at)
+    }
+    let width = im.width.to_u64()
+    let samples = width * e.depth.to_u64()
+    for y in 0..im.height.to_u64() {
+        let x: u64 = 0
+        while x < samples {
+            if file.len() - at < 4 {
+                return EOF
+            }
+            let pixel = swap_u32(std.bytes.load_u32_le(file, at), im.is_msb != 0)
+            at += 4
+            for offset in 0..32 {
+                if x + offset >= width {
+                    break
+                }
+                data[y * samples + x + offset] = ((pixel >> offset.to_u32()) & 1).to_f32()
+            }
+            x += 32
+        }
+    }
+    OK
+}
+
+/// 8 bit samples, with rows padded to 32 bits.
+priv fn read_8(file: [u8], im: Image, e: Element, mut data: [f32]) -> ReadResult {
+    let samples = im.width.to_u64() * e.depth.to_u64()
+    let row = row_length(im.width.to_u64(), e)
+    for y in 0..im.height.to_u64() {
+        let at = e.data_offset.to_u64().wrapping_add(y * row)
+        if !has_offset(file, at) {
+            return bad_offset(at)
+        }
+        if file.len() - at < samples {
+            return EOF
+        }
+        let src = file[at..at + samples]
+        let start = y * samples
+        for x in 0..samples {
+            data[start + x] = src[x].to_f32() / 255.0
+        }
+    }
+    OK
+}
+
+/// Three 10 bit samples in every 32 bits.
+priv fn read_10(file: [u8], im: Image, e: Element, mut data: [f32]) -> ReadResult {
+    let at = e.data_offset.to_u64()
+    if !has_offset(file, at) {
+        return bad_offset(at)
+    }
+    let samples = im.width.to_u64() * e.depth.to_u64()
+    let first: i32 = if e.packing == 1 { 22 } else { 20 }
+    let swap = im.is_msb != 0
+    for y in 0..im.height.to_u64() {
+        let start = y * samples
+        let offset: i32 = -1
+        let pixel: u32 = 0
+        for x in 0..samples {
+            if offset < 0 {
+                if file.len() - at < 4 {
+                    return EOF
+                }
+                pixel = swap_u32(std.bytes.load_u32_le(file, at), swap)
+                at += 4
+                offset = first
+            }
+            data[start + x] = ((pixel >> offset.to_u32()) & 0x3ff).to_f32() / 1023.0
+            offset -= 10
+        }
+    }
+    OK
+}
+
+/// Samples of 10 or 12 bits without padding between them, so some are in two words.
+priv fn read_packed(file: [u8], im: Image, e: Element, bits: u32, mut data: [f32]) -> ReadResult {
+    let samples = im.width.to_u64() * e.depth.to_u64()
+    let row = row_length(im.width.to_u64(), e)
+    let mask: u32 = (1 << bits) - 1
+    let max = mask.to_f32()
+    let swap = im.is_msb != 0
+    for y in 0..im.height.to_u64() {
+        let at = e.data_offset.to_u64().wrapping_add(y * row)
+        if !has_offset(file, at) {
+            return bad_offset(at)
+        }
+        let start = y * samples
+        // The bits that are left, and how many.
+        let bits_left: u64 = 0
+        let num_left: u32 = 0
+        for x in 0..samples {
+            if num_left < bits {
+                if file.len() - at < 4 {
+                    return EOF
+                }
+                let word = swap_u32(std.bytes.load_u32_le(file, at), swap)
+                at += 4
+                bits_left = bits_left | (word.to_u64() << num_left.to_u64())
+                num_left += 32
+            }
+            data[start + x] = (bits_left.to_u32() & mask).to_f32() / max
+            bits_left = bits_left >> bits.to_u64()
+            num_left -= bits
+        }
+    }
+    OK
+}
+
+/// 12 or 16 bit samples, in 16 bits each.
+priv fn read_16(file: [u8], im: Image, e: Element, shift: u32, mut data: [f32]) -> ReadResult {
+    let at = e.data_offset.to_u64()
+    if !has_offset(file, at) {
+        return bad_offset(at)
+    }
+    let samples = im.width.to_u64() * im.height.to_u64() * e.depth.to_u64()
+    if (file.len() - at) / 2 < samples {
+        return EOF
+    }
+    let src = file[at..at + samples * 2]
+    let max = e.max_value
+    let swap = im.is_msb != 0
+    for i in 0..samples {
+        data[i] = (load_u16(src, i * 2, swap) >> shift).to_f32() / max
+    }
+    OK
+}
+
+/// Unpacks the samples of an element to `width * height * depth` values from 0 to 1.
+pub fn read(file: [u8], im: Image, e: Element, mut data: [f32]) -> ReadResult {
+    let is_padded = e.packing == 1 || e.packing == 2
+    match e.bits_per_sample {
+        1 => read_1(file, im, e, mut data),
+        8 => read_8(file, im, e, mut data),
+        10 if e.packing == 0 => read_packed(file, im, e, 10, mut data),
+        10 if is_padded => read_10(file, im, e, mut data),
+        12 if e.packing == 0 => read_packed(file, im, e, 12, mut data),
+        // Those padded to the left are not masked.
+        12 if is_padded => read_16(file, im, e, if e.packing == 1 { 4 } else { 0 }, mut data),
+        16 => read_16(file, im, e, 0, mut data),
+        _ => UNSUPPORTED,
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Writing.
+
+/// Packs a row of samples, three in every 32 bits. When the last word would be 0 it's not written, like upstream.
+pub fn pack_row_10(data: [f32], swap: bool, mut row: [u32]) {
+    let offset: i32 = 22
+    let index: u64 = 0
+    let pixel: u32 = 0
+    for value in data {
+        pixel = pixel | (to_index(value, 1023.0, 1023) << offset.to_u32())
+        offset -= 10
+        if offset < 0 {
+            row[index] = swap_u32(pixel, swap)
+            index += 1
+            pixel = 0
+            offset = 22
+        }
+    }
+    if pixel != 0 {
+        row[index] = swap_u32(pixel, swap)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Colors.
+
+/// `float_uint`, where `max` is `max_int` as a float.
+@inline(always)
+priv fn to_index(value: f32, max: f32, max_int: u32) -> u32 {
+    if value > 1.0 - 0.5 / max {
+        max_int
+    } else if value >= 0.0 {
+        (max * value + 0.5).to_u32()
+    } else {
+        // Also when it's not a number.
+        0
+    }
+}
+
+const NEGATIVE_FILM_GAMMA: f32 = 0.6
+
+priv fn lin_to_log_lut(im: Image, e: Element) -> Vec<f32> needs { blender.libm.F32 } {
+    let max = e.max_value
+    let step = e.ref_high_quantity / max
+    let gain = max / (1.0 - blender.libm.F32.pow(10.0, (im.reference_black - im.reference_white) * step / NEGATIVE_FILM_GAMMA * im.gamma / 1.7))
+    let offset = gain - max
+    let size = (max + 1.0).to_u64()
+    let lut: Vec<f32> = Vec.with_capacity(size)
+    for i in 0..size {
+        let density = blender.libm.F32.log10(blender.libm.F32.pow((i.to_f32() + offset) / gain, 1.7 / im.gamma))
+        lut.push((im.reference_white + density / (step / NEGATIVE_FILM_GAMMA)) / max)
+    }
+    lut
+}
+
+priv fn log_to_lin_lut(im: Image, e: Element) -> Vec<f32> needs { blender.libm.F32 } {
+    let max = e.max_value
+    let step = e.ref_high_quantity / max
+    let black = im.reference_black
+    let white = im.reference_white
+    let gain = max / (1.0 - blender.libm.F32.pow(10.0, (black - white) * step / NEGATIVE_FILM_GAMMA * im.gamma / 1.7))
+    let offset = gain - max
+    // Upstream can make a soft knee above the break point, but has that turned off. What's left of it is a constant.
+    let knee_offset = blender.libm.F32.pow(10.0, (white - white) * step / NEGATIVE_FILM_GAMMA * im.gamma / 1.7) * gain - offset
+    let knee_gain = max - knee_offset
+    let size = (max + 1.0).to_u64()
+    let lut: Vec<f32> = Vec.with_capacity(size)
+    for i in 0..size {
+        let x = i.to_f32()
+        lut.push(if x < black {
+            0.0
+        } else if x > white {
+            (knee_gain + knee_offset) / max
+        } else {
+            (blender.libm.F32.pow(10.0, (x - white) * step / NEGATIVE_FILM_GAMMA * im.gamma / 1.7) * gain - offset) / max
+        })
+    }
+    lut
+}
+
+priv fn lin_to_srgb_lut(max: f32) -> Vec<f32> needs { blender.libm.F32 } {
+    let size = (max + 1.0).to_u64()
+    let lut: Vec<f32> = Vec.with_capacity(size)
+    for i in 0..size {
+        let col = i.to_f32() / max
+        lut.push(if col < 0.0031308 { col * 12.92 } else { 1.055 * blender.libm.F32.pow(col, 1.0 / 2.4) - 0.055 })
+    }
+    lut
+}
+
+priv fn srgb_to_lin_lut(max: f32) -> Vec<f32> needs { blender.libm.F32 } {
+    let size = (max + 1.0).to_u64()
+    let lut: Vec<f32> = Vec.with_capacity(size)
+    for i in 0..size {
+        let col = i.to_f32() / max
+        lut.push(if col < 0.04045 { col * (1.0 / 12.92) } else { blender.libm.F32.pow((col + 0.055) * (1.0 / 1.055), 2.4) })
+    }
+    lut
+}
+
+/// The second table applied after the first, so pixels need one lookup.
+priv fn chain(first: [f32], second: [f32], max: f32) -> Vec<f32> {
+    let lut: Vec<f32> = Vec.with_capacity(first.len())
+    for value in first {
+        lut.push(second[to_index(value, max, max.to_u32()).to_u64()])
+    }
+    lut
+}
+
+/// Converts pixels of `src_size` values to pixels of `dst_size` values.
+@inline(always)
+priv fn apply_lut(lut: [f32], max: f32, src: [f32], src_size: u64, mut dst: [f32], dst_size: u64) {
+    let max_int = max.to_u32()
+    for i in 0..dst.len() / dst_size {
+        let from = src[i * src_size..i * src_size + 3]
+        let to = i * dst_size
+        dst[to] = lut[to_index(from[0], max, max_int).to_u64()]
+        dst[to + 1] = lut[to_index(from[1], max, max_int).to_u64()]
+        dst[to + 2] = lut[to_index(from[2], max, max_int).to_u64()]
+        if dst_size == 4 {
+            dst[to + 3] = 1.0
+        }
+    }
+}
+
+/// Luminance elements always use the linear transfer. `lut` can be empty.
+priv fn luminance_to_rgba(src: [f32], e: Element, lut: [f32], mut dst: [f32]) {
+    let max = e.max_value
+    let max_int = max.to_u32()
+    let high = e.ref_high_data.to_f32() / max
+    let low = e.ref_low_data.to_f32() / max
+    let scale = 1.0 / (high - low)
+    for i in 0..dst.len() / 4 {
+        let value = (src[i] - low) * scale
+        if value > 1.0 {
+            value = 1.0
+        } else if value < 0.0 {
+            value = 0.0
+        }
+        if lut.len() != 0 {
+            value = lut[to_index(value, max, max_int).to_u64()]
+        }
+        let to = i * 4
+        dst[to] = value
+        dst[to + 1] = value
+        dst[to + 2] = value
+        dst[to + 3] = 1.0
+    }
+}
+
+// -----------------------------------------------------------------------------
+// C++ interface.
+
+@export("bld_logImageCore_row_length")
+pub fn c_row_length(width: u64, element: Element) -> u64 { row_length(width, element) }
+
+@export("bld_logImageCore_read")
+pub fn c_read(file: [u8], image: Image, element: Element, mut data: [f32], mut result: ReadResult) {
+    result = read(file, image, element, mut data)
+}
+
+@export("bld_logImageCore_pack_row_10")
+pub fn c_pack_row_10(data: [f32], is_msb: i32, mut row: [u32]) { pack_row_10(data, is_msb != 0, mut row) }
+
+/// Makes RGB pixels of three separate channels.
+@export("bld_logImageCore_interleave")
+pub fn c_interleave(r: [f32], g: [f32], b: [f32], mut rgb: [f32]) {
+    for i in 0..r.len() {
+        let to = i * 3
+        rgb[to] = r[i]
+        rgb[to + 1] = g[i]
+        rgb[to + 2] = b[i]
+    }
+}
+
+/// Converts the samples of an element to sRGB or linear RGBA. Returns if that's possible.
+@export("bld_logImageCore_to_rgba")
+pub fn c_to_rgba(src: [f32], image: Image, element: Element, is_linear: i32, mut dst: [f32]) -> i32 {
+    let max = element.max_value
+    provide { std.Unsafe } {
+        provide { blender.libm.F32 } {
+            if element.descriptor == DESCRIPTOR_RGB {
+                // RGB elements always use the printing density transfer.
+                let lut = log_to_lin_lut(image, element)
+                if is_linear != 0 {
+                    lut = chain(lut, srgb_to_lin_lut(max), max)
+                }
+                apply_lut(lut, max, src, 3, mut dst, 4)
+                return 1
+            }
+            if element.descriptor == DESCRIPTOR_LUMINANCE {
+                let lut: Vec<f32> = if is_linear != 0 { srgb_to_lin_lut(max) } else { Vec.new() }
+                luminance_to_rgba(src, element, lut, mut dst)
+                return 1
+            }
+        }
+    }
+    0
+}
+
+/// Converts sRGB or linear RGBA to the samples of an RGB element.
+@export("bld_logImageCore_from_rgba")
+pub fn c_from_rgba(src: [f32], image: Image, element: Element, is_linear: i32, mut dst: [f32]) {
+    let max = element.max_value
+    provide { std.Unsafe } {
+        provide { blender.libm.F32 } {
+            let lut = lin_to_log_lut(image, element)
+            if is_linear != 0 {
+                lut = chain(lin_to_srgb_lut(max), lut, max)
+            }
+            apply_lut(lut, max, src, 4, mut dst, 3)
+        }
+    }
+}

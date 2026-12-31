@@ -1,0 +1,111 @@
+// SPDX-FileCopyrightText: 2024 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenlib/intern/math_half.cc@828bfc5c244750c16570c34e66cf84589ca120ce
+// port-uses: source/blender/blenlib/BLI_math_base.hh@22f34fc0206fdc5fb10d9179627d6fd98613fe0e
+
+/// Conversion of arrays between 32-bit and 16-bit floats, with rounding to the nearest even value.
+///
+/// C++ converts four values at once, and the rest one by one. Those do not have the same result for
+/// some special values, so that is the same here. Everything is without branches, which lets the
+/// compiler convert multiple values at once.
+namespace blender.math_half
+
+const SIGN: u32 = 0x80000000
+/// Everything from here on becomes infinity.
+const TOO_LARGE: u32 = 0x47800000
+const INFINITY: u32 = 0x7f800000
+/// Smallest value that is not a subnormal half.
+const MIN_NORMAL: u32 = 0x38800000
+/// Adding this aligns the bits of a subnormal half with those of the float.
+const SUBNORMAL: u32 = 0x3f000000
+
+/// Bits of a float to those of a half. The payload of `nan` is kept if `keep` is true.
+@inline(always)
+@overflow(wrap)
+fn to_half(bits: u32, keep: bool) -> u32 {
+    let a = bits & ~SIGN
+    let normal = (a + 0xc8000fff + ((a >> 13) & 1)) >> 13
+    let subnormal = (f32.from_bits(a) + f32.from_bits(SUBNORMAL)).to_bits() - SUBNORMAL
+    let payload = if keep { (a >> 13) & 0x1ff } else { 0 }
+    let special = if a > INFINITY { 0x7e00 | payload } else { 0x7c00 }
+    let finite = if a < MIN_NORMAL { subnormal } else { normal }
+    (if a < TOO_LARGE { finite } else { special }) | ((bits >> 16) & 0x8000)
+}
+
+/// Infinity becomes the largest value, and `nan` zero.
+@inline(always)
+fn make_finite(h: u32) -> u32 {
+    let sign = h & 0x8000
+    let special = if h & 0x3ff == 0 { sign | 0x7bff } else { sign }
+    if h & 0x7c00 == 0x7c00 { special } else { h }
+}
+
+/// Bits of a half to those of a float. A signaling `nan` becomes quiet if `quiet` is true.
+@inline(always)
+@overflow(wrap)
+fn to_float(h: u32, quiet: bool) -> u32 {
+    let a = h & 0x7fff
+    let shifted = a << 13
+    let normal = shifted + 0x38000000
+    let subnormal = (f32.from_bits(shifted + 0x38800000) - f32.from_bits(0x38800000)).to_bits()
+    let special = shifted | INFINITY | (if quiet && a > 0x7c00 { 0x400000 } else { 0 })
+    let finite = if a < 0x400 { subnormal } else { normal }
+    (if a < 0x7c00 { finite } else { special }) | ((h & 0x8000) << 16)
+}
+
+@export("bld_math_half_from_float")
+pub fn from_float(src: [f32], mut dst: [u16]) {
+    let n = dst.len()
+    let s = src[0..n]
+    let blocks = n & ~3
+    for i in 0..blocks {
+        dst[i] = to_half(s[i].to_bits(), true).to_u16()
+    }
+    for i in blocks..n {
+        dst[i] = to_half(s[i].to_bits(), false).to_u16()
+    }
+}
+
+@export("bld_math_half_from_float_clamp")
+pub fn from_float_clamp(src: [f32], low: f32, high: f32, mut dst: [u16]) {
+    let n = dst.len()
+    let s = src[0..n]
+    let blocks = n & ~3
+    for i in 0..blocks {
+        let v = if s[i] == s[i] { s[i] } else { 0.0 }
+        let a = if v > low { v } else { low }
+        let b = if a < high { a } else { high }
+        dst[i] = to_half(b.to_bits(), true).to_u16()
+    }
+    for i in blocks..n {
+        let v = s[i]
+        let a = if high < v { high } else if v < low { low } else { v }
+        let b = if a == a { a } else { 0.0 }
+        dst[i] = to_half(b.to_bits(), false).to_u16()
+    }
+}
+
+@export("bld_math_half_from_float_finite")
+pub fn from_float_finite(src: [f32], mut dst: [u16]) {
+    let n = dst.len()
+    let s = src[0..n]
+    for i in 0..n {
+        dst[i] = make_finite(to_half(s[i].to_bits(), true)).to_u16()
+    }
+}
+
+/// The output has the bits of the floats.
+@export("bld_math_half_to_float")
+pub fn to_floats(src: [u16], mut dst: [u32]) {
+    let n = dst.len()
+    let s = src[0..n]
+    let blocks = n & ~3
+    for i in 0..blocks {
+        dst[i] = to_float(s[i].to_u32(), true)
+    }
+    for i in blocks..n {
+        dst[i] = to_float(s[i].to_u32(), false)
+    }
+}

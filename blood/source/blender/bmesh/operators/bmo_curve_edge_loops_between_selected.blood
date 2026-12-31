@@ -1,0 +1,202 @@
+// SPDX-FileCopyrightText: 2026 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/bmesh/operators/bmo_curve_edge_loops_between_selected.cc@b79609f3757a2a737470b2dcf980840ac6a48cf5
+
+// Moves the vertices of edge loops to a smooth or straight line through the selected ones.
+
+namespace blender.curve_edge_loops
+
+const EPSILON: f32 = 1.0e-8
+
+@derive(Copy)
+priv struct Gap {
+    first: i64
+    size: i64
+}
+
+/// For indices at most one turn away.
+@inline(always)
+priv fn wrap(i: i64, num: i64) -> i64 { if i < 0 { i + num } else if i >= num { i - num } else { i } }
+
+/// The most vertices of a closed loop that are not selected.
+priv fn longest_gap(is_selected: [u8]) -> Gap {
+    let num = is_selected.len().to_i64()
+    let selected: Vec<i64> = Vec.new()
+    for i in 0..is_selected.len() {
+        if is_selected[i] != 0 {
+            selected.push(i.to_i64())
+        }
+    }
+    if selected.len() == 0 {
+        return Gap { first: 0, size: num }
+    }
+    let gap = Gap { first: -1, size: -1 }
+    for i in 0..selected.len() {
+        let next = selected[if i + 1 == selected.len() { 0 } else { i + 1 }]
+        let size = wrap(next - selected[i] - 1, num)
+        if size > gap.size {
+            gap = Gap { first: wrap(selected[i] + 1, num), size }
+        }
+    }
+    gap
+}
+
+/// A part of a loop. It can go past the end and continue at the start.
+@repr(C)
+@derive(Copy)
+pub struct Part {
+    pub first: i32
+    pub size: i32
+}
+
+/// Finds the shortest part with all selected vertices. There must be one.
+@export("bld_bmo_curve_edge_loops_trim")
+pub fn export_trim(is_selected: [u8], is_closed: bool, mut part: Part) {
+    let num = is_selected.len().to_i64()
+    let start: i64 = 0
+    if is_closed {
+        let gap = longest_gap(is_selected)
+        if gap.size > 0 {
+            start = wrap(gap.first + gap.size, num)
+        }
+    }
+    let first: i64 = -1
+    let last: i64 = -1
+    for i in 0i64..num {
+        if is_selected[wrap(i + start, num).to_u64()] != 0 {
+            if first == -1 {
+                first = i
+            }
+            last = i
+        }
+    }
+    if first != -1 {
+        part = Part { first: wrap(start + first, num).to_i32(), size: (last - first + 1).to_i32() }
+    }
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Settings {
+    pub factor: f32
+    /// -1 to only lower, 1 to only raise, 0 for both.
+    pub clamp: i32
+    pub is_linear: u8
+    /// With the same distance between all vertices.
+    pub is_regular: u8
+    pub lock: [u8; 3]
+}
+
+/// Which vertices of the loop to look at, in order.
+priv struct Order {
+    verts: Vec<u64>
+    is_closed: bool
+}
+
+/// Closed loops start at a selected vertex. If more than half of one is not selected, only the other part and a bit on
+/// both sides is used.
+priv fn find_order(is_selected: [u8], is_closed: bool) -> Order {
+    let num = is_selected.len().to_i64()
+    let start: i64 = 0
+    let size = num
+    let stays_closed = is_closed
+    if is_closed {
+        let gap = longest_gap(is_selected)
+        let quarter = num / 4
+        if gap.size > 2 * quarter {
+            stays_closed = false
+            start = wrap(gap.first + gap.size - quarter, num)
+            size = wrap(wrap(gap.first - 1 + quarter, num) - start, num) + 1
+        } else {
+            while start < num && is_selected[start.to_u64()] == 0 {
+                start += 1
+            }
+        }
+    }
+    let verts: Vec<u64> = Vec.with_capacity(size.to_u64())
+    for i in 0i64..size {
+        verts.push(wrap(i + start, num).to_u64())
+    }
+    Order { verts, is_closed: stays_closed }
+}
+
+/// If the clamping doesn't allow to move a vertex by `delta`.
+priv fn is_clamped(delta: blender.vec3.V3, normal: blender.vec3.V3, clamp: i32) -> bool {
+    if !(delta.dot(delta) > EPSILON * EPSILON) {
+        return false
+    }
+    let height = delta.dot(normal)
+    if clamp > 0 { height < -EPSILON } else { height > EPSILON }
+}
+
+/// Wire vertices are never clamped.
+@export("bld_bmo_curve_edge_loops_curve")
+pub fn export_curve(
+    is_selected: [u8],
+    is_wire: [u8],
+    normals: [blender.vec3.V3],
+    is_closed: bool,
+    settings: Settings,
+    mut positions: [blender.vec3.V3]
+) {
+    let order = find_order(is_selected, is_closed)
+    let num = order.verts.len()
+    // Indices in the order. The ends of open loops always stay.
+    let knots: Vec<u64> = Vec.new()
+    let points: Vec<u64> = Vec.new()
+    let ordered: Vec<blender.vec3.V3> = Vec.with_capacity(num)
+    let knot_positions: Vec<blender.vec3.V3> = Vec.new()
+    for i in 0..num {
+        let vert = order.verts[i]
+        ordered.push(positions[vert])
+        if is_selected[vert] != 0 || (!order.is_closed && (i == 0 || i == num - 1)) {
+            knots.push(i)
+            knot_positions.push(positions[vert])
+        } else {
+            points.push(i)
+        }
+    }
+    if points.len() == 0 {
+        return
+    }
+
+    let along = blender.edge_loop_spline.accumulate(ordered, order.is_closed)
+    let total = along[along.len() - 1]
+    let is_regular = settings.is_regular != 0 && total > EPSILON
+    let spacing = total / (if order.is_closed { num } else { num - 1 }).to_f32()
+    let knot_distances: Vec<f32> = Vec.with_capacity(knots.len() + 1)
+    for i in 0..knots.len() {
+        knot_distances.push(if is_regular { knots[i].to_f32() * spacing } else { along[knots[i]] })
+    }
+    if order.is_closed {
+        knot_distances.push(total)
+    }
+    let distances: Vec<f32> = Vec.with_capacity(points.len())
+    for i in 0..points.len() {
+        distances.push(if is_regular { points[i].to_f32() * spacing } else { along[points[i]] })
+    }
+
+    let samples = blender.edge_loop_spline.sample(
+        knot_positions, knot_distances, order.is_closed, settings.is_linear != 0, distances
+    )
+    for i in 0..points.len() {
+        let vert = order.verts[points[i]]
+        let old = positions[vert]
+        let new = samples[i]
+        if settings.clamp != 0 && is_wire[vert] == 0 && is_clamped(new.sub(old), normals[vert], settings.clamp) {
+            continue
+        }
+        if settings.lock[0] != 0 {
+            new.x = old.x
+        }
+        if settings.lock[1] != 0 {
+            new.y = old.y
+        }
+        if settings.lock[2] != 0 {
+            new.z = old.z
+        }
+        positions[vert] = blender.edge_loop_spline.mix(old, new, settings.factor)
+    }
+}

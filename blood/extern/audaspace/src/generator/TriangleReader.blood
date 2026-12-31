@@ -1,0 +1,27 @@
+// SPDX-FileCopyrightText: 2009-2016 Jörg Müller
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// port-of: extern/audaspace/src/generator/TriangleReader.cpp@c363d3850ca07ae4d20261231f77a3c6366f04ad
+// port-uses: extern/audaspace/include/generator/TriangleReader.h@15079404b758d56f9521560333d1ebb9605c8a3d
+
+/// A wave that goes up and down in straight lines.
+namespace blender.aud_triangle
+
+/// Not in the loop, as it does not happen for most samples.
+@inline(never)
+priv fn jump_back(x: f32) -> f32 { x - (x.floor() + 1.0) }
+
+/// `phase` is where the wave is, and moves by `step` for each sample.
+@export("bld_aud_triangle")
+pub fn generate(step: f32, mut phase: f32, mut r: [f32]) {
+    let x = phase
+    for i in 0..r.len() {
+        x += step
+        if x >= 1.0 {
+            x = jump_back(x)
+        }
+        r[i] = x.abs() * 2.0 - 1.0
+    }
+    phase = x
+}
