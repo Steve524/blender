@@ -118,7 +118,6 @@ add `--log-traps` to list the refused calls. It rebuilds all shims.
   - Hair curves brushes (`add_curves_on_mesh`, `curve_constraints`), and the fill tool of Grease Pencil (`fill`).
   - Colors in the text editor (`text_format`), and the scopes of the video editor (`sequencer_scopes`).
   - `md4c`, `fnmatch`, `trklt_region_tracker`, and `matrix_util` in Freestyle.
-  - `deriche_gaussian_blur` and `van_vliet_gaussian_blur`. Nothing in Blender calls them any more.
 - Big parts that no check uses: painting with particles (`dynamicpaint_brush`), smoothing animation curves
   (`curve_smooth_fcurve`), blending masks (`mask_rasterize`), and reading stereo images (`stereoimbuf`).
 - Compositor shims also start GPU shaders. The `compositor` check runs each node on the GPU too, but says `SKIPPED`
