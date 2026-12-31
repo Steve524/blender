@@ -59,8 +59,9 @@ void SIM_mass_spring_solver_free(Implicit_Data *id)
 
 bool SIM_mass_spring_solve_velocities(Implicit_Data *data, float dt, ImplicitSolverResult *result)
 {
+  const blender_implicit_ParallelFns parallel_fns = solver_parallel_fns();
   const blender_implicit_SolverResult r = bld_implicit_solve_velocities(
-      solver_handle(data), uint64_t(&solver_mul_parallel), dt);
+      solver_handle(data), &parallel_fns, dt);
   result->status = r.status;
   result->iterations = r.iterations;
   result->error = r.error;
@@ -332,10 +333,10 @@ bool SIM_mass_spring_force_spring_angular(Implicit_Data *data,
   bld_implicit_force_spring_angular(solver_handle(data),
                                     i,
                                     j,
-                                    i_a,
-                                    size_t(len_a),
-                                    i_b,
-                                    size_t(len_b),
+                                    uint64_t(i_a),
+                                    len_a,
+                                    uint64_t(i_b),
+                                    len_b,
                                     restang,
                                     stiffness,
                                     damping,

@@ -306,6 +306,9 @@ int SIM_cloth_solve(Depsgraph *depsgraph,
     bld_mass_spring_set_pinned_velocities(solver, &settings, verts, verts_num);
   }
 
+  const blender_implicit_ParallelFns parallel_fns = solver_parallel_fns();
+  const solver_parallel::SpringContext spring_context = {&settings, atan2f};
+  const blender_mass_spring_SpringFns spring_fns = solver_parallel::spring_fns(spring_context);
   for (float step = 0.0f; step < tf; step += dt) {
     settings.average_acceleration = *acceleration;
     bld_mass_spring_begin_step(
@@ -318,7 +321,8 @@ int SIM_cloth_solve(Depsgraph *depsgraph,
         &settings,
         uint64_t(cloth->springs),
         dt,
-        uint64_t(&solver_mul_parallel),
+        &parallel_fns,
+        &spring_fns,
         uint64_t(static_cast<float (*)(float, float)>(atan2f)));
     record_result(*clmd->solver_result, result, dt);
 

@@ -89,7 +89,7 @@ for shape in ("lattice", 'NURBS', 'POLY'):
 
 # --- Cloth ---
 
-def cloth(collide=True, fold=False, ball={}, count=18, **settings):
+def cloth(collide=True, fold=False, ball={}, count=18, last=25, **settings):
     # Several cloths in one scene give another result in each run on Linux, in C++ too.
     bpy.ops.wm.read_factory_settings(use_empty=True)
     if collide:
@@ -106,7 +106,7 @@ def cloth(collide=True, fold=False, ball={}, count=18, **settings):
     group = weights(obj)
     set_all(item.collision_settings, {"use_collision": collide} | {
         key: group if value == "GROUP" else value for key, value in settings.items()})
-    result = play(obj, 25, (1, 10, 25))
+    result = play(obj, last, (1, 10, last))
     require(moved(result[0], result[-1], 0.1))
     return result
 
@@ -127,6 +127,10 @@ case("cloth_self_collision", cloths, {
 case("cloth_collision_large", with_and_without, cloth, dict(collide=True), collide=False, count=25)
 case("cloth_self_collision_large", with_and_without, cloth, dict(use_self_collision=True, self_distance_min=0.04),
      collide=False, fold=True, count=25)
+# The solver only uses several threads if the cloth has more than 1,024 points. This one has 2,304.
+case("cloth_threads", cloths, {
+    "off": dict(collide=False), "collider": {}, "both": dict(use_self_collision=True, self_distance_min=0.02)},
+    fold=True, count=48, last=12)
 
 
 # --- Hair and particles ---

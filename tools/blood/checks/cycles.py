@@ -64,7 +64,8 @@ def renders(build, variants):
     return result
 
 
-SPLITS = {"plain": {}, "spatial_splits": dict(debug_use_spatial_splits=True)}
+# People usually render with Embree. The other variants use the BVH of Cycles, which has ports.
+SPLITS = {"plain": {}, "spatial_splits": dict(debug_use_spatial_splits=True), "embree": dict(debug_bvh_layout='EMBREE')}
 
 
 def lights():
