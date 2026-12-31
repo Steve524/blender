@@ -33,6 +33,8 @@
 #include "DEG_depsgraph_physics.hh"
 #include "DEG_depsgraph_query.hh"
 
+#include "../../blenlib/BLI_kdopbvh_blood.hh"
+
 #include "blender_blood.h"
 
 namespace blender {
@@ -131,19 +133,9 @@ void bvhtree_update_from_mvert(BVHTree *bvhtree,
   if ((bvhtree == nullptr) || (positions == nullptr)) {
     return;
   }
-  moving = moving && positions_moving;
-  for (int i = 0; i < tri_num; i++) {
-    float co[3][3], co_moving[3][3];
-    get_tri(positions, vert_tris[i], co);
-    if (moving) {
-      get_tri(positions_moving, vert_tris[i], co_moving);
-    }
-    /* Check if tree is already full. */
-    if (!BLI_bvhtree_update_node(bvhtree, i, co[0], moving ? co_moving[0] : nullptr, 3)) {
-      break;
-    }
-  }
-  BLI_bvhtree_update_tree(bvhtree);
+  /* Other cloths may use the tree of a collider at the same time. */
+  BLI_bvhtree_update_triangles(
+      bvhtree, positions, moving ? positions_moving : nullptr, vert_tris, tri_num);
 }
 
 /* -------------------------------------------------------------------- */
