@@ -1,0 +1,656 @@
+// SPDX-FileCopyrightText: Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenkernel/intern/collision.cc@05afdf4c5c3b6faa64bbf37e49d0486bb0e724ef
+// port-uses: source/blender/blenkernel/BKE_collision.h@c32f78370e03418eadb9bdc1c4436b786e614e89
+// port-uses: source/blender/blenkernel/BKE_cloth.hh@f20263c225ecf104565d403a6973f795fbf547de
+
+// Collisions of cloth and hair, with other objects and with itself.
+//
+// C++ finds pairs of triangles that may touch. This computes where they do, and the impulses that push
+// them apart.
+
+namespace blender.collision
+
+/// `ALMOST_ZERO`
+const ALMOST_ZERO: f32 = std.f32.EPSILON
+
+// `CollPair.flag`
+const IN_FUTURE: i32 = 1 << 1
+const INACTIVE: i32 = 1 << 4
+
+/// `CLOTH_VERT_FLAG_PINNED`
+const VERT_PINNED: i32 = 1
+
+/// `CollPair`. Weights are barycentric coordinates of the points that collide.
+@repr(C)
+@derive(Copy)
+pub struct Pair {
+    face1: u32
+    face2: u32
+    distance: f32
+    normal: blender.vec3.V3
+    vector: blender.vec3.V3
+    pa: blender.vec3.V3
+    pb: blender.vec3.V3
+    flag: i32
+    time: f32
+    a: [i32; 3]
+    b: [i32; 3]
+    weight_a: [f32; 3]
+    weight_b: [f32; 3]
+    pointsb: [i32; 4]
+}
+
+/// `BVHTreeOverlap`
+@repr(C)
+@derive(Copy)
+pub struct Overlap {
+    a: i32
+    b: i32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Tri {
+    v: [i32; 3]
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Edge {
+    v: [i32; 2]
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Settings {
+    /// Vertices don't move when their impulse is longer than this.
+    clamp: f32
+    /// One divided by the length of a time step.
+    time_multiplier: f32
+    min_distance: f32
+    friction: f32
+}
+
+@inline
+priv fn v3(a: blender.implicit.Vec3) -> blender.vec3.V3 {
+    blender.vec3.V3 { x: a.x, y: a.y, z: a.z }
+}
+
+@inline
+priv fn implicit(a: blender.vec3.V3) -> blender.implicit.Vec3 {
+    blender.implicit.Vec3 { x: a.x, y: a.y, z: a.z }
+}
+
+// -----------------------------------------------------------------------------
+// Closest points.
+
+/// Where a triangle or an edge touches a triangle.
+@derive(Copy)
+priv struct Contact {
+    distance: f32
+    a: blender.vec3.V3
+    b: blender.vec3.V3
+    /// Direction to push `a` in, has any length.
+    vec: blender.vec3.V3
+}
+
+/// Nothing to collide with.
+const FAR: Contact = Contact { distance: std.f32.MAX, a: blender.vec3.ZERO, b: blender.vec3.ZERO, vec: blender.vec3.ZERO }
+
+@inline
+priv fn next(i: u64) -> u64 {
+    if i == 2 { 0 } else { i + 1 }
+}
+
+/// The normal, on the side of `vec`.
+@inline
+priv fn facing(normal: blender.vec3.V3, vec: blender.vec3.V3) -> blender.vec3.V3 {
+    if normal.dot(vec) >= 0.0 { normal } else { normal.neg() }
+}
+
+/// Where the segment enters the back of an edge of `b`, if it is deeper than the contact.
+@inline
+priv fn project_on_edges(mut best: Contact, a0: blender.vec3.V3, a1: blender.vec3.V3, b0: blender.vec3.V3, b1: blender.vec3.V3, dir: blender.vec3.V3, normal: blender.vec3.V3) {
+    if blender.geom3.line_plane(a0, a1, b0, dir) is .Some(co) {
+        if blender.geom3.beside_segment(co, a0, a1) && blender.geom3.beside_segment(co, b0, b1) {
+            let close = blender.geom3.closest_on_line(co, b0, b1)
+            let vec = co.sub(close)
+            let distance = vec.length()
+            if distance > best.distance && vec.dot(normal) < 0.0 {
+                best = Contact { distance, a: co, b: close, vec: best.vec }
+            }
+        }
+    }
+}
+
+/// Picks the direction for points that are the closest.
+@inline
+priv fn finish(best: Contact, intersecting: bool, normal: blender.vec3.V3, culling: bool, use_normal: bool) -> Contact {
+    let result = best
+    if intersecting {
+        result.vec = best.b.sub(best.a)
+        result.distance = 0.0
+    } else {
+        result.vec = best.a.sub(best.b)
+        result.distance = best.distance.sqrt()
+    }
+    if use_normal {
+        result.vec = if culling { normal } else { facing(normal, result.vec) }
+    } else if culling && result.vec.dot(normal) < 0.0 {
+        return FAR
+    }
+    result
+}
+
+/// Keeps the points if they are closer than the contact, `distance` is squared here.
+@inline
+priv fn closer(mut best: Contact, a: blender.vec3.V3, b: blender.vec3.V3, from: blender.vec3.V3, to: blender.vec3.V3) {
+    let d = to.sub(from)
+    let distance = d.dot(d)
+    if distance < best.distance {
+        best = Contact { distance, a, b, vec: best.vec }
+    }
+}
+
+/// `culling` only lets `b` push from its front side. `use_normal` always pushes along its normal.
+priv fn collide_tris(a: [blender.vec3.V3; 3], b: [blender.vec3.V3; 3], culling: bool, use_normal: bool) -> Contact {
+    let hit = blender.geom3.tri_tri(a, b)
+    let normal = if culling || use_normal { blender.geom3.tri_normal(b[0], b[1], b[2]) } else { blender.vec3.ZERO }
+
+    if hit.edge_count == 1 {
+        // An edge of each goes through the other.
+        return Contact { distance: 0.0, a: hit.a, b: hit.b, vec: if use_normal { normal } else { hit.b.sub(hit.a) } }
+    }
+
+    // Is a part of `a` behind `b`?
+    let backside = culling && hit.found
+    if culling && !hit.found {
+        let center = blender.geom3.tri_center(b[0], b[1], b[2])
+        for i in 0..3 {
+            if a[i].sub(center).dot(normal) < 0.0 {
+                backside = true
+                break
+            }
+        }
+    }
+
+    if backside {
+        // The deepest point.
+        let best = Contact { distance: 0.0, a: blender.vec3.ZERO, b: blender.vec3.ZERO, vec: blender.vec3.ZERO }
+        for i in 0..3 {
+            let distance = blender.geom3.ray_tri(a[i], normal, b[0], b[1], b[2])
+            if distance > best.distance {
+                best = Contact { distance, a: a[i], b: a[i].madd(normal, distance), vec: normal }
+            }
+        }
+        let back = normal.neg()
+        for i in 0..3 {
+            let distance = blender.geom3.ray_tri(b[i], back, a[0], a[1], a[2])
+            if distance > best.distance {
+                best = Contact { distance, a: b[i].madd(back, distance), b: b[i], vec: normal }
+            }
+        }
+        for i in 0..3 {
+            let dir = b[next(i)].sub(b[i]).cross(normal)
+            for j in 0..3 {
+                project_on_edges(mut best, a[j], a[next(j)], b[i], b[next(i)], dir, normal)
+            }
+        }
+        // Falls back to the closest points if there is none.
+        if best.distance > 0.0 {
+            let vec = best.b.sub(best.a)
+            return Contact { distance: 0.0, a: best.a, b: best.b, vec: if use_normal { facing(normal, vec) } else { vec } }
+        }
+    }
+
+    let best = FAR
+    for i in 0..3 {
+        let co = blender.geom3.closest_on_tri(a[i], b[0], b[1], b[2])
+        closer(mut best, a[i], co, co, a[i])
+    }
+    for i in 0..3 {
+        let co = blender.geom3.closest_on_tri(b[i], a[0], a[1], a[2])
+        closer(mut best, co, b[i], co, b[i])
+    }
+    if !hit.found {
+        for i in 0..3 {
+            for j in 0..3 {
+                let co = blender.geom3.closest_on_segments(a[i], a[next(i)], b[j], b[next(j)])
+                closer(mut best, co.a, co.b, co.a, co.b)
+            }
+        }
+    }
+    finish(best, hit.found, normal, culling, use_normal)
+}
+
+/// The same for a piece of hair.
+priv fn collide_edge(a: [blender.vec3.V3; 2], b: [blender.vec3.V3; 3], culling: bool, use_normal: bool) -> Contact {
+    let normal = blender.geom3.tri_normal(b[0], b[1], b[2])
+    let factor = blender.geom3.segment_tri(a[0], a[1], b[0], b[1], b[2])
+    if !(factor < 0.0) {
+        let co = a[0].interp(a[1], factor)
+        return Contact { distance: 0.0, a: co, b: co, vec: normal }
+    }
+
+    let center = blender.geom3.tri_center(b[0], b[1], b[2])
+    if culling && (a[0].sub(center).dot(normal) < 0.0 || a[1].sub(center).dot(normal) < 0.0) {
+        let best = Contact { distance: 0.0, a: blender.vec3.ZERO, b: blender.vec3.ZERO, vec: blender.vec3.ZERO }
+        for i in 0..2 {
+            let distance = blender.geom3.ray_tri(a[i], normal, b[0], b[1], b[2])
+            if distance > best.distance {
+                best = Contact { distance, a: a[i], b: a[i].madd(normal, distance), vec: normal }
+            }
+        }
+        for i in 0..3 {
+            let dir = b[next(i)].sub(b[i]).cross(normal)
+            project_on_edges(mut best, a[0], a[1], b[i], b[next(i)], dir, normal)
+        }
+        if best.distance > 0.0 {
+            let vec = best.b.sub(best.a)
+            return Contact { distance: 0.0, a: best.a, b: best.b, vec: if use_normal { facing(normal, vec) } else { vec } }
+        }
+    }
+
+    let best = FAR
+    for i in 0..2 {
+        let co = blender.geom3.closest_on_tri(a[i], b[0], b[1], b[2])
+        closer(mut best, a[i], co, co, a[i])
+    }
+    for j in 0..3 {
+        let co = blender.geom3.closest_on_segments(a[0], a[1], b[j], b[next(j)])
+        closer(mut best, co.a, co.b, co.a, co.b)
+    }
+    finish(best, false, normal, culling, use_normal)
+}
+
+/// Barycentric coordinates of a point. The last one is not perfect.
+priv fn barycentric(p: blender.vec3.V3, p1: blender.vec3.V3, p2: blender.vec3.V3, p3: blender.vec3.V3) -> [f32; 3] {
+    let v1 = blender.geom3.sub_d(p1, p3)
+    let v2 = blender.geom3.sub_d(p2, p3)
+    let v4 = blender.geom3.sub_d(p, p3)
+    let a = v1.dot(v1)
+    let b = v1.dot(v2)
+    let c = v2.dot(v2)
+    let e = v1.dot(v4)
+    let f = v2.dot(v4)
+    let d = a * c - b * b
+    if d.abs() < ALMOST_ZERO.to_f64() {
+        let third: f32 = 1.0 / 3.0
+        return [third, third, third]
+    }
+    let w1 = positive(((e * c - b * f) / d).to_f32())
+    let w2 = positive(((f - b * w1.to_f64()) / c).to_f32())
+    [w1, w2, 1.0 - w1 - w2]
+}
+
+@inline
+priv fn positive(v: f32) -> f32 {
+    if v < 0.0 { 0.0 } else { v }
+}
+
+// -----------------------------------------------------------------------------
+// Pairs.
+
+@inline
+priv fn Pair.set(mut pair: Pair, hit: Contact, limit: f32) -> bool {
+    if !(hit.distance <= limit) || !(hit.vec.dot(hit.vec) > ALMOST_ZERO) {
+        pair.flag = INACTIVE
+        return false
+    }
+    pair.pa = hit.a
+    pair.pb = hit.b
+    pair.vector = hit.vec
+    pair.normal = hit.vec.normalized()
+    pair.distance = hit.distance
+    pair.flag = 0
+    true
+}
+
+@inline
+priv fn cloth_tri(verts: [blender.mass_spring.Vert], tri: Tri) -> [blender.vec3.V3; 3] {
+    [v3(verts[tri.v[0].to_u64()].tx), v3(verts[tri.v[1].to_u64()].tx), v3(verts[tri.v[2].to_u64()].tx)]
+}
+
+@inline
+priv fn mesh_tri(positions: [blender.vec3.V3], tri: Tri) -> [blender.vec3.V3; 3] {
+    [positions[tri.v[0].to_u64()], positions[tri.v[1].to_u64()], positions[tri.v[2].to_u64()]]
+}
+
+// -----------------------------------------------------------------------------
+// Response.
+
+/// `to += v * factor`, for a factor of two parts.
+@inline
+priv fn add_d(to: blender.vec3.V3, v: blender.vec3.V3, factor: f64, impulse: f64) -> blender.vec3.V3 {
+    blender.vec3.V3 {
+        x: (to.x.to_f64() + v.x.to_f64() * factor * impulse).to_f32(),
+        y: (to.y.to_f64() + v.y.to_f64() * factor * impulse).to_f32(),
+        z: (to.z.to_f64() + v.z.to_f64() * factor * impulse).to_f32(),
+    }
+}
+
+@inline
+priv fn add_f(to: blender.vec3.V3, v: blender.vec3.V3, factor: f32, impulse: f32) -> blender.vec3.V3 {
+    blender.vec3.V3 { x: to.x + v.x * factor * impulse, y: to.y + v.y * factor * impulse, z: to.z + v.z * factor * impulse }
+}
+
+@inline
+priv fn on_tri(v1: blender.vec3.V3, v2: blender.vec3.V3, v3: blender.vec3.V3, w: [f32; 3]) -> blender.vec3.V3 {
+    add_d(add_d(add_d(blender.vec3.ZERO, v1, w[0].to_f64(), 1.0), v2, w[1].to_f64(), 1.0), v3, w[2].to_f64(), 1.0)
+}
+
+/// What a contact does to both sides, before it is multiplied by the weights of the corners.
+@derive(Copy)
+priv struct Response {
+    /// Relative speed along the normal.
+    speed: f32
+    /// Direction to slide in, and how much friction there is.
+    tangent: blender.vec3.V3
+    friction: f64
+    stop: f64
+    push: f64
+    /// Used instead of the others when they move apart, but are too close.
+    separate: f32
+}
+
+/// `stop_factor` is how much of the speed is left for the impulse.
+@inline
+priv fn respond(p: Settings, pair: Pair, speed: blender.vec3.V3, stop_factor: f32, separate_factor: f32) -> Option<Response> {
+    let speed_n = speed.dot(pair.normal)
+    let d = p.min_distance - pair.distance
+    let r = Response { speed: speed_n, tangent: blender.vec3.ZERO, friction: 0.0, stop: 0.0, push: 0.0, separate: 0.0 }
+    if speed_n > 0.0 {
+        // They are approaching each other.
+        // Coulomb friction reduces the tangential velocity.
+        // In the original formula the speed is the change of relative velocity in normal direction.
+        let tangent = speed.sub(pair.normal.scale(speed_n))
+        let friction = blender.vec3.min_f(p.friction * 0.01 * speed_n, tangent.length())
+        if friction > ALMOST_ZERO {
+            r.tangent = tangent.normalized()
+            r.friction = friction.to_f64() / 1.5
+        }
+        r.stop = (speed_n / stop_factor).to_f64()
+        if speed_n < 0.1 * d * p.time_multiplier && d > ALMOST_ZERO {
+            let a = d / p.time_multiplier
+            let b = 0.1 * d * p.time_multiplier - speed_n
+            let repulse = if b < a { b } else { a }
+            // Stay on the safe side.
+            if r.stop > ALMOST_ZERO.to_f64() {
+                repulse = blender.vec3.min_f(repulse, (5.0 * r.stop).to_f32())
+            }
+            r.push = (blender.vec3.max_f(r.stop.to_f32(), repulse) / 1.5).to_f64()
+        }
+        return .Some(r)
+    }
+    if d > ALMOST_ZERO {
+        r.separate = d / p.time_multiplier / separate_factor
+        return .Some(r)
+    }
+    .None
+}
+
+/// Impulse on a corner. `sign` is -1 for the second triangle. `push_all` ignores the weight for the push.
+@inline
+priv fn Response.impulse(r: Response, normal: blender.vec3.V3, weight: f32, sign: f64, push_all: bool) -> blender.vec3.V3 {
+    let i = blender.vec3.ZERO
+    if !(r.speed > 0.0) {
+        return add_f(i, normal, weight, sign.to_f32() * r.separate)
+    }
+    let w = weight.to_f64()
+    if r.friction != 0.0 {
+        i = add_d(i, r.tangent, w, sign * r.friction)
+    }
+    i = add_d(i, normal, w, sign * r.stop)
+    if r.push != 0.0 {
+        i = add_d(i, normal, if push_all { 1.0 } else { w }, sign * r.push)
+    }
+    i
+}
+
+@inline
+priv fn larger(old: f32, new: f32) -> f32 {
+    if old.abs() < new.abs() { new } else { old }
+}
+
+/// Each vertex gets the largest impulse of all its contacts.
+@inline
+priv fn add_impulse(mut verts: [blender.mass_spring.Vert], i: i32, impulse: blender.vec3.V3, clamp_sq: f32) {
+    if clamp_sq > 0.0 && impulse.dot(impulse) > clamp_sq {
+        return
+    }
+    let v = i.to_u64()
+    let old = verts[v].impulse
+    verts[v].impulse = blender.implicit.Vec3 { x: larger(old.x, impulse.x), y: larger(old.y, impulse.y), z: larger(old.z, impulse.z) }
+    verts[v].impulse_count += 1
+}
+
+/// Moves the vertices by their impulses. Returns how many moved.
+priv fn apply_impulses(mut verts: [blender.mass_spring.Vert]) -> i32 {
+    let num: i32 = 0
+    for i in 0..verts.len() {
+        if verts[i].impulse_count != 0 {
+            let impulse = verts[i].impulse
+            verts[i].tv = blender.implicit.add(verts[i].tv, impulse)
+            verts[i].dcvel = blender.implicit.add(verts[i].dcvel, impulse)
+            verts[i].impulse = blender.implicit.ZERO3
+            verts[i].impulse_count = 0
+            num += 1
+        }
+    }
+    num
+}
+
+// -----------------------------------------------------------------------------
+// C++ interface.
+
+/// Positions of a collider during a step, from `prevstep` to `step` in the frame.
+@export("bld_collision_move_object")
+pub fn c_move_object(
+    x: [blender.vec3.V3],
+    xnew: [blender.vec3.V3],
+    prevstep: f32,
+    step: f32,
+    mut r_x: [blender.vec3.V3],
+    mut r_xnew: [blender.vec3.V3],
+    mut r_v: [blender.vec3.V3]
+) {
+    for i in 0..x.len() {
+        let start = x[i].interp(xnew[i], prevstep)
+        let end = x[i].interp(xnew[i], step)
+        r_x[i] = start
+        r_xnew[i] = end
+        r_v[i] = end.sub(start)
+    }
+}
+
+/// Finds the contacts of cloth with another object. Returns true if there are any.
+/// `positions` are of the other object.
+@export("bld_collision_cloth_pairs")
+pub fn c_cloth_pairs(
+    verts: [blender.mass_spring.Vert],
+    tris: [Tri],
+    positions: [blender.vec3.V3],
+    other_tris: [Tri],
+    overlap: [Overlap],
+    limit: f32,
+    culling: bool,
+    use_normal: bool,
+    mut r_pairs: [Pair]
+) -> bool {
+    let collided = false
+    for i in 0..overlap.len() {
+        let tri_a = tris[overlap[i].a.to_u64()]
+        let tri_b = other_tris[overlap[i].b.to_u64()]
+        let a = cloth_tri(verts, tri_a)
+        let b = mesh_tri(positions, tri_b)
+        let hit = collide_tris(a, b, culling, use_normal)
+        if r_pairs[i].set(hit, limit) {
+            collided = true
+            r_pairs[i].a = tri_a.v
+            r_pairs[i].b = tri_b.v
+            r_pairs[i].weight_a = barycentric(hit.a, a[0], a[1], a[2])
+            r_pairs[i].weight_b = barycentric(hit.b, b[0], b[1], b[2])
+        }
+    }
+    collided
+}
+
+/// Finds the contacts of cloth with itself.
+@export("bld_collision_self_pairs")
+pub fn c_self_pairs(verts: [blender.mass_spring.Vert], tris: [Tri], overlap: [Overlap], limit: f32, mut r_pairs: [Pair]) -> bool {
+    let collided = false
+    for i in 0..overlap.len() {
+        // The math is not symmetric, so make sure the order is stable.
+        let swap = overlap[i].a > overlap[i].b
+        let tri_a = tris[(if swap { overlap[i].b } else { overlap[i].a }).to_u64()]
+        let tri_b = tris[(if swap { overlap[i].a } else { overlap[i].b }).to_u64()]
+        let a = cloth_tri(verts, tri_a)
+        let b = cloth_tri(verts, tri_b)
+        let hit = collide_tris(a, b, false, false)
+        if r_pairs[i].set(hit, limit) {
+            collided = true
+            r_pairs[i].a = tri_a.v
+            r_pairs[i].b = tri_b.v
+            r_pairs[i].weight_a = barycentric(hit.a, a[0], a[1], a[2])
+            r_pairs[i].weight_b = barycentric(hit.b, b[0], b[1], b[2])
+        }
+    }
+    collided
+}
+
+/// Finds the contacts of hair with another object. Contacts are at `positions`, the start of the step,
+/// but their weights are for `positions_new`.
+@export("bld_collision_hair_pairs")
+pub fn c_hair_pairs(
+    verts: [blender.mass_spring.Vert],
+    edges: [Edge],
+    positions: [blender.vec3.V3],
+    positions_new: [blender.vec3.V3],
+    other_tris: [Tri],
+    overlap: [Overlap],
+    limit: f32,
+    culling: bool,
+    use_normal: bool,
+    mut r_pairs: [Pair]
+) -> bool {
+    let collided = false
+    for i in 0..overlap.len() {
+        let edge = edges[overlap[i].a.to_u64()]
+        let tri = other_tris[overlap[i].b.to_u64()]
+        let a = [v3(verts[edge.v[0].to_u64()].tx), v3(verts[edge.v[1].to_u64()].tx)]
+        let hit = collide_edge(a, mesh_tri(positions, tri), culling, use_normal)
+        if r_pairs[i].set(hit, limit) {
+            collided = true
+            let b = mesh_tri(positions_new, tri)
+            let factor = blender.geom3.line_factor(hit.a, a[0], a[1])
+            r_pairs[i].a[0] = edge.v[0]
+            r_pairs[i].a[1] = edge.v[1]
+            r_pairs[i].b = tri.v
+            r_pairs[i].weight_a[0] = 1.0 - factor
+            r_pairs[i].weight_a[1] = factor
+            r_pairs[i].weight_b = barycentric(hit.b, b[0], b[1], b[2])
+        }
+    }
+    collided
+}
+
+/// Adds impulses from contacts with an object that moves with `velocities`.
+/// Returns true if there are any.
+@export("bld_collision_response")
+pub fn c_response(p: Settings, mut verts: [blender.mass_spring.Vert], velocities: [blender.vec3.V3], pairs: [Pair], is_hair: bool) -> bool {
+    let found = false
+    let clamp_sq = p.clamp * p.clamp
+    let corners: u64 = if is_hair { 2 } else { 3 }
+    for i in 0..pairs.len() {
+        // Only static collisions.
+        if (pairs[i].flag & (IN_FUTURE | INACTIVE)) != 0 {
+            continue
+        }
+        let pair = pairs[i]
+        let tv1 = v3(verts[pair.a[0].to_u64()].tv)
+        let tv2 = v3(verts[pair.a[1].to_u64()].tv)
+        let speed_a = if is_hair {
+            tv1.interp(tv2, pair.weight_a[1])
+        } else {
+            on_tri(tv1, tv2, v3(verts[pair.a[2].to_u64()].tv), pair.weight_a)
+        }
+        let speed_b = on_tri(
+            velocities[pair.b[0].to_u64()], velocities[pair.b[1].to_u64()], velocities[pair.b[2].to_u64()], pair.weight_b
+        )
+        let response = respond(p, pair, speed_b.sub(speed_a), 1.5, 4.5)
+        if response.is_some() {
+            found = true
+        }
+        // Once there was an impulse, the contacts that follow count as one even if they are empty.
+        if found {
+            for c in 0..corners {
+                let impulse = if response is .Some(r) { r.impulse(pair.normal, pair.weight_a[c], 1.0, true) } else { blender.vec3.ZERO }
+                add_impulse(mut verts, pair.a[c], impulse, clamp_sq)
+            }
+        }
+    }
+    found
+}
+
+/// The same for contacts of cloth with itself.
+@export("bld_collision_self_response")
+pub fn c_self_response(p: Settings, mut verts: [blender.mass_spring.Vert], pairs: [Pair]) -> bool {
+    let found = false
+    let clamp_sq = p.clamp * p.clamp
+    for i in 0..pairs.len() {
+        if (pairs[i].flag & (IN_FUTURE | INACTIVE)) != 0 {
+            continue
+        }
+        let pair = pairs[i]
+        let speed_a = on_tri(
+            v3(verts[pair.a[0].to_u64()].tv), v3(verts[pair.a[1].to_u64()].tv), v3(verts[pair.a[2].to_u64()].tv), pair.weight_a
+        )
+        let speed_b = on_tri(
+            v3(verts[pair.b[0].to_u64()].tv), v3(verts[pair.b[1].to_u64()].tv), v3(verts[pair.b[2].to_u64()].tv), pair.weight_b
+        )
+        // TODO: Impulses should be weighed by mass as this is self collision,
+        // this has to be done after mass distribution is implemented.
+        let response = respond(p, pair, speed_b.sub(speed_a), 3.0, 9.0)
+        if response.is_some() {
+            found = true
+        }
+        if found {
+            for c in 0..3 {
+                let impulse = if response is .Some(r) { r.impulse(pair.normal, pair.weight_a[c], 1.0, false) } else { blender.vec3.ZERO }
+                add_impulse(mut verts, pair.a[c], impulse, clamp_sq)
+            }
+            for c in 0..3 {
+                let impulse = if response is .Some(r) { r.impulse(pair.normal, pair.weight_b[c], -1.0, false) } else { blender.vec3.ZERO }
+                add_impulse(mut verts, pair.b[c], impulse, clamp_sq)
+            }
+        }
+    }
+    found
+}
+
+@export("bld_collision_apply_impulses")
+pub fn c_apply_impulses(mut verts: [blender.mass_spring.Vert]) -> i32 {
+    apply_impulses(mut verts)
+}
+
+/// Moves the cloth to where the collisions put it.
+@export("bld_collision_move_verts")
+pub fn c_move_verts(mut verts: [blender.mass_spring.Vert], keep_pinned: bool) {
+    for i in 0..verts.len() {
+        if !keep_pinned || (verts[i].flags & VERT_PINNED) == 0 {
+            verts[i].tx = blender.implicit.add(verts[i].txold, verts[i].tv)
+        }
+    }
+}
+
+/// Speed of a collider at a contact.
+@export("bld_collision_collider_velocity")
+pub fn c_collider_velocity(pair: Pair, positions: [blender.vec3.V3], velocities: [blender.vec3.V3]) -> blender.vec3.V3 {
+    let tri = Tri { v: pair.b }
+    let p = mesh_tri(positions, tri)
+    let v = mesh_tri(velocities, tri)
+    on_tri(v[0], v[1], v[2], barycentric(pair.pb, p[0], p[1], p[2]))
+}

@@ -1,0 +1,120 @@
+// SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-uses: source/blender/blenlib/intern/math_rotation_c.cc@a1d3a91ed0b77bc40fbcc32f6e95ecd7eec4f7d7
+// port-uses: source/blender/blenlib/intern/math_vector.cc@e9e556092168708ac542509aa097be61785fc2a5
+// port-uses: source/blender/blenlib/intern/math_matrix_c.cc@3fc9daf0844fdfb52e5f853a1768f5558259bb02
+
+/// Quaternions and `float[3][3]`, with the same rounding as the C++ functions named in the comments.
+namespace blender.rotation
+
+@repr(C)
+@derive(Copy)
+pub struct Quat {
+    pub w: f32
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+pub const IDENTITY: Quat = Quat { w: 1.0, x: 0.0, y: 0.0, z: 0.0 }
+
+/// `float[3][3]`
+@repr(C)
+@derive(Copy)
+pub struct M3 {
+    pub x: blender.vec3.V3
+    pub y: blender.vec3.V3
+    pub z: blender.vec3.V3
+}
+
+/// `mul_qt_qtqt`
+@inline
+pub fn Quat.mul(a: Quat, b: Quat) -> Quat {
+    Quat {
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y + a.y * b.w + a.z * b.x - a.x * b.z,
+        z: a.w * b.z + a.z * b.w + a.x * b.y - a.y * b.x,
+    }
+}
+
+/// `mul_qt_v3`
+@inline
+pub fn Quat.rotate(q: Quat, r: blender.vec3.V3) -> blender.vec3.V3 {
+    let t0 = -q.x * r.x - q.y * r.y - q.z * r.z
+    let a = blender.vec3.V3 {
+        x: q.w * r.x + q.y * r.z - q.z * r.y,
+        y: q.w * r.y + q.z * r.x - q.x * r.z,
+        z: q.w * r.z + q.x * r.y - q.y * r.x,
+    }
+    blender.vec3.V3 {
+        x: t0 * -q.x + a.x * q.w - a.y * q.z + a.z * q.y,
+        y: t0 * -q.y + a.y * q.w - a.z * q.x + a.x * q.z,
+        z: t0 * -q.z + a.z * q.w - a.x * q.y + a.y * q.x,
+    }
+}
+
+/// `axis_angle_to_quat`
+pub fn quat_from_axis(axis: blender.vec3.V3, angle: f32) -> Quat needs { blender.libm.F32 } {
+    let unit = axis.normalize()
+    if unit.length == 0.0 {
+        return IDENTITY
+    }
+    let phi = 0.5 * angle
+    let v = unit.v.scale(blender.libm.F32.sin(phi))
+    Quat { w: blender.libm.F32.cos(phi), x: v.x, y: v.y, z: v.z }
+}
+
+/// `mul_v3_m3v3`
+@inline
+pub fn M3.apply(m: M3, v: blender.vec3.V3) -> blender.vec3.V3 {
+    blender.vec3.V3 {
+        x: m.x.x * v.x + m.y.x * v.y + m.z.x * v.z,
+        y: m.x.y * v.x + m.y.y * v.y + m.z.y * v.z,
+        z: m.x.z * v.x + m.y.z * v.y + m.z.z * v.z,
+    }
+}
+
+/// `mul_mat3_m4_v3`
+@inline
+pub fn direction(m: blender.vec3.M4, v: blender.vec3.V3) -> blender.vec3.V3 {
+    blender.vec3.V3 {
+        x: v.x * m.x.x + v.y * m.y.x + m.z.x * v.z,
+        y: v.x * m.x.y + v.y * m.y.y + m.z.y * v.z,
+        z: v.x * m.x.z + v.y * m.y.z + m.z.z * v.z,
+    }
+}
+
+/// `axis_angle_normalized_to_mat3`
+pub fn mat3_from_axis(axis: blender.vec3.V3, angle: f32) -> M3 needs { blender.libm.F32 } {
+    let s = blender.libm.F32.sin(angle)
+    let c = blender.libm.F32.cos(angle)
+    let ico = 1.0 - c
+    let n = axis.scale(s)
+    let n_00 = axis.x * axis.x * ico
+    let n_01 = axis.x * axis.y * ico
+    let n_11 = axis.y * axis.y * ico
+    let n_02 = axis.x * axis.z * ico
+    let n_12 = axis.y * axis.z * ico
+    let n_22 = axis.z * axis.z * ico
+    M3 {
+        x: blender.vec3.V3 { x: n_00 + c, y: n_01 + n.z, z: n_02 - n.y },
+        y: blender.vec3.V3 { x: n_01 - n.z, y: n_11 + c, z: n_12 + n.x },
+        z: blender.vec3.V3 { x: n_02 + n.y, y: n_12 - n.x, z: n_22 + c },
+    }
+}
+
+/// `rotate_v3_v3v3fl`
+pub fn rotate_around(p: blender.vec3.V3, axis: blender.vec3.V3, angle: f32) -> blender.vec3.V3 needs { blender.libm.F32 } {
+    let a = axis.normalized()
+    let c = blender.libm.F32.cos(angle)
+    let s = blender.libm.F32.sin(angle)
+    let i = 1.0 - c
+    blender.vec3.V3 {
+        x: (c + i * a.x * a.x) * p.x + (i * a.x * a.y - a.z * s) * p.y + (i * a.x * a.z + a.y * s) * p.z,
+        y: (i * a.x * a.y + a.z * s) * p.x + (c + i * a.y * a.y) * p.y + (i * a.y * a.z - a.x * s) * p.z,
+        z: (i * a.x * a.z - a.y * s) * p.x + (i * a.y * a.z + a.x * s) * p.y + (c + i * a.z * a.z) * p.z,
+    }
+}

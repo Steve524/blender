@@ -1,0 +1,46 @@
+// SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-uses: source/blender/blenkernel/intern/deform.cc@58e25fb060996033f7a1971fdee5efe506b42e60
+// port-uses: source/blender/makesdna/DNA_meshdata_types.h@af77a858b8a2616c37ba9b67e0cb9ff78c0dbd74
+
+/// Vertex groups.
+namespace blender.deform_weights
+
+/// `MDeformWeight`
+@repr(C)
+@derive(Copy)
+pub struct Weight {
+    pub group: u32
+    pub weight: f32
+}
+
+/// `MDeformVert`
+@repr(C)
+@derive(Copy)
+pub struct Vert {
+    /// `MDeformWeight *`
+    pub weights: u64
+    pub num: i32
+    pub flag: i32
+}
+
+@inline
+pub fn Vert.at(v: Vert, i: i32) -> Weight needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<Weight>(v.weights).read_at(i.to_u64())
+}
+
+/// `BKE_defvert_find_weight`
+@inline
+pub fn Vert.find(v: Vert, group: i32) -> f32 needs { std.Unsafe } {
+    if group >= 0 {
+        for i in 0..v.num {
+            let w = v.at(i)
+            if w.group == group.to_u32() {
+                return w.weight
+            }
+        }
+    }
+    0.0
+}
