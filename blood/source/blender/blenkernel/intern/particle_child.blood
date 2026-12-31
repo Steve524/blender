@@ -148,7 +148,8 @@ priv fn do_kink(k: Kink, co: blender.vec3.V3, par_co: blender.vec3.V3, par_vel: 
     }
 
     let kink = blender.vec3.V3 { x: 1.0, y: 0.0, z: 0.0 }
-    if k.kind != KINK_RADIAL {
+    // Braids only use the rotation of the parent.
+    if k.kind != KINK_RADIAL && k.kind != KINK_BRAID {
         // The first axis is always there too.
         if k.axis == 1 {
             kink.y = 1.0
