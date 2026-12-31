@@ -20,7 +20,8 @@ sys.path.append(str(Path(__file__).parent))
 from common import (
     activate, add, add_camera, attempt, attributes, case, changed, coords, edit_mode, editor, evaluated,
     evaluated_mesh, jitter, mesh_data, modifier, moved, noise_image, object_mode, pixels, play, positions,
-    primitive, read, render, require, require_distinct, set_all, TMP, uniform, use_cycles, weights)
+    primitive, read, render, require, require_distinct, set_all, TMP, uniform, use_cycles, weights,
+    with_and_without)
 
 choice = random.choice
 Place = namedtuple("Place", "location rotation scale", defaults=((0, 0, 0), (1, 1, 1)))
@@ -339,8 +340,9 @@ for iterations in (1, 3):
          iterations=iterations, **GROUP)
 case("data_transfer", data_transfer)
 case("lineart", lineart)
-case("lineart_smooth", lineart, smooth_tolerance=0.4, split_angle=0.6, use_offset_towards_custom_camera=True,
-     stroke_depth_offset=0.1, use_image_boundary_trimming=True, use_detail_preserve=True)
+case("lineart_smooth", with_and_without, lineart, dict(
+    smooth_tolerance=0.4, split_angle=0.6, use_offset_towards_custom_camera=True, stroke_depth_offset=0.1,
+    use_image_boundary_trimming=True, use_detail_preserve=True))
 
 
 # --- Normals ---
@@ -731,8 +733,7 @@ case("uv_paste", uv_pastes)
 def bake(kind, **settings):
     use_cycles()
     obj = primitive("monkey")
-    image = noise_image(64, 64)
-    before = pixels(image)
+    image = noise_image(64, 64, high=0)
     material = bpy.data.materials.new("material")
     material.use_nodes = True
     texture = material.node_tree.nodes.new('ShaderNodeTexImage')
@@ -744,19 +745,20 @@ def bake(kind, **settings):
         obj.select_set(True)
         bpy.context.view_layer.objects.active = obj
     bpy.ops.object.bake(type=kind, margin=6, **settings)
-    require(moved(before, pixels(image)))
-    return pixels(image)
+    result = pixels(image)
+    # If all rays miss, or a mesh is compared with itself, the image has only one or two colors.
+    require(len(np.unique(result.reshape(-1, 4).round(2), axis=0)) > 50, "flat")
+    return result
 
 
-case("bake_normal", bake, 'NORMAL', margin_type='EXTEND')
-case("bake_tangent", bake, 'NORMAL', normal_space='TANGENT', margin_type='ADJACENT_FACES')
-case("bake_selected", bake, 'NORMAL', use_selected_to_active=True, cage_extrusion=0.3, margin_type='EXTEND')
-case("bake_selected_object", bake, 'NORMAL', normal_space='OBJECT', use_selected_to_active=True, cage_extrusion=0.3,
-     margin_type='EXTEND')
+SELECTED = dict(use_selected_to_active=True, cage_extrusion=0.3)
+case("bake_normal", bake, 'NORMAL', normal_space='OBJECT', margin_type='EXTEND')
+case("bake_selected", bake, 'NORMAL', margin_type='EXTEND', **SELECTED)
+case("bake_selected_object", bake, 'NORMAL', normal_space='OBJECT', margin_type='ADJACENT_FACES', **SELECTED)
 case("bake_position", bake, 'POSITION', margin_type='ADJACENT_FACES')
 
 
-def freestyle(bezier=False):
+def freestyle(use_freestyle=False, bezier=False):
     primitive("torus")
     add_camera()
     use_cycles()
@@ -766,14 +768,11 @@ def freestyle(bezier=False):
     lines.linestyle.color = (1, 1, 1)
     if bezier:
         lines.linestyle.geometry_modifiers.new("bezier", 'BEZIER_CURVE')
-    before = render()
-    after = render(use_freestyle=True)
-    require(moved(before, after))
-    return after
+    return render(use_freestyle=use_freestyle)
 
 
-case("freestyle", freestyle)
-case("freestyle_bezier", freestyle, True)
+case("freestyle", with_and_without, freestyle, dict(use_freestyle=True))
+case("freestyle_bezier", with_and_without, freestyle, dict(bezier=True), use_freestyle=True)
 
 
 def mesh_centers():

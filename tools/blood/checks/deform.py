@@ -15,8 +15,7 @@ import numpy as np
 sys.path.append(str(Path(__file__).parent))
 from common import (
     add, attributes, case, coords, editor, evaluated, evaluated_mesh, modifier, moved, object_mode, positions,
-    primitive,
-    require, require_distinct, set_all, uniform, weights)
+    primitive, require, require_curve_type, require_distinct, set_all, uniform, weights, with_and_without)
 
 
 def grease_pencil():
@@ -303,6 +302,7 @@ def extrude_curves(kind, cyclic):
     bpy.ops.curves.extrude()
     object_mode()
     require(len(curves.points) > sum(sizes))
+    require_curve_type(attributes(curves), kind)
     return attributes(curves), [curve.points_length for curve in curves.curves]
 
 
@@ -379,9 +379,9 @@ def inverse_kinematics(kind, constraint={}, limits=False, pole=False, **settings
 
 
 case("ik", inverse_kinematics, 'LEGACY')
-case("ik_pole", inverse_kinematics, 'LEGACY', pole=True)
-case("ik_limits", inverse_kinematics, 'LEGACY', limits=True, constraint=dict(use_stretch=True))
-case("ik_rotation", inverse_kinematics, 'LEGACY', constraint=dict(use_rotation=True, chain_count=3))
+for name, settings in {"pole": dict(pole=True), "limits": dict(limits=True),
+                       "rotation": dict(constraint=dict(use_rotation=True))}.items():
+    case(f"ik_{name}", with_and_without, inverse_kinematics, settings, 'LEGACY')
 for solver in ('SDLS', 'DLS'):
     for mode in ('ANIMATION', 'SIMULATION'):
         case(f"itasc_{solver}_{mode}", inverse_kinematics, 'ITASC', solver=solver, mode=mode)

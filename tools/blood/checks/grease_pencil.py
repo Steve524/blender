@@ -15,7 +15,7 @@ from mathutils import Matrix
 sys.path.append(str(Path(__file__).parent))
 from common import (
     add, add_camera, attributes, case, changed, editor, evaluated, modifier, moved, object_mode, render, require,
-    set_all)
+    require_curve_type, set_all)
 
 uniform, choice = random.uniform, random.choice
 
@@ -225,16 +225,30 @@ for kind, variants in MODIFIERS.items():
 
 # --- Between keyframes, and other tools ---
 
-def in_edit_mode(func, mode='EDIT', **settings):
+def edited(tool, **settings):
+    """The strokes before and after a tool that changes all of them."""
     obj = add_strokes()
     before = strokes(obj)
-    bpy.ops.object.mode_set(mode=mode)
+    bpy.ops.object.mode_set(mode='EDIT')
     with editor('VIEW_3D'):
         bpy.ops.grease_pencil.select_all(action='SELECT')
-        func(**settings)
+        getattr(bpy.ops.grease_pencil, tool)(**settings)
     object_mode()
-    require(changed(before, strokes(obj)))
-    return strokes(obj)
+    return before, strokes(obj)
+
+
+def subdivided():
+    before, after = edited("stroke_subdivide", number_cuts=3)
+    sizes = [pair for (_, old), (_, new) in zip(before, after) for pair in zip(old, new)]
+    require(all(new >= old + 3 * (old - 1) for old, new in sizes) and any(new > old for old, new in sizes))
+    return after
+
+
+def converted(kind):
+    _, after = edited("set_curve_type", type=kind)
+    for values, _ in after:
+        require_curve_type(values, kind)
+    return after
 
 
 def interpolated(kind):
@@ -258,6 +272,8 @@ def interpolated(kind):
     object_mode()
     require(len(layer.frames) > 3, "no frames in between")
     result = strokes(obj)
+    for values, _ in result:
+        require_curve_type(values, kind)
     if kind != 'BEZIER':
         # C++ adds handles to these strokes too, but never fills them in, so they are random.
         for values, _ in result:
@@ -268,9 +284,9 @@ def interpolated(kind):
 
 for kind in ('POLY', 'CATMULL_ROM', 'BEZIER'):
     case(f"interpolate_{kind}", interpolated, kind)
-case("subdivide", in_edit_mode, bpy.ops.grease_pencil.stroke_subdivide, number_cuts=3)
+case("subdivide", subdivided)
 for kind in ('CATMULL_ROM', 'BEZIER', 'NURBS'):
-    case(f"curve_type_{kind}", in_edit_mode, bpy.ops.grease_pencil.set_curve_type, type=kind)
+    case(f"curve_type_{kind}", converted, kind)
 for index, settings in enumerate((dict(start_factor=0.3, end_factor=0.4),
                                   dict(mode='ABSOLUTE', start_length=0.2, end_length=0.3),
                                   dict(start_factor=0.5, use_curvature=True, point_density=40, segment_influence=0.5),

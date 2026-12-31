@@ -15,8 +15,8 @@ import numpy as np
 
 sys.path.append(str(Path(__file__).parent))
 from common import (
-    TMP, activate, add, case, changed, evaluated, evaluated_mesh, modifier, moved, pixels, play, primitive, require,
-    require_distinct, set_all, skip, uniform, weights)
+    TMP, activate, add, case, evaluated, evaluated_mesh, modifier, moved, pixels, play, primitive, require,
+    require_distinct, set_all, skip, uniform, weights, with_and_without)
 
 
 def grid(count, size, height=0.0):
@@ -89,13 +89,13 @@ for shape in ("lattice", 'NURBS', 'POLY'):
 
 # --- Cloth ---
 
-def cloth(collide=True, fold=False, ball={}, **settings):
+def cloth(collide=True, fold=False, ball={}, count=18, **settings):
     if collide:
         obstacle = collider(**ball)
         obstacle.keyframe_insert("location", frame=1)
         obstacle.location.x = 0.4
         obstacle.keyframe_insert("location", frame=20)
-    obj = grid(18, 1.8, 0.6)
+    obj = grid(count, 1.8, 0.6)
     if fold:
         for vert in obj.data.vertices:
             vert.co = (vert.co.x, 0.35 * np.cos(vert.co.y * 5), vert.co.y + 1)
@@ -121,11 +121,15 @@ case("cloth_self_collision", cloths, {
     "off": {}, "on": dict(use_self_collision=True), "far": dict(use_self_collision=True, self_distance_min=0.04),
     "clamp": dict(use_self_collision=True, self_distance_min=0.04, self_impulse_clamp=0.01),
     "group": dict(use_self_collision=True, self_distance_min=0.04, vertex_group_self_collisions="GROUP")}, fold=True)
+# Blood only searches for collisions if the cloth has more than 1,024 triangles.
+case("cloth_collision_large", with_and_without, cloth, dict(collide=True), collide=False, count=25)
+case("cloth_self_collision_large", with_and_without, cloth, dict(use_self_collision=True, self_distance_min=0.04),
+     collide=False, fold=True, count=25)
 
 
 # --- Hair and particles ---
 
-def hair_dynamics(collide, **settings):
+def hair_dynamics(collide=False, **settings):
     if collide:
         collider(location=(0, 0, -0.55))
     obj = grid(5, 1)
@@ -150,10 +154,10 @@ def hair_coords(obj, which, steps):
     return np.array([particles.co_hair(obj, particle_no=i, step=k) for i in which for k in range(steps)], "f4")
 
 
-case("hair", hair_dynamics, False)
-case("hair_collision", hair_dynamics, True)
-case("hair_grid", hair_dynamics, False, density_target=5, internal_friction=0.3, voxel_cell_size=0.1,
-     density_strength=0.2)
+case("hair", hair_dynamics)
+case("hair_collision", with_and_without, hair_dynamics, dict(collide=True))
+case("hair_grid", with_and_without, hair_dynamics, dict(density_target=5, density_strength=0.2, internal_friction=0.3),
+     voxel_cell_size=0.1)
 
 
 def children(kind, guide=None, **settings):
@@ -301,9 +305,8 @@ def paint_brush(**settings):
     obj.keyframe_insert("location", frame=12)
 
 
-def paint_vertices(kind, brush={}, **settings):
+def paint_vertices(kind, brush=None, **settings):
     obj = grid(20, 2)
-    before = evaluated_mesh(obj)
     if kind == 'PAINT':
         for name in ("a", "b"):
             obj.data.color_attributes.new(name, 'BYTE_COLOR', 'CORNER')
@@ -311,18 +314,14 @@ def paint_vertices(kind, brush={}, **settings):
     elif kind == 'WEIGHT':
         settings |= dict(output_name_a=weights(obj))
     paint_canvas(obj, surface_type=kind, **settings)
-    paint_brush(**brush)
+    if brush is not None:
+        paint_brush(**brush)
     for frame in range(1, 13):
         bpy.context.scene.frame_set(frame)
-    result = evaluated_mesh(obj)
-    if kind == 'PAINT':
-        require(result["attributes"]["a"][2].max() > 0.2)
-    else:
-        require(changed(before, result))
-    return result
+    return evaluated_mesh(obj)
 
 
-def paint_image(kind, flat=False, **settings):
+def paint_image(kind, brush=None, flat=False, **settings):
     folder = TMP / f"paint{time.monotonic_ns()}"
     obj = primitive("grid", x_subdivisions=10, y_subdivisions=10, size=2)
     if flat:  # A canvas without any size. Nothing can be painted on it.
@@ -330,7 +329,8 @@ def paint_image(kind, flat=False, **settings):
             vert.co = (0, 0, 0)
     surface = paint_canvas(obj, surface_format='IMAGE', image_resolution=64, uv_layer="UVMap", frame_end=7)
     set_all(surface, dict(surface_type=kind, image_output_path=str(folder), use_output_a=True) | settings)
-    paint_brush()
+    if brush is not None:
+        paint_brush(**brush)
     activate(obj)
     bpy.ops.dpaint.bake()
     # Blender bakes in the background. The last file may be half done, but then the ones before it are complete.
@@ -338,29 +338,24 @@ def paint_image(kind, flat=False, **settings):
     while len(files := sorted(folder.glob("*.png"))) < 7:
         require(time.monotonic() - start < 60, "the bake didn't finish")
         time.sleep(0.1)
-    result = [pixels(bpy.data.images.load(str(file), check_existing=False)) for file in files[:6]]
-    require(flat or max(values.max() for values in result) > 0.2)
-    return result
+    return [pixels(bpy.data.images.load(str(file), check_existing=False)) for file in files[:6]]
 
 
 SPREAD = dict(use_spread=True, spread_speed=3)
-case("paint", paint_vertices, 'PAINT')
-case("paint_spread", paint_vertices, 'PAINT', **SPREAD)
-case("paint_drip", paint_vertices, 'PAINT', dict(paint_wetness=1), use_drip=True, drip_velocity=1,
-     drip_acceleration=0.5)
-case("paint_shrink", paint_vertices, 'PAINT', use_shrink=True, shrink_speed=2)
-case("paint_dissolve", paint_vertices, 'PAINT', use_dissolve=True, dissolve_speed=6)
-case("paint_smudge", paint_vertices, 'PAINT', dict(use_smudge=True, smudge_strength=0.8), init_color_type='COLOR',
-     init_color=(0.2, 0.7, 0.4, 1))
-case("paint_velocity", paint_vertices, 'PAINT', dict(use_velocity_alpha=True, use_velocity_color=True,
-                                                     velocity_max=0.2))
-case("paint_near", paint_vertices, 'PAINT', dict(paint_source='VOLUME_DISTANCE', paint_distance=0.4))
-for kind in ('DISPLACE', 'WAVE', 'WEIGHT'):
-    case(f"paint_{kind}", paint_vertices, kind)
-case("paint_image", paint_image, 'PAINT')
-case("paint_image_spread", paint_image, 'PAINT', **SPREAD)
-case("paint_image_wave", paint_image, 'WAVE')
-case("paint_image_flat", paint_image, 'PAINT', flat=True)
+for kind in ('PAINT', 'DISPLACE', 'WAVE', 'WEIGHT'):
+    case(f"paint_{kind}", with_and_without, paint_vertices, dict(brush={}), kind)
+for name, effect in {
+        "spread": SPREAD, "drip": dict(use_drip=True, drip_velocity=1, drip_acceleration=0.5),
+        "shrink": dict(use_shrink=True, shrink_speed=2), "dissolve": dict(use_dissolve=True, dissolve_speed=6),
+        "smudge": dict(brush=dict(use_smudge=True, smudge_strength=0.8)),
+        "velocity": dict(brush=dict(use_velocity_alpha=True, use_velocity_color=True, velocity_max=0.2)),
+        "near": dict(brush=dict(paint_source='VOLUME_DISTANCE', paint_distance=0.4))}.items():
+    case(f"paint_{name}", with_and_without, paint_vertices, effect, 'PAINT', brush={}, init_color_type='COLOR',
+         init_color=(0.2, 0.7, 0.4, 1))
+for kind in ('PAINT', 'WAVE'):
+    case(f"paint_image_{kind}", with_and_without, paint_image, dict(brush={}), kind)
+case("paint_image_spread", with_and_without, paint_image, SPREAD, 'PAINT', brush={})
+case("paint_image_flat", paint_image, 'PAINT', brush={}, flat=True)
 
 
 # --- Fluids ---
