@@ -1,0 +1,43 @@
+// SPDX-FileCopyrightText: 2021 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/draw/intern/mesh_extractors/extract_mesh_vbo_tan.cc@6aab78e103af22338c9760431333098831689b2a
+// port-uses: source/blender/gpu/GPU_attribute_convert.hh@6c549639808429a0a5697a4e1b9464d4d6c943d5
+
+/// Packs tangents.
+namespace blender.extract_tan
+
+/// The direction, and a sign for the bitangent.
+@repr(C)
+@derive(Copy)
+pub struct Tangent {
+    direction: blender.geom.V3
+    sign: f32
+}
+
+@export("bld_extract_mesh_vbo_tan_10")
+pub fn export_10(src: [Tangent], mut dst: [u32]) {
+    for i in 0..dst.len() {
+        // One or minus two, in two bits.
+        let sign: u32 = if src[i].sign > 0.0 { 0x40000000 } else { 0x80000000 }
+        dst[i] = blender.gpu_normals.pack_10(src[i].direction) | sign
+    }
+}
+
+@export("bld_extract_mesh_vbo_tan_16")
+pub fn export_16(src: [Tangent], mut dst: [u64]) {
+    for i in 0..dst.len() {
+        // The highest and the lowest value.
+        let sign: u64 = if src[i].sign > 0.0 { 0x7fff000000000000 } else { 0x8000000000000000 }
+        dst[i] = blender.gpu_normals.pack_16(src[i].direction) | sign
+    }
+}
+
+/// For subdivision, where the values are interpolated later.
+@export("bld_extract_mesh_vbo_tan_float")
+pub fn export_float(src: [Tangent], mut dst: [Tangent]) {
+    for i in 0..dst.len() {
+        dst[i] = Tangent { direction: src[i].direction, sign: if src[i].sign > 0.0 { 1.0 } else { -1.0 } }
+    }
+}
