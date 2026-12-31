@@ -1,0 +1,118 @@
+// SPDX-FileCopyrightText: 2009-2016 Jörg Müller
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// port-of: extern/audaspace/src/fx/Equalizer.cpp@3cafcc17625ca7d4af7bf4fc868965ca768316fe
+// port-uses: extern/audaspace/include/fx/Equalizer.h@87e24fa4b3ff1450d62d802dcc924fec81517bf1
+
+/// Makes a filter that has the wanted volume for each frequency.
+///
+/// First that is the same before and after the middle. Then it moves to the start, so that the sound is not
+/// late: that is the "minimum phase", from the logarithm of what it does to each frequency. C++ does the
+/// Fourier transforms between these steps. Complex numbers are their real and imaginary parts.
+namespace blender.aud_equalizer
+
+const PI: f64 = 3.14159265358979323846
+
+/// Sets what the filter does to each frequency. `decibels` has the volume from 0 to `max_frequency`.
+@export("bld_aud_equalizer_spectrum")
+pub fn make_spectrum(decibels: [f32], max_frequency: f32, rate: i32, mut r: [[f32; 2]]) {
+    let size = r.len()
+    provide { std.Unsafe } {
+        provide { blender.libm.F64, blender.libm.F32 } {
+            for i in 0..size / 2 {
+                let frequency = i.to_f32() / size.to_f32() * rate.to_f32()
+                let decibel: f32 = 1.0
+                if frequency > max_frequency {
+                    decibel = decibels[decibels.len() - 1]
+                } else if !(frequency < 0.0) {
+                    let interval = max_frequency / decibels.len().to_f32()
+                    decibel = decibels[std.num.min((frequency / interval).to_i32().to_u64(), decibels.len() - 1)]
+                }
+                let gain = blender.libm.F64.pow(10.0, decibel.to_f64() / 20.0).to_f32()
+                if i == size / 2 - 1 {
+                    gain = 0.0
+                }
+                // Making it a minimum phase takes the root of this.
+                gain = gain * gain
+                let shift = (-(size.to_i32() - 1).to_f64() / 2.0 * PI * frequency.to_f64() / (rate / 2).to_f64()).to_f32()
+                let v: [f32; 2] = [gain * blender.libm.F32.cos(shift), gain * blender.libm.F32.sin(shift)]
+                r[i] = v
+                if i > 0 {
+                    r[size - i - 1] = v
+                }
+            }
+        }
+    }
+}
+
+/// Fades the ends out with a Hamming window, and makes the filter `r`.
+@export("bld_aud_equalizer_window")
+pub fn apply_window(samples: [f32], mut r: [f32]) {
+    let size = r.len()
+    provide { std.Unsafe } {
+        provide { blender.libm.F64 } {
+            for i in 0..size {
+                let cosine = blender.libm.F64.cos(2.0 * PI * i.to_f32().to_f64() / (size - 1).to_f32().to_f64())
+                let window = (0.54 - 0.46 * cosine).to_f32()
+                r[i] = samples[i] * window / size.to_f32()
+            }
+        }
+    }
+}
+
+/// Replaces the first half with half of the logarithm of its size. The second half is that backwards.
+@export("bld_aud_equalizer_logarithm")
+pub fn take_logarithm(mut r: [[f32; 2]]) {
+    let size = r.len()
+    provide { std.Unsafe } {
+        provide { blender.libm.F64, blender.libm.F32 } {
+            let least = blender.libm.F64.pow(10.0, -7.0)
+            let lowest = (0.5 * blender.libm.F64.log(least).to_f32().to_f64()).to_f32()
+            for i in 0..size / 2 {
+                let length = (r[i][0] * r[i][0] + r[i][1] * r[i][1]).sqrt().abs()
+                let v = if length.to_f64() < least { lowest } else { (0.5 * blender.libm.F32.log(length).to_f64()).to_f32() }
+                r[i] = [v, 0.0]
+                r[size - i - 1] = [v, 0.0]
+            }
+        }
+    }
+}
+
+/// Doubles the samples before `stop`, and drops the rest. That moves the filter to the start.
+@export("bld_aud_equalizer_fold")
+pub fn fold(stop: u64, mut samples: [f32]) {
+    let size = samples.len().to_f32()
+    samples[0] = samples[0] / size
+    for i in 1..stop {
+        samples[i] = ((samples[i] / size).to_f64() * 2.0).to_f32()
+    }
+    for i in stop..samples.len() {
+        samples[i] = 0.0
+    }
+}
+
+/// Replaces the first half with its exponential. The second half is that backwards.
+@export("bld_aud_equalizer_exponential")
+pub fn take_exponential(mut r: [[f32; 2]]) {
+    let size = r.len()
+    provide { std.Unsafe } {
+        provide { blender.libm.F32 } {
+            for i in 0..size / 2 {
+                let length = blender.libm.F32.exp(r[i][0])
+                let v: [f32; 2] = [length * blender.libm.F32.cos(r[i][1]), length * blender.libm.F32.sin(r[i][1])]
+                r[i] = v
+                r[size - i - 1] = v
+            }
+        }
+    }
+}
+
+/// Divides samples by `size`.
+@export("bld_aud_equalizer_divide")
+pub fn divide(samples: [f32], size: f32, mut r: [f32]) {
+    let from = samples[..r.len()]
+    for i in 0..r.len() {
+        r[i] = from[i] / size
+    }
+}
