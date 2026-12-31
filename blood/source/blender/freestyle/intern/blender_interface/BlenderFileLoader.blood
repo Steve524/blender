@@ -1,0 +1,429 @@
+// SPDX-FileCopyrightText: 2008-2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/freestyle/intern/blender_interface/BlenderFileLoader.cpp@d2c65b3cecd3dda116dce691b39adf70ba783f9d
+// port-uses: source/blender/freestyle/intern/scene_graph/IndexedFaceSet.h@186f9bc476feefa7b3d46c23d4d139b82269257b
+// port-uses: source/blender/freestyle/intern/geometry/GeomUtils.h@2227f14cb58e33eb165b670332f73689fed03bc1
+// port-uses: source/blender/freestyle/intern/geometry/VecMat.h@05b794a89dbc5dd31e8614386aeeba8863d5c795
+// port-uses: source/blender/blenlib/intern/math_matrix_c.cc@3fc9daf0844fdfb52e5f853a1768f5558259bb02
+
+/// Turns the triangles of a mesh into what Freestyle draws lines for: seen from the camera, and without the
+/// parts that are too near or too far.
+namespace blender.freestyle_loader
+
+/// Where the camera sees something. It looks along the negative Z axis.
+@repr(C)
+@derive(Copy)
+pub struct Clip {
+    /// Added to all Z coordinates.
+    offset: f32
+    // Not `near` and `far`, those are macros on Windows.
+    z_near: f32
+    z_far: f32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Bounds {
+    min: blender.vec3.V3
+    max: blender.vec3.V3
+}
+
+@inline(always)
+priv fn at(i: i32) -> u64 { i.to_i64().to_u64() }
+
+const NEAR: i32 = -1
+const INSIDE: i32 = 0
+const FAR: i32 = 1
+
+/// On which side of the clipping planes a point is.
+@inline(always)
+priv fn Clip.side(c: Clip, z: f32) -> i32 {
+    if z > c.z_near {
+        NEAR
+    } else if z < c.z_far {
+        FAR
+    } else {
+        INSIDE
+    }
+}
+
+/// How many triangles are left when a triangle with corners on these sides is clipped.
+priv fn count_tris(sides: [i32; 3]) -> u32 {
+    let outside: i32 = 0
+    for side in sides {
+        if side != INSIDE {
+            outside += 1
+        }
+    }
+    let sum = sides[0] + sides[1] + sides[2]
+    if outside == 0 {
+        1
+    } else if outside == 1 {
+        2
+    } else if outside == 2 {
+        if sum == 0 { 3 } else { 1 }
+    } else {
+        if sum == 3 || sum == -3 { 0 } else { 2 }
+    }
+}
+
+/// Where a line crosses the plane at `z`.
+priv fn clip_line(a: blender.vec3.V3, b: blender.vec3.V3, z: f32) -> blender.vec3.V3 {
+    // Both triangles at an edge get the same point.
+    let is_up = a.z < b.z
+    let p = if is_up { a } else { b }
+    let d = (if is_up { b } else { a }).sub(p)
+    let t = (z - p.z).to_f64() / d.z.to_f64()
+    blender.vec3.V3 {
+        x: (p.x.to_f64() + t * d.x.to_f64()).to_f32(),
+        y: (p.y.to_f64() + t * d.y.to_f64()).to_f32(),
+        z,
+    }
+}
+
+@derive(Copy)
+priv struct Corner {
+    point: blender.vec3.V3
+    normal: blender.vec3.V3
+    /// The edge to the next corner is marked.
+    is_marked: bool
+}
+
+/// The part of a triangle between the planes, a polygon.
+priv struct Polygon {
+    corners: [Corner; 5]
+    len: u64
+}
+
+priv fn Polygon.add(mut p: Polygon, point: blender.vec3.V3, normal: blender.vec3.V3, is_marked: bool) {
+    p.corners[p.len] = Corner { point, normal, is_marked }
+    p.len += 1
+}
+
+priv fn Clip.triangle(c: Clip, tri: [Corner; 3], sides: [i32; 3], mut out: Polygon) {
+    out.len = 0
+    for i in 0..3 {
+        let j = if i == 2 { 0 } else { i + 1 }
+        let a = tri[i]
+        let b = tri[j]
+        if sides[i] == INSIDE {
+            out.add(a.point, a.normal, a.is_marked)
+        } else if sides[i] != sides[j] {
+            let z = if sides[i] == NEAR { c.z_near } else { c.z_far }
+            out.add(clip_line(a.point, b.point, z), a.normal, a.is_marked)
+        }
+        if sides[j] != INSIDE && sides[i] != sides[j] {
+            let z = if sides[j] == NEAR { c.z_near } else { c.z_far }
+            out.add(clip_line(a.point, b.point, z), b.normal, false)
+        }
+    }
+}
+
+/// A corner of the mesh seen from the camera.
+@inline(always)
+priv fn Clip.see(c: Clip, matrix: blender.vec3.M4, position: blender.vec3.V3) -> blender.vec3.V3 {
+    let p = matrix.point(position)
+    p.z += c.offset
+    p
+}
+
+@inline(always)
+priv fn Clip.sides(c: Clip, a: blender.vec3.V3, b: blender.vec3.V3, d: blender.vec3.V3) -> [i32; 3] {
+    [c.side(a.z), c.side(b.z), c.side(d.z)]
+}
+
+/// `mul_mat3_m4_v3`, then `normalize_v3`
+@inline(always)
+priv fn turn(m: blender.vec3.M4, v: blender.vec3.V3) -> blender.vec3.V3 {
+    let r = blender.vec3.V3 {
+        x: v.x * m.x.x + v.y * m.y.x + m.z.x * v.z,
+        y: v.x * m.x.y + v.y * m.y.y + m.z.y * v.z,
+        z: v.x * m.x.z + v.y * m.y.z + m.z.z * v.z,
+    }
+    r.normalized()
+}
+
+/// How many triangles the camera sees, after clipping.
+@export("bld_freestyle_loader_count")
+pub fn export_count(
+    clip: Clip, matrix: blender.vec3.M4, positions: [blender.vec3.V3], corner_verts: [i32], tris: [[i32; 3]]
+) -> u32 {
+    let num: u32 = 0
+    for tri in tris {
+        let a = clip.see(matrix, positions[at(corner_verts[at(tri[0])])])
+        let b = clip.see(matrix, positions[at(corner_verts[at(tri[1])])])
+        let c = clip.see(matrix, positions[at(corner_verts[at(tri[2])])])
+        num += count_tris(clip.sides(a, b, c))
+    }
+    num
+}
+
+extern service Caller {
+    /// The index of a material in the list of those that are used, which this can add it to. Called for each
+    /// face that the camera sees and that has a different material than the one before.
+    @indirect
+    fn material(fp: u64, userdata: u64, material: i32) -> u32
+}
+
+const FACE_MARK: u8 = 1
+const EDGE_MARK_V1V2: u8 = 2
+const EDGE_MARK_V2V3: u8 = 4
+const EDGE_MARK_V3V1: u8 = 8
+
+/// Whether the edge at the start of a corner is marked. Triangles also have edges that the mesh doesn't have.
+@inline(always)
+priv fn is_marked(edges: [[i32; 2]], corner_edges: [i32], marks: [u8], corner: i32, next_vert: i32) -> bool {
+    let edge = at(corner_edges[at(corner)])
+    (next_vert == edges[edge][0] || next_vert == edges[edge][1]) && marks[edge] != 0
+}
+
+/// Makes the triangles that the camera sees. `points`, `normals` and `materials` get a value for each of their
+/// corners. `smooth_normals` is empty if all faces are flat. `find_material` is a pointer to a function, see
+/// `Caller`.
+@export("bld_freestyle_loader_load")
+pub fn export_load(
+    clip: Clip,
+    matrix: blender.vec3.M4,
+    normal_matrix: blender.vec3.M4,
+    positions: [blender.vec3.V3],
+    edges: [[i32; 2]],
+    corner_verts: [i32],
+    corner_edges: [i32],
+    tris: [[i32; 3]],
+    tri_faces: [i32],
+    smooth_normals: [blender.vec3.V3],
+    edge_marks: [u8],
+    face_marks: [u8],
+    sharp_faces: [u8],
+    face_materials: [i32],
+    find_material: u64,
+    userdata: u64,
+    mut points: [blender.vec3.V3],
+    mut normals: [blender.vec3.V3],
+    mut marks: [u8],
+    mut materials: [u32],
+    mut bounds: Bounds
+) {
+    let nothing = Corner { point: blender.vec3.ZERO, normal: blender.vec3.ZERO, is_marked: false }
+    let polygon = Polygon { corners: [nothing, nothing, nothing, nothing, nothing], len: 0 }
+    let num: u64 = 0
+    let last_material: Option<i32> = .None
+    let material: u32 = 0
+    for i in 0..tris.len() {
+        let tri = tris[i]
+        let v0 = corner_verts[at(tri[0])]
+        let v1 = corner_verts[at(tri[1])]
+        let v2 = corner_verts[at(tri[2])]
+        let a = clip.see(matrix, positions[at(v0)])
+        let b = clip.see(matrix, positions[at(v1)])
+        let c = clip.see(matrix, positions[at(v2)])
+        let sides = clip.sides(a, b, c)
+        let tris_num = count_tris(sides).to_u64()
+        if tris_num == 0 {
+            continue
+        }
+
+        let face = at(tri_faces[i])
+        let is_smooth = !smooth_normals.is_empty() && sharp_faces[face] == 0
+        let flat = if is_smooth { blender.vec3.ZERO } else { blender.geom3.tri_normal(c, b, a) }
+        let corners: [Corner; 3] = [
+            Corner {
+                point: a,
+                normal: if is_smooth { turn(normal_matrix, smooth_normals[at(tri[0])]) } else { flat },
+                is_marked: is_marked(edges, corner_edges, edge_marks, tri[0], v1),
+            },
+            Corner {
+                point: b,
+                normal: if is_smooth { turn(normal_matrix, smooth_normals[at(tri[1])]) } else { flat },
+                is_marked: is_marked(edges, corner_edges, edge_marks, tri[1], v2),
+            },
+            Corner {
+                point: c,
+                normal: if is_smooth { turn(normal_matrix, smooth_normals[at(tri[2])]) } else { flat },
+                is_marked: is_marked(edges, corner_edges, edge_marks, tri[2], v0),
+            },
+        ]
+        let face_material = face_materials[face]
+        if last_material != .Some(face_material) {
+            last_material = .Some(face_material)
+            provide { std.Unsafe } {
+                provide { Caller } { material = Caller.material(find_material, userdata, face_material) }
+            }
+        }
+
+        // Split the polygon in triangles that all have its first corner.
+        clip.triangle(corners, sides, mut polygon)
+        let face_mark = if face_marks[face] != 0 { FACE_MARK } else { 0 }
+        for k in 0..tris_num {
+            let mark: u8 = face_mark
+            if k == 0 && polygon.corners[0].is_marked {
+                mark |= EDGE_MARK_V1V2
+            }
+            if polygon.corners[k + 1].is_marked {
+                mark |= EDGE_MARK_V2V3
+            }
+            if k == tris_num - 1 && polygon.corners[k + 2].is_marked {
+                mark |= EDGE_MARK_V3V1
+            }
+            marks[num] = mark
+            let order: [u64; 3] = [0, k + 1, k + 2]
+            for j in 0..3 {
+                let corner = polygon.corners[order[j]]
+                let p = corner.point
+                if num == 0 && j == 0 {
+                    bounds.min = p
+                    bounds.max = p
+                }
+                bounds.min = bounds.min.min(p)
+                bounds.max = bounds.max.max(p)
+                points[num * 3 + j] = p
+                normals[num * 3 + j] = corner.normal
+                materials[num * 3 + j] = material
+            }
+            num += 1
+        }
+    }
+}
+
+/// `Vec3r`
+@derive(Copy)
+priv struct D3 {
+    x: f64
+    y: f64
+    z: f64
+}
+
+@inline(always)
+priv fn D3.sub(a: D3, b: D3) -> D3 { D3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+
+@inline(always)
+priv fn D3.dot(a: D3, b: D3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+@inline(always)
+priv fn D3.norm(a: D3) -> f64 { a.dot(a).to_f32().sqrt().to_f64() }
+
+@inline(always)
+priv fn D3.equals(a: D3, b: D3) -> bool { a.x == b.x && a.y == b.y && a.z == b.z }
+
+/// `i` is the index of the X coordinate.
+@inline(always)
+priv fn read(coords: [f32], i: u32) -> D3 {
+    let k = i.to_u64()
+    D3 { x: coords[k].to_f64(), y: coords[k + 1].to_f64(), z: coords[k + 2].to_f64() }
+}
+
+/// `GeomUtils::distPointSegment`
+priv fn segment_distance(p: D3, a: D3, b: D3) -> f64 {
+    let ab = b.sub(a)
+    let ap = p.sub(a)
+    let c1 = ab.dot(ap)
+    if c1 <= 0.0 {
+        return ap.norm()
+    }
+    let c2 = ab.dot(ab)
+    if c2 <= c1 {
+        return p.sub(b).norm()
+    }
+    let t = c1 / c2
+    p.sub(D3 { x: a.x + t * ab.x, y: a.y + t * ab.y, z: a.z + t * ab.z }).norm()
+}
+
+/// A triangle without an area, because vertex `p` is on the edge between two others.
+@derive(Copy)
+priv struct Flat {
+    p: u32
+    a: u32
+    /// Where to move `p`.
+    direction: D3
+    /// Triangles at the other edges.
+    neighbors: u32
+}
+
+/// Moves vertices a bit, so that triangles without an area get one. `indices` has three for each triangle, and
+/// they are the index of the X coordinate. Returns how many triangles were like that.
+@export("bld_freestyle_loader_fix_flat")
+pub fn export_fix_flat(mut coords: [f32], indices: [u32]) -> u64 {
+    let flats: Vec<Flat> = Vec.new()
+    let tris_num = indices.len() / 3
+    for i in 0..tris_num {
+        let i0 = indices[i * 3]
+        let i1 = indices[i * 3 + 1]
+        let i2 = indices[i * 3 + 2]
+        let v0 = read(coords, i0)
+        let v1 = read(coords, i1)
+        let v2 = read(coords, i2)
+        if v0.equals(v1) || v0.equals(v2) || v1.equals(v2) {
+            continue
+        }
+        let p = i0
+        let a = i1
+        let b = i2
+        if segment_distance(v0, v1, v2) < 1.0e-6 {
+        } else if segment_distance(v1, v0, v2) < 1.0e-6 {
+            p = i1
+            a = i0
+        } else if segment_distance(v2, v0, v1) < 1.0e-6 {
+            p = i2
+            a = i0
+            b = i1
+        } else {
+            continue
+        }
+
+        // Away from the triangles next to it.
+        let flat = Flat { p, a, direction: D3 { x: 0.0, y: 0.0, z: 0.0 }, neighbors: 0 }
+        for j in 0..tris_num {
+            if i == j {
+                continue
+            }
+            let j0 = indices[j * 3]
+            let j1 = indices[j * 3 + 1]
+            let j2 = indices[j * 3 + 2]
+            let other = if p == j0 && (a == j1 || b == j1) {
+                j2
+            } else if p == j0 && (a == j2 || b == j2) {
+                j1
+            } else if p == j1 && (a == j0 || b == j0) {
+                j2
+            } else if p == j1 && (a == j2 || b == j2) {
+                j0
+            } else if p == j2 && (a == j0 || b == j0) {
+                j1
+            } else if p == j2 && (a == j1 || b == j1) {
+                j0
+            } else {
+                continue
+            }
+            let d = read(coords, other).sub(read(coords, p))
+            let sum = flat.direction
+            flat.direction = D3 { x: sum.x + d.x, y: sum.y + d.y, z: sum.z + d.z }
+            flat.neighbors += 1
+        }
+        if flat.neighbors > 0 {
+            let d = flat.direction
+            let norm = d.norm()
+            if norm != 0.0 {
+                flat.direction = D3 { x: d.x / norm, y: d.y / norm, z: d.z / norm }
+            }
+        }
+        flats.push(flat)
+    }
+
+    for flat in flats {
+        let p = flat.p.to_u64()
+        let d = flat.direction
+        if flat.neighbors == 0 {
+            let a = flat.a.to_u64()
+            coords[p] = coords[a]
+            coords[p + 1] = coords[a + 1]
+            coords[p + 2] = coords[a + 2]
+        } else if d.norm() > 0.0 {
+            coords[p] = (coords[p].to_f64() + 1.0e-5 * d.x).to_f32()
+            coords[p + 1] = (coords[p + 1].to_f64() + 1.0e-5 * d.y).to_f32()
+            coords[p + 2] = (coords[p + 2].to_f64() + 1.0e-5 * d.z).to_f32()
+        }
+    }
+    flats.len()
+}
