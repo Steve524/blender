@@ -732,7 +732,7 @@ static PyObject *_W_11(PyObject *_self, PyObject *_linargs, PyObject *_kwds)
       bool logFalloff = _args.getOpt<bool>("logFalloff", 7, true, &_lock);
       const float dissolveScale = _args.getOpt<float>("dissolveScale", 8, 1.0, &_lock);
       _retval = getPyNone();
-      dissolveSmoke(flags, density, heat, red, green, blue, logFalloff, dissolveScale);
+      dissolveSmoke(flags, density, heat, red, green, blue, speed, logFalloff, dissolveScale);
       _args.check();
     }
     pbFinalizePlugin(parent, "dissolveSmoke", !noTiming);
