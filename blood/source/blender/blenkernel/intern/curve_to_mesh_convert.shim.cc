@@ -599,7 +599,7 @@ static void write_sharp_bezier_edges(const CurvesInfo &curves_info,
   const Span<int> bezier_offsets = profile.bezier_evaluated_offsets();
   foreach_part(
       offsets, false, [&](const blender_curve_to_mesh_Part &part, const IndexRange range) {
-        /* This can also mark the first edge after the ones of a combination, see
+        /* As upstream, this can also mark the first edge after the ones of a combination, see
          * `curve_to_mesh_convert.blood`. That edge can belong to another thread, but no thread
          * writes anything else than true here. */
         const IndexRange edges = OffsetIndices<int>(offsets.edge)[range];
