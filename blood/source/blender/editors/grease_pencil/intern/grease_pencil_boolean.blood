@@ -5,6 +5,7 @@
 // port-of: source/blender/editors/grease_pencil/intern/grease_pencil_boolean.cc@ac0b9665d52d45f6ce35226c18bc4241a39bb805
 // port-uses: source/blender/editors/include/ED_grease_pencil.hh@442cc0f08e6b44fe46f718e6f40ad77a0c5f916b
 // port-uses: source/blender/blenlib/intern/math_geom.cc@18e763eadcaa9fb8e9cdccab7c145f61647707d0
+// port-uses: source/blender/blenlib/BLI_index_mask.hh@338f782132b28a04ee91ac147fcfd1763e30d424
 
 // A heavily modified implementation of the Greiner-Hormann clipping algorithm.
 //

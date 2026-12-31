@@ -6,6 +6,7 @@
 // port-uses: source/blender/editors/grease_pencil/intern/grease_pencil_geom.cc@0c858708801194412fc188b6a089d79923fe87a8
 // port-uses: source/blender/editors/include/ED_grease_pencil.hh@442cc0f08e6b44fe46f718e6f40ad77a0c5f916b
 // port-uses: source/blender/blenlib/intern/math_geom.cc@18e763eadcaa9fb8e9cdccab7c145f61647707d0
+// port-uses: source/blender/blenlib/BLI_index_mask.hh@338f782132b28a04ee91ac147fcfd1763e30d424
 
 // The eraser is a circle, or several rings around the same point if it is soft.
 
