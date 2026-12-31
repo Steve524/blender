@@ -5,7 +5,6 @@
 /* C++ side of `collision.blood`. Finds the colliders and the pairs that may touch, and splits the
  * work over threads. */
 
-#include <atomic>
 #include <cstddef>
 #include <optional>
 
@@ -42,17 +41,16 @@ namespace blender {
 using BloodVec = blender_vec3_V3;
 using BloodVert = blender_mass_spring_Vert;
 using BloodPair = blender_collision_Pair;
+using BloodTouch = blender_collision_Touch;
 using BloodTri = blender_collision_Tri;
 using BloodOverlap = blender_collision_Overlap;
 
 static_assert(sizeof(ClothVertex) == sizeof(BloodVert));
 static_assert(offsetof(ClothVertex, impulse_count) == offsetof(BloodVert, impulse_count));
 static_assert(sizeof(CollPair) == sizeof(BloodPair));
-static_assert(offsetof(CollPair, flag) == offsetof(BloodPair, flag));
-static_assert(offsetof(CollPair, ap1) == offsetof(BloodPair, a));
-static_assert(offsetof(CollPair, bw1) == offsetof(BloodPair, weight_b));
+static_assert(offsetof(CollPair, pb) == offsetof(BloodPair, pb));
+static_assert(offsetof(CollPair, bp1) == offsetof(BloodPair, b));
 static_assert(sizeof(BVHTreeOverlap) == sizeof(BloodOverlap));
-static_assert(COLLISION_IN_FUTURE == 1 << 1 && COLLISION_INACTIVE == 1 << 4);
 static_assert(CLOTH_VERT_FLAG_PINNED == 1);
 
 static BloodVec *vec3_ptr(float (*v)[3])
@@ -386,34 +384,48 @@ static bool cloth_bvh_self_overlap_cb(void *userdata, int index_a, int index_b, 
 /* -------------------------------------------------------------------- */
 /* Simulation. */
 
+/* Pairs per task, `MAX_PAIRS` in Blood. */
+constexpr int64_t PAIRS_PER_CHUNK = 256;
+
+/* The pairs that touch, for each chunk of pairs that may. Many small lists are faster than one, as
+ * the system would have to provide the memory for a large one again in every step. */
+using Touches = Array<Vector<BloodTouch, 0>>;
+
 /* An object that cloth collides with. */
 struct ClothCollider {
   Object *ob;
   CollisionModifierData *collmd;
   BVHTreeOverlap *overlap = nullptr;
   uint overlap_num = 0;
-  Array<CollPair, 0> pairs;
+  Touches touches;
 };
 
-/* Calls `fn(overlap, num, pairs)` in parallel. True if one of the calls is. */
+/* Calls `fn(overlap, num, r_touches, r_touches_num)` for chunks of the pairs in parallel. It returns
+ * how many touch. */
 template<typename Fn>
-static bool parallel_pairs(const BVHTreeOverlap *overlap,
-                           MutableSpan<CollPair> pairs,
-                           const Fn &fn)
+static Touches find_touches(const BVHTreeOverlap *overlap, const int64_t overlap_num, const Fn &fn)
 {
-  std::atomic<bool> collided = false;
-  threading::parallel_for(pairs.index_range(), 64, [&](const IndexRange range) {
-    if (fn(reinterpret_cast<const BloodOverlap *>(overlap) + range.start(),
-           reinterpret_cast<BloodPair *>(pairs.data()) + range.start(),
-           size_t(range.size())))
-    {
-      collided.store(true, std::memory_order_relaxed);
+  Touches touches((overlap_num + PAIRS_PER_CHUNK - 1) / PAIRS_PER_CHUNK);
+  threading::parallel_for(touches.index_range(), 1, [&](const IndexRange range) {
+    BloodTouch buffer[PAIRS_PER_CHUNK];
+    for (const int64_t i : range) {
+      const int64_t start = i * PAIRS_PER_CHUNK;
+      const size_t num = size_t(std::min(PAIRS_PER_CHUNK, overlap_num - start));
+      const uint64_t touches_num = fn(
+          reinterpret_cast<const BloodOverlap *>(overlap) + start, num, buffer, num);
+      touches[i].extend(buffer, int64_t(touches_num));
     }
   });
-  return collided;
+  return touches;
 }
 
-static bool find_object_pairs(ClothModifierData *clmd, ClothCollider &collider)
+static bool is_any(const Touches &touches)
+{
+  return std::any_of(
+      touches.begin(), touches.end(), [](const auto &chunk) { return !chunk.is_empty(); });
+}
+
+static Touches find_object_touches(ClothModifierData *clmd, const ClothCollider &collider)
 {
   Cloth *cloth = clmd->clothObject;
   const CollisionModifierData *collmd = collider.collmd;
@@ -425,11 +437,13 @@ static bool find_object_pairs(ClothModifierData *clmd, ClothCollider &collider)
   const BloodVec *xnew = vec3_ptr(collmd->current_xnew);
   const int num = collmd->mvert_num;
 
-  collider.pairs.reinitialize(collider.overlap_num);
-  return parallel_pairs(
+  return find_touches(
       collider.overlap,
-      collider.pairs,
-      [&](const BloodOverlap *overlap, BloodPair *pairs, const size_t pairs_num) {
+      collider.overlap_num,
+      [&](const BloodOverlap *overlap,
+          const size_t pairs_num,
+          BloodTouch *r_touches,
+          const size_t touches_num) {
         if (clmd->hairdata) {
           return bld_collision_hair_pairs(
               verts_ptr(cloth),
@@ -447,8 +461,8 @@ static bool find_object_pairs(ClothModifierData *clmd, ClothCollider &collider)
               limit,
               culling,
               use_normal,
-              pairs,
-              pairs_num);
+              r_touches,
+              touches_num);
         }
         return bld_collision_cloth_pairs(verts_ptr(cloth),
                                          cloth->mvert_num,
@@ -463,24 +477,23 @@ static bool find_object_pairs(ClothModifierData *clmd, ClothCollider &collider)
                                          limit,
                                          culling,
                                          use_normal,
-                                         pairs,
-                                         pairs_num);
+                                         r_touches,
+                                         touches_num);
       });
 }
 
-/** Calculates the impulses of all pairs with \a fn, and adds them to the vertices. The result doesn't
+/** Calculates the impulses of all \a touches with \a fn, and adds them to the vertices. The result doesn't
  * depend on the number of threads. Returns true if there are any. */
 template<typename Fn>
-static bool add_responses(Cloth *cloth, const int64_t pairs_num, const Fn &fn)
+static bool add_responses(Cloth *cloth, const Touches &touches, const Fn &fn)
 {
-  /* `MAX_PAIRS` and `MAX_PARTS` in Blood. */
-  constexpr int64_t chunk_size = 256;
+  /* `MAX_PARTS` in Blood. */
   constexpr int max_parts = 32;
-  constexpr int64_t pushes_per_chunk = chunk_size * 6;
+  constexpr int64_t pushes_per_chunk = PAIRS_PER_CHUNK * 6;
   /* Do this many chunks at a time, so that their impulses stay in the cache. */
   constexpr int64_t chunks_per_block = 128;
 
-  const int64_t chunks_num = (pairs_num + chunk_size - 1) / chunk_size;
+  const int64_t chunks_num = touches.size();
   const int64_t buffer_size = std::min(chunks_num, chunks_per_block);
   Array<blender_collision_Push, 0> pushes(buffer_size * pushes_per_chunk, NoInitialization());
   Array<blender_collision_Pushes, 0> chunks(buffer_size, blender_collision_Pushes{});
@@ -497,8 +510,7 @@ static bool add_responses(Cloth *cloth, const int64_t pairs_num, const Fn &fn)
     const IndexRange block_chunks(std::min(chunks_per_block, chunks_num - block));
     threading::parallel_for(block_chunks, 1, [&](const IndexRange range) {
       for (const int64_t i : range) {
-        const int64_t start = (block + i) * chunk_size;
-        fn(IndexRange::from_begin_end(start, std::min(start + chunk_size, pairs_num)),
+        fn(touches[block + i].as_span(),
            part_shift,
            pushes.data() + i * pushes_per_chunk,
            size_t(pushes_per_chunk),
@@ -566,8 +578,8 @@ static int resolve_object_pairs(ClothModifierData *clmd,
       p.friction = collider.ob->pd->pdef_cfrict;
       found |= add_responses(
           cloth,
-          collider.pairs.size(),
-          [&](const IndexRange pairs,
+          collider.touches,
+          [&](const Span<BloodTouch> touches,
               const uint32_t part_shift,
               blender_collision_Push *r_pushes,
               const size_t pushes_num,
@@ -578,8 +590,8 @@ static int resolve_object_pairs(ClothModifierData *clmd,
                 cloth->mvert_num,
                 vec3_ptr(collmd->current_v),
                 collmd->mvert_num,
-                reinterpret_cast<const BloodPair *>(collider.pairs.data()) + pairs.start(),
-                pairs.size(),
+                touches.data(),
+                size_t(touches.size()),
                 clmd->hairdata != nullptr,
                 part_shift,
                 r_pushes,
@@ -604,20 +616,24 @@ static std::optional<int> self_collisions(ClothModifierData *clmd,
 {
   Cloth *cloth = clmd->clothObject;
   const float epsilon = clmd->coll_parms->selfepsilon;
-  Array<CollPair, 0> pairs(overlap_num, NoInitialization());
-  const bool collided = parallel_pairs(
-      overlap, pairs, [&](const BloodOverlap *overlap, BloodPair *r_pairs, const size_t num) {
+  const Touches touches = find_touches(
+      overlap,
+      overlap_num,
+      [&](const BloodOverlap *overlap,
+          const size_t pairs_num,
+          BloodTouch *r_touches,
+          const size_t touches_num) {
         return bld_collision_self_pairs(verts_ptr(cloth),
                                         cloth->mvert_num,
                                         reinterpret_cast<const BloodTri *>(cloth->vert_tris),
                                         cloth->primitive_num,
                                         overlap,
-                                        num,
+                                        pairs_num,
                                         epsilon * 2.0f + ALMOST_ZERO,
-                                        r_pairs,
-                                        num);
+                                        r_touches,
+                                        touches_num);
       });
-  if (!collided) {
+  if (!is_any(touches)) {
     return std::nullopt;
   }
 
@@ -630,8 +646,8 @@ static std::optional<int> self_collisions(ClothModifierData *clmd,
   for (int round = 0; round < 2; round++) {
     const bool found = add_responses(
         cloth,
-        pairs.size(),
-        [&](const IndexRange range,
+        touches,
+        [&](const Span<BloodTouch> chunk,
             const uint32_t part_shift,
             blender_collision_Push *r_pushes,
             const size_t pushes_num,
@@ -640,8 +656,8 @@ static std::optional<int> self_collisions(ClothModifierData *clmd,
               &p,
               verts_ptr(cloth),
               cloth->mvert_num,
-              reinterpret_cast<const BloodPair *>(pairs.data()) + range.start(),
-              range.size(),
+              chunk.data(),
+              size_t(chunk.size()),
               part_shift,
               r_pushes,
               pushes_num,
@@ -715,7 +731,8 @@ int cloth_bvh_collision(
     bool collided = false;
     for (ClothCollider &collider : colliders) {
       if (collider.overlap_num && collider.overlap) {
-        collided |= find_object_pairs(clmd, collider);
+        collider.touches = find_object_touches(clmd, collider);
+        collided |= is_any(collider.touches);
       }
     }
     if (collided) {

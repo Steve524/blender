@@ -17,14 +17,24 @@ namespace blender.collision
 /// `ALMOST_ZERO`
 const ALMOST_ZERO: f32 = std.f32.EPSILON
 
-// `CollPair.flag`
-const IN_FUTURE: i32 = 1 << 1
-const INACTIVE: i32 = 1 << 4
-
 /// `CLOTH_VERT_FLAG_PINNED`
 const VERT_PINNED: i32 = 1
 
-/// `CollPair`. Weights are barycentric coordinates of the points that collide.
+/// Two triangles that touch, or an edge of hair and a triangle. Weights are barycentric coordinates of the points
+/// that collide.
+@repr(C)
+@derive(Copy)
+pub struct Touch {
+    /// Direction to push `a` in.
+    normal: blender.vec3.V3
+    distance: f32
+    a: [i32; 3]
+    b: [i32; 3]
+    weight_a: [f32; 3]
+    weight_b: [f32; 3]
+}
+
+/// `CollPair`, only for `c_collider_velocity`.
 @repr(C)
 @derive(Copy)
 pub struct Pair {
@@ -295,19 +305,10 @@ priv fn positive(v: f32) -> f32 {
 // -----------------------------------------------------------------------------
 // Pairs.
 
+/// False if they are too far apart, or have no direction to push in.
 @inline
-priv fn Pair.set(mut pair: Pair, hit: Contact, limit: f32) -> bool {
-    if !(hit.distance <= limit) || !(hit.vec.dot(hit.vec) > ALMOST_ZERO) {
-        pair.flag = INACTIVE
-        return false
-    }
-    pair.pa = hit.a
-    pair.pb = hit.b
-    pair.vector = hit.vec
-    pair.normal = hit.vec.normalized()
-    pair.distance = hit.distance
-    pair.flag = 0
-    true
+priv fn Contact.is_touching(hit: Contact, limit: f32) -> bool {
+    hit.distance <= limit && hit.vec.dot(hit.vec) > ALMOST_ZERO
 }
 
 @inline
@@ -359,7 +360,7 @@ priv struct Response {
 
 /// `stop_factor` is how much of the speed is left for the impulse.
 @inline
-priv fn respond(p: Settings, pair: Pair, speed: blender.vec3.V3, stop_factor: f32, separate_factor: f32) -> Option<Response> {
+priv fn respond(p: Settings, pair: Touch, speed: blender.vec3.V3, stop_factor: f32, separate_factor: f32) -> Option<Response> {
     let speed_n = speed.dot(pair.normal)
     let d = p.min_distance - pair.distance
     let r = Response { speed: speed_n, tangent: blender.vec3.ZERO, friction: 0.0, stop: 0.0, push: 0.0, separate: 0.0 }
@@ -538,7 +539,8 @@ pub fn c_move_object(
     }
 }
 
-/// Finds the contacts of cloth with another object. Returns true if there are any.
+/// Finds the contacts of cloth with another object. Writes those that touch to `r_touches`, in the same
+/// order, and returns how many.
 /// `positions` are of the other object.
 @export("bld_collision_cloth_pairs")
 pub fn c_cloth_pairs(
@@ -550,30 +552,34 @@ pub fn c_cloth_pairs(
     limit: f32,
     culling: bool,
     use_normal: bool,
-    mut r_pairs: [Pair]
-) -> bool {
-    let collided = false
+    mut r_touches: [Touch]
+) -> u64 {
+    let num: u64 = 0
     for i in 0..overlap.len() {
         let tri_a = tris[overlap[i].a.to_u64()]
         let tri_b = other_tris[overlap[i].b.to_u64()]
         let a = cloth_tri(verts, tri_a)
         let b = mesh_tri(positions, tri_b)
         let hit = collide_tris(a, b, culling, use_normal)
-        if r_pairs[i].set(hit, limit) {
-            collided = true
-            r_pairs[i].a = tri_a.v
-            r_pairs[i].b = tri_b.v
-            r_pairs[i].weight_a = barycentric(hit.a, a[0], a[1], a[2])
-            r_pairs[i].weight_b = barycentric(hit.b, b[0], b[1], b[2])
+        if hit.is_touching(limit) {
+            r_touches[num] = Touch {
+                normal: hit.vec.normalized(),
+                distance: hit.distance,
+                a: tri_a.v,
+                b: tri_b.v,
+                weight_a: barycentric(hit.a, a[0], a[1], a[2]),
+                weight_b: barycentric(hit.b, b[0], b[1], b[2]),
+            }
+            num += 1
         }
     }
-    collided
+    num
 }
 
-/// Finds the contacts of cloth with itself.
+/// The same for cloth with itself.
 @export("bld_collision_self_pairs")
-pub fn c_self_pairs(verts: [blender.mass_spring.Vert], tris: [Tri], overlap: [Overlap], limit: f32, mut r_pairs: [Pair]) -> bool {
-    let collided = false
+pub fn c_self_pairs(verts: [blender.mass_spring.Vert], tris: [Tri], overlap: [Overlap], limit: f32, mut r_touches: [Touch]) -> u64 {
+    let num: u64 = 0
     for i in 0..overlap.len() {
         // The math is not symmetric, so make sure the order is stable.
         let swap = overlap[i].a > overlap[i].b
@@ -582,18 +588,22 @@ pub fn c_self_pairs(verts: [blender.mass_spring.Vert], tris: [Tri], overlap: [Ov
         let a = cloth_tri(verts, tri_a)
         let b = cloth_tri(verts, tri_b)
         let hit = collide_tris(a, b, false, false)
-        if r_pairs[i].set(hit, limit) {
-            collided = true
-            r_pairs[i].a = tri_a.v
-            r_pairs[i].b = tri_b.v
-            r_pairs[i].weight_a = barycentric(hit.a, a[0], a[1], a[2])
-            r_pairs[i].weight_b = barycentric(hit.b, b[0], b[1], b[2])
+        if hit.is_touching(limit) {
+            r_touches[num] = Touch {
+                normal: hit.vec.normalized(),
+                distance: hit.distance,
+                a: tri_a.v,
+                b: tri_b.v,
+                weight_a: barycentric(hit.a, a[0], a[1], a[2]),
+                weight_b: barycentric(hit.b, b[0], b[1], b[2]),
+            }
+            num += 1
         }
     }
-    collided
+    num
 }
 
-/// Finds the contacts of hair with another object. Contacts are at `positions`, the start of the step,
+/// The same for hair with another object. Contacts are at `positions`, the start of the step,
 /// but their weights are for `positions_new`.
 @export("bld_collision_hair_pairs")
 pub fn c_hair_pairs(
@@ -606,27 +616,29 @@ pub fn c_hair_pairs(
     limit: f32,
     culling: bool,
     use_normal: bool,
-    mut r_pairs: [Pair]
-) -> bool {
-    let collided = false
+    mut r_touches: [Touch]
+) -> u64 {
+    let num: u64 = 0
     for i in 0..overlap.len() {
         let edge = edges[overlap[i].a.to_u64()]
         let tri = other_tris[overlap[i].b.to_u64()]
         let a = [v3(verts[edge.v[0].to_u64()].tx), v3(verts[edge.v[1].to_u64()].tx)]
         let hit = collide_edge(a, mesh_tri(positions, tri), culling, use_normal)
-        if r_pairs[i].set(hit, limit) {
-            collided = true
+        if hit.is_touching(limit) {
             let b = mesh_tri(positions_new, tri)
             let factor = blender.geom3.line_factor(hit.a, a[0], a[1])
-            r_pairs[i].a[0] = edge.v[0]
-            r_pairs[i].a[1] = edge.v[1]
-            r_pairs[i].b = tri.v
-            r_pairs[i].weight_a[0] = 1.0 - factor
-            r_pairs[i].weight_a[1] = factor
-            r_pairs[i].weight_b = barycentric(hit.b, b[0], b[1], b[2])
+            r_touches[num] = Touch {
+                normal: hit.vec.normalized(),
+                distance: hit.distance,
+                a: [edge.v[0], edge.v[1], 0],
+                b: tri.v,
+                weight_a: [1.0 - factor, factor, 0.0],
+                weight_b: barycentric(hit.b, b[0], b[1], b[2]),
+            }
+            num += 1
         }
     }
-    collided
+    num
 }
 
 // Contacts don't depend on each other until their impulses are added up. So C++ calculates the impulses of
@@ -639,7 +651,7 @@ pub fn c_response(
     p: Settings,
     verts: [blender.mass_spring.Vert],
     velocities: [blender.vec3.V3],
-    pairs: [Pair],
+    pairs: [Touch],
     is_hair: bool,
     part_shift: u32,
     mut r_pushes: [Push],
@@ -648,10 +660,6 @@ pub fn c_response(
     let out = Collector.new(p.clamp)
     let corners: u64 = if is_hair { 2 } else { 3 }
     for i in 0..pairs.len() {
-        // Only static collisions.
-        if (pairs[i].flag & (IN_FUTURE | INACTIVE)) != 0 {
-            continue
-        }
         let pair = pairs[i]
         let tv1 = v3(verts[pair.a[0].to_u64()].tv)
         let tv2 = v3(verts[pair.a[1].to_u64()].tv)
@@ -681,16 +689,13 @@ pub fn c_response(
 pub fn c_self_response(
     p: Settings,
     verts: [blender.mass_spring.Vert],
-    pairs: [Pair],
+    pairs: [Touch],
     part_shift: u32,
     mut r_pushes: [Push],
     mut result: Pushes
 ) {
     let out = Collector.new(p.clamp)
     for i in 0..pairs.len() {
-        if (pairs[i].flag & (IN_FUTURE | INACTIVE)) != 0 {
-            continue
-        }
         let pair = pairs[i]
         let speed_a = on_tri(
             v3(verts[pair.a[0].to_u64()].tv), v3(verts[pair.a[1].to_u64()].tv), v3(verts[pair.a[2].to_u64()].tv), pair.weight_a
