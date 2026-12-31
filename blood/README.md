@@ -17,6 +17,9 @@ in the shim wherever one exists, so no `CMakeLists.txt` needs editing to add a p
 
 `-DWITH_BLOOD=OFF` builds the original C++. `tools/blood/compare.py` compares the two.
 
+One file isn't a port: `scripts/startup/blood_fast_cores.py`. On Windows it asks for the fast cores when Blender runs
+without a window, because Windows may keep it on the slow ones, which made renders take twice as long.
+
 ## Get upstream changes
 
 About 17 upstream commits a week change a file that has a port. A port doesn't change by itself, so make the
