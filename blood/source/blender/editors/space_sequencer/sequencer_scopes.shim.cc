@@ -86,7 +86,7 @@ void ScopeHistogram::calc_from_ibuf(const ImBuf *ibuf,
         return res;
       });
 
-  bld_sequencer_scopes_largest(&data.data()->x, data.size() * 3, max_value, 3);
+  bld_sequencer_scopes_largest(&data.data()->x, data.size() * 3, &max_value.x, 3);
 }
 
 }  // namespace blender::ed::vse
