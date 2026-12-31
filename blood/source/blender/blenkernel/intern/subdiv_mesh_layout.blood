@@ -65,12 +65,14 @@ priv struct Base {
     inner_edge_offsets: [i32]
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn Base.size(b: Base, face: u64) -> i32 {
     b.offsets[face + 1] - b.offsets[face]
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn Base.corner(b: Base, face: u64, corner: i32) -> u64 {
     (b.offsets[face] + corner).to_u64()
 }
@@ -91,7 +93,8 @@ priv struct Side {
     step: i32
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn Base.side(b: Base, face: u64, corner: i32, g: Grid) -> Side {
     let c = b.corner(face, corner)
     let vert = b.corner_verts[c]
@@ -104,7 +107,8 @@ priv fn Base.side(b: Base, face: u64, corner: i32, g: Grid) -> Side {
 }
 
 /// The same for the edge before the corner, from its end. That is the one that touches the corner.
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn Base.side_before(b: Base, face: u64, corner: i32, g: Grid) -> Side {
     let prev = if corner == 0 { b.size(face) - 1 } else { corner - 1 }
     let c = b.corner(face, prev)
@@ -224,7 +228,8 @@ priv fn ngon_edges(b: Base, face: u64, mut edges: [[i32; 2]], mut w: EdgeWriter)
 }
 
 /// The edge before the corner, in the direction that starts at the vertex of the corner.
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn Base.side_touching(b: Base, face: u64, corner: i32, g: Grid) -> Side {
     let prev = if corner == 0 { b.size(face) - 1 } else { corner - 1 }
     let vert = b.corner_verts[b.corner(face, corner)]
@@ -257,24 +262,35 @@ priv struct Quad {
     v: f32
 }
 
-@inline
+@inline(always)
+@overflow(wrap)
+priv fn write_rotated(mut to: [i32], values: [i32; 4], rotation: u64) {
+    to[0] = values[0 - rotation & 3]
+    to[1] = values[1 - rotation & 3]
+    to[2] = values[2 - rotation & 3]
+    to[3] = values[3 - rotation & 3]
+}
+
+@inline(always)
+priv fn write_coords(mut to: [Coord], q: Quad, step: f32) {
+    to[0] = Coord { face: q.ptex_face, u: q.u, v: q.v }
+    to[1] = Coord { face: q.ptex_face, u: q.u + step, v: q.v }
+    to[2] = Coord { face: q.ptex_face, u: q.u + step, v: q.v + step }
+    to[3] = Coord { face: q.ptex_face, u: q.u, v: q.v + step }
+}
+
+@inline(always)
+@overflow(wrap)
 priv fn Writer.add(mut w: Writer, q: Quad, step: f32, mut verts: [i32], mut edges: [i32], mut coords: [Coord], mut base_corners: [i32]) {
     let at = w.face * 4
     if verts.len() != 0 {
-        for i in 0..4 {
-            verts[at + i] = q.verts[i + 4 - q.rotation & 3]
-        }
+        write_rotated(mut verts[at..at + 4], q.verts, q.rotation)
     }
     if edges.len() != 0 {
-        for i in 0..4 {
-            edges[at + i] = q.edges[i + 4 - q.rotation & 3]
-        }
+        write_rotated(mut edges[at..at + 4], q.edges, q.rotation)
     }
     if coords.len() != 0 {
-        coords[at] = Coord { face: q.ptex_face, u: q.u, v: q.v }
-        coords[at + 1] = Coord { face: q.ptex_face, u: q.u + step, v: q.v }
-        coords[at + 2] = Coord { face: q.ptex_face, u: q.u + step, v: q.v + step }
-        coords[at + 3] = Coord { face: q.ptex_face, u: q.u, v: q.v + step }
+        write_coords(mut coords[at..at + 4], q, step)
     }
     if base_corners.len() != 0 {
         base_corners[w.face] = q.base_corner
@@ -283,7 +299,7 @@ priv fn Writer.add(mut w: Writer, q: Quad, step: f32, mut verts: [i32], mut edge
 }
 
 /// The quarter of a face.
-@inline
+@inline(always)
 priv fn quadrant(u: f32, v: f32, step: f32) -> i32 {
     if u + step <= 0.5 && v + step <= 0.5 {
         0
@@ -296,6 +312,7 @@ priv fn quadrant(u: f32, v: f32, step: f32) -> i32 {
     }
 }
 
+@overflow(wrap)
 priv fn quad_faces(b: Base, face: u64, ptex_face: i32, mut w: Writer, mut verts: [i32], mut edges: [i32], mut coords: [Coord], mut base_corners: [i32]) {
     let g = b.grid(face)
     let step = g.step
@@ -365,6 +382,7 @@ priv fn quad_faces(b: Base, face: u64, ptex_face: i32, mut w: Writer, mut verts:
     }
 }
 
+@overflow(wrap)
 priv fn ngon_faces(b: Base, face: u64, ptex_face: i32, mut w: Writer, mut verts: [i32], mut edges: [i32], mut coords: [Coord], mut base_corners: [i32]) {
     let g = b.grid(face)
     let step = g.step
@@ -550,6 +568,7 @@ pub fn c_offsets(resolution: i32, offsets: [i32], mut r_verts: [i32], mut r_edge
 
 /// The locations of the vertices inside of faces.
 @export("bld_subdiv_mesh_layout_inner_coords")
+@overflow(wrap)
 pub fn c_inner_coords(resolution: i32, offsets: [i32], ptex_offsets: [i32], first: u64, last: u64, mut r_coords: [Coord]) {
     let at: u64 = 0
     for face in first..last {
