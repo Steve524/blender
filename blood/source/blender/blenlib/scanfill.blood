@@ -1,0 +1,139 @@
+// SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-uses: source/blender/blenlib/intern/scanfill.cc@52421ca0c6d187e7c23222f02ae0a75f9c9f8769
+// port-uses: source/blender/blenlib/BLI_scanfill.hh@5d6294b074abf340dce95decc1d1f2bc09da3dd9
+
+// The vertices and edges of a `ScanFillContext`, for `scanfill_utils.blood`. The filling itself is in C++, where it is
+// faster.
+//
+// `scanfill_arrays.hh` copies the caller's linked lists into arrays, and applies the result to them.
+// Links and vertices are array indices here.
+
+namespace blender.scanfill
+
+const NONE: u32 = 0xffffffff
+pub const POLY_UNSET: u16 = 0xffff
+
+/// Status of a new vertex.
+pub const VERT_NEW: u8 = 0
+/// Status of a new edge.
+const EDGE_NEW: u8 = 0
+
+@repr(C)
+@derive(Copy)
+pub struct FillVert {
+    pub co: [f32; 3]
+    /// 2D projection of the location.
+    pub x: f32
+    pub y: f32
+    /// For a vertex of a zero length edge, the vertex to use instead.
+    pub merge: u32
+    pub next: u32
+    pub prev: u32
+    pub poly_nr: u16
+    /// Number of edges using this vertex.
+    pub edge_count: u8
+    pub f: u8
+    pub user_flag: u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct FillEdge {
+    pub v1: u32
+    pub v2: u32
+    pub next: u32
+    pub prev: u32
+    pub poly_nr: u16
+    pub f: u8
+    pub user_flag: u8
+}
+
+/// A double linked list through the `next` and `prev` of vertices or edges.
+@repr(C)
+@derive(Copy)
+pub struct FillList {
+    pub first: u32
+    pub last: u32
+}
+
+// -----------------------------------------------------------------------------
+// Edge lists, the steps match `BLI_listbase`.
+
+pub fn edges_append(mut edges: Vec<FillEdge>, mut list: FillList, e: u32) {
+    edges[e.to_u64()].next = NONE
+    edges[e.to_u64()].prev = list.last
+    if list.last != NONE {
+        edges[list.last.to_u64()].next = e
+    }
+    if list.first == NONE {
+        list.first = e
+    }
+    list.last = e
+}
+
+pub fn edges_remove(mut edges: Vec<FillEdge>, mut list: FillList, e: u32) {
+    let link = edges[e.to_u64()]
+    if link.next != NONE {
+        edges[link.next.to_u64()].prev = link.prev
+    }
+    if link.prev != NONE {
+        edges[link.prev.to_u64()].next = link.next
+    }
+    if list.last == e {
+        list.last = link.prev
+    }
+    if list.first == e {
+        list.first = link.next
+    }
+}
+
+pub fn edges_insert_after(mut edges: Vec<FillEdge>, mut list: FillList, prev: u32, e: u32) {
+    if list.last == prev {
+        list.last = e
+    }
+    let next = edges[prev.to_u64()].next
+    edges[e.to_u64()].next = next
+    edges[e.to_u64()].prev = prev
+    edges[prev.to_u64()].next = e
+    if next != NONE {
+        edges[next.to_u64()].prev = e
+    }
+}
+
+pub fn verts_append(mut verts: [FillVert], mut list: FillList, v: u32) {
+    verts[v.to_u64()].next = NONE
+    verts[v.to_u64()].prev = list.last
+    if list.last != NONE {
+        verts[list.last.to_u64()].next = v
+    }
+    if list.first == NONE {
+        list.first = v
+    }
+    list.last = v
+}
+
+pub fn verts_remove(mut verts: [FillVert], mut list: FillList, v: u32) {
+    let link = verts[v.to_u64()]
+    if link.next != NONE {
+        verts[link.next.to_u64()].prev = link.prev
+    }
+    if link.prev != NONE {
+        verts[link.prev.to_u64()].next = link.next
+    }
+    if list.last == v {
+        list.last = link.prev
+    }
+    if list.first == v {
+        list.first = link.next
+    }
+}
+
+/// Adds an edge that isn't in a list yet.
+pub fn edge_new(mut edges: Vec<FillEdge>, v1: u32, v2: u32, poly_nr: u16) -> u32 {
+    let e = edges.len().to_u32()
+    edges.push(FillEdge { v1, v2, next: NONE, prev: NONE, poly_nr, f: EDGE_NEW, user_flag: 0 })
+    e
+}

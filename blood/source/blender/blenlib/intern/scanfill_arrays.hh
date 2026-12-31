@@ -4,8 +4,7 @@
 
 #pragma once
 
-/* Copies the linked lists of a #ScanFillContext to arrays for `scanfill.blood` and
- * `scanfill_utils.blood`, and back. */
+/* Copies the linked lists of a #ScanFillContext to arrays for `scanfill_utils.blood`, and back. */
 
 #include <cstring>
 
