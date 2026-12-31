@@ -1,0 +1,50 @@
+// SPDX-FileCopyrightText: 2009-2016 Jörg Müller
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// port-of: extern/audaspace/src/respec/Mixer.cpp@15872fbcff2b10dbd31375477892ed4dd43e816f
+// port-uses: extern/audaspace/include/respec/Mixer.h@9880d5fdcae942704051073810ae501caf4556e1
+
+/// Loops over samples that many parts of the audio library need.
+namespace blender.aud_mixer
+
+/// Adds samples to others, times a volume that goes from one to another one.
+@export("bld_aud_mix_ramp")
+pub fn mix_ramp(samples: [f32], channels: u64, volume_from: f32, volume_to: f32, mut out: [f32]) {
+    let length = out.len() / channels
+    let total = length.to_i32().to_f32()
+    if channels == 1 {
+        let from = samples[..length]
+        for i in 0..length {
+            let x = i.to_i32().to_f32() / total
+            out[i] += from[i] * (volume_from * (1.0 - x) + volume_to * x)
+        }
+        return
+    }
+    if channels == 2 {
+        let from = samples[..length * 2]
+        for i in 0..length {
+            let x = i.to_i32().to_f32() / total
+            let volume = volume_from * (1.0 - x) + volume_to * x
+            out[2 * i] += from[2 * i] * volume
+            out[2 * i + 1] += from[2 * i + 1] * volume
+        }
+        return
+    }
+    for i in 0..length {
+        let x = i.to_i32().to_f32() / total
+        let volume = volume_from * (1.0 - x) + volume_to * x
+        let from = samples[i * channels..(i + 1) * channels]
+        for c in 0..channels {
+            out[i * channels + c] += from[c] * volume
+        }
+    }
+}
+
+/// Multiplies samples with a volume.
+@export("bld_aud_scale")
+pub fn scale(volume: f32, mut samples: [f32]) {
+    for i in 0..samples.len() {
+        samples[i] = samples[i] * volume
+    }
+}
