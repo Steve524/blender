@@ -142,8 +142,8 @@ void blood_foreach_strokes(const IndexMask &mask,
   &(curve).mapping, \
       reinterpret_cast<const blender_mod_grease_pencil_CurvePoint *>((curve).table.data()), \
       size_t((curve).table.size())
-/* As bytes, for calls that get the flags of all strokes many times. Blood checks a slice of `bool` in
- * each call. */
+/* As bytes, for calls that get the flags of all strokes many times. Blood checks every `bool` of a
+ * slice in each call. */
 #define BLOOD_FLAGS(span) \
   reinterpret_cast<const uint8_t *>((span).data()), size_t((span).size())
 #define BLOOD_COLORS(span) blood_colors((span).data()), size_t((span).size())
