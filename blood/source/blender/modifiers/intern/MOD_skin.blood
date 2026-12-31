@@ -1,0 +1,857 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/modifiers/intern/MOD_skin.cc@477cbaa68489af3e61277fc7eb5a86f7276d570a
+// port-uses: source/blender/bmesh/intern/bmesh_polygon.cc@e995f0d0f0f16dc9f922afec1136ccdc54e3db2e
+
+// Implementation based in part off the paper "B-Mesh: A Fast Modeling System for Base Meshes of 3D
+// Articulated Shapes" (Zhongping Ji, Ligang Liu, Yigang Wang). See `MOD_skin.cc` for what differs.
+//
+// Every vertex with one or two edges gets a frame: four corners around it. Neighboring frames are
+// connected with four quads. Vertices with more edges are branches, where a convex hull connects
+// the frames around it.
+//
+// The C++ side owns the `BMesh`: it makes the hulls and changes the topology. Everything that is
+// decided from positions is here.
+
+namespace blender.skin
+
+const CAP_START: i32 = 1
+const CAP_END: i32 = 2
+const SEAM_FRAME: i32 = 4
+const FLIP_NORMAL: i32 = 8
+
+/// Four corners around a vertex. Each can be merged into the corner of another frame.
+@repr(C)
+@derive(Copy)
+pub struct Frame {
+    pub co: [blender.mod_math.V3; 4]
+    /// The index of the other frame (two for each vertex), or -1.
+    pub merge_frame: [i32; 4]
+    pub merge_corner: [i32; 4]
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Node {
+    pub frames: [Frame; 2]
+    /// Zero for branches.
+    pub frames_num: i32
+    pub flag: i32
+    /// Used for hulling a loop seam.
+    pub seam_edges: [i32; 2]
+}
+
+/// The edges of every vertex.
+@derive(Copy)
+priv struct EdgeMap {
+    offsets: [i32]
+    indices: [i32]
+}
+
+@inline(always)
+priv fn EdgeMap.of(m: EdgeMap, v: i32) -> [i32] from { m } {
+    m.indices[m.offsets[v.to_u64()].to_u64()..m.offsets[v.to_u64() + 1].to_u64()]
+}
+
+@inline(always)
+priv fn EdgeMap.count(m: EdgeMap, v: i32) -> i32 { m.offsets[v.to_u64() + 1] - m.offsets[v.to_u64()] }
+
+@inline(always)
+priv fn other_vert(e: blender.mod_math.Edge, v: i32) -> i32 { if e.a == v { e.b } else { e.a } }
+
+/// The rows are the direction of the edge, and two more at a right angle.
+@derive(Copy)
+priv struct Mat {
+    x: blender.mod_math.V3
+    y: blender.mod_math.V3
+    z: blender.mod_math.V3
+}
+
+@derive(Copy)
+priv struct EdgeMat {
+    mat: Mat
+    /// The vertex that the edge is pointing away from.
+    origin: i32
+}
+
+/// The average of a radius.
+@inline(always)
+priv fn half(v: blender.mod_math.V2) -> f32 { (v.x + v.y) * 0.5 }
+
+const ZERO_MAT: Mat = Mat { x: blender.mod_math.ZERO, y: blender.mod_math.ZERO, z: blender.mod_math.ZERO }
+
+const EMPTY_FRAME: Frame = Frame {
+    co: [blender.mod_math.ZERO, blender.mod_math.ZERO, blender.mod_math.ZERO, blender.mod_math.ZERO],
+    merge_frame: [-1, -1, -1, -1],
+    merge_corner: [0, 0, 0, 0],
+}
+
+// Input subdivision.
+
+const SUBDIVISIONS_MAX: i32 = 128
+
+/// The number of subdivisions of an edge. If both ends are branches, at least two frames are
+/// required between them, so that no frame is shared by two hulls.
+priv fn edge_subdivisions(positions: [blender.mod_math.V3], radius: [blender.mod_math.V2], loose: [u8], edge: blender.mod_math.Edge, degree: Vec<i32>) -> i32 {
+    let a = edge.a.to_u64()
+    let b = edge.b.to_u64()
+    let branch_a = degree[a] > 2
+    let branch_b = degree[b] > 2
+    let both = branch_a && branch_b
+    if (branch_a && loose[a] != 0) || (branch_b && loose[b] != 0) {
+        return if both { 2 } else { 0 }
+    }
+    let num: i32 = 0
+    let avg_radius = half(radius[a]) + half(radius[b])
+    if avg_radius != 0.0 {
+        let n = positions[a].sub(positions[b]).length() / avg_radius
+        num = if n < 128.0 { n.to_i32() } else { SUBDIVISIONS_MAX }
+    }
+    if num < 2 && both { 2 } else { num }
+}
+
+/// Returns the total.
+pub fn count_subdivisions(positions: [blender.mod_math.V3], radius: [blender.mod_math.V2], loose: [u8], edges: [blender.mod_math.Edge], mut subdivisions: [i32]) -> i32 {
+    let degree: Vec<i32> = Vec.filled(positions.len(), 0)
+    for e in edges {
+        degree[e.a.to_u64()] += 1
+        degree[e.b.to_u64()] += 1
+    }
+    let total: i32 = 0
+    for i in 0..edges.len() {
+        let n = edge_subdivisions(positions, radius, loose, edges[i], degree)
+        subdivisions[i] = n
+        total += n
+    }
+    total
+}
+
+/// Adds the new vertices after the original ones. `factors` is where they are on their edge.
+pub fn subdivide(
+    edges: [blender.mod_math.Edge],
+    subdivisions: [i32],
+    orig_radius: [blender.mod_math.V2],
+    mut positions: [blender.mod_math.V3],
+    mut radius: [blender.mod_math.V2],
+    mut r_edges: [blender.mod_math.Edge],
+    mut factors: [f32]
+) needs { blender.libm.F32 } {
+    let verts_num = orig_radius.len()
+    let v: u64 = 0
+    let at: u64 = 0
+    for i in 0..edges.len() {
+        let edge = edges[i]
+        let a = edge.a.to_u64()
+        let b = edge.b.to_u64()
+        let ratio = half(radius[b]) / half(radius[a])
+        // Not finite when the skin is scaled to zero.
+        ratio = if ratio.is_finite() { (ratio + 1.0) / 2.0 } else { 1.0 }
+        let prev = edge.a
+        for j in 0..subdivisions[i] {
+            let r = (j + 1).to_f32() / (subdivisions[i] + 1).to_f32()
+            let t = blender.libm.F32.pow(r, ratio)
+            let s = 1.0 - t
+            positions[verts_num + v] = positions[a].lerp(positions[b], t)
+            radius[verts_num + v] = blender.mod_math.V2 {
+                x: s * orig_radius[a].x + t * orig_radius[b].x,
+                y: s * orig_radius[a].y + t * orig_radius[b].y,
+            }
+            factors[v] = t
+            let here = (verts_num + v).to_i32()
+            r_edges[at] = blender.mod_math.Edge { a: prev, b: here }
+            prev = here
+            v += 1
+            at += 1
+        }
+        r_edges[at] = blender.mod_math.Edge { a: prev, b: edge.b }
+        at += 1
+    }
+}
+
+// Edge matrices.
+
+priv fn edge_mat(a: blender.mod_math.V3, b: blender.mod_math.V3) -> Mat {
+    let up = blender.mod_math.V3 { x: 0.0, y: 0.0, z: 1.0 }
+    let x = b.sub(a).normalized()
+    let d = x.dot(up)
+    if d > -1.0 + blender.mod_math.FLT_EPSILON && d < 1.0 - blender.mod_math.FLT_EPSILON {
+        let y = up.cross(x).normalized()
+        Mat { x, y, z: x.cross(y).normalized() }
+    } else {
+        Mat { x, y: blender.mod_math.V3 { x: 1.0, y: 0.0, z: 0.0 }, z: blender.mod_math.V3 { x: 0.0, y: 1.0, z: 0.0 } }
+    }
+}
+
+/// If the root vertex is interior in an open chain, finds one of the endpoints of the chain.
+priv fn chain_start(start: i32, map: EdgeMap, edges: [blender.mod_math.Edge]) -> i32 {
+    if map.count(start) != 2 {
+        return start
+    }
+    let v = start
+    let e = map.of(start)[0]
+    loop {
+        let next = other_vert(edges[e.to_u64()], v)
+        if next == start {
+            return start
+        }
+        if map.count(next) != 2 {
+            return next
+        }
+        let around = map.of(next)
+        e = if around[0] == e { around[1] } else { around[0] }
+        v = next
+    }
+}
+
+@derive(Copy)
+priv struct Todo {
+    mat: Mat
+    parent: i32
+    e: i32
+}
+
+/// Turns the frame of the last edge along with the direction, starting at the roots.
+/// Returns false if there is no valid root.
+priv fn build_edge_mats(positions: [blender.mod_math.V3], roots: [u8], edges: [blender.mod_math.Edge], map: EdgeMap, mut mats: Vec<EdgeMat>) -> bool needs { blender.libm.F32 } {
+    let stack: Vec<Todo> = []
+    let has_root = false
+    for v in 0..roots.len() {
+        if roots[v] == 0 {
+            continue
+        }
+        if map.count(v.to_i32()) >= 1 {
+            // An open chain is only traversed from one end. Going both ways from the root can cause
+            // degenerate geometry. See #66963.
+            let start = chain_start(v.to_i32(), map, edges)
+            for e in map.of(start) {
+                let other = other_vert(edges[e.to_u64()], start)
+                stack.push(Todo { mat: edge_mat(positions[start.to_u64()], positions[other.to_u64()]), parent: start, e })
+            }
+            has_root = true
+        } else if edges.len() == 0 {
+            // Only vertices is valid too.
+            has_root = true
+            break
+        }
+    }
+
+    let visited: Vec<bool> = Vec.filled(edges.len(), false)
+    while stack.len() > 0 {
+        let item = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        let e = item.e.to_u64()
+        if visited[e] {
+            continue
+        }
+        visited[e] = true
+        let v = other_vert(edges[e], item.parent)
+        let a = positions[item.parent.to_u64()]
+        let b = positions[v.to_u64()]
+        let mat = ZERO_MAT
+        if map.count(item.parent) > 2 {
+            // Start a new chain at a branch.
+            mat = edge_mat(a, b)
+        } else {
+            let x = b.sub(a).normalized()
+            let angle = blender.mod_math.angle_normalized(item.mat.x, x)
+            let axis = item.mat.x.cross(x).normalized()
+            mat = Mat {
+                x,
+                y: blender.mod_math.rotate_normalized(item.mat.y, axis, angle),
+                z: blender.mod_math.rotate_normalized(item.mat.z, axis, angle),
+            }
+        }
+        mats[e] = EdgeMat { mat, origin: item.parent }
+        for next in map.of(v) {
+            stack.push(Todo { mat, parent: v, e: next })
+        }
+    }
+    has_root
+}
+
+// Frames.
+
+priv fn make_frame(co: blender.mod_math.V3, radius: blender.mod_math.V2, mat: Mat, offset: f32) -> Frame {
+    let ry = mat.y.scale(radius.x)
+    let rz = mat.z.scale(radius.y)
+    let rx = mat.x.scale(offset)
+    let f = EMPTY_FRAME
+    f.co[3] = co.add(ry).add(rz).add(rx)
+    f.co[2] = co.sub(ry).add(rz).add(rx)
+    f.co[1] = co.sub(ry).sub(rz).add(rx)
+    f.co[0] = co.add(ry).sub(rz).add(rx)
+    f
+}
+
+/// The matrix of an edge, pointing away from `v`.
+priv fn away_from(e: EdgeMat, v: i32) -> Mat { if e.origin != v { Mat { x: e.mat.x.neg(), ..e.mat } } else { e.mat } }
+
+priv fn end_node(co: blender.mod_math.V3, radius: blender.mod_math.V2, v: i32, map: EdgeMap, mats: Vec<EdgeMat>, mut node: Node) {
+    if map.count(v) == 0 {
+        // For solitary nodes, just build a box (two frames).
+        let avg = half(radius)
+        let mat = Mat {
+            x: blender.mod_math.V3 { x: 0.0, y: 0.0, z: 1.0 },
+            y: blender.mod_math.V3 { x: 1.0, y: 0.0, z: 0.0 },
+            z: blender.mod_math.V3 { x: 0.0, y: 1.0, z: 0.0 },
+        }
+        node.frames_num = 2
+        node.flag = CAP_START | CAP_END
+        node.frames[0] = make_frame(co, radius, mat, avg)
+        node.frames[1] = make_frame(co, radius, mat, -avg)
+        return
+    }
+    let mat = away_from(mats[map.of(v)[0].to_u64()], v)
+    let f = make_frame(co, radius, mat, 0.0)
+    node.frames_num = 1
+    node.flag = CAP_START
+    node.frames[0] = f
+    // The cap might have to be flipped.
+    if mat.x.dot(blender.mod_math.normal_quad(f.co[0], f.co[1], f.co[2], f.co[3])) < 0.0 {
+        node.flag = CAP_START | FLIP_NORMAL
+    }
+}
+
+priv fn connection_node(co: blender.mod_math.V3, radius: blender.mod_math.V2, v: i32, map: EdgeMap, mats: Vec<EdgeMat>, mut node: Node) needs { blender.libm.F32 } {
+    let e = map.of(v)
+    let e1 = mats[e[0].to_u64()]
+    let e2 = mats[e[1].to_u64()]
+    if (e1.origin == v) == (e2.origin == v) {
+        // A seam. Two frames avoid twisting.
+        let avg = half(radius)
+        node.frames_num = 2
+        node.flag = SEAM_FRAME
+        node.frames[0] = make_frame(co, radius, away_from(e1, v), avg)
+        node.frames[1] = make_frame(co, radius, away_from(e2, v), avg)
+        node.seam_edges = [e[0], e[1]]
+        return
+    }
+    let into = if e1.origin != v { e1.mat } else { e2.mat }
+    let out = if e1.origin != v { e2.mat } else { e1.mat }
+    // Rotate the frame half way.
+    let angle = blender.mod_math.angle_normalized(into.x, out.x) / 2.0
+    let axis = into.x.cross(out.x).normalized()
+    let mat = Mat {
+        x: into.x,
+        y: blender.mod_math.rotate_normalized(into.y, axis, angle),
+        z: blender.mod_math.rotate_normalized(into.z, axis, angle),
+    }
+    node.frames_num = 1
+    node.frames[0] = make_frame(co, radius, mat, 0.0)
+}
+
+/// The average of two side lengths.
+priv fn Frame.side_length(f: Frame) -> f32 { (f.co[0].sub(f.co[1]).length() + f.co[1].sub(f.co[2]).length()) * 0.5 }
+
+/// Merges corners of the frames around a branch that are close to each other.
+priv fn merge_corners(around: Vec<i32>, mut nodes: [Node], mut is_target: Vec<bool>) {
+    for i in 0..around.len() {
+        let fi = around[i]
+        let a = nodes[(fi / 2).to_u64()].frames[(fi % 2).to_u64()]
+        // Corners move, but these are measured before that.
+        let side_a = a.side_length()
+        for j in 0u64..4 {
+            // The target of a merge can't be merged itself.
+            if a.merge_frame[j] != -1 {
+                continue
+            }
+            for k in i + 1..around.len() {
+                let fk = around[k]
+                let b = nodes[(fk / 2).to_u64()].frames[(fk % 2).to_u64()]
+                let threshold = blender.mod_math.min_ff(side_a, b.side_length()) / 2.0
+                for l in 0u64..4 {
+                    if b.merge_frame[l] != -1 || is_target[fk.to_u64() * 4 + l] {
+                        continue
+                    }
+                    if a.co[j].sub(b.co[l]).length() < threshold {
+                        let mid = a.co[j].mid(b.co[l])
+                        a.co[j] = mid
+                        b.co[l] = mid
+                        b.merge_frame[l] = fi
+                        b.merge_corner[l] = j.to_i32()
+                        nodes[(fk / 2).to_u64()].frames[(fk % 2).to_u64()] = b
+                        is_target[fi.to_u64() * 4 + j] = true
+                        break
+                    }
+                }
+            }
+        }
+        nodes[(fi / 2).to_u64()].frames[(fi % 2).to_u64()] = a
+    }
+}
+
+/// Fills in the frames of all vertices. Returns false if there is no valid root.
+pub fn build_nodes(
+    positions: [blender.mod_math.V3],
+    radius: [blender.mod_math.V2],
+    roots: [u8],
+    edges: [blender.mod_math.Edge],
+    map_offsets: [i32],
+    map_indices: [i32],
+    mut nodes: [Node]
+) -> bool needs { blender.libm.F32 } {
+    let map = EdgeMap { offsets: map_offsets, indices: map_indices }
+    let mats: Vec<EdgeMat> = Vec.filled(edges.len(), EdgeMat { mat: ZERO_MAT, origin: 0 })
+    let has_root = build_edge_mats(positions, roots, edges, map, mut mats)
+    for i in 0..nodes.len() {
+        let v = i.to_i32()
+        let node = Node { frames: [EMPTY_FRAME, EMPTY_FRAME], frames_num: 0, flag: 0, seam_edges: [-1, -1] }
+        let count = map.count(v)
+        if count <= 1 {
+            end_node(positions[i], radius[i], v, map, mats, mut node)
+        } else if count == 2 {
+            connection_node(positions[i], radius[i], v, map, mats, mut node)
+        }
+        nodes[i] = node
+    }
+
+    let is_target: Vec<bool> = Vec.filled(nodes.len() * 8, false)
+    let around: Vec<i32> = []
+    for i in 0..nodes.len() {
+        if nodes[i].frames_num != 0 {
+            continue
+        }
+        around.clear()
+        for e in map.of(i.to_i32()) {
+            let other = other_vert(edges[e.to_u64()], i.to_i32())
+            if nodes[other.to_u64()].frames_num != 0 {
+                around.push(other * 2)
+            }
+        }
+        merge_corners(around, mut nodes, mut is_target)
+    }
+    has_root
+}
+
+// Output.
+
+/// Chooses from the eight ways to bridge two quads the one with the shortest edges.
+pub fn bridge_order(a: [blender.mod_math.V3], b: [blender.mod_math.V3]) -> [i32; 4] {
+    let best: [i32; 4] = [0, 1, 2, 3]
+    let shortest = blender.mod_math.FLT_MAX
+    for i in 0i32..8 {
+        let order: [i32; 4] = [0, 0, 0, 0]
+        let len: f32 = 0.0
+        for j in 0i32..4 {
+            let k = (j + i) % 4
+            let other = if i < 4 { k } else { 3 - k }
+            order[j.to_u64()] = other
+            len += a[j.to_u64()].sub(b[other.to_u64()]).len_squared()
+        }
+        if len < shortest {
+            shortest = len
+            best = order
+        }
+    }
+    best
+}
+
+/// Corner numbers of a quad: `vertex * 8 + frame * 4 + corner`.
+@repr(C)
+@derive(Copy)
+pub struct Quad {
+    pub corners: [i32; 4]
+}
+
+@inline(always)
+priv fn mid4(a: blender.mod_math.V3, b: blender.mod_math.V3, c: blender.mod_math.V3, d: blender.mod_math.V3) -> blender.mod_math.V3 {
+    let s = a.add(b).add(c).add(d)
+    blender.mod_math.V3 { x: s.x / 4.0, y: s.y / 4.0, z: s.z / 4.0 }
+}
+
+/// Connects two frames with four quads. `order` is for the corners of the second one.
+priv fn connect(positions: [blender.mod_math.V3], first: i32, second: i32, order: [i32; 4], mut quads: [Quad], mut at: u64) {
+    let q: [Quad; 4] = [Quad { corners: [0, 0, 0, 0] }; 4]
+    let centers: [blender.mod_math.V3; 4] = [blender.mod_math.ZERO; 4]
+    for i in 0u64..4 {
+        let j = (i + 1) % 4
+        q[i] = Quad { corners: [second + order[i], second + order[j], first + j.to_i32(), first + i.to_i32()] }
+        let c = q[i].corners
+        centers[i] = mid4(positions[c[0].to_u64()], positions[c[1].to_u64()], positions[c[2].to_u64()], positions[c[3].to_u64()])
+    }
+    let center = mid4(centers[0], centers[1], centers[2], centers[3])
+    // All faces together decide if they have to be flipped.
+    let d: f32 = 0.0
+    for i in 0u64..4 {
+        let c = q[i].corners
+        let n = blender.mod_math.normal_quad(
+            positions[c[0].to_u64()],
+            positions[c[1].to_u64()],
+            positions[c[2].to_u64()],
+            positions[c[3].to_u64()]
+        )
+        d += n.dot(center.sub(centers[i]))
+    }
+    for i in 0u64..4 {
+        let c = q[i].corners
+        quads[at] = if d > 0.0 { Quad { corners: [c[3], c[2], c[1], c[0]] } } else { q[i] }
+        at += 1
+    }
+}
+
+const SAME_ORDER: [i32; 4] = [0, 1, 2, 3]
+
+priv fn best_order(positions: [blender.mod_math.V3], first: i32, second: i32) -> [i32; 4] {
+    bridge_order(positions[first.to_u64()..first.to_u64() + 4], positions[second.to_u64()..second.to_u64() + 4])
+}
+
+/// Finds the quads that close the ends, and those between all neighbors. `positions` has the
+/// current place of every corner, 8 for each vertex. Returns the number of quads.
+pub fn output_quads(nodes: [Node], edges: [blender.mod_math.Edge], positions: [blender.mod_math.V3], mut quads: [Quad]) -> u64 {
+    let at: u64 = 0
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        let first = i.to_i32() * 8
+        let second = first + 4
+        if node.flag & SEAM_FRAME != 0 {
+            connect(positions, first, second, best_order(positions, first, second), mut quads, mut at)
+        } else if node.frames_num == 2 {
+            connect(positions, first, second, SAME_ORDER, mut quads, mut at)
+        }
+        if node.flag & CAP_START != 0 {
+            quads[at] = if node.flag & FLIP_NORMAL != 0 {
+                Quad { corners: [first, first + 1, first + 2, first + 3] }
+            } else {
+                Quad { corners: [first + 3, first + 2, first + 1, first] }
+            }
+            at += 1
+        }
+        if node.flag & CAP_END != 0 {
+            quads[at] = Quad { corners: [second, second + 1, second + 2, second + 3] }
+            at += 1
+        }
+    }
+    for i in 0..edges.len() {
+        let a = nodes[edges[i].a.to_u64()]
+        let b = nodes[edges[i].b.to_u64()]
+        if a.frames_num == 0 || b.frames_num == 0 {
+            continue
+        }
+        let first = edges[i].a * 8
+        let second = edges[i].b * 8
+        let order = SAME_ORDER
+        if (a.flag | b.flag) & SEAM_FRAME != 0 {
+            if a.flag & SEAM_FRAME != 0 && i.to_i32() != a.seam_edges[0] {
+                first += 4
+            }
+            if b.flag & SEAM_FRAME != 0 && i.to_i32() != b.seam_edges[0] {
+                second += 4
+            }
+            order = best_order(positions, first, second)
+        }
+        connect(positions, first, second, order, mut quads, mut at)
+    }
+    at
+}
+
+// Merging triangles of the hulls.
+
+/// Two triangles that share an edge.
+@repr(C)
+@derive(Copy)
+pub struct TrianglePair {
+    pub co: [blender.mod_math.V3; 6]
+    pub normal1: blender.mod_math.V3
+    pub normal2: blender.mod_math.V3
+    /// The vertices of both triangles, and those of the edge.
+    pub verts: [u64; 6]
+    pub edge: [u64; 2]
+}
+
+@repr(C)
+@derive(Copy)
+pub struct PairScore {
+    /// Indices in `TrianglePair.verts` that make a quad.
+    pub quad: [i32; 4]
+    /// Higher when the triangles are closer to coplanar.
+    pub score: f32
+    /// False if a quad would be bad.
+    pub valid: bool
+}
+
+priv fn axis_of(v: blender.mod_math.V3, axis: i32) -> f32 { if axis == 0 { v.x } else if axis == 1 { v.y } else { v.z } }
+
+priv fn mirrored(v: blender.mod_math.V3, axis: i32) -> blender.mod_math.V3 {
+    if axis == 0 {
+        blender.mod_math.V3 { x: -v.x, ..v }
+    } else if axis == 1 {
+        blender.mod_math.V3 { y: -v.y, ..v }
+    } else {
+        blender.mod_math.V3 { z: -v.z, ..v }
+    }
+}
+
+priv fn is_symmetric(q: [blender.mod_math.V3; 4], axes: i32) -> bool {
+    // `0.0001f * 0.0001f`
+    let t: f32 = 0.0001
+    let limit = t * t
+    for axis in 0i32..3 {
+        if (axes >> axis) & 1 == 0 {
+            continue
+        }
+        let a = mirrored(q[0], axis)
+        let b = mirrored(q[2], axis)
+        if a.sub(q[1]).len_squared() < limit {
+            if b.sub(q[3]).len_squared() < limit {
+                return true
+            }
+        } else if a.sub(q[3]).len_squared() < limit && b.sub(q[1]).len_squared() < limit {
+            return true
+        }
+    }
+    false
+}
+
+priv fn crosses_symmetry_plane(q: [blender.mod_math.V3; 4], axes: i32) -> bool {
+    for axis in 0i32..3 {
+        if (axes >> axis) & 1 == 0 {
+            continue
+        }
+        let left = false
+        let right = false
+        for v in q {
+            let c = axis_of(v, axis)
+            if c < 0.0 {
+                left = true
+            } else if c > 0.0 {
+                right = true
+            }
+        }
+        if left && right {
+            return true
+        }
+    }
+    false
+}
+
+/// `BM_face_calc_area` of a triangle.
+priv fn triangle_area(a: blender.mod_math.V3, b: blender.mod_math.V3, c: blender.mod_math.V3) -> f32 {
+    blender.mod_math.ZERO.add_newell(a, b).add_newell(b, c).add_newell(c, a).length() * 0.5
+}
+
+/// `is_quad_convex_v3`
+priv fn is_convex(q: [blender.mod_math.V3; 4]) -> bool {
+    let plane = q[0].sub(q[2]).cross(q[1].sub(q[3]))
+    // `square_f(1e-8f)`
+    let eps: f32 = 1e-8
+    if plane.len_squared() < eps * eps {
+        return false
+    }
+    let flat: [blender.mod_math.V3; 4] = q
+    for i in 0u64..4 {
+        flat[i] = q[i].madd(plane, -(q[i].dot(plane) / plane.dot(plane)))
+    }
+    let dirs: [blender.mod_math.V3; 4] = [flat[0].sub(flat[3]), flat[1].sub(flat[0]), flat[2].sub(flat[1]), flat[3].sub(flat[2])]
+    for i in 0u64..4 {
+        if !(plane.dot(dirs[i].cross(dirs[(i + 1) % 4])) > 0.0) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn score_pair(p: TrianglePair, axes: i32) -> PairScore {
+    let r = PairScore { quad: [0, 0, 0, 0], score: 0.0, valid: false }
+    // Find what the second triangle has that the first doesn't.
+    let opposite: i32 = 0
+    for i in 3u64..6 {
+        let v = p.verts[i]
+        if v != p.verts[0] && v != p.verts[1] && v != p.verts[2] {
+            opposite = i.to_i32()
+            break
+        }
+    }
+    let j: u64 = 0
+    for i in 0u64..3 {
+        let v = p.verts[i]
+        let next = p.verts[(i + 1) % 3]
+        if j < 4 {
+            r.quad[j] = i.to_i32()
+        }
+        // Where the edge cuts across the quad, add the other vertex.
+        if (v == p.edge[0] || v == p.edge[1]) && (next == p.edge[0] || next == p.edge[1]) {
+            j += 1
+            if j < 4 {
+                r.quad[j] = opposite
+            }
+        }
+        j += 1
+    }
+    let q: [blender.mod_math.V3; 4] = [
+        p.co[r.quad[0].to_u64()]
+        p.co[r.quad[1].to_u64()]
+        p.co[r.quad[2].to_u64()]
+        p.co[r.quad[3].to_u64()]
+    ]
+    r.score = (triangle_area(p.co[0], p.co[1], p.co[2]) + triangle_area(p.co[3], p.co[4], p.co[5])) * p.normal1.dot(p.normal2)
+    if crosses_symmetry_plane(q, axes) {
+        // Better if it is symmetric, otherwise don't use it.
+        if !is_symmetric(q, axes) {
+            return r
+        }
+        r.score *= 10.0
+    }
+    r.valid = is_convex(q)
+    r
+}
+
+// Frames inside of a hull.
+
+/// `isect_ray_tri_v3`. Returns the distance, or a negative value for no hit.
+priv fn ray_triangle(origin: blender.mod_math.V3, dir: blender.mod_math.V3, v0: blender.mod_math.V3, v1: blender.mod_math.V3, v2: blender.mod_math.V3) -> f32 {
+    let epsilon: f32 = 0.00000001
+    let e1 = v1.sub(v0)
+    let e2 = v2.sub(v0)
+    let p = dir.cross(e2)
+    let a = e1.dot(p)
+    if a > -epsilon && a < epsilon {
+        return -1.0
+    }
+    let f = 1.0 / a
+    let s = origin.sub(v0)
+    let u = f * s.dot(p)
+    if u < 0.0 || u > 1.0 {
+        return -1.0
+    }
+    let q = s.cross(e1)
+    let v = f * dir.dot(q)
+    if v < 0.0 || u + v > 1.0 {
+        return -1.0
+    }
+    f * e2.dot(q)
+}
+
+/// Chooses a face to merge a frame with that is completely inside the hull. Returns -1 if there
+/// is none. `positions` has the corners of all faces.
+pub fn target_face(frame: [blender.mod_math.V3], positions: [blender.mod_math.V3], face_offsets: [i32]) -> i32 {
+    let center = frame[0].add(frame[1]).add(frame[2]).add(frame[3]).scale(0.25)
+    let normal = blender.mod_math.normal_quad(frame[3], frame[2], frame[1], frame[0])
+    let hit_face: i32 = -1
+    let near_face: i32 = -1
+    let hit_best = blender.mod_math.FLT_MAX
+    let near_best = blender.mod_math.FLT_MAX
+    for i in 1..face_offsets.len() {
+        let start = face_offsets[i - 1].to_u64()
+        let end = face_offsets[i].to_u64()
+        // A fan of triangles, so this may be wrong for concave faces.
+        let best = blender.mod_math.FLT_MAX
+        for k in start + 2..end {
+            let dist = ray_triangle(center, normal, positions[start], positions[k - 1], positions[k])
+            if !(dist < 0.0) && dist < best {
+                best = dist
+            }
+        }
+        if best < hit_best {
+            hit_face = i.to_i32() - 1
+            hit_best = best
+        }
+        let sum = blender.mod_math.ZERO
+        for k in start..end {
+            sum = sum.add(positions[k])
+        }
+        let dist = center.sub(sum.scale(1.0 / (end - start).to_f32())).length()
+        if dist < near_best {
+            near_face = i.to_i32() - 1
+            near_best = dist
+        }
+    }
+    if hit_face == -1 || near_best < hit_best / 2.0 { near_face } else { hit_face }
+}
+
+/// Moves every vertex towards the average of itself and its neighbors.
+pub fn smooth(
+    positions: [blender.mod_math.V3],
+    is_frame: [u8],
+    neighbor_offsets: [i32],
+    neighbors: [i32],
+    smoothing: f32,
+    mut r_positions: [blender.mod_math.V3]
+) {
+    for i in 0..positions.len() {
+        let start = neighbor_offsets[i].to_u64()
+        let end = neighbor_offsets[i + 1].to_u64()
+        let sum = positions[i]
+        for k in start..end {
+            sum = sum.add(positions[neighbors[k].to_u64()])
+        }
+        // Frames are not altered as much.
+        let weight = if is_frame[i] != 0 { smoothing * 0.5 } else { smoothing }
+        r_positions[i] = if end > start {
+            positions[i].lerp(sum.scale(1.0 / (end - start + 1).to_f32()), weight)
+        } else {
+            positions[i]
+        }
+    }
+}
+
+@export("bld_skin_count_subdivisions")
+pub fn export_count_subdivisions(positions: [blender.mod_math.V3], radius: [blender.mod_math.V2], loose: [u8], edges: [blender.mod_math.Edge], mut subdivisions: [i32]) -> i32 {
+    count_subdivisions(positions, radius, loose, edges, mut subdivisions)
+}
+
+@export("bld_skin_subdivide")
+pub fn export_subdivide(
+    edges: [blender.mod_math.Edge],
+    subdivisions: [i32],
+    orig_radius: [blender.mod_math.V2],
+    mut positions: [blender.mod_math.V3],
+    mut radius: [blender.mod_math.V2],
+    mut r_edges: [blender.mod_math.Edge],
+    mut factors: [f32]
+) {
+    provide { blender.libm.F32 } {
+        subdivide(edges, subdivisions, orig_radius, mut positions, mut radius, mut r_edges, mut factors)
+    }
+}
+
+@export("bld_skin_build_nodes")
+pub fn export_build_nodes(
+    positions: [blender.mod_math.V3],
+    radius: [blender.mod_math.V2],
+    roots: [u8],
+    edges: [blender.mod_math.Edge],
+    map_offsets: [i32],
+    map_indices: [i32],
+    mut nodes: [Node]
+) -> bool {
+    provide { blender.libm.F32 } { build_nodes(positions, radius, roots, edges, map_offsets, map_indices, mut nodes) }
+}
+
+@export("bld_skin_bridge_order")
+pub fn export_bridge_order(a: [blender.mod_math.V3], b: [blender.mod_math.V3], mut order: [i32]) {
+    let best = bridge_order(a, b)
+    for i in 0u64..4 {
+        order[i] = best[i]
+    }
+}
+
+@export("bld_skin_output_quads")
+pub fn export_output_quads(nodes: [Node], edges: [blender.mod_math.Edge], positions: [blender.mod_math.V3], mut quads: [Quad]) -> u64 {
+    output_quads(nodes, edges, positions, mut quads)
+}
+
+@export("bld_skin_score_pairs")
+pub fn export_score_pairs(pairs: [TrianglePair], axes: i32, mut scores: [PairScore]) {
+    for i in 0..pairs.len() {
+        scores[i] = score_pair(pairs[i], axes)
+    }
+}
+
+@export("bld_skin_target_face")
+pub fn export_target_face(frame: [blender.mod_math.V3], positions: [blender.mod_math.V3], face_offsets: [i32]) -> i32 {
+    target_face(frame, positions, face_offsets)
+}
+
+@export("bld_skin_smooth")
+pub fn export_smooth(
+    positions: [blender.mod_math.V3],
+    is_frame: [u8],
+    neighbor_offsets: [i32],
+    neighbors: [i32],
+    smoothing: f32,
+    mut r_positions: [blender.mod_math.V3]
+) {
+    smooth(positions, is_frame, neighbor_offsets, neighbors, smoothing, mut r_positions)
+}
