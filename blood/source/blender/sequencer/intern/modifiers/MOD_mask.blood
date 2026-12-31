@@ -1,0 +1,44 @@
+// SPDX-FileCopyrightText: 2024-2025 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/sequencer/intern/modifiers/MOD_mask.cc@260cc1e82fc2ec5f8c15701da16c16faa6d178df
+
+namespace blender.seq.mask
+
+/// Multiplies the image with the darkest channel of the mask.
+pub fn apply(
+    v: blender.seq.modifier.View,
+    mask_bytes: [blender.seq.B4],
+    mask_floats: [blender.seq.F4],
+    mut bytes: [blender.seq.B4],
+    mut floats: [blender.seq.F4]
+) {
+    for y in 0..blender.seq.modifier.rows(v, bytes, floats) {
+        for x in 0..v.width {
+            let i = y * v.width + x
+            let m = v.mask(mask_bytes, mask_floats, x, y)
+            let least = m.r
+            least = if m.g < least { m.g } else { least }
+            least = if m.b < least { m.b } else { least }
+            if bytes.len() != 0 {
+                // Byte colors have straight alpha, so only alpha changes.
+                bytes[i].a = blender.imbuf.pixel.to_int(bytes[i].a.to_f32() * least).to_u32().to_u8()
+            } else {
+                let c = floats[i]
+                floats[i] = blender.seq.F4 { r: c.r * least, g: c.g * least, b: c.b * least, a: c.a * least }
+            }
+        }
+    }
+}
+
+@export("bld_seq_mask_apply")
+pub fn export_apply(
+    v: blender.seq.modifier.View,
+    mask_bytes: [blender.seq.B4],
+    mask_floats: [blender.seq.F4],
+    mut bytes: [blender.seq.B4],
+    mut floats: [blender.seq.F4]
+) {
+    apply(v, mask_bytes, mask_floats, mut bytes, mut floats)
+}

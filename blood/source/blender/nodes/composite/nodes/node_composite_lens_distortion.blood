@@ -1,0 +1,162 @@
+// SPDX-FileCopyrightText: 2006 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/nodes/composite/nodes/node_composite_lens_distortion.cc@ebe5b94f875bebdc9c9fb4dac3e50d4e1dddfc33
+
+namespace blender.nodes.composite.lens_distortion
+
+/// Moves the red and blue channels sideways, in opposite directions.
+pub fn horizontal(
+    input: [f32],
+    size: blender.nodes.composite.Size,
+    dispersion: f32,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    for row in 0..(rows.len() / 4 / size.width.to_u64()).to_i32() {
+        let v = ((first_row + row).to_f32() + 0.5) / size.height.to_f32()
+        for x in 0..size.width {
+            let u = (x.to_f32() + 0.5) / size.width.to_f32()
+            let red = blender.nodes.composite.sample_zero(input, size, u + dispersion, v)
+            let green = blender.nodes.composite.color_at(input, size.index(x, first_row + row))
+            let blue = blender.nodes.composite.sample_zero(input, size, u - dispersion, v)
+            let alpha = (std.simd.f32x4.lane(red, 3) + std.simd.f32x4.lane(green, 3) + std.simd.f32x4.lane(blue, 3)) / 3.0
+            let color = [std.simd.f32x4.lane(red, 0), std.simd.f32x4.lane(green, 1), std.simd.f32x4.lane(blue, 2), alpha]
+            blender.nodes.composite.store(mut rows, size.index(x, row), std.simd.f32x4.from_array(color))
+        }
+    }
+}
+
+/// How much to scale a position, from its squared distance to the center.
+@inline(always)
+priv fn distortion_scale(distortion: f32, squared: f32) -> f32 {
+    1.0 / (1.0 + blender.nodes.composite.max(0.0, 1.0 - distortion * squared).sqrt())
+}
+
+/// A pixel, as a position from -1 to 1 around the center.
+@derive(Copy)
+priv struct Position {
+    u: f32
+    v: f32
+    squared: f32
+}
+
+/// The position in the image after distortion, in pixels.
+@inline(always)
+priv fn Position.distorted(p: Position, scale: f32, size: blender.nodes.composite.Size) -> [f32; 2] {
+    [(p.u * scale + 0.5) * size.width.to_f32(), (p.v * scale + 0.5) * size.height.to_f32()]
+}
+
+/// The number of steps between two channels, from the distance between their positions.
+priv fn step_count(a: [f32; 2], b: [f32; 2], jitter: bool) -> i32 {
+    let dx = a[0] - b[0]
+    let dy = a[1] - b[1]
+    let distance = (dx * dx + dy * dy).sqrt()
+    if jitter {
+        return if distance < 4.0 { 2 } else { blender.nodes.composite.to_int((distance + 1.0).sqrt()) }
+    }
+    blender.nodes.composite.to_int(distance + 1.0)
+}
+
+/// Each channel has another distortion. So that they don't look like separate images, this goes in small
+/// steps from the distortion of channel `start` to the next one. Each gets less weight further from its
+/// own distortion. Random steps look like jitter of the lens.
+@inline(always)
+priv fn integrate(
+    input: [f32],
+    size: blender.nodes.composite.Size,
+    distortions: [f32],
+    p: Position,
+    x: i32,
+    y: i32,
+    start: i32,
+    steps: i32,
+    jitter: bool
+) -> [f32; 3] {
+    let near = start.to_u64()
+    let first = distortions[near]
+    let amount = distortions[near + 1] - first
+    let sum: [f32; 3] = [0.0, 0.0, 0.0]
+    for i in 0..steps {
+        let random: f32 = if jitter { blender.nodes.composite.hash3(x, y, start.wrapping_mul(steps).wrapping_add(i)) } else { 0.5 }
+        let t = (i.to_f32() + random) / steps.to_f32()
+        let at = p.distorted(distortion_scale(first + t * amount, p.squared), size)
+        let sample = blender.nodes.composite.sample_zero(input, size, at[0] / size.width.to_f32(), at[1] / size.height.to_f32())
+        let color = std.simd.f32x4.to_array(sample)
+        sum[0] = sum[0] + (1.0 - t) * color[near]
+        sum[1] = sum[1] + t * color[near + 1]
+        sum[2] = sum[2] + color[3]
+    }
+    sum
+}
+
+/// `distortions` has one value for each color channel.
+pub fn radial(
+    input: [f32],
+    size: blender.nodes.composite.Size,
+    distortions: [f32],
+    scale: f32,
+    jitter: bool,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    let center_x = size.width.to_f32() / 2.0
+    let center_y = size.height.to_f32() / 2.0
+    for row in 0..(rows.len() / 4 / size.width.to_u64()).to_i32() {
+        let y = first_row + row
+        for x in 0..size.width {
+            let out = size.index(x, row)
+            let u = scale * (x.to_f32() + 0.5 - center_x) / center_x
+            let v = scale * (y.to_f32() + 0.5 - center_y) / center_y
+            let p = Position { u: u, v: v, squared: u * u + v * v }
+            // Black when a channel is distorted further than possible.
+            if distortions[0] * p.squared > 1.0 || distortions[1] * p.squared > 1.0 || distortions[2] * p.squared > 1.0 {
+                blender.nodes.composite.store(mut rows, out, blender.nodes.composite.zero())
+                continue
+            }
+            let red = p.distorted(distortion_scale(distortions[0], p.squared), size)
+            let green = p.distorted(distortion_scale(distortions[1], p.squared), size)
+            let blue = p.distorted(distortion_scale(distortions[2], p.squared), size)
+            let red_steps = step_count(red, green, jitter)
+            let blue_steps = step_count(green, blue, jitter)
+            let a = integrate(input, size, distortions, p, x, y, 0, red_steps, jitter)
+            let b = integrate(input, size, distortions, p, x, y, 1, blue_steps, jitter)
+
+            // The weights of a channel add up to half the number of steps. Green and alpha are part of
+            // both.
+            let both = (red_steps + blue_steps).to_f32()
+            let color = [
+                a[0] * (2.0 / red_steps.to_f32()),
+                (a[1] + b[0]) * (2.0 / both),
+                b[1] * (2.0 / blue_steps.to_f32()),
+                (a[2] + b[2]) * (1.0 / both)
+            ]
+            blender.nodes.composite.store(mut rows, out, std.simd.f32x4.from_array(color))
+        }
+    }
+}
+
+@export("bld_node_lens_distortion_horizontal")
+pub fn export_horizontal(
+    input: [f32],
+    size: blender.nodes.composite.Size,
+    dispersion: f32,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    horizontal(input, size, dispersion, first_row, mut rows)
+}
+
+@export("bld_node_lens_distortion_radial")
+pub fn export_radial(
+    input: [f32],
+    size: blender.nodes.composite.Size,
+    distortions: [f32],
+    scale: f32,
+    jitter: bool,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    radial(input, size, distortions, scale, jitter, first_row, mut rows)
+}
