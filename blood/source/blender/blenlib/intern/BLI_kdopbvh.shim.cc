@@ -8,7 +8,16 @@
  * collision do in every step. A single query is too short to pay for the call to Blood. So this
  * includes the upstream file as it is, and uses that for the rest. */
 
+/* Before the upstream file, because that turns on strict warnings for all headers after it. */
+#include <atomic>
+#include <cstddef>
+#include <cstring>
+
+#include "BLI_array.hh"
+#include "BLI_index_range.hh"
 #include "BLI_kdopbvh.hh"
+#include "BLI_task.hh"
+#include "BLI_vector.hh"
 
 namespace blender {
 
@@ -46,15 +55,6 @@ static BVHTreeOverlap *upstream_overlap_ex(const BVHTree *tree1,
 #undef BLI_bvhtree_overlap_ex
 #undef BLI_bvhtree_overlap
 #undef BLI_bvhtree_overlap_self
-
-#include <atomic>
-#include <cstddef>
-#include <cstring>
-
-#include "BLI_array.hh"
-#include "BLI_index_range.hh"
-#include "BLI_task.hh"
-#include "BLI_vector.hh"
 
 #include "blender_blood.h"
 
@@ -237,11 +237,11 @@ static void find_overlaps(const BVHTree *tree1,
                           void *output_data)
 {
   const auto size = [](const BVHTree *tree) {
-    blender_kdopbvh_BvhSize size = {};
-    size.nodes_start = uint64_t(tree->nodearray);
-    size.leaf_num = uint64_t(tree->leaf_num);
-    size.tree_type = uint64_t(tree->tree_type);
-    return size;
+    blender_kdopbvh_BvhSize result = {};
+    result.nodes_start = uint64_t(tree->nodearray);
+    result.leaf_num = uint64_t(tree->leaf_num);
+    result.tree_type = uint64_t(tree->tree_type);
+    return result;
   };
   const blender_kdopbvh_BvhSize size1 = size(tree1);
   const blender_kdopbvh_BvhSize size2 = size(tree2);
