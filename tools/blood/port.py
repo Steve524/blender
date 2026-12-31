@@ -61,6 +61,7 @@ CHECKS = (
     ("source/blender/blenkernel/intern/collision", "simulation"),
     ("source/blender/blenkernel/intern/curve_mapping", "compositor sculpt sequencer simulation sound"),
     ("source/blender/blenkernel/intern/curve_poly", "grease_pencil"),
+    ("source/blender/blenkernel/intern/curve_to_mesh", "geometry_nodes deform tests"),
     ("source/blender/blenkernel/intern/curve.", "deform compositor tests"),
     ("source/blender/blenkernel/intern/curve", "deform tests"),
     ("source/blender/blenkernel/intern/dynamicpaint", "simulation"),

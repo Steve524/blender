@@ -207,12 +207,13 @@ def merge(tree, mesh):
 
 def uv_unwrap(tree, mesh):
     node = tree.node('GeometryNodeUVUnwrap', {"Seam": tree.some(0.3)})
-    node = tree.node('GeometryNodeUVPackIslands', {"UV": node.outputs[0], "Margin": 0.01})
-    return tree.store(mesh, "uv", 'FLOAT_VECTOR', 'CORNER', node.outputs[0])
+    packed = tree.node('GeometryNodeUVPackIslands', {"UV": node.outputs[0], "Margin": 0.01})
+    result = tree.store(mesh, "uv", 'FLOAT_VECTOR', 'CORNER', node.outputs[0])
+    return tree.store(result, "packed", 'FLOAT_VECTOR', 'CORNER', packed.outputs[0])
 
 
 def has_effect(before, after):
-    """If a node made something, or changed the mesh. A stored field doesn't count if it's constant or a copy."""
+    """If a node made something, or changed the mesh. All stored fields have to vary, and none can be a copy."""
     made = after["curves"][0] if "curves" in after else after.get("points")
     if made:
         return len(made["position"][2]) > 0
@@ -222,9 +223,9 @@ def has_effect(before, after):
     for name in made.keys() - known.keys():
         _, kind, values = made[name]
         rows = values.reshape(-1, VALUES[kind][1])
-        if (rows != rows[:1]).any() and not any(np.array_equal(values, old) for _, _, old in known.values()):
-            return True
-    return changed(before["mesh"], after["mesh"] | {"attributes": {name: made.get(name) for name in known}})
+        if (rows == rows[:1]).all() or sum(np.array_equal(values, other) for _, _, other in made.values()) > 1:
+            return False
+    return made.keys() > known.keys() or changed(before["mesh"], after["mesh"])
 
 
 def on_mesh(func, shape):
@@ -337,6 +338,51 @@ def blur_curves(data_type, iterations=0):
 
 for data_type in ('FLOAT', 'INT', 'FLOAT_VECTOR'):
     case(f"blur_curves_{data_type}", with_and_without, blur_curves, dict(iterations=3), data_type)
+
+
+def curve_to_mesh(profile, cyclic):
+    def build(tree):
+        kinds = tree.node('GeometryNodeJoinGeometry', {})
+        for kind in CURVE_TYPES:
+            tree.tree.links.new(curve_like(tree, kind), kinds.inputs[0])
+        curve = tree.node('GeometryNodeSetSplineCyclic', {"Curve": kinds.outputs[0], "Cyclic": cyclic}).outputs[0]
+        for domain in ('POINT', 'CURVE'):
+            curve = tree.store(curve, f"main_{domain}", 'FLOAT', domain, tree.random('FLOAT'))
+        inputs = {"Curve": curve, "Scale": tree.random('FLOAT', Min=0.5, Max=1.5), "Miter Scale": cyclic}
+        if profile == "line":
+            inputs["Profile Curve"] = tree.node('GeometryNodeCurvePrimitiveLine', {"End": (0.1, 0.2, 0)}).outputs[0]
+        elif profile:
+            shape = tree.node('GeometryNodeCurvePrimitiveCircle', {"Radius": 0.1, "Resolution": 7}).outputs[0]
+            shape = tree.store(shape, "around", 'FLOAT', 'POINT', tree.random('FLOAT'))
+            if profile == "sharp":
+                shape = tree.node('GeometryNodeCurveSplineType', {"Curve": shape}, spline_type='BEZIER').outputs[0]
+                shape = tree.node('GeometryNodeCurveSetHandles', {"Curve": shape}, handle_type='VECTOR').outputs[0]
+            inputs |= {"Profile Curve": shape, "Fill Caps": profile == "caps"}
+        return tree.node('GeometryNodeCurveToMesh', inputs).outputs[0]
+    result = generate(build, 14 * len(CURVE_TYPES))
+    require((len(result["mesh"]["faces"]) > 0) == bool(profile), "faces")
+    if profile == "sharp" or profile == "caps" and not cyclic:
+        require(result["mesh"]["attributes"]["sharp_edge"][2].any(), "no sharp edges")
+    return result
+
+
+def no_curves():
+    """Curve to Mesh on objects without any curves, and with a profile without any."""
+    result = []
+    for data in (bpy.data.meshes.new("mesh"), bpy.data.hair_curves.new("curves")):
+        for is_profile in (False, True):
+            tree = Tree(add(data))
+            circle = tree.node('GeometryNodeCurvePrimitiveCircle', {"Resolution": 5}).outputs[0]
+            curve, profile = (circle, tree.input) if is_profile else (tree.input, circle)
+            result.append(tree.evaluate(tree.node(
+                'GeometryNodeCurveToMesh', {"Curve": curve, "Profile Curve": profile}).outputs[0]))
+    return result
+
+
+for cyclic in (False, True):
+    for profile in (None, "line", "circle", "caps", "sharp"):
+        case(f"curve_to_mesh_{profile}_{cyclic:d}", curve_to_mesh, profile, cyclic)
+case("curve_to_mesh_no_curves", no_curves)
 
 
 def bevel(tree, shape, settings):

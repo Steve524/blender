@@ -305,8 +305,9 @@ def paint_brush(**settings):
     obj.keyframe_insert("location", frame=12)
 
 
-def paint_vertices(kind, brush=None, **settings):
+def paint_vertices(kind, brush=None, tilt=0, **settings):
     obj = grid(20, 2)
+    obj.rotation_euler.x = tilt
     if kind == 'PAINT':
         for name in ("a", "b"):
             obj.data.color_attributes.new(name, 'BYTE_COLOR', 'CORNER')
@@ -350,8 +351,8 @@ for name, effect in {
         "smudge": dict(brush=dict(use_smudge=True, smudge_strength=0.8)),
         "velocity": dict(brush=dict(use_velocity_alpha=True, use_velocity_color=True, velocity_max=0.2)),
         "near": dict(brush=dict(paint_source='VOLUME_DISTANCE', paint_distance=0.4))}.items():
-    case(f"paint_{name}", with_and_without, paint_vertices, effect, 'PAINT', brush={}, init_color_type='COLOR',
-         init_color=(0.2, 0.7, 0.4, 1))
+    case(f"paint_{name}", with_and_without, paint_vertices, effect, 'PAINT', brush={}, tilt=0.6,
+         init_color_type='COLOR', init_color=(0.2, 0.7, 0.4, 1))
 for kind in ('PAINT', 'WAVE'):
     case(f"paint_image_{kind}", with_and_without, paint_image, dict(brush={}), kind)
 case("paint_image_spread", with_and_without, paint_image, SPREAD, 'PAINT', brush={})

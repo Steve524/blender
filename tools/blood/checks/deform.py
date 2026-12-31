@@ -290,8 +290,7 @@ def extrude_curves(kind, cyclic):
     sizes = [random.choice((1, 2, 3, 8, 20)) for _ in range(30)]
     curves.add_curves(sizes)
     curves.attributes["position"].data.foreach_set("vector", uniform(-1, 1, sum(sizes) * 3))
-    if kind != 'POLY':
-        curves.set_types(type=kind)
+    curves.set_types(type=kind)
     if cyclic:
         curves.attributes.new("cyclic", 'BOOLEAN', 'CURVE').data.foreach_set("value", [i % 2 == 0 for i in range(30)])
     curves.attributes.new("weight", 'FLOAT', 'POINT').data.foreach_set("value", uniform(0, 1, sum(sizes)))
