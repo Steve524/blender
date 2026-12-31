@@ -1,0 +1,33 @@
+// SPDX-FileCopyrightText: 2001 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-uses: source/blender/blenlib/BLI_hash_c.hh@9690cebd010e0cced7ea1c22f719571bf519ee88
+
+/// Bob Jenkins' hash for integers.
+namespace blender.hash
+
+/// `BLI_hash_int_2d`
+@inline(always)
+@overflow(wrap)
+pub fn int_2d(x: u32, y: u32) -> u32 {
+    let start: u32 = 0xdeadbeef + (2 << 2) + 13
+    let a = start + x
+    let b = start + y
+    let c = start
+    c = (c ^ b) - b.rotate_left(14)
+    a = (a ^ c) - c.rotate_left(11)
+    b = (b ^ a) - a.rotate_left(25)
+    c = (c ^ b) - b.rotate_left(16)
+    a = (a ^ c) - c.rotate_left(4)
+    b = (b ^ a) - a.rotate_left(14)
+    (c ^ b) - b.rotate_left(24)
+}
+
+/// From zero to one.
+@inline(always)
+pub fn to_unit(hash: u32) -> f32 { hash.to_f32() * (1.0 / 4294967295.0) }
+
+/// `BLI_hash_int_01`
+@inline(always)
+pub fn int_01(x: u32) -> f32 { to_unit(int_2d(x, 0)) }
