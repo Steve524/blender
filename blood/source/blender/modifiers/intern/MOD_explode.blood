@@ -1,0 +1,516 @@
+// SPDX-FileCopyrightText: 2005 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/modifiers/intern/MOD_explode.cc@e8113edc46761f124003e662f722138a3d1feae3
+// port-uses: source/blender/blenlib/intern/math_rotation_c.cc@a1d3a91ed0b77bc40fbcc32f6e95ecd7eec4f7d7
+// port-uses: source/blender/makesdna/DNA_meshdata_types.h@af77a858b8a2616c37ba9b67e0cb9ff78c0dbd74
+// port-uses: source/blender/makesdna/DNA_particle_types.h@f1334cc9fcf7a14806ef1e05649052a401d856d9
+
+// The C++ side reads the particles, finds the nearest one for each face, and copies custom data.
+//
+// This works on tessellated faces: triangles and quads, where a fourth vertex of 0 means that
+// there is none.
+
+namespace blender.explode
+
+const PARS_DEAD: i32 = 1
+const PARS_UNBORN: i32 = 2
+const PARS_ALIVE: i32 = 3
+
+const NONE: i32 = -1
+
+/// `MFace`
+@repr(C)
+@derive(Copy)
+pub struct Face {
+    pub v1: u32
+    pub v2: u32
+    pub v3: u32
+    pub v4: u32
+    pub mat_nr: i16
+    pub edcode: u8
+    pub flag: u8
+}
+
+/// The parts of `ParticleData` that are used here.
+@repr(C)
+@derive(Copy)
+pub struct Particle {
+    pub alive: i32
+    pub time: f32
+    pub lifetime: f32
+    pub size: f32
+}
+
+/// Numbers for pairs, in the order in which they are first seen. The first of a pair is a vertex.
+priv struct Pairs {
+    first: Vec<i32>
+    next: Vec<i32>
+    a: Vec<u32>
+    b: Vec<u32>
+}
+
+priv fn Pairs.new(verts_num: u64) -> Pairs { Pairs { first: Vec.filled(verts_num, NONE), next: [], a: [], b: [] } }
+
+/// Returns `NONE` if the pair is new.
+priv fn Pairs.find(p: Pairs, a: u32, b: u32) -> i32 {
+    let i = p.first[a.to_u64()]
+    while i != NONE && p.b[i.to_u64()] != b {
+        i = p.next[i.to_u64()]
+    }
+    i
+}
+
+priv fn Pairs.add(mut p: Pairs, a: u32, b: u32) -> i32 {
+    let i = p.find(a, b)
+    if i != NONE {
+        return i
+    }
+    let id = p.a.len().to_i32()
+    p.a.push(a)
+    p.b.push(b)
+    p.next.push(p.first[a.to_u64()])
+    p.first[a.to_u64()] = id
+    id
+}
+
+priv fn Pairs.find_edge(p: Pairs, a: u32, b: u32) -> i32 { if a < b { p.find(a, b) } else { p.find(b, a) } }
+
+priv fn Pairs.add_edge(mut p: Pairs, a: u32, b: u32) {
+    let _ = if a < b { p.add(a, b) } else { p.add(b, a) }
+}
+
+// Which particle each face follows.
+
+pub fn face_centers(positions: [blender.mod_math.V3], faces: [Face], mut centers: [blender.mod_math.V3]) {
+    for i in 0..faces.len() {
+        let f = faces[i]
+        let sum = positions[f.v1.to_u64()].add(positions[f.v2.to_u64()]).add(positions[f.v3.to_u64()])
+        centers[i] = if f.v4 != 0 { sum.add(positions[f.v4.to_u64()]).scale(0.25) } else { sum.scale(1.0 / 3.0) }
+    }
+}
+
+/// Faces follow the nearest particle, unless one of their vertices is protected (-1).
+pub fn assign_faces(faces: [Face], nearest: [i32], mut vert_particles: [i32], mut face_particles: [i32]) {
+    for i in 0..faces.len() {
+        let f = faces[i]
+        let p = nearest[i]
+        let verts: [u32; 4] = [f.v1, f.v2, f.v3, f.v4]
+        let n: u64 = if f.v4 != 0 { 4 } else { 3 }
+        let free: [bool; 4] = [false; 4]
+        let all_free = true
+        for j in 0..n {
+            free[j] = vert_particles[verts[j].to_u64()] >= 0
+            all_free = all_free && free[j]
+        }
+        if all_free {
+            face_particles[i] = p
+        }
+        for j in 0..n {
+            if free[j] {
+                vert_particles[verts[j].to_u64()] = p
+            }
+        }
+    }
+}
+
+// Cutting faces between particles.
+
+/// A corner of a new face: a corner of the original face, or the middle between two of them.
+@derive(Copy)
+priv struct Corner {
+    a: u8
+    b: u8
+}
+
+priv fn at(a: u8) -> Corner { Corner { a, b: a } }
+
+priv fn mid(a: u8, b: u8) -> Corner { Corner { a, b } }
+
+/// One part of a face that is cut. Follows the particle of `owner`.
+@derive(Copy)
+priv struct Piece {
+    owner: u8
+    len: u8
+    corners: [Corner; 4]
+}
+
+priv fn piece3(owner: u8, a: Corner, b: Corner, c: Corner) -> Piece { Piece { owner, len: 3, corners: [a, b, c, at(0)] } }
+
+priv fn piece4(owner: u8, a: Corner, b: Corner, c: Corner, d: Corner) -> Piece { Piece { owner, len: 4, corners: [a, b, c, d] } }
+
+/// The pieces for the edges that are cut: bits 0 to 3 are the edges of a quad in order. Triangles
+/// have bit 4 set. Corners are counted from `first_corner`.
+priv fn pieces(cut: u8, mut out: Vec<Piece>) {
+    out.clear()
+    match cut {
+        3 | 6 | 9 | 12 => {
+            out.push(piece4(0, at(0), mid(0, 1), mid(1, 2), at(2)))
+            out.push(piece3(1, mid(0, 1), at(1), mid(1, 2)))
+            out.push(piece3(0, at(0), at(2), at(3)))
+        }
+        5 | 10 => {
+            out.push(piece4(0, at(0), at(1), mid(1, 2), mid(0, 3)))
+            out.push(piece4(2, mid(0, 3), mid(1, 2), at(2), at(3)))
+        }
+        15 => {
+            // The middle of the face is that between two opposite corners.
+            out.push(piece4(0, at(0), mid(0, 1), mid(0, 2), mid(0, 3)))
+            out.push(piece4(1, mid(0, 1), at(1), mid(1, 2), mid(0, 2)))
+            out.push(piece4(2, mid(0, 2), mid(1, 2), at(2), mid(2, 3)))
+            out.push(piece4(3, mid(0, 3), mid(0, 2), mid(2, 3), at(3)))
+        }
+        7 | 11 | 13 | 14 => {
+            out.push(piece4(0, at(0), mid(0, 1), mid(1, 2), mid(0, 3)))
+            out.push(piece3(1, mid(0, 1), at(1), mid(1, 2)))
+            out.push(piece4(3, mid(0, 3), mid(1, 2), at(2), at(3)))
+        }
+        19 | 21 | 22 => {
+            out.push(piece3(0, at(0), mid(0, 1), mid(0, 2)))
+            out.push(piece4(1, mid(0, 1), at(1), at(2), mid(0, 2)))
+        }
+        23 => {
+            out.push(piece4(0, at(0), mid(0, 1), mid(1, 2), mid(0, 2)))
+            out.push(piece3(1, mid(0, 1), at(1), mid(1, 2)))
+            out.push(piece3(2, mid(0, 2), mid(1, 2), at(2)))
+        }
+        _ => {}
+    }
+}
+
+/// The corner of the original face that a piece counts from.
+priv fn first_corner(cut: u8) -> u8 {
+    match cut {
+        5 | 6 | 7 | 19 => 1,
+        12 | 14 | 22 => 2,
+        9 | 13 => 3,
+        _ => 0,
+    }
+}
+
+priv fn turn(corner: u8, first: u8, len: u8) -> u8 { (corner + first) % len }
+
+/// Which edges of a face are cut, for `pieces`.
+priv fn cut_bits(f: Face, vert_particles: Vec<i32>, mut edges: Pairs) -> u8 {
+    let p1 = vert_particles[f.v1.to_u64()]
+    let p2 = vert_particles[f.v2.to_u64()]
+    let p3 = vert_particles[f.v3.to_u64()]
+    let cut: u8 = 0
+    if p1 != p2 {
+        edges.add_edge(f.v1, f.v2)
+        cut = cut | 1
+    }
+    if p2 != p3 {
+        edges.add_edge(f.v2, f.v3)
+        cut = cut | 2
+    }
+    if f.v4 != 0 {
+        let p4 = vert_particles[f.v4.to_u64()]
+        if p3 != p4 {
+            edges.add_edge(f.v3, f.v4)
+            cut = cut | 4
+        }
+        if p1 != p4 {
+            edges.add_edge(f.v1, f.v4)
+            cut = cut | 8
+        }
+        if cut == 15 {
+            edges.add_edge(f.v1, f.v3)
+        }
+    } else {
+        cut = cut | 16
+        if p1 != p3 {
+            edges.add_edge(f.v1, f.v3)
+            cut = cut | 4
+        }
+    }
+    cut
+}
+
+/// How to copy one UV corner: the middle of two original ones, or -1 to leave it alone.
+@repr(C)
+@derive(Copy)
+pub struct UvSource {
+    pub a: i8
+    pub b: i8
+}
+
+@repr(C)
+@derive(Copy)
+pub struct CutFace {
+    pub face: Face
+    pub source: i32
+    pub particle: i32
+    /// The face has four corners.
+    pub quad: bool
+    pub uvs: [UvSource; 4]
+}
+
+pub extern service Host {
+    /// Gets the cut mesh. New vertices are in the middle of the vertices `edges_a` and `edges_b`.
+    @indirect
+    fn cut(fp: u64, userdata: u64, edges_a: [u32], edges_b: [u32], faces: [CutFace])
+    /// Gets the exploded mesh. Each vertex is a copy of one in `verts`, moved by a particle.
+    @indirect
+    fn exploded(fp: u64, userdata: u64, verts: [u32], particles: [u32], faces: [Face], sources: [i32], ages: [f32])
+}
+
+const NO_UV: UvSource = UvSource { a: -1, b: -1 }
+
+/// Cuts all faces that have vertices with different particles.
+priv fn cut_edges(faces: [Face], face_particles: [i32], verts_num: u64, done: u64, userdata: u64) needs { Host } {
+    let vert_particles: Vec<i32> = Vec.filled(verts_num, 0)
+    for i in 0..faces.len() {
+        let f = faces[i]
+        vert_particles[f.v1.to_u64()] = face_particles[i]
+        vert_particles[f.v2.to_u64()] = face_particles[i]
+        vert_particles[f.v3.to_u64()] = face_particles[i]
+        if f.v4 != 0 {
+            vert_particles[f.v4.to_u64()] = face_particles[i]
+        }
+    }
+    let edges = Pairs.new(verts_num)
+    let cuts: Vec<u8> = Vec.with_capacity(faces.len())
+    for f in faces {
+        cuts.push(cut_bits(f, vert_particles, mut edges))
+    }
+
+    let out: Vec<CutFace> = Vec.with_capacity(faces.len())
+    let parts: Vec<Piece> = []
+    for i in 0..faces.len() {
+        let f = faces[i]
+        let cut = cuts[i]
+        pieces(cut, mut parts)
+        if parts.len() == 0 {
+            out.push(CutFace {
+                face: f,
+                source: i.to_i32(),
+                particle: vert_particles[f.v1.to_u64()],
+                quad: f.v4 != 0,
+                uvs: [NO_UV; 4],
+            })
+            continue
+        }
+        let verts: [u32; 4] = [f.v1, f.v2, f.v3, f.v4]
+        let len: u8 = if cut & 16 != 0 { 3 } else { 4 }
+        let first = first_corner(cut)
+        let first_out = out.len()
+        for p in parts {
+            let v: [u32; 4] = [0, 0, 0, 0]
+            let uvs: [UvSource; 4] = [NO_UV; 4]
+            for j in 0..p.len.to_u64() {
+                let a = turn(p.corners[j].a, first, len)
+                let b = turn(p.corners[j].b, first, len)
+                v[j] = if a == b {
+                    verts[a.to_u64()]
+                } else {
+                    (verts_num.to_i32() + edges.find_edge(verts[a.to_u64()], verts[b.to_u64()])).to_u32()
+                }
+                uvs[j] = UvSource { a: a.to_i8(), b: b.to_i8() }
+            }
+            out.push(CutFace {
+                face: Face { v1: v[0], v2: v[1], v3: v[2], v4: v[3], ..f },
+                source: i.to_i32(),
+                particle: vert_particles[verts[turn(p.owner, first, len).to_u64()].to_u64()],
+                quad: p.len == 4,
+                uvs,
+            })
+        }
+        if cut == 23 {
+            // C++ writes the UVs of the third piece to the second one, and leaves the third alone.
+            out[first_out + 1].uvs = out[first_out + 2].uvs
+            out[first_out + 2].uvs = [NO_UV; 4]
+        }
+    }
+    Host.cut(done, userdata, edges.a, edges.b, out)
+}
+
+/// Puts the new vertices in the middle of their edges.
+pub fn place_cuts(edges_a: [u32], edges_b: [u32], mut positions: [blender.mod_math.V3]) {
+    let first = positions.len() - edges_a.len()
+    for i in 0..edges_a.len() {
+        positions[first + i] = positions[edges_b[i].to_u64()].mid(positions[edges_a[i].to_u64()])
+    }
+}
+
+@repr(C)
+@derive(Copy)
+pub struct FaceUv {
+    pub uv: [blender.mod_math.V2; 4]
+}
+
+pub fn cut_uvs(faces: [CutFace], source: [FaceUv], mut uvs: [FaceUv]) {
+    for i in 0..faces.len() {
+        let from = source[faces[i].source.to_u64()]
+        for j in 0u64..4 {
+            let s = faces[i].uvs[j]
+            if s.a >= 0 {
+                let a = from.uv[s.a.to_u64()]
+                uvs[i].uv[j] = if s.a == s.b { a } else { a.mid(from.uv[s.b.to_u64()]) }
+            }
+        }
+    }
+}
+
+// Exploding.
+
+@repr(C)
+@derive(Copy)
+pub struct Settings {
+    pub verts_num: u32
+    pub particles_num: u32
+    pub time: f32
+    pub show_unborn: bool
+    pub show_alive: bool
+    pub show_dead: bool
+}
+
+/// Gives each particle its own copy of the vertices of its faces. Faces that did not start moving
+/// yet share theirs, as if they had one more particle.
+priv fn explode(s: Settings, faces: [Face], face_particles: [i32], particles: [Particle], done: u64, userdata: u64) needs { Host } {
+    let none = s.particles_num
+    let pairs = Pairs.new(s.verts_num.to_u64())
+    let out: Vec<Face> = Vec.with_capacity(faces.len())
+    let sources: Vec<i32> = Vec.with_capacity(faces.len())
+    let ages: Vec<f32> = Vec.with_capacity(faces.len())
+    for i in 0..faces.len() {
+        let follows = none
+        let age: f32 = 0.0
+        if face_particles[i] != none.to_i32() {
+            let p = particles[face_particles[i].to_u64()]
+            if (p.alive == PARS_UNBORN && !s.show_unborn) || (p.alive == PARS_ALIVE && !s.show_alive) || (p.alive == PARS_DEAD && !s.show_dead) {
+                continue
+            }
+            if !(s.time < p.time) {
+                follows = face_particles[i].to_u32()
+            }
+            age = (s.time - p.time) / p.lifetime
+        }
+        let f = faces[i]
+        let v1 = pairs.add(f.v1, follows).to_u32()
+        let v2 = pairs.add(f.v2, follows).to_u32()
+        let v3 = pairs.add(f.v3, follows).to_u32()
+        let v4: u32 = if f.v4 != 0 { pairs.add(f.v4, follows).to_u32() } else { 0 }
+        out.push(Face { v1, v2, v3, v4, ..f })
+        sources.push(i.to_i32())
+        // Avoid flipping to the other side of the coordinates.
+        ages.push(if age < 0.001 { 0.001 } else if age > 0.999 { 0.999 } else { age })
+    }
+    Host.exploded(done, userdata, pairs.a, pairs.b, out, sources, ages)
+}
+
+/// A quaternion.
+@repr(C)
+@derive(Copy)
+pub struct Quat {
+    pub w: f32
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+/// Where a particle was born and where it is now.
+@repr(C)
+@derive(Copy)
+pub struct Motion {
+    pub birth_co: blender.mod_math.V3
+    pub birth_rot: Quat
+    pub co: blender.mod_math.V3
+    pub rot: Quat
+    pub size: f32
+}
+
+/// `sub_qt_qtqt`
+priv fn rotation_between(a: Quat, b: Quat) -> Quat {
+    let w = -b.w
+    Quat {
+        w: a.w * w - a.x * b.x - a.y * b.y - a.z * b.z,
+        x: a.w * b.x + a.x * w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y + a.y * w + a.z * b.x - a.x * b.z,
+        z: a.w * b.z + a.z * w + a.x * b.y - a.y * b.x,
+    }
+}
+
+/// `mul_qt_v3`
+priv fn rotate(q: Quat, v: blender.mod_math.V3) -> blender.mod_math.V3 {
+    let t0 = -q.x * v.x - q.y * v.y - q.z * v.z
+    let x = q.w * v.x + q.y * v.z - q.z * v.y
+    let y = q.w * v.y + q.z * v.x - q.x * v.z
+    let z = q.w * v.z + q.x * v.y - q.y * v.x
+    blender.mod_math.V3 {
+        x: t0 * -q.x + x * q.w - y * q.z + z * q.y,
+        y: t0 * -q.y + y * q.w - z * q.x + x * q.z,
+        z: t0 * -q.z + z * q.w - x * q.y + y * q.x,
+    }
+}
+
+/// Moves each vertex with its particle. `motions` has one for each vertex, unused for those
+/// without a particle.
+pub fn move_verts(
+    particles: [u32],
+    particles_num: u32,
+    motions: [Motion],
+    use_size: bool,
+    object_mat: blender.mod_math.M4,
+    object_inv: blender.mod_math.M4,
+    mut positions: [blender.mod_math.V3]
+) {
+    for i in 0..particles.len() {
+        if particles[i] == particles_num {
+            continue
+        }
+        let m = motions[i]
+        let co = object_mat.apply(positions[i]).sub(m.birth_co)
+        co = rotate(rotation_between(m.rot, m.birth_rot), co)
+        if use_size {
+            co = co.scale(m.size)
+        }
+        positions[i] = object_inv.apply(co.add(m.co))
+    }
+}
+
+@export("bld_explode_face_centers")
+pub fn export_face_centers(positions: [blender.mod_math.V3], faces: [Face], mut centers: [blender.mod_math.V3]) {
+    face_centers(positions, faces, mut centers)
+}
+
+@export("bld_explode_assign_faces")
+pub fn export_assign_faces(faces: [Face], nearest: [i32], mut vert_particles: [i32], mut face_particles: [i32]) {
+    assign_faces(faces, nearest, mut vert_particles, mut face_particles)
+}
+
+@export("bld_explode_cut_edges")
+pub fn export_cut_edges(faces: [Face], face_particles: [i32], verts_num: u32, done: u64, userdata: u64) {
+    provide { std.Unsafe } {
+        provide { Host } { cut_edges(faces, face_particles, verts_num.to_u64(), done, userdata) }
+    }
+}
+
+@export("bld_explode_place_cuts")
+pub fn export_place_cuts(edges_a: [u32], edges_b: [u32], mut positions: [blender.mod_math.V3]) {
+    place_cuts(edges_a, edges_b, mut positions)
+}
+
+@export("bld_explode_cut_uvs")
+pub fn export_cut_uvs(faces: [CutFace], source: [FaceUv], mut uvs: [FaceUv]) { cut_uvs(faces, source, mut uvs) }
+
+@export("bld_explode_explode")
+pub fn export_explode(s: Settings, faces: [Face], face_particles: [i32], particles: [Particle], done: u64, userdata: u64) {
+    provide { std.Unsafe } {
+        provide { Host } { explode(s, faces, face_particles, particles, done, userdata) }
+    }
+}
+
+@export("bld_explode_move_verts")
+pub fn export_move_verts(
+    particles: [u32],
+    particles_num: u32,
+    motions: [Motion],
+    use_size: bool,
+    object_mat: blender.mod_math.M4,
+    object_inv: blender.mod_math.M4,
+    mut positions: [blender.mod_math.V3]
+) {
+    move_verts(particles, particles_num, motions, use_size, object_mat, object_inv, mut positions)
+}
