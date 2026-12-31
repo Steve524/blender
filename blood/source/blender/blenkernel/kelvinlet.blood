@@ -1,0 +1,101 @@
+// SPDX-FileCopyrightText: 2019 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-uses: source/blender/blenkernel/intern/kelvinlet.cc@0000000000000000000000000000000000000000
+// port-uses: source/blender/blenkernel/BKE_kelvinlet.hh@0000000000000000000000000000000000000000
+
+/// Regularized Kelvinlets: Sculpting Brushes based on Fundamental Solutions of Elasticity.
+/// Pixar Technical Memo #17-03.
+namespace blender.kelvinlet
+
+/// `KelvinletParams`
+@repr(C)
+@derive(Copy)
+pub struct Params {
+    a: f32
+    b: f32
+    c: f32
+    force: f32
+    radius_0: f32
+    radius_1: f32
+    radius_2: f32
+}
+
+@inline(always)
+fn pow2(f: f32) -> f32 { f * f }
+
+@inline(always)
+fn pow3(f: f32) -> f32 { f * f * f }
+
+@inline(always)
+fn pow5(f: f32) -> f32 { pow2(pow2(f)) * f }
+
+/// Formula (6).
+@inline(always)
+fn grab_scale(p: Params, distance: f32, radius: f32) -> f32 {
+    let e = (pow2(distance) + pow2(radius)).sqrt()
+    (p.a - p.b) / e + p.b * pow2(distance) / pow3(e) + p.a * pow2(radius) / (2.0 * pow3(e))
+}
+
+/// How much a point at some distance follows a grab.
+@inline(always)
+pub fn grab(p: Params, distance: f32) -> f32 { grab_scale(p, distance, p.radius_0) * p.c }
+
+@inline(always)
+pub fn grab_biscale(p: Params, distance: f32) -> f32 {
+    let u = grab_scale(p, distance, p.radius_0) - grab_scale(p, distance, p.radius_1)
+    u * p.c / (1.0 / p.radius_0 - 1.0 / p.radius_1)
+}
+
+@inline(always)
+pub fn grab_triscale(p: Params, distance: f32) -> f32 {
+    let r0 = pow2(p.radius_0)
+    let r1 = pow2(p.radius_1)
+    let r2 = pow2(p.radius_2)
+    let w1 = -((r2 - r0) / (r2 - r1))
+    let w2 = (r1 - r0) / (r2 - r1)
+    let u = grab_scale(p, distance, p.radius_0) + w1 * grab_scale(p, distance, p.radius_1) + w2 * grab_scale(p, distance, p.radius_2)
+    u * p.c / (1.0 / p.radius_0 + w1 / p.radius_1 + w2 / p.radius_2)
+}
+
+/// Formulas (15) and (16), they only differ in the first factor.
+@inline(always)
+fn fade(p: Params, first: f32, distance: f32) -> f32 {
+    let e = (pow2(distance) + pow2(p.radius_0)).sqrt()
+    let u = first * (1.0 / pow3(e)) + 3.0 * pow2(p.radius_0) / (2.0 * pow5(e))
+    u * p.c * p.force
+}
+
+@inline(always)
+fn scale_step(p: Params, co: blender.geom.V3, location: blender.geom.V3) -> blender.geom.V3 {
+    let r = co.sub(location)
+    r.scale(fade(p, 2.0 * p.b - p.a, r.length()))
+}
+
+@inline(always)
+fn twist_step(p: Params, co: blender.geom.V3, location: blender.geom.V3, normal: blender.geom.V3) -> blender.geom.V3 {
+    let r = co.sub(location)
+    normal.cross(r).scale(fade(p, -p.a, r.length()))
+}
+
+/// The weighted average of the four steps.
+@inline(always)
+fn combine(k0: blender.geom.V3, k1: blender.geom.V3, k2: blender.geom.V3, k3: blender.geom.V3) -> blender.geom.V3 {
+    k0.add(k1.scale(2.0)).add(k2.scale(2.0)).add(k3).scale(1.0 / 6.0)
+}
+
+/// Integrates over four steps. Upstream subtracts the location once more for the last one.
+pub fn scale(p: Params, co: blender.geom.V3, location: blender.geom.V3) -> blender.geom.V3 {
+    let k0 = scale_step(p, co, location)
+    let k1 = scale_step(p, co.add(k0.scale(0.5)), location)
+    let k2 = scale_step(p, co.add(k1.scale(0.5)), location)
+    combine(k0, k1, k2, scale_step(p, co.add(k2).sub(location), location))
+}
+
+pub fn twist(p: Params, co: blender.geom.V3, location: blender.geom.V3, normal: blender.geom.V3) -> blender.geom.V3 {
+    let k0 = twist_step(p, co, location, normal)
+    let k1 = twist_step(p, co.add(k0.scale(0.5)), location, normal)
+    let k2 = twist_step(p, co.add(k1.scale(0.5)), location, normal)
+    combine(k0, k1, k2, twist_step(p, co.add(k2).sub(location), location, normal))
+}

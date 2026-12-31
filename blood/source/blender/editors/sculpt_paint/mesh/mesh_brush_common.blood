@@ -124,7 +124,7 @@ pub fn tip_positions(s: Falloff, positions: [blender.geom.V3], mut out: [blender
     }
 }
 
-fn round_distances(s: Falloff, positions: [blender.geom.V3], mut distances: [f32]) {
+pub fn round_distances(s: Falloff, positions: [blender.geom.V3], mut distances: [f32]) {
     if s.use_tube {
         let w = -s.view_normal.dot(s.location)
         for i in 0..distances.len() {
@@ -288,7 +288,22 @@ pub fn limit(s: Limits, positions: [blender.geom.V3], mut translations: [blender
     }
 }
 
+/// Like `math::normalize`, which divides.
+@inline(always)
+pub fn direction(v: blender.geom.V3) -> blender.geom.V3 {
+    let d = v.dot(v)
+    if d > 1.0e-35 {
+        let len = d.sqrt()
+        blender.geom.v3(v.x / len, v.y / len, v.z / len)
+    } else {
+        blender.geom.ZERO
+    }
+}
+
 // Exports.
+
+@export("bld_mesh_brush_common_front_face")
+pub fn export_front_face(view_normal: blender.geom.V3, normals: [blender.geom.V3], normal_verts: [u32], mut factors: [f32]) { front_face(view_normal, normals, normal_verts, mut factors) }
 
 @export("bld_mesh_brush_common_gather")
 pub fn export_gather(hide: [u8], mask: [f32], src: [blender.geom.V3], verts: [u32], mut positions: [blender.geom.V3], mut factors: [f32]) { gather(hide, mask, src, verts, mut positions, mut factors) }
