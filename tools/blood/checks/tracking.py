@@ -110,6 +110,7 @@ for index, settings in enumerate((dict(threshold=0.05, min_distance=20),
 for model in ('Loc', 'LocRot', 'LocScale', 'LocRotScale', 'Affine', 'Perspective'):
     case(f"track_{model}", track, model)
     case(f"track_{model}_options", track, model, pattern_match='PREV_FRAME', use_brute=False, use_normalization=True)
+case("track_brute_normalized", track, 'LocRotScale', use_brute=True, use_normalization=True)
 case("track_backwards", track, 'LocRotScale', True)
 case("track_red", track, 'Loc', use_green_channel=False, use_blue_channel=False)
 for model, settings in (('POLYNOMIAL', dict(k1=0.2, k2=-0.05, k3=0.01)),

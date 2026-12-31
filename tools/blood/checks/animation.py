@@ -68,57 +68,78 @@ def remove(curve):
         points.remove(points[random.randrange(len(points))])
 
 
-def move_past(curve):
+def move_past():
     """Moves keys past others and on top of them, then puts them in order again."""
+    curve = add_curve()[0]
     points = curve.keyframe_points
     for key in random.sample(list(points), 8):
         key.co = (choice(points).co.x + choice((0, 0.5)), uniform(-5, 5))
+    frames = read(points, "co", 2)[::2]
+    require((np.diff(frames) < 0).any() and len(np.unique(frames)) < len(frames), "still in order")
     points.sort()
     points.deduplicate()
     points.handles_recalc()
+    frames = read(points, "co", 2)[::2]
+    require((np.diff(frames) > 0).all(), "not in order")
+    return everything(curve)
 
 
 def handles(kind, smoothing, cyclic):
-    def edit(curve):
-        curve.auto_smoothing = smoothing
-        for key in curve.keyframe_points:
-            key.handle_left_type = kind or choice(HANDLES)
-            key.handle_right_type = kind or choice(HANDLES)
-        if cyclic:
-            curve.modifiers.new('CYCLES')
-        curve.keyframe_points[-1].co.y += 1
-        curve.update()
-    return edited(edit)
+    """Starts with loose handles anywhere, and lets Blender place them."""
+    curve = add_curve()[0]
+    for key in curve.keyframe_points:
+        key.handle_left_type = key.handle_right_type = 'FREE'
+        key.handle_left = (key.co.x - uniform(0, 3), uniform(-5, 5))
+        key.handle_right = (key.co.x + uniform(0, 3), uniform(-5, 5))
+    before = everything(curve)
+    curve.auto_smoothing = smoothing
+    for key in curve.keyframe_points:
+        key.handle_left_type = kind or choice(HANDLES)
+        key.handle_right_type = kind or choice(HANDLES)
+    if cyclic:
+        curve.modifiers.new('CYCLES')
+    curve.update()
+    after = everything(curve)
+    require(kind == 'FREE' or changed(before["keys"][1:], after["keys"][1:]), "the handles didn't move")
+    require(not cyclic or changed(before["values"], after["values"]), "not cyclic")
+    return after
 
 
 def interpolation(kind):
-    result = []
+    """The same keys with each easing."""
+    curve = add_curve()[0]
+    before = everything(curve)["values"]
+    for key in curve.keyframe_points:
+        set_all(key, dict(interpolation=kind, back=uniform(0, 3), amplitude=uniform(0, 3), period=uniform(0, 9)))
+    result = {}
     for easing in ('AUTO', 'EASE_IN', 'EASE_OUT', 'EASE_IN_OUT'):
-        def edit(curve):
-            curve.extrapolation = 'LINEAR'
-            for key in curve.keyframe_points:
-                set_all(key, dict(interpolation=kind, easing=easing, back=uniform(0, 3), amplitude=uniform(0, 3),
-                                  period=uniform(0, 9)))
-            curve.keyframe_points[0].co.y += 1
-            curve.update()
-        result.append(edited(edit))
+        for key in curve.keyframe_points:
+            key.easing = easing
+        curve.update()
+        result[easing] = everything(curve)["values"]
+    if kind != 'BEZIER':
+        require(changed(before, result['AUTO']), "the same as Bezier")
+    if kind not in {'CONSTANT', 'LINEAR', 'BEZIER'}:  # These have no easing.
+        kinds = [result[easing] for easing in ('EASE_IN', 'EASE_OUT', 'EASE_IN_OUT')]
+        require(all(changed(kinds[i], kinds[i - 1]) for i in range(3)), "two kinds of easing are the same")
     return result
 
 
 def samples(curve):
     curve.convert_to_samples(5, 80)
-    require(len(curve.sampled_points) == 75 or len(curve.sampled_points) == 76, "not sampled")
+    require(len(curve.sampled_points) >= 75 and not curve.keyframe_points, "not sampled")
 
 
 def samples_and_back(curve):
     samples(curve)
     curve.convert_to_keyframes(5, 80)
+    require(len(curve.keyframe_points) >= 75 and not curve.sampled_points, "not converted back")
 
 
 for option in ("", 'NEEDED', 'REPLACE', 'FAST'):
     case(f"insert_{option or 'plain'}", insert, option)
 case("remove", edited, remove)
-case("move_past", edited, move_past)
+case("move_past", move_past)
 for kind in (*HANDLES, None):
     for smoothing in ('NONE', 'CONT_ACCEL'):
         for cyclic in (False, True):

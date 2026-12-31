@@ -511,6 +511,26 @@ def edge_loops(relax, counts=(3, 5, 12, 40), repeats=40):
     return result
 
 
+def curve_between():
+    """Bends the edge loops of a grid between a few selected points."""
+    result = []
+    for _ in range(20):
+        bm = bmesh.new()
+        bmesh.ops.create_grid(bm, x_segments=12, y_segments=5, size=2)
+        for vert in bm.verts:
+            vert.co.z = random.uniform(-0.3, 0.3)
+        before = [vert.co.copy() for vert in bm.verts]
+        bmesh.ops.curve_edge_loops_between_selected(
+            bm, geom=[vert for vert in bm.verts if random.random() < 0.3], factor=choice((1, 0.5)),
+            regular=choice((True, False)),
+            extend_loop=choice((True, False)), interpolation=choice(('CUBIC', 'LINEAR')))
+        require(any((a - vert.co).length > 1e-3 for a, vert in zip(before, bm.verts)))
+        result.append(to_data(bm))
+        bm.free()
+    return result
+
+
+case("curve_between_selected", curve_between)
 case("random_decimate_0", random_decimate)
 case("random_decimate_1", random_decimate)
 case("relax_edge_loops", edge_loops, True)
