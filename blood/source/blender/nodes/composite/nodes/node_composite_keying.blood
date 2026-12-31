@@ -1,0 +1,241 @@
+// SPDX-FileCopyrightText: 2011 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/nodes/composite/nodes/node_composite_keying.cc@966ba895e3f3fade961ca68785035c60072a5bc4
+// port-uses: source/blender/blenlib/intern/math_color.cc@116e869f64a4ea73f64d4f9585b7040ad3ff2da4
+
+namespace blender.nodes.composite.keying
+
+/// `rgb_to_ycc` with `BLI_YCC_ITU_BT709`.
+@inline(always)
+priv fn rgb_to_ycc(r: f32, g: f32, b: f32) -> [f32; 3] {
+    let sr = 255.0 * r
+    let sg = 255.0 * g
+    let sb = 255.0 * b
+    [
+        0.183 * sr + 0.614 * sg + 0.062 * sb + 16.0,
+        -0.101 * sr - 0.338 * sg + 0.439 * sb + 128.0,
+        0.439 * sr - 0.399 * sg - 0.040 * sb + 128.0
+    ]
+}
+
+/// `ycc_to_rgb` with `BLI_YCC_ITU_BT709`.
+@inline(always)
+priv fn ycc_to_rgb(y: f32, cb: f32, cr: f32) -> [f32; 3] {
+    let luma = 1.164 * (y - 16.0)
+    [
+        (luma + 1.793 * (cr - 128.0)) / 255.0,
+        (luma - 0.534 * (cr - 128.0) - 0.213 * (cb - 128.0)) / 255.0,
+        (luma + 2.115 * (cb - 128.0)) / 255.0
+    ]
+}
+
+/// Converts the colors to luma and chroma.
+pub fn extract_chroma(input: [f32], mut output: [f32]) {
+    for i in 0..output.len() / 4 {
+        let at = i * 4
+        let ycc = rgb_to_ycc(input[at], input[at + 1], input[at + 2])
+        output[at] = ycc[0] / 255.0
+        output[at + 1] = ycc[1] / 255.0
+        output[at + 2] = ycc[2] / 255.0
+        output[at + 3] = input[at + 3]
+    }
+}
+
+/// Takes the chroma of other colors, that `extract_chroma` made.
+pub fn replace_chroma(input: [f32], chroma: [f32], mut output: [f32]) {
+    for i in 0..output.len() / 4 {
+        let at = i * 4
+        let luma = rgb_to_ycc(input[at], input[at + 1], input[at + 2])[0]
+        let rgb = ycc_to_rgb(luma, chroma[at + 1] * 255.0, chroma[at + 2] * 255.0)
+        output[at] = rgb[0]
+        output[at + 1] = rgb[1]
+        output[at + 2] = rgb[2]
+        output[at + 3] = input[at + 3]
+    }
+}
+
+/// Indices of the largest channel of a color, and of the other two, the higher index first.
+@inline(always)
+priv fn saturation_indices(c: [f32; 4]) -> [u64; 3] {
+    let largest: u64 = if c[0] > c[1] {
+        if c[0] > c[2] { 0 } else { 2 }
+    } else if c[1] > c[2] {
+        1
+    } else {
+        2
+    }
+    if largest == 0 { [0, 2, 1] } else if largest == 1 { [1, 2, 0] } else { [2, 1, 0] }
+}
+
+@inline(always)
+priv fn mix(a: f32, b: f32, factor: f32) -> f32 { a * (1.0 - factor) + b * factor }
+
+@inline(always)
+priv fn saturation(c: [f32; 4], indices: [u64; 3], balance: f32) -> f32 {
+    let average = mix(c[indices[1]], c[indices[2]], balance)
+    (c[indices[0]] - average) * (1.0 - average).abs()
+}
+
+@inline(always)
+priv fn load(src: [f32], pixel: u64) -> [f32; 4] {
+    std.simd.f32x4.to_array(blender.nodes.composite.color_or_single(src, pixel))
+}
+
+/// Compares the saturation of each color with the one of the key. The matte is 0 where it is the same or
+/// higher, and 1 where there is none.
+pub fn compute_matte(input: [f32], key: [f32], balance: f32, first_pixel: u64, mut matte: [f32]) {
+    for i in 0..matte.len() {
+        let c = load(input, first_pixel + i)
+        let least = blender.nodes.composite.min(
+            blender.nodes.composite.min(blender.nodes.composite.min(c[0], c[1]), c[2]),
+            c[3]
+        )
+        // Very bright pixels are never part of the screen.
+        if least > 1.0 {
+            matte[i] = 1.0
+            continue
+        }
+        let k = load(key, first_pixel + i)
+        let indices = saturation_indices(k)
+        let s = saturation(c, indices, balance)
+        let key_saturation = saturation(k, indices, balance)
+        matte[i] = if s < 0.0 {
+            1.0
+        } else if s >= key_saturation {
+            0.0
+        } else {
+            1.0 - blender.nodes.composite.clamp(s / key_saturation, 0.0, 1.0)
+        }
+    }
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Tweak {
+    pub size: blender.nodes.composite.Size
+    pub find_edges: bool
+    pub search_radius: i32
+    pub tolerance: f32
+    pub black: f32
+    pub white: f32
+}
+
+/// Counts the values around a pixel that are about the same.
+@inline
+priv fn count_similar(matte: [f32], o: Tweak, x: i32, y: i32, value: f32) -> i32 {
+    let radius = o.search_radius
+    let count: i32 = 0
+    for j in -radius..radius + 1 {
+        let row = o.size.closest(0, y + j)
+        if x >= radius && x + radius < o.size.width {
+            let start = row + (x - radius).to_u64()
+            for other in matte[start..start + (radius * 2 + 1).to_u64()] {
+                count += if (value - other).abs() < o.tolerance { 1 } else { 0 }
+            }
+        } else {
+            for i in -radius..radius + 1 {
+                let other = matte[row + blender.nodes.composite.clamp_int(x + i, 0, o.size.width - 1).to_u64()]
+                count += if (value - other).abs() < o.tolerance { 1 } else { 0 }
+            }
+        }
+    }
+    count
+}
+
+/// Applies the black and white levels, except at edges, and then the garbage and core mattes. Writes the
+/// edges too, unless `edges` is empty.
+pub fn tweak_matte(
+    matte: [f32],
+    garbage: [f32],
+    core: [f32],
+    o: Tweak,
+    first_row: i32,
+    mut rows: [f32],
+    mut edges: [f32]
+) {
+    let length = o.search_radius * 2 + 1
+    let limit = (length * length).to_f32() * 0.9
+    for row in 0..o.size.row_count(rows, 1) {
+        let y = first_row + row
+        for x in 0..o.size.width {
+            let at = o.size.index(x, y)
+            let value = matte[at]
+            let is_edge = o.find_edges && count_similar(matte, o, x, y, value).to_f32() < limit
+            let result = value
+            if !is_edge && o.white != o.black {
+                result = blender.nodes.composite.clamp((value - o.black) / (o.white - o.black), 0.0, 1.0)
+            }
+            result = blender.nodes.composite.min(result, 1.0 - blender.nodes.composite.value_at(garbage, at))
+            result = blender.nodes.composite.max(result, blender.nodes.composite.value_at(core, at))
+            let out = o.size.index(x, row)
+            rows[out] = result
+            if edges.len() != 0 {
+                edges[out] = if is_edge { 1.0 } else { 0.0 }
+            }
+        }
+    }
+}
+
+/// Applies the matte, and removes the spill of the key color.
+pub fn compute_image(
+    input: [f32],
+    key: [f32],
+    matte: [f32],
+    strength: f32,
+    balance: f32,
+    first_pixel: u64,
+    mut output: [f32]
+) {
+    for i in 0..output.len() / 4 {
+        let at = first_pixel + i
+        let c = std.simd.f32x4.to_array(
+            blender.nodes.composite.scale(blender.nodes.composite.color_at(input, at), matte[at])
+        )
+        let indices = saturation_indices(load(key, at))
+        let average = mix(c[indices[1]], c[indices[2]], balance)
+        let most = indices[0]
+        c[most] = c[most] - blender.nodes.composite.max(0.0, (c[most] - average) * strength)
+        blender.nodes.composite.store(mut output, i, std.simd.f32x4.from_array(c))
+    }
+}
+
+@export("bld_node_keying_extract_chroma")
+pub fn export_extract_chroma(input: [f32], mut output: [f32]) { extract_chroma(input, mut output) }
+
+@export("bld_node_keying_replace_chroma")
+pub fn export_replace_chroma(input: [f32], chroma: [f32], mut output: [f32]) {
+    replace_chroma(input, chroma, mut output)
+}
+
+@export("bld_node_keying_compute_matte")
+pub fn export_compute_matte(input: [f32], key: [f32], balance: f32, first_pixel: u64, mut matte: [f32]) {
+    compute_matte(input, key, balance, first_pixel, mut matte)
+}
+
+@export("bld_node_keying_tweak_matte")
+pub fn export_tweak_matte(
+    matte: [f32],
+    garbage: [f32],
+    core: [f32],
+    o: Tweak,
+    first_row: i32,
+    mut rows: [f32],
+    mut edges: [f32]
+) {
+    tweak_matte(matte, garbage, core, o, first_row, mut rows, mut edges)
+}
+
+@export("bld_node_keying_compute_image")
+pub fn export_compute_image(
+    input: [f32],
+    key: [f32],
+    matte: [f32],
+    strength: f32,
+    balance: f32,
+    first_pixel: u64,
+    mut output: [f32]
+) {
+    compute_image(input, key, matte, strength, balance, first_pixel, mut output)
+}

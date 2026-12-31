@@ -1,0 +1,139 @@
+// SPDX-FileCopyrightText: 2006 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/nodes/composite/nodes/node_composite_filter.cc@1bf9514e4b00e3ec2002d2bd1d272bdeadc4c347
+
+namespace blender.nodes.composite.filter
+
+/// Weights of a 3x3 filter.
+@repr(C)
+@derive(Copy)
+pub struct Kernel {
+    pub weights: [f32; 9]
+    /// Edge filters use the kernel for one direction, and turn it for the other.
+    pub is_edge: bool
+}
+
+/// `CMPNodeFilterMethod`.
+pub fn kernel(kind: i32) -> Kernel {
+    let k: [f32; 9] = [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+    let is_edge = false
+    if kind == 0 {
+        // Soft.
+        k = [0.0625, 0.125, 0.0625, 0.125, 0.25, 0.125, 0.0625, 0.125, 0.0625]
+    } else if kind == 1 {
+        // Box sharpen.
+        k = [-1.0, -1.0, -1.0, -1.0, 9.0, -1.0, -1.0, -1.0, -1.0]
+    } else if kind == 2 {
+        // Laplace.
+        k = [-0.125, -0.125, -0.125, -0.125, 1.0, -0.125, -0.125, -0.125, -0.125]
+        is_edge = true
+    } else if kind == 3 {
+        // Sobel.
+        k = [1.0, 0.0, -1.0, 2.0, 0.0, -2.0, 1.0, 0.0, -1.0]
+        is_edge = true
+    } else if kind == 4 {
+        // Prewitt.
+        k = [1.0, 0.0, -1.0, 1.0, 0.0, -1.0, 1.0, 0.0, -1.0]
+        is_edge = true
+    } else if kind == 5 {
+        // Kirsch.
+        k = [5.0, -3.0, -2.0, 5.0, -3.0, -2.0, 5.0, -3.0, -2.0]
+        is_edge = true
+    } else if kind == 6 {
+        // Shadow.
+        k = [1.0, 2.0, 1.0, 0.0, 1.0, 0.0, -1.0, -2.0, -1.0]
+    } else if kind == 7 {
+        // Diamond sharpen.
+        k = [0.0, -1.0, 0.0, -1.0, 5.0, -1.0, 0.0, -1.0, 0.0]
+    }
+    Kernel { weights: k, is_edge: is_edge }
+}
+
+@inline(always)
+priv fn filter_rows(
+    input: [f32],
+    factors: [f32],
+    size: blender.nodes.composite.Size,
+    k: [f32; 9],
+    is_edge: bool,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    for row in 0..size.row_count(rows, 4) {
+        let y = first_row + row
+        let lines = [size.closest(0, y - 1), size.index(0, y), size.closest(0, y + 1)]
+        for x in 0..size.width {
+            let columns = [
+                blender.nodes.composite.clamp_int(x - 1, 0, size.width - 1).to_u64(),
+                x.to_u64(),
+                blender.nodes.composite.clamp_int(x + 1, 0, size.width - 1).to_u64()
+            ]
+            let sum = blender.nodes.composite.zero()
+            let turned = blender.nodes.composite.zero()
+            for j in 0u64..3 {
+                for i in 0u64..3 {
+                    let c = blender.nodes.composite.color_at(input, lines[j] + columns[i])
+                    sum = blender.nodes.composite.add(sum, blender.nodes.composite.scale(c, k[j * 3 + i]))
+                    if is_edge {
+                        turned = blender.nodes.composite.add(
+                            turned,
+                            blender.nodes.composite.scale(c, k[i * 3 + j])
+                        )
+                    }
+                }
+            }
+            let at = lines[1] + columns[1]
+            let c = blender.nodes.composite.color_at(input, at)
+            let factor = blender.nodes.composite.value_at(factors, at)
+            let result = if is_edge {
+                let squares = blender.nodes.composite.add(
+                    blender.nodes.composite.mul(sum, sum),
+                    blender.nodes.composite.mul(turned, turned)
+                )
+                let mixed = blender.nodes.composite.mix(c, std.simd.f32x4.sqrt(squares), factor)
+                blender.nodes.composite.with_alpha(mixed, blender.nodes.composite.alpha_of(c))
+            } else {
+                let m = std.simd.f32x4.to_array(blender.nodes.composite.mix(c, sum, factor))
+                for i in 0u64..4 {
+                    m[i] = if m[i] < 0.0 { 0.0 } else { m[i] }
+                }
+                std.simd.f32x4.from_array(m)
+            }
+            blender.nodes.composite.store(mut rows, size.index(x, row), result)
+        }
+    }
+}
+
+/// Filters an image, and mixes the result with it. Edge filters keep the alpha.
+pub fn filter(
+    input: [f32],
+    factors: [f32],
+    size: blender.nodes.composite.Size,
+    kind: i32,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    let k = kernel(kind)
+    if k.is_edge {
+        filter_rows(input, factors, size, k.weights, true, first_row, mut rows)
+    } else {
+        filter_rows(input, factors, size, k.weights, false, first_row, mut rows)
+    }
+}
+
+@export("bld_node_filter_kernel")
+pub fn export_kernel(kind: i32, mut k: Kernel) { k = kernel(kind) }
+
+@export("bld_node_filter")
+pub fn export_filter(
+    input: [f32],
+    factors: [f32],
+    size: blender.nodes.composite.Size,
+    kind: i32,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    filter(input, factors, size, kind, first_row, mut rows)
+}

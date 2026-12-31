@@ -65,7 +65,7 @@ priv fn to_word(value: f32) -> u32 {
 
 /// Pixel index for a coordinate, as if the image repeats.
 @inline(always)
-priv fn repeat_coord(u: f32, size: i32) -> i32 {
+pub fn repeat_coord(u: f32, size: i32) -> i32 {
     if u >= 0.0 {
         if u < size.to_f32() {
             return u.to_i32()
@@ -135,7 +135,7 @@ pub fn bilinear_float(
 
 /// Weights of the four samples around a point, along one axis.
 @inline(always)
-priv fn cubic_weights(f: f32, mitchell: bool) -> [f32; 4] {
+pub fn cubic_weights(f: f32, mitchell: bool) -> [f32; 4] {
     let f2 = f * f
     let f3 = f2 * f
     if mitchell {
@@ -239,16 +239,17 @@ priv fn bilinear_float_at_border(src: [f32], width: i32, height: i32, u: f32, v:
     add(add(c1, c3), add(c2, c4))
 }
 
-/// Bilinear sample of an image with 4 float channels, where everything outside the image is zero.
+/// Whether all four pixels around a position are inside the image.
 @inline(always)
-pub fn bilinear_float_border(src: [f32], width: i32, height: i32, u: f32, v: f32) -> simd<f32, 4> {
-    let next_u = u + 1.0
-    let next_v = v + 1.0
-    if !(u >= 0.0 && v >= 0.0 && next_u < width.to_f32() && next_v < height.to_f32()) {
-        return bilinear_float_at_border(src, width, height, u, v)
-    }
+pub fn is_inside(width: i32, height: i32, u: f32, v: f32) -> bool {
+    u >= 0.0 && v >= 0.0 && u + 1.0 < width.to_f32() && v + 1.0 < height.to_f32()
+}
+
+/// Bilinear sample of an image with 4 float channels, for positions where `is_inside`.
+@inline(always)
+pub fn bilinear_float_inside(src: [f32], width: i32, u: f32, v: f32) -> simd<f32, 4> {
     let at = std.simd.i32x4.to_array(
-        std.simd.f32x4.to_i32(std.simd.f32x4.from_array([u, v, next_u, next_v]))
+        std.simd.f32x4.to_i32(std.simd.f32x4.from_array([u, v, u + 1.0, v + 1.0]))
     )
     let a = u - at[0].to_f32()
     let b = v - at[1].to_f32()
@@ -261,4 +262,14 @@ pub fn bilinear_float_border(src: [f32], width: i32, height: i32, u: f32, v: f32
     let c3 = mul(std.simd.f32x4.load_slice(src, (row1 + right) * 4), a * (1.0 - b))
     let c4 = mul(std.simd.f32x4.load_slice(src, (row2 + right) * 4), a * b)
     add(add(c1, c3), add(c2, c4))
+}
+
+/// Bilinear sample of an image with 4 float channels, where everything outside the image is zero.
+@inline(always)
+pub fn bilinear_float_border(src: [f32], width: i32, height: i32, u: f32, v: f32) -> simd<f32, 4> {
+    if is_inside(width, height, u, v) {
+        bilinear_float_inside(src, width, u, v)
+    } else {
+        bilinear_float_at_border(src, width, height, u, v)
+    }
 }

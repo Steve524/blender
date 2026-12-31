@@ -1,0 +1,57 @@
+// SPDX-FileCopyrightText: 2006 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/nodes/composite/nodes/node_composite_map_uv.cc@70f4061fb587b0ebc4d1620a4bbb1aecf7a4c36c
+
+namespace blender.nodes.composite.map_uv
+
+/// The UV of a pixel, or of the closest one. The third channel is the alpha.
+@inline(always)
+priv fn uv_at(uvs: [f32], pixel: u64) -> blender.nodes.composite.sample.Vec2 {
+    blender.nodes.composite.sample.Vec2 { x: uvs[pixel * 3], y: uvs[pixel * 3 + 1] }
+}
+
+pub fn map(
+    image: [f32],
+    image_size: blender.nodes.composite.Size,
+    uvs: [f32],
+    size: blender.nodes.composite.Size,
+    mode: blender.nodes.composite.sample.Mode,
+    first_row: i32,
+    mut rows: [f32]
+) needs { blender.libm.F32 } {
+    for row in 0..size.row_count(rows, 4) {
+        let y = first_row + row
+        for x in 0..size.width {
+            let at = size.index(x, y)
+            let c = if mode.interpolation == blender.nodes.composite.sample.ANISOTROPIC {
+                // The gradients are the differences in blocks of 2x2 pixels, like on the GPU.
+                let left = x - x % 2
+                let lower = y - y % 2
+                let dx = uv_at(uvs, size.closest(left + 1, y)).sub(uv_at(uvs, size.index(left, y)))
+                let dy = uv_at(uvs, size.closest(x, lower + 1)).sub(uv_at(uvs, size.index(x, lower)))
+                blender.nodes.composite.sample.anisotropic(image, image_size, uv_at(uvs, at), dx, dy, false)
+            } else {
+                blender.nodes.composite.sample.sample(image, image_size, uv_at(uvs, at), mode)
+            }
+            let result = blender.nodes.composite.scale(c, uvs[at * 3 + 2])
+            blender.nodes.composite.store(mut rows, size.index(x, row), result)
+        }
+    }
+}
+
+@export("bld_node_map_uv")
+pub fn export_map(
+    image: [f32],
+    image_size: blender.nodes.composite.Size,
+    uvs: [f32],
+    size: blender.nodes.composite.Size,
+    mode: blender.nodes.composite.sample.Mode,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    provide { std.Unsafe } {
+        provide { blender.libm.F32 } { map(image, image_size, uvs, size, mode, first_row, mut rows) }
+    }
+}
