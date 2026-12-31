@@ -1,0 +1,27 @@
+// SPDX-FileCopyrightText: 2024 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/editors/sculpt_paint/mesh/brushes/clay.cc@d16d322edfdf275a54089b81e6267736358564f0
+// port-uses: source/blender/editors/sculpt_paint/mesh/sculpt.cc@09097240a2bfeed3c45fbc1997541c9067569cf2
+
+/// Moves towards a plane.
+namespace blender.sculpt_clay
+
+/// The plane goes through all points where `dot(normal, p) + w` is zero.
+@export("bld_clay_translations")
+pub fn export_translations(
+    normal: blender.geom.V3,
+    w: f32,
+    strength: f32,
+    limits: blender.sculpt.Limits,
+    positions: [blender.geom.V3],
+    factors: [f32],
+    mut translations: [blender.geom.V3]
+) {
+    for i in 0..translations.len() {
+        let side = positions[i].dot(normal) + w
+        translations[i] = normal.scale(-side).scale(strength).scale(factors[i])
+    }
+    blender.sculpt.limit(limits, positions, mut translations)
+}
