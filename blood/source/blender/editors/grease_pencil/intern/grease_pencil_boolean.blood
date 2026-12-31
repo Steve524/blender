@@ -1,0 +1,856 @@
+// SPDX-FileCopyrightText: 2026 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/editors/grease_pencil/intern/grease_pencil_boolean.cc@ac0b9665d52d45f6ce35226c18bc4241a39bb805
+// port-uses: source/blender/editors/include/ED_grease_pencil.hh@442cc0f08e6b44fe46f718e6f40ad77a0c5f916b
+// port-uses: source/blender/blenlib/intern/math_geom.cc@18e763eadcaa9fb8e9cdccab7c145f61647707d0
+
+// A heavily modified implementation of the Greiner-Hormann clipping algorithm.
+//
+// Greiner, Günther; Kai Hormann (1998). "Efficient clipping of arbitrary polygons". ACM Transactions on
+// Graphics. 17 (2): 71-83.
+//
+// Curves are in groups that are filled together, called shapes, so they can have holes. Curves without a fill get
+// cut. For each shape that is not a clipping shape (a subject):
+// 1. Split it and all clipping shapes into segments where they cross.
+// 2. Remove the segments that aren't a part of the result.
+// 3. Follow each segment until it loops or ends.
+
+namespace blender.gp.boolean
+
+const INTERSECT: i32 = 0
+const UNION: i32 = 1
+
+/// All curves. Shape `i` has the curves `shapes[shape_offsets[i]..shape_offsets[i + 1]]`.
+priv struct Input {
+    mode: i32
+    curves_num: u64
+    positions: view [blender.geom.V2]
+    offsets: view [i32]
+    shape_offsets: view [i32]
+    shapes: view [i32]
+    clipping: view [i32]
+    fill_ids: view [i32]
+    src_cyclic: view [bool]
+}
+
+@inline(always)
+priv fn Input.points(in_: Input, curve: i32) -> blender.gp.segments.Range {
+    blender.gp.segments.curve_range(in_.offsets, blender.gp.segments.at(curve))
+}
+
+/// Where the curves of a shape start in `shapes`.
+@inline(always)
+priv fn Input.first(in_: Input, shape: i32) -> u64 {
+    blender.gp.segments.at(in_.shape_offsets[blender.gp.segments.at(shape)])
+}
+
+/// Curves with a fill are cyclic too.
+@inline(always)
+priv fn Input.cyclic(in_: Input, curve: i32) -> bool {
+    let i = blender.gp.segments.at(curve)
+    in_.src_cyclic[i] || in_.fill_ids[i] != 0
+}
+
+@inline(always)
+priv fn Input.is_fill(in_: Input, curve: i32) -> bool {
+    in_.points(curve).size > 2 && in_.fill_ids[blender.gp.segments.at(curve)] != 0
+}
+
+/// How often a curve goes around a point. A side of a triangle counts half, so this counts twice to stay with
+/// whole numbers. The point must not be on a corner.
+priv fn winding_twice(p: blender.geom.V2, poly: [blender.geom.V2]) -> i32 {
+    let total: i32 = 0
+    if poly.len() < 3 {
+        return 0
+    }
+    let first = poly[0]
+    let previous = poly[1]
+    let side_a = blender.geom.line_side(first, previous, p)
+    for i in 2..poly.len() {
+        let next = poly[i]
+        let side_b = blender.geom.line_side(previous, next, p)
+        let side_c = blender.geom.line_side(next, first, p)
+        if side_a >= 0.0 && side_b >= 0.0 && side_c >= 0.0 {
+            total += if side_a == 0.0 || side_b == 0.0 || side_c == 0.0 { 1i32 } else { 2i32 }
+        } else if side_a <= 0.0 && side_b <= 0.0 && side_c <= 0.0 {
+            total -= if side_a == 0.0 || side_b == 0.0 || side_c == 0.0 { 1i32 } else { 2i32 }
+        }
+        previous = next
+        side_a = -side_c
+    }
+    total
+}
+
+/// The point must not be on an edge either.
+priv fn winding(p: blender.geom.V2, poly: [blender.geom.V2]) -> i32 { winding_twice(p, poly) / 2 }
+
+/// Tells for each curve how often it goes around a point.
+priv struct Windings {
+    counts: Vec<i32>
+    /// Those that aren't zero, to clear them again.
+    curves: Vec<i32>
+}
+
+priv fn no_windings(num: u64) -> Windings { Windings { counts: Vec.filled(num, 0), curves: Vec.new() } }
+
+priv fn Windings.add(mut w: Windings, curve: i32, count: i32) {
+    if count != 0 {
+        w.counts[blender.gp.segments.at(curve)] += count
+        w.curves.push(curve)
+    }
+}
+
+priv fn Windings.clear(mut w: Windings) {
+    for i in 0..w.curves.len() {
+        w.counts[blender.gp.segments.at(w.curves[i])] = 0
+    }
+    w.curves.clear()
+}
+
+/// Uses the odd-even rule.
+priv fn Windings.in_shape(w: Windings, curves: [i32]) -> bool {
+    let total = 0
+    for curve in curves {
+        total += w.counts[blender.gp.segments.at(curve)]
+    }
+    total % 2 != 0
+}
+
+priv fn Windings.in_clipping(w: Windings, in_: Input) -> bool {
+    if w.curves.is_empty() {
+        return false
+    }
+    for shape in in_.clipping {
+        if w.in_shape(in_.shapes[in_.first(shape)..in_.first(shape + 1)]) {
+            return true
+        }
+    }
+    false
+}
+
+/// If the point is inside the result.
+priv fn Windings.in_result(w: Windings, in_: Input, subject: i32) -> bool {
+    let is_subject = w.in_shape(in_.shapes[in_.first(subject)..in_.first(subject + 1)])
+    let is_clipped = w.in_clipping(in_)
+    if in_.mode == INTERSECT {
+        is_subject && is_clipped
+    } else if in_.mode == UNION {
+        is_subject || is_clipped
+    } else {
+        is_subject && !is_clipped
+    }
+}
+
+// How far beside the segment the points on the left and right are. Much smaller has floating point problems, and
+// anything much larger can be inaccurate. For tiny segments it is a part of their length instead.
+const SIDE_DISTANCE: f32 = 0.01
+const SIDE_FACTOR: f32 = 0.05
+/// Where on the segment they are. The middle could fail, so this is a random number.
+const SIDE_POINT: f32 = 0.35421
+
+@derive(Copy)
+priv struct Sides {
+    left: blender.geom.V2
+    right: blender.geom.V2
+}
+
+/// Points on the left and right of the first edge of a segment.
+priv fn sides_of(in_: Input, s: blender.gp.segments.Segment) -> Sides {
+    let start = s.edge(blender.gp.segments.START)
+    let end = s.edge(blender.gp.segments.END)
+    let has_start = s.has_crossing(blender.gp.segments.START)
+
+    let a = if has_start {
+        blender.gp.segments.mix(
+            in_.positions[blender.gp.segments.at(start[0])],
+            in_.positions[blender.gp.segments.at(start[1])],
+            s.factor[0]
+        )
+    } else {
+        in_.positions[s.src_points.start.to_u64()]
+    }
+
+    let num = s.point_range().size.to_i32()
+    let is_one_edge = start[0] == end[0]
+        && (num == 0 || (num == 1 && !has_start && s.has_crossing(blender.gp.segments.END)))
+    let b = in_.positions[blender.gp.segments.at(start[1])]
+    if is_one_edge {
+        b = blender.gp.segments.mix(
+            in_.positions[blender.gp.segments.at(end[0])],
+            in_.positions[blender.gp.segments.at(end[1])],
+            s.factor[1]
+        )
+    } else {
+        // If the points are on top of each other, go to the next one.
+        let i = start[1]
+        while blender.gp.segments.distance(a, b) < 0.001 {
+            i = s.wrap(i.to_i64() + 1)
+            b = in_.positions[blender.gp.segments.at(i)]
+            if i == start[1] {
+                break
+            }
+        }
+    }
+
+    let along = blender.gp.segments.normalize(b.sub(a))
+    let to_left = blender.geom.v2(-along.y, along.x)
+    let middle = blender.gp.segments.mix(a, b, SIDE_POINT)
+    let d = blender.gp.segments.min_f(SIDE_FACTOR * blender.gp.segments.distance(a, b), SIDE_DISTANCE)
+    Sides { left: middle.add(to_left.scale(d)), right: middle.sub(to_left.scale(d)) }
+}
+
+priv fn add_windings(in_: Input, sides: Sides, curve: i32, mut left: Windings, mut right: Windings) {
+    let points = in_.points(curve)
+    let start = points.start.to_u64()
+    let poly = in_.positions[start..start + points.size.to_u64()]
+    left.add(curve, winding(sides.left, poly))
+    right.add(curve, winding(sides.right, poly))
+}
+
+/// If a segment is an edge of the result.
+///
+/// `curve` is its curve, unless a clipping shape is before the subject. The order of the segments is different then
+/// from the order of the curves.
+priv fn is_kept(
+    in_: Input,
+    s: blender.gp.segments.Segment,
+    curve: i32,
+    subject: i32,
+    is_subject: bool,
+    mut left: Windings,
+    mut right: Windings
+) -> bool {
+    let sides = sides_of(in_, s)
+    left.clear()
+    right.clear()
+    // The segments of a subject are compared with the clipping shapes, and the other way around.
+    if is_subject {
+        for shape in in_.clipping {
+            add_shape_windings(in_, sides, shape, s.curve, mut left, mut right)
+        }
+    } else if in_.is_fill(in_.shapes[in_.first(subject)]) {
+        add_shape_windings(in_, sides, subject, s.curve, mut left, mut right)
+    }
+    let is_fill = in_.is_fill(s.curve)
+    if is_fill {
+        add_windings(in_, sides, s.curve, mut left, mut right)
+    }
+    if in_.is_fill(curve) {
+        let is_inside = left.in_result(in_, subject)
+        return if is_fill { is_inside != right.in_result(in_, subject) } else { !is_inside }
+    }
+    let is_inside = left.in_clipping(in_)
+    if is_fill { is_inside != right.in_clipping(in_) } else { !is_inside }
+}
+
+/// Stops at the curve of the segment itself.
+priv fn add_shape_windings(in_: Input, sides: Sides, shape: i32, own_curve: i32, mut left: Windings, mut right: Windings) {
+    for curve in in_.shapes[in_.first(shape)..in_.first(shape + 1)] {
+        if curve == own_curve {
+            return
+        }
+        add_windings(in_, sides, curve, mut left, mut right)
+    }
+}
+
+const EPSILON: f64 = 2.220446049250313e-16
+
+/// Finds where the edges of two curves cross.
+priv fn find_curve_crossings(in_: Input, curve_i: i32, curve_j: i32, mut out: Vec<blender.gp.segments.Crossing>) {
+    let points_i = in_.points(curve_i)
+    let points_j = in_.points(curve_j)
+    let num_j = blender.gp.segments.edges_num(points_j, in_.cyclic(curve_j))
+    for i in 0..blender.gp.segments.edges_num(points_i, in_.cyclic(curve_i)) {
+        let i1 = points_i.start.to_u64() + i
+        let a = in_.positions[i1]
+        let b = in_.positions[blender.gp.segments.next_in(points_i, i)]
+        let ax = a.x.to_f64()
+        let ay = a.y.to_f64()
+        let abx = b.x.to_f64() - ax
+        let aby = b.y.to_f64() - ay
+        for j in 0..num_j {
+            let j1 = points_j.start.to_u64() + j
+            let c = in_.positions[j1]
+            let d = in_.positions[blender.gp.segments.next_in(points_j, j)]
+            let cx = c.x.to_f64()
+            let cy = c.y.to_f64()
+            let cdx = d.x.to_f64() - cx
+            let cdy = d.y.to_f64() - cy
+            let div = abx * cdy - aby * cdx
+            if div.abs() < EPSILON {
+                continue
+            }
+            let lambda = ((ay - cy) * cdx - (ax - cx) * cdy) / div
+            let mu = ((ay - cy) * abx - (ax - cx) * aby) / div
+            if lambda >= 0.0 && lambda <= 1.0 && mu >= 0.0 && mu <= 1.0 {
+                out.push(blender.gp.segments.crossing(
+                    i1.to_i32(), j1.to_i32(), lambda.to_f32(), mu.to_f32(), curve_i, curve_j
+                ))
+            }
+        }
+    }
+}
+
+@inline(always)
+priv fn has(keep: [bool], segment: i32) -> bool { segment != -1 && keep[blender.gp.segments.at(segment)] }
+
+/// Connects two ends, that are encoded like the connections.
+priv fn connect(mut connections: Vec<i32>, a: i32, b: i32) {
+    let at_a = blender.gp.segments.at(blender.gp.segments.decode_index(a)) * 2 + blender.gp.segments.decode_side(a)
+    let at_b = blender.gp.segments.at(blender.gp.segments.decode_index(b)) * 2 + blender.gp.segments.decode_side(b)
+    connections[at_a] = b
+    connections[at_b] = a
+}
+
+/// Connects the segments that are kept at each crossing.
+priv fn connect_crossings(crossings: [blender.gp.segments.Crossing], keep: [bool]) -> Vec<i32> {
+    // Zero is not connected.
+    let connections: Vec<i32> = Vec.filled(keep.len() * 2, 0)
+    for c in crossings {
+        // The segments before and after the crossing, on both curves.
+        let start_a = blender.gp.segments.encode(c.segment_i[0], blender.gp.segments.END)
+        let end_a = blender.gp.segments.encode(c.segment_i[1], blender.gp.segments.START)
+        let start_b = blender.gp.segments.encode(c.segment_j[0], blender.gp.segments.END)
+        let end_b = blender.gp.segments.encode(c.segment_j[1], blender.gp.segments.START)
+        let has_start_a = has(keep, c.segment_i[0])
+        let has_end_a = has(keep, c.segment_i[1])
+        let has_start_b = has(keep, c.segment_j[0])
+        let has_end_b = has(keep, c.segment_j[1])
+
+        // The same curve goes on if it can.
+        let goes_on_a = has_start_a && has_end_a
+        let goes_on_b = has_start_b && has_end_b
+        if goes_on_a {
+            connect(mut connections, start_a, end_a)
+        }
+        if goes_on_b {
+            connect(mut connections, start_b, end_b)
+        }
+        if !goes_on_a && !goes_on_b && (has_start_a || has_end_a) && (has_start_b || has_end_b) {
+            connect(mut connections, if has_start_a { start_a } else { end_a }, if has_start_b { start_b } else { end_b })
+        }
+    }
+    connections
+}
+
+/// Sorts `order` by the parameters. This is a function of the caller, since the order of equal ones is in the
+/// result.
+extern service Caller {
+    @indirect
+    fn sort(fp: u64, parameters: [f32], mut order: [i32])
+    @indirect
+    fn result(
+        fp: u64,
+        userdata: u64,
+        segments: [blender.gp.segments.Segment],
+        offsets: [i32],
+        reversed: [bool],
+        cyclic: [bool],
+        is_clipping: [bool],
+        src_curves: [i32],
+        unchanged: [bool]
+    )
+    @indirect
+    fn points(
+        fp: u64, userdata: u64, offsets: [i32], is_clipping: [bool], copies: [Copy], mixes: [Mix], clipping_mixes: [Mix]
+    )
+}
+
+/// The crossings of each curve.
+priv struct CurveCrossings {
+    offsets: Vec<u64>
+    ids: Vec<i32>
+}
+
+/// They are in order of their index. Ones of a curve with itself would be there twice.
+priv fn group_by_curve(crossings: [blender.gp.segments.Crossing], curves_num: u64) -> CurveCrossings {
+    let offsets: Vec<u64> = Vec.filled(curves_num + 2, 0)
+    for c in crossings {
+        offsets[blender.gp.segments.at(c.curve_i) + 2] += 1
+        offsets[blender.gp.segments.at(c.curve_j) + 2] += 1
+    }
+    for i in 2..offsets.len() {
+        offsets[i] += offsets[i - 1]
+    }
+    let ids: Vec<i32> = Vec.filled(crossings.len() * 2, 0)
+    for i in 0..crossings.len() {
+        let slot_i = blender.gp.segments.at(crossings[i].curve_i) + 1
+        ids[offsets[slot_i]] = i.to_i32()
+        offsets[slot_i] += 1
+        let slot_j = blender.gp.segments.at(crossings[i].curve_j) + 1
+        ids[offsets[slot_j]] = i.to_i32()
+        offsets[slot_j] += 1
+    }
+    CurveCrossings { offsets, ids }
+}
+
+priv fn reorder(mut ids: [i32], order: [i32]) {
+    let sorted: Vec<i32> = Vec.with_capacity(ids.len())
+    for i in order {
+        sorted.push(ids[blender.gp.segments.at(i)])
+    }
+    for i in 0..ids.len() {
+        ids[i] = sorted[i]
+    }
+}
+
+/// Sorts the crossings of each curve by where they are on it.
+priv fn sort_crossings(mut groups: CurveCrossings, crossings: [blender.gp.segments.Crossing], sort: u64) needs { Caller } {
+    for curve in 0..groups.offsets.len() - 2 {
+        let first = groups.offsets[curve]
+        let end = groups.offsets[curve + 1]
+        if end - first < 2 {
+            continue
+        }
+        let parameters: Vec<f32> = Vec.filled(end - first, 0.0)
+        for i in first..end {
+            parameters[i - first] = blender.gp.segments.parameter(crossings, groups.ids[i], curve.to_i32())
+        }
+        let order: Vec<i32> = Vec.filled(end - first, 0)
+        let num = end - first
+        Caller.sort(sort, parameters, mut order[0..num])
+        reorder(mut groups.ids[first..end], order)
+    }
+}
+
+/// Tells for each segment if it is kept. `offsets` are the segments of the curves.
+priv fn kept_segments(in_: Input, subject: i32, segments: [blender.gp.segments.Segment], offsets: [i32]) -> Vec<bool> {
+    let keep: Vec<bool> = Vec.filled(segments.len(), false)
+    let left = no_windings(offsets.len())
+    let right = no_windings(offsets.len())
+    for curve in in_.shapes[in_.first(subject)..in_.first(subject + 1)] {
+        for i in blender.gp.segments.at(offsets[blender.gp.segments.at(curve)])..blender.gp.segments.at(offsets[blender.gp.segments.at(curve) + 1]) {
+            keep[i] = is_kept(in_, segments[i], curve, subject, true, mut left, mut right)
+        }
+    }
+    for shape in in_.clipping {
+        for curve in in_.shapes[in_.first(shape)..in_.first(shape + 1)] {
+            for i in blender.gp.segments.at(offsets[blender.gp.segments.at(curve)])..blender.gp.segments.at(offsets[blender.gp.segments.at(curve) + 1]) {
+                keep[i] = is_kept(in_, segments[i], curve, subject, false, mut left, mut right)
+            }
+        }
+    }
+    keep
+}
+
+/// Finds where a shape crosses the clipping shapes.
+priv fn find_crossings(in_: Input, subject: i32) -> Vec<blender.gp.segments.Crossing> {
+    let crossings: Vec<blender.gp.segments.Crossing> = Vec.new()
+    for curve_i in in_.shapes[in_.first(subject)..in_.first(subject + 1)] {
+        for shape in in_.clipping {
+            for curve_j in in_.shapes[in_.first(shape)..in_.first(shape + 1)] {
+                find_curve_crossings(in_, curve_i, curve_j, mut crossings)
+            }
+        }
+    }
+    crossings
+}
+
+/// The curves of a shape and then those of the clipping shapes.
+priv fn curves_with_clipping(in_: Input, subject: i32) -> Vec<i32> {
+    let curves: Vec<i32> = Vec.new()
+    for curve in in_.shapes[in_.first(subject)..in_.first(subject + 1)] {
+        curves.push(curve)
+    }
+    for shape in in_.clipping {
+        for curve in in_.shapes[in_.first(shape)..in_.first(shape + 1)] {
+            curves.push(curve)
+        }
+    }
+    curves
+}
+
+/// Splits the curves into segments, and gives where the segments of each curve start.
+priv fn split_curves(
+    in_: Input,
+    curves: [i32],
+    groups: CurveCrossings,
+    crossings: [blender.gp.segments.Crossing],
+    mut segments: Vec<blender.gp.segments.Segment>,
+    mut offsets: [i32]
+) {
+    for curve in curves {
+        let i = blender.gp.segments.at(curve)
+        let sorted = groups.ids[groups.offsets[i]..groups.offsets[i + 1]]
+        offsets[i] = blender.gp.segments.split_curve(
+            curve, in_.points(curve), in_.cyclic(curve), sorted, crossings, mut segments
+        )
+    }
+    let total = 0
+    for i in 0..offsets.len() {
+        let num = offsets[i]
+        offsets[i] = total
+        total += num
+    }
+}
+
+/// Clips one shape.
+priv fn clip_shape(in_: Input, subject: i32, sort: u64) -> blender.gp.segments.Curves needs { Caller } {
+    let crossings = find_crossings(in_, subject)
+    let groups = group_by_curve(crossings, in_.curves_num)
+    sort_crossings(mut groups, crossings, sort)
+
+    let segments: Vec<blender.gp.segments.Segment> = Vec.new()
+    let offsets_num = in_.curves_num + 1
+    let offsets: Vec<i32> = Vec.filled(offsets_num, 0)
+    split_curves(
+        in_, curves_with_clipping(in_, subject), groups, crossings, mut segments, mut offsets[0..offsets_num]
+    )
+    let crossings_num = crossings.len()
+    blender.gp.segments.store_segments(segments, mut crossings[0..crossings_num])
+    let keep = kept_segments(in_, subject, segments, offsets)
+    let connections = connect_crossings(crossings, keep)
+    blender.gp.segments.follow(segments, keep, connections)
+}
+
+/// The result, see `clip`.
+priv struct Clipped {
+    curves: blender.gp.segments.Curves
+    is_clipping: Vec<bool>
+    src_curves: Vec<i32>
+    unchanged: Vec<bool>
+}
+
+/// For each shape, if it touches the box of a clipping shape. Those can't be clipped themselves.
+priv fn find_touching(in_: Input, shapes_num: u64) -> Vec<bool> {
+    let empty = blender.gp.segments.Box { min: blender.geom.v2(0.0, 0.0), max: blender.geom.v2(0.0, 0.0) }
+    let boxes: Vec<blender.gp.segments.Box> = Vec.filled(shapes_num, empty)
+    blender.gp.segments.shape_boxes(0, in_.offsets, in_.shape_offsets, in_.shapes, in_.positions, mut boxes[0..shapes_num])
+    let touches: Vec<bool> = Vec.filled(shapes_num, false)
+    for i in 0..shapes_num {
+        for other in in_.clipping {
+            if boxes[i].overlaps(boxes[blender.gp.segments.at(other)]) {
+                touches[i] = true
+                break
+            }
+        }
+    }
+    touches
+}
+
+priv fn find_subjects(in_: Input, shapes_num: u64) -> Vec<i32> {
+    let is_clipping: Vec<bool> = Vec.filled(shapes_num, false)
+    for shape in in_.clipping {
+        is_clipping[blender.gp.segments.at(shape)] = true
+    }
+    let subjects: Vec<i32> = Vec.new()
+    for i in 0..shapes_num {
+        if !is_clipping[i] {
+            subjects.push(i.to_i32())
+        }
+    }
+    subjects
+}
+
+/// Adds the new curves of a shape. They get the attributes of its first curve, if there is no better one.
+priv fn add_clipped(mut out: Clipped, clipped: blender.gp.segments.Curves, first_curve: i32) {
+    let before = out.curves.segments.len().to_i32()
+    for k in 0..clipped.cyclic.len() {
+        out.curves.offsets.push(before + clipped.offsets[k + 1])
+        out.curves.cyclic.push(clipped.cyclic[k])
+        out.src_curves.push(first_curve)
+    }
+    for k in 0..clipped.segments.len() {
+        out.curves.segments.push(clipped.segments[k])
+        out.curves.reversed.push(clipped.reversed[k])
+    }
+}
+
+/// Adds a shape as it is.
+priv fn add_unclipped(in_: Input, mut out: Clipped, shape: i32) {
+    for curve in in_.shapes[in_.first(shape)..in_.first(shape + 1)] {
+        let is_cyclic = in_.src_cyclic[blender.gp.segments.at(curve)]
+        out.curves.segments.push(blender.gp.segments.segment_of_curve(curve, in_.points(curve), is_cyclic))
+        out.curves.offsets.push(out.curves.segments.len().to_i32())
+        out.curves.reversed.push(false)
+        out.curves.cyclic.push(is_cyclic)
+        out.src_curves.push(in_.shapes[in_.first(shape)])
+    }
+}
+
+/// Only the last of all curves counts as a clipping curve here.
+priv fn find_sources(mut out: Clipped, last_curve: i32) {
+    for i in 0..out.curves.segments.len() {
+        out.is_clipping.push(out.curves.segments[i].curve == last_curve)
+    }
+    for i in 0..out.curves.cyclic.len() {
+        let first = blender.gp.segments.at(out.curves.offsets[i])
+        let end = blender.gp.segments.at(out.curves.offsets[i + 1])
+        for k in first..end {
+            if !out.is_clipping[k] {
+                out.src_curves[i] = out.curves.segments[k].curve
+                break
+            }
+        }
+        out.unchanged.push(
+            end - first == 1 && !out.is_clipping[first]
+                && !out.curves.segments[first].has_crossing(blender.gp.segments.START)
+                && !out.curves.segments[first].has_crossing(blender.gp.segments.END)
+        )
+    }
+}
+
+/// Clips all subjects. The result is the new curves, for each segment if it is of a clipping curve, and for each
+/// curve which one it gets its attributes from and if it didn't change.
+priv fn clip(in_: Input, editable: [bool], sort: u64) -> Clipped needs { Caller } {
+    let out = Clipped {
+        curves: blender.gp.segments.no_curves(), is_clipping: Vec.new(), src_curves: Vec.new(), unchanged: Vec.new()
+    }
+    out.curves.offsets.push(0)
+    let touches = find_touching(in_, editable.len())
+    let subjects = find_subjects(in_, editable.len())
+    for k in 0..subjects.len() {
+        let shape = subjects[k]
+        let can_edit = editable[shape.to_u64()]
+        if can_edit && touches[shape.to_u64()] {
+            add_clipped(mut out, clip_shape(in_, shape, sort), in_.shapes[in_.first(shape)])
+        } else if can_edit || in_.mode != INTERSECT {
+            add_unclipped(in_, mut out, shape)
+        }
+    }
+    find_sources(mut out, in_.curves_num.to_i32() - 1)
+    out
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Copy {
+    pub dst: i32
+    pub src: i32
+}
+
+/// A point between two others.
+@repr(C)
+@derive(Copy)
+pub struct Mix {
+    pub dst: i32
+    pub a: i32
+    pub b: i32
+    pub factor: f32
+}
+
+/// C++ gets the runs of clipping points from an index mask, that splits them there.
+const MASK_SEGMENT_SIZE: u64 = 16384
+
+/// Tells where the points of the new curves come from. `offsets` are the segments of the curves.
+///
+/// The mixes for clipping points are between the points next to them on the new curve, for all attributes except the
+/// position.
+priv fn map_points(
+    segments: [blender.gp.segments.Segment],
+    reversed: [bool],
+    cyclic: [bool],
+    is_clipping: [bool],
+    src_curves: [i32],
+    offsets: [i32],
+    unchanged: [bool],
+    src_offsets: [i32],
+    done: u64,
+    userdata: u64
+) needs { Caller } {
+    let curves_num = cyclic.len()
+    let point_offsets: Vec<i32> = Vec.with_capacity(curves_num + 1)
+    let clipping_points: Vec<bool> = Vec.new()
+    let copies: Vec<Copy> = Vec.new()
+    let mixes: Vec<Mix> = Vec.new()
+    point_offsets.push(0)
+    for curve in 0..curves_num {
+        let end = blender.gp.segments.at(offsets[curve + 1])
+        for k in blender.gp.segments.at(offsets[curve])..end {
+            let s = segments[k]
+            let start_side = if reversed[k] { blender.gp.segments.END } else { blender.gp.segments.START }
+            let end_side = 1 - start_side
+            if s.has_crossing(start_side) && !s.full_wrap_loop {
+                push_mix(s, start_side, clipping_points.len(), mut mixes)
+                clipping_points.push(is_clipping[k])
+            }
+            let range = s.point_range()
+            let num = range.size.to_u64()
+            let first = clipping_points.len()
+            for i in 0..num {
+                clipping_points.push(is_clipping[k])
+            }
+            if is_clipping[k] || !unchanged[curve] {
+                for i in 0..num {
+                    let dst = first + (if reversed[k] { num - 1 - i } else { i })
+                    copies.push(Copy { dst: dst.to_i32(), src: s.wrap(range.start + i.to_i64()) })
+                }
+            }
+            if k + 1 == end && s.has_crossing(end_side) && !cyclic[curve] {
+                push_mix(s, end_side, clipping_points.len(), mut mixes)
+                clipping_points.push(is_clipping[k])
+            }
+        }
+        point_offsets.push(clipping_points.len().to_i32())
+    }
+
+    let clipping_mixes: Vec<Mix> = Vec.new()
+    for curve in 0..curves_num {
+        let first = blender.gp.segments.at(point_offsets[curve])
+        let end = blender.gp.segments.at(point_offsets[curve + 1])
+        let all = true
+        for i in first..end {
+            all = all && clipping_points[i]
+        }
+        if all {
+            // There are no other points to use, so take the one in the middle of the source curve.
+            let src = blender.gp.segments.curve_range(src_offsets, blender.gp.segments.at(src_curves[curve]))
+            let middle = ((src.start + src.start + src.size - 1) / 2).to_i32()
+            for i in first..end {
+                clipping_mixes.push(Mix { dst: i.to_i32(), a: middle, b: middle, factor: 0.0 })
+            }
+            continue
+        }
+        let start = first
+        while start < end {
+            if !clipping_points[start] {
+                start += 1
+                continue
+            }
+            let stop = start + 1
+            while stop < end && clipping_points[stop] && (stop - first) % MASK_SEGMENT_SIZE != 0 {
+                stop += 1
+            }
+            let before = (if start == first { end } else { start }) - 1
+            let after = if stop == end { first } else { stop }
+            let size = (stop - start).to_f32() + 1.0
+            for i in start..stop {
+                clipping_mixes.push(Mix {
+                    dst: i.to_i32(), a: before.to_i32(), b: after.to_i32(), factor: ((i - start).to_f32() + 1.0) / size
+                })
+            }
+            start = stop
+        }
+    }
+    Caller.points(done, userdata, point_offsets, clipping_points, copies, mixes, clipping_mixes)
+}
+
+priv fn push_mix(s: blender.gp.segments.Segment, side: u64, dst: u64, mut mixes: Vec<Mix>) {
+    let edge = s.edge(side)
+    mixes.push(Mix { dst: dst.to_i32(), a: edge[0], b: edge[1], factor: s.factor[side & 1] })
+}
+
+/// Gives new fill ids to curves that aren't inside another curve with the same fill, together with the curves
+/// inside of them. Islands in lakes on islands are not separated.
+///
+/// Curves that didn't change can get a new id if the curve around them does.
+priv fn separate_islands(
+    positions: [blender.geom.V2], offsets: [i32], unchanged: [bool], next_fill_id: i32, mut fill_ids: [i32]
+) {
+    let num = fill_ids.len()
+    let is_inside: Vec<bool> = Vec.filled(num, false)
+    // The curves inside of each curve: pairs in order of the inner one.
+    let outer: Vec<i32> = Vec.new()
+    let inner: Vec<i32> = Vec.new()
+    for i in 0..num {
+        if fill_ids[i] == 0 {
+            continue
+        }
+        let point = positions[blender.gp.segments.at(offsets[i])]
+        for j in 0..num {
+            if j == i || fill_ids[j] != fill_ids[i] {
+                continue
+            }
+            let poly = positions[blender.gp.segments.at(offsets[j])..blender.gp.segments.at(offsets[j + 1])]
+            if winding(point, poly) % 2 != 0 {
+                is_inside[i] = true
+                outer.push(j.to_i32())
+                inner.push(i.to_i32())
+            }
+        }
+    }
+
+    let starts: Vec<u64> = Vec.filled(num + 2, 0)
+    for k in 0..outer.len() {
+        starts[blender.gp.segments.at(outer[k]) + 2] += 1
+    }
+    for i in 2..starts.len() {
+        starts[i] += starts[i - 1]
+    }
+    let children: Vec<i32> = Vec.filled(outer.len(), 0)
+    for k in 0..outer.len() {
+        let slot = blender.gp.segments.at(outer[k]) + 1
+        children[starts[slot]] = inner[k]
+        starts[slot] += 1
+    }
+
+    let id = next_fill_id
+    for i in 0..num {
+        if is_inside[i] || fill_ids[i] == 0 || unchanged[i] {
+            continue
+        }
+        fill_ids[i] = id
+        for k in starts[i]..starts[i + 1] {
+            fill_ids[blender.gp.segments.at(children[k])] = id
+        }
+        id += 1
+    }
+}
+
+/// `editable` is for each shape, `clipping` are the indices of the clipping shapes.
+///
+/// `sort` and `result` are pointers to functions, see `Caller`.
+@export("bld_grease_pencil_boolean_clip")
+pub fn export_clip(
+    mode: i32,
+    positions: [blender.geom.V2],
+    offsets: [i32],
+    shape_offsets: [i32],
+    shapes: [i32],
+    editable: [bool],
+    clipping: [i32],
+    fill_ids: [i32],
+    cyclic: [bool],
+    sort: u64,
+    result: u64,
+    userdata: u64
+) {
+    let in_ = Input { mode, curves_num: offsets.len() - 1, positions, offsets, shape_offsets, shapes, clipping, fill_ids, src_cyclic: cyclic }
+    provide { std.Unsafe } {
+        provide { Caller } {
+            let out = clip(in_, editable, sort)
+            Caller.result(
+                result,
+                userdata,
+                out.curves.segments,
+                out.curves.offsets,
+                out.curves.reversed,
+                out.curves.cyclic,
+                out.is_clipping,
+                out.src_curves,
+                out.unchanged
+            )
+        }
+    }
+}
+
+@export("bld_grease_pencil_boolean_map_points")
+pub fn export_map_points(
+    segments: [blender.gp.segments.Segment],
+    reversed: [bool],
+    cyclic: [bool],
+    is_clipping: [bool],
+    src_curves: [i32],
+    offsets: [i32],
+    unchanged: [bool],
+    src_offsets: [i32],
+    done: u64,
+    userdata: u64
+) {
+    provide { std.Unsafe } {
+        provide { Caller } {
+            map_points(
+                segments, reversed, cyclic, is_clipping, src_curves, offsets, unchanged, src_offsets, done, userdata
+            )
+        }
+    }
+}
+
+@export("bld_grease_pencil_boolean_separate_islands")
+pub fn export_separate_islands(
+    positions: [blender.geom.V2], offsets: [i32], unchanged: [bool], next_fill_id: i32, mut fill_ids: [i32]
+) {
+    separate_islands(positions, offsets, unchanged, next_fill_id, mut fill_ids)
+}
