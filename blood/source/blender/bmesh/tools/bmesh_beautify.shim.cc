@@ -2,13 +2,29 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
-/* C++ side of `bmesh_beautify.blood`. Reads the triangles and rotates the edges. */
+/* C++ side of `bmesh_beautify.blood`. Reads the triangles and rotates the edges.
+ *
+ * The cost of a single edge is too short to pay for the call to Blood. So this includes the
+ * upstream file as it is, and uses that for it. */
 
-#include "BLI_math_vector_c.hh"
-#include "BLI_utildefines.hh"
-
+#include "bmesh_beautify.hh"
 #include "bmesh.hh"
-#include "bmesh_beautify.hh" /* own include */
+
+namespace blender {
+
+[[maybe_unused]] static void upstream_beautify_fill(BMesh *bm,
+                                                    BMEdge **edge_array,
+                                                    int edge_array_len,
+                                                    short flag,
+                                                    short method,
+                                                    short oflag_edge,
+                                                    short oflag_face);
+
+}  // namespace blender
+
+#define BM_mesh_beautify_fill upstream_beautify_fill
+#include "tools/bmesh_beautify.cc"
+#undef BM_mesh_beautify_fill
 
 #include "blender_blood.h"
 
@@ -26,11 +42,8 @@ struct BeautifyData {
   short oflag_face;
 };
 
-static void set_verts(BloodQuad *quad,
-                      const BMVert *v1,
-                      const BMVert *v2,
-                      const BMVert *v3,
-                      const BMVert *v4)
+static void set_verts(
+    BloodQuad *quad, const BMVert *v1, const BMVert *v2, const BMVert *v3, const BMVert *v4)
 {
   const BMVert *verts[4] = {v1, v2, v3, v4};
   for (int i = 0; i < 4; i++) {
@@ -88,18 +101,6 @@ static bool rotate_fn(uint64_t userdata, int32_t edge, BloodQuad *r_quad)
   }
   quad_from_edge(data, e, r_quad);
   return true;
-}
-
-float BM_verts_calc_rotate_beauty(const BMVert *v1,
-                                  const BMVert *v2,
-                                  const BMVert *v3,
-                                  const BMVert *v4,
-                                  const short flag,
-                                  const short method)
-{
-  BloodQuad quad = {};
-  set_verts(&quad, v1, v2, v3, v4);
-  return bld_bmesh_beautify_cost(&quad, flag, method);
 }
 
 void BM_mesh_beautify_fill(BMesh *bm,

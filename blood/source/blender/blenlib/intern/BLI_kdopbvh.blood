@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-of: source/blender/blenlib/intern/BLI_kdopbvh.cc@890203cfce6d2a830813800ad2f2b2cabb1a6860
+// port-uses: source/blender/blenlib/BLI_kdopbvh.hh@1159f94389813213c27c5b2a7f35c4ed537e2d90
 
 // Updates the bounds of a whole tree at once, for trees that use all 13 axes (26-DOP). Cloth does this for
 // every triangle in every step. The rest of the file is still C++, see the shim.
@@ -177,9 +178,9 @@ pub struct BvhSize {
     pub tree_type: u64
 }
 
-/// Gets the pairs of leafs that overlap, some at a time.
+/// Gets the pairs of leafs that overlap, some at a time. Returns false to stop.
 pub extern service BvhOutput {
-    @indirect fn overlaps(fp: u64, user_data: u64, overlaps: [BvhOverlap]);
+    @indirect fn overlaps(fp: u64, user_data: u64, overlaps: [BvhOverlap]) -> bool;
 }
 
 @derive(Copy)
@@ -208,11 +209,14 @@ priv struct Pairs {
     items: [BvhOverlap; 512]
 }
 
-priv fn Pairs.flush(mut p: Pairs) needs { BvhOutput } {
-    if p.num != 0 {
-        BvhOutput.overlaps(p.fp, p.user_data, p.items[0..p.num])
-        p.num = 0
+/// Returns false to stop.
+priv fn Pairs.flush(mut p: Pairs) -> bool needs { BvhOutput } {
+    if p.num == 0 {
+        return true
     }
+    let num = p.num
+    p.num = 0
+    BvhOutput.overlaps(p.fp, p.user_data, p.items[0..num])
 }
 
 /// True if two axes of the nodes don't overlap: a minimum is above the maximum of the other node.
@@ -234,16 +238,16 @@ priv fn overlaps(t1: Tree, t2: Tree, node1: u64, node2: u64) -> bool {
     !(a[24] > b[25] || b[24] > a[25])
 }
 
-/// `tree_overlap_traverse`, for nodes that overlap.
-priv fn traverse(t1: Tree, t2: Tree, node1: u64, node2: u64, mut out: Pairs) needs { BvhOutput } {
+/// `tree_overlap_traverse`, for nodes that overlap. Returns false to stop.
+priv fn traverse(t1: Tree, t2: Tree, node1: u64, node2: u64, mut out: Pairs) -> bool needs { BvhOutput } {
     if node1 >= t1.size.leaf_num {
         for i in 0..t1.size.tree_type {
             let child = t1.child(node1, i)
             if child == NONE {
                 break
             }
-            if overlaps(t1, t2, child, node2) {
-                traverse(t1, t2, child, node2, mut out)
+            if overlaps(t1, t2, child, node2) && !traverse(t1, t2, child, node2, mut out) {
+                return false
             }
         }
     } else if node2 >= t2.size.leaf_num {
@@ -252,45 +256,49 @@ priv fn traverse(t1: Tree, t2: Tree, node1: u64, node2: u64, mut out: Pairs) nee
             if child == NONE {
                 break
             }
-            if overlaps(t1, t2, node1, child) {
-                traverse(t1, t2, node1, child, mut out)
+            if overlaps(t1, t2, node1, child) && !traverse(t1, t2, node1, child, mut out) {
+                return false
             }
         }
     } else if t1.size.nodes_start != t2.size.nodes_start || node1 != node2 {
-        if out.num == PAIRS_NUM {
-            out.flush()
+        if out.num == PAIRS_NUM && !out.flush() {
+            return false
         }
         out.items[out.num] = BvhOverlap { index_a: t1.nodes[node1].index, index_b: t2.nodes[node2].index }
         out.num += 1
     }
+    true
 }
 
-/// `tree_overlap_traverse_self`
-priv fn traverse_self(t: Tree, node: u64, mut out: Pairs) needs { BvhOutput } {
+/// `tree_overlap_traverse_self`. Returns false to stop.
+priv fn traverse_self(t: Tree, node: u64, mut out: Pairs) -> bool needs { BvhOutput } {
     if node < t.size.leaf_num {
-        return
+        return true
     }
     for i in 0..t.size.tree_type {
         let child = t.child(node, i)
         if child == NONE {
             break
         }
-        traverse_self(t, child, mut out)
+        if !traverse_self(t, child, mut out) {
+            return false
+        }
         // Test each pair of children only once.
         for j in i + 1..t.size.tree_type {
             let other = t.child(node, j)
             if other == NONE {
                 break
             }
-            if overlaps(t, t, child, other) {
-                traverse(t, t, child, other, mut out)
+            if overlaps(t, t, child, other) && !traverse(t, t, child, other, mut out) {
+                return false
             }
         }
     }
+    true
 }
 
 /// Finds the pairs of leafs below two nodes that overlap, always in the same order.
-/// Pairs within one node if `is_self` is true.
+/// Pairs within one node if `is_self` is true. Returns false if the output asked to stop.
 @export("bld_kdopbvh_overlap")
 pub fn overlap(
     size1: BvhSize,
@@ -306,18 +314,18 @@ pub fn overlap(
     is_self: bool,
     output: u64,
     user_data: u64
-) {
+) -> bool {
     let t1 = Tree { size: size1, nodes: nodes1, children: children1, bounds: bounds1 }
     let t2 = Tree { size: size2, nodes: nodes2, children: children2, bounds: bounds2 }
     let out = Pairs { fp: output, user_data, num: 0, items: [BvhOverlap { index_a: 0, index_b: 0 }; 512] }
     provide { std.Unsafe } {
         provide { BvhOutput } {
-            if is_self {
+            let go_on = if is_self {
                 traverse_self(t1, node1, mut out)
-            } else if overlaps(t1, t2, node1, node2) {
-                traverse(t1, t2, node1, node2, mut out)
+            } else {
+                !overlaps(t1, t2, node1, node2) || traverse(t1, t2, node1, node2, mut out)
             }
-            out.flush()
+            go_on && out.flush()
         }
     }
 }
