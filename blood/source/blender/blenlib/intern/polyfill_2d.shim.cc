@@ -4,8 +4,8 @@
 
 /* C++ side of `polyfill_2d.blood`.
  *
- * Small polygons are too short to pay for the call to Blood. So this includes the upstream file as
- * it is, and uses that for them. */
+ * Blood is only faster for larger polygons with concave corners. So this includes the upstream
+ * file as it is, and uses that for small and convex ones. */
 
 #include "BLI_polyfill_2d.hh"
 
@@ -62,6 +62,23 @@ static void blood_calc(const float (*coords)[2],
                        coords_num);
 }
 
+/** Fills the polygon here if it has no concave corners. That is as fast in C++. */
+static bool fill_if_convex(const float (*coords)[2],
+                           const uint32_t coords_num,
+                           const int coords_sign,
+                           uint32_t (*r_tris)[3],
+                           PolyIndex *indices)
+{
+  PolyFill pf;
+  polyfill_prepare(&pf, coords, coords_num, coords_sign, r_tris, indices);
+  if (pf.coords_num_concave) {
+    return false;
+  }
+  pf.kdtree.node_num = 0;
+  polyfill_calc(&pf);
+  return true;
+}
+
 void BLI_polyfill_calc_arena(const float (*coords)[2],
                              const uint32_t coords_num,
                              const int coords_sign,
@@ -71,6 +88,10 @@ void BLI_polyfill_calc_arena(const float (*coords)[2],
 {
   if (coords_num < BLOOD_COORDS_MIN) {
     upstream_calc_arena(coords, coords_num, coords_sign, r_tris, arena);
+    return;
+  }
+  PolyIndex *upstream_indices = BLI_memarena_alloc<PolyIndex>(arena, coords_num);
+  if (fill_if_convex(coords, coords_num, coords_sign, r_tris, upstream_indices)) {
     return;
   }
   blood_calc(coords,
@@ -101,6 +122,10 @@ void BLI_polyfill_calc(const float (*coords)[2],
     return;
   }
 
+  PolyIndex *upstream_indices = BLI_array_alloca(upstream_indices, coords_num);
+  if (fill_if_convex(coords, coords_num, coords_sign, r_tris, upstream_indices)) {
+    return;
+  }
   Index *indices = BLI_array_alloca(indices, coords_num);
   Node *nodes = BLI_array_alloca(nodes, coords_num);
   blood_calc(coords, coords_num, coords_sign, r_tris, indices, nodes);
