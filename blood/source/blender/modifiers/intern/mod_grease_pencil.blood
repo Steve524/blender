@@ -5,6 +5,8 @@
 // port-uses: source/blender/blenlib/BLI_hash_c.hh@9690cebd010e0cced7ea1c22f719571bf519ee88
 // port-uses: source/blender/blenlib/BLI_math_vector.hh@efae354f17f64ace2a1e02b7425aec06a12cfc17
 // port-uses: source/blender/blenlib/intern/math_color.cc@116e869f64a4ea73f64d4f9585b7040ad3ff2da4
+// port-uses: source/blender/blenkernel/intern/colortools.cc@978810b17a746cbb4aaa1beef2b63fa6fdc3fcfb
+// port-uses: source/blender/makesdna/DNA_color_types.h@f29dfa30c9442ee9c5947c8563d0924740eea152
 
 /// What the ports of the Grease Pencil modifiers share.
 ///
@@ -38,6 +40,45 @@ pub fn Influence.factor(s: Influence, i: i32, num: i32) -> f32 needs { blender.m
     }
     let at: f32 = if num >= 2 { i.to_f32() / (num - 1).to_f32() } else { 0.0 }
     blender.mod_math.Curve.evaluate(s.curve_fn, s.curve, at)
+}
+
+/// `CurveMapPoint`
+@repr(C)
+@derive(Copy)
+pub struct CurvePoint {
+    pub x: f32
+    pub y: f32
+    pub flag: i32
+}
+
+/// Outside of the table.
+@inline(never)
+priv fn curve_outside(curve: blender.curve_mapping.Mapping, at: f32) -> f32 { curve.evaluate_clipped([], 0, at) }
+
+/// The factor of the custom curve at point `i` of a stroke. `table` is the table of the curve,
+/// and is empty when there is none. A stroke of one point uses the start of the curve.
+@inline(always)
+pub fn curve_factor(curve: blender.curve_mapping.Mapping, table: [CurvePoint], i: u64, num: u64) -> f32 {
+    if table.len() == 0 {
+        return 1.0
+    }
+    let at: f32 = if num >= 2 { i.to_i32().to_f32() / (num - 1).to_i32().to_f32() } else { 0.0 }
+    let position = (at - curve.curves[0].start) * curve.curves[0].range
+    if position < 0.0 || position > 256.0 {
+        return curve_outside(curve, at)
+    }
+    // Also for nan.
+    let k = if position < 256.0 { position.to_i32().to_u64() } else if position == 256.0 { 256 } else { 0 }
+    let value = table[k].y
+    if position < 256.0 {
+        let rest = position - k.to_i32().to_f32()
+        value = (1.0 - rest) * value + rest * table[k + 1].y
+    }
+    if curve.clips {
+        if value < curve.clip_min { curve.clip_min } else if value > curve.clip_max { curve.clip_max } else { value }
+    } else {
+        value
+    }
 }
 
 /// `math::normalize`, which does not round like `normalize_v3`.
