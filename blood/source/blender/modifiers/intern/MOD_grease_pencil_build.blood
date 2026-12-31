@@ -10,9 +10,6 @@ namespace blender.mod_grease_pencil_build
 pub const ALIGN_START: i32 = 0
 pub const ALIGN_END: i32 = 1
 
-/// How long a stroke takes when that is not known, `GP_BUILD_TIME_DEFAULT_STROKES`.
-const DEFAULT_TIME: f32 = 1.0
-
 @repr(C)
 @derive(Copy)
 pub struct Settings {
@@ -277,50 +274,6 @@ pub fn distances(center: blender.mod_math.V3, offsets: [i32], positions: [blende
     }
 }
 
-/// The part to build after some seconds of drawing. Changes `delta_times`, which are per point.
-pub fn draw_speed_factor(time: f32, speed: f32, max_gap: f32, frame_duration: f32, offsets: [i32], init_times: [f32], mut delta_times: [f32]) -> f32 {
-    let num = init_times.len()
-    if delta_times.len() == 0 {
-        return 1.0
-    }
-    // Strokes that complete in zero seconds take the default time.
-    for i in 0..num {
-        let first = offsets[i]
-        let size = offsets[i + 1] - first
-        if size > 1 && delta_times[(first + size - 1).to_u64()] == 0.0 {
-            for j in 0..size {
-                delta_times[(first + j).to_u64()] = DEFAULT_TIME * j.to_f32() / (size - 1).to_f32()
-            }
-        }
-    }
-
-    let start_times: Vec<f32> = Vec.filled(num, 0.0)
-    let shift = init_times[0]
-    for i in 1..num {
-        let previous: f32 = if offsets[i] > 0 { delta_times[offsets[i].to_u64() - 1] } else { 0.0 }
-        let previous_end = start_times[i - 1] + previous
-        // There is no gap when the time is not known.
-        let start = if init_times[i] == 0.0 { previous_end } else { init_times[i] - shift }
-        let gap = (start - previous_end).abs()
-        start_times[i] = previous_end + (if max_gap < gap { max_gap } else { gap })
-        shift += blender.mod_grease_pencil.not_negative(start - start_times[i])
-    }
-
-    // Goes faster when the frame is too short.
-    let max_time = start_times[num - 1] + delta_times[delta_times.len() - 1]
-    let compress = max_time / speed / frame_duration
-    compress = if compress < 1.0 { 1.0 } else { compress }
-    let limit = time * speed * compress
-    for i in 0..num {
-        for point in offsets[i]..offsets[i + 1] {
-            if start_times[i] + delta_times[point.to_u64()] >= limit {
-                return blender.mod_math.clamp_f(point.to_f32() / delta_times.len().to_f32(), 0.0, 1.0)
-            }
-        }
-    }
-    1.0
-}
-
 @export("bld_gp_build_counts")
 pub fn export_counts(s: Settings, factor: f32, clamped: bool, offsets: [i32], selection: [bool], lengths: [f32], mut r: [i32]) -> Size {
     counts(s, factor, clamped, offsets, selection, lengths, mut r)
@@ -368,9 +321,4 @@ pub fn export_sequential(
 @export("bld_gp_build_distances")
 pub fn export_distances(center: blender.mod_math.V3, offsets: [i32], positions: [blender.mod_math.V3], mut r: [f32]) {
     distances(center, offsets, positions, mut r)
-}
-
-@export("bld_gp_build_draw_speed_factor")
-pub fn export_draw_speed_factor(time: f32, speed: f32, max_gap: f32, frame_duration: f32, offsets: [i32], init_times: [f32], mut delta_times: [f32]) -> f32 {
-    draw_speed_factor(time, speed, max_gap, frame_duration, offsets, init_times, mut delta_times)
 }
