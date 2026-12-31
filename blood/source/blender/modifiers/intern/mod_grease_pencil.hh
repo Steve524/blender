@@ -12,7 +12,13 @@
 #include "BLI_task.hh"
 #include "BLI_virtual_array.hh"
 
+#include "DNA_meshdata_types.h"
 #include "DNA_modifier_types.h"
+
+#include "BKE_curves.hh"
+#include "BKE_deform.hh"
+
+#include "MOD_grease_pencil_util.hh"
 
 #include "../../blenkernel/intern/curve_mapping.hh"
 #include "mod_shim.hh"
@@ -114,13 +120,46 @@ void blood_foreach_batches(const IndexMask &mask, const int64_t grain_size, cons
   });
 }
 
+/** The same as #modifier::greasepencil::get_influence_vertex_weights, for some points at a time. */
+class BloodWeights {
+  Span<MDeformVert> dverts_;
+  int group_ = -1;
+  /** Only without `dverts_`. */
+  VArray<float> varray_;
+
+ public:
+  BloodWeights(const bke::CurvesGeometry &curves, const GreasePencilModifierInfluenceData &data)
+  {
+    if (data.vertex_group_name[0] && !(data.flag & GREASE_PENCIL_INFLUENCE_INVERT_VERTEX_GROUP)) {
+      group_ = BKE_defgroup_name_index(&curves.vertex_group_names, data.vertex_group_name);
+      if (group_ != -1) {
+        dverts_ = curves.deform_verts();
+      }
+    }
+    if (dverts_.is_empty()) {
+      varray_ = modifier::greasepencil::get_influence_vertex_weights(curves, data);
+    }
+  }
+
+  void copy(const IndexRange points, MutableSpan<float> r_weights) const
+  {
+    if (dverts_.is_empty()) {
+      varray_.materialize_compressed(points, r_weights);
+    }
+    else {
+      /* Much faster than the compressed version, which has a virtual call for each weight. */
+      bke::varray_for_deform_verts(dverts_.slice(points), group_).materialize(r_weights);
+    }
+  }
+};
+
 /**
  * The same, with the first point of the first stroke, and the weights from that point on.
  */
 template<typename Fn>
 void blood_foreach_strokes(const IndexMask &mask,
                            const Span<int> offsets,
-                           const VArray<float> &weights,
+                           const BloodWeights &weights,
                            const int64_t grain_size,
                            const Fn &fn)
 {
@@ -128,10 +167,7 @@ void blood_foreach_strokes(const IndexMask &mask,
     const IndexRange points = IndexRange::from_begin_end(offsets[strokes.first()],
                                                          offsets[strokes.last() + 1]);
     Array<float, 1024> values(points.size());
-    /* This writes to the index of each point, so let the array start before the buffer. The
-     * compressed version is slower, because it has a virtual call for each vertex weight. */
-    weights.materialize(points,
-                        MutableSpan(values.data() - points.start(), points.one_after_last()));
+    weights.copy(points, values);
     fn(strokes, int(points.start()), values.as_span());
   });
 }
