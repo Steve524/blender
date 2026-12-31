@@ -338,7 +338,8 @@ static Mesh *doOcean(ModifierData *md, const ModifierEvalContext *ctx, Mesh *mes
           BKE_attribute_calc_unique_name(owner, omd->spraylayername), bke::AttrDomain::Corner);
     }
 
-    if (mloopcols) { /* unlikely to fail */
+    /* A mesh without faces has no offsets to pass to Blood, and no corners to color. */
+    if (mloopcols && !faces.is_empty()) {
 
       MutableSpan<ColorGeometry4b> spray;
       if (mloopcols_spray) {

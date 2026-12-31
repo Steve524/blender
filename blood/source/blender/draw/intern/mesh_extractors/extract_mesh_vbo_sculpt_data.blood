@@ -1,0 +1,97 @@
+// SPDX-FileCopyrightText: 2021 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/draw/intern/mesh_extractors/extract_mesh_vbo_sculpt_data.cc@9a5f81a67574451e0fa55c24bb60063aa3afd2cc
+// port-uses: source/blender/blenkernel/intern/paint.cc@a5c2b1fb4a30e0d56cf3e185b4f4445a3307d1d4
+// port-uses: source/blender/blenlib/intern/math_color.cc@116e869f64a4ea73f64d4f9585b7040ad3ff2da4
+// port-uses: source/blender/blenlib/intern/math_base_inline.cc@ccc897c0bd5d3b4497a7b39fe5fea3f17304ac8e
+
+/// Colors of face sets, and the mask.
+namespace blender.extract_sculpt_data
+
+const WHITE: u32 = 0xffffffff
+const GOLDEN_RATIO_CONJUGATE: f32 = 0.618033988749895
+
+/// `gpuSculptData`
+@repr(C)
+@derive(Copy)
+pub struct Corner {
+    /// Four bytes.
+    face_set_color: u32
+    mask: f32
+}
+
+@inline(always)
+fn clamp_01(f: f32) -> f32 { if f < 0.0 { 0.0 } else if f > 1.0 { 1.0 } else { f } }
+
+@inline(always)
+fn to_byte(f: f32) -> u32 {
+    if f <= 0.0 { 0 } else if f > 1.0 - 0.5 / 255.0 { 255 } else { (255.0 * f + 0.5).to_u32() }
+}
+
+/// `BKE_paint_face_set_overlay_color_get`
+@overflow(wrap)
+fn face_set_color(face_set: i32, seed: i32) -> u32 {
+    let hue_offset = GOLDEN_RATIO_CONJUGATE * (face_set + seed % 10).to_f32()
+    let h = (hue_offset - hue_offset.floor()) * 6.0
+    let s = 0.6 + blender.hash.int_01((face_set + seed + 1).to_u32()) * 0.25
+    let v = 1.0 - blender.hash.int_01((face_set + seed + 2).to_u32()) * 0.35
+    let r = clamp_01((h - 3.0).abs() - 1.0)
+    let g = clamp_01(2.0 - (h - 2.0).abs())
+    let b = clamp_01(2.0 - (h - 4.0).abs())
+    let red = to_byte(((r - 1.0) * s + 1.0) * v)
+    let green = to_byte(((g - 1.0) * s + 1.0) * v)
+    let blue = to_byte(((b - 1.0) * s + 1.0) * v)
+    red | green << 8 | blue << 16 | 0xff000000
+}
+
+/// The default face set is white.
+@inline(always)
+fn overlay_color(face_set: i32, default_face_set: i32, seed: i32) -> u32 {
+    if face_set == default_face_set { WHITE } else { face_set_color(face_set, seed) }
+}
+
+/// `face_sets`, `corner_verts` and `out` only have the faces and corners that are filled in.
+/// `face_sets` and `mask` may be empty.
+@export("bld_extract_mesh_vbo_sculpt_data")
+pub fn export_corners(
+    face_offsets: [i32],
+    corner_verts: [i32],
+    face_sets: [i32],
+    default_face_set: i32,
+    seed: i32,
+    mask: [f32],
+    mut out: [Corner]
+) {
+    let at: u64 = 0
+    let prev_face_set = default_face_set
+    let color = WHITE
+    for face in 0..face_offsets.len() - 1 {
+        let end = at + (face_offsets[face + 1] - face_offsets[face]).to_u64()
+        if !face_sets.is_empty() && face_sets[face] != prev_face_set {
+            prev_face_set = face_sets[face]
+            color = overlay_color(prev_face_set, default_face_set, seed)
+        }
+        for corner in at..end {
+            let value = if mask.is_empty() { 0.0 } else { mask[corner_verts[corner].to_u64()] }
+            out[corner] = Corner { face_set_color: color, mask: value }
+        }
+        at = end
+    }
+}
+
+/// Colors for the corners of a subdivided mesh, `corner_faces` has the original face of each.
+@export("bld_extract_mesh_vbo_sculpt_data_face_set_colors")
+pub fn export_face_set_colors(corner_faces: [i32], face_sets: [i32], default_face_set: i32, seed: i32, mut out: [u32]) {
+    let prev_face_set = default_face_set
+    let color = WHITE
+    for i in 0..out.len() {
+        let face_set = face_sets[corner_faces[i].to_u64()]
+        if face_set != prev_face_set {
+            prev_face_set = face_set
+            color = overlay_color(face_set, default_face_set, seed)
+        }
+        out[i] = color
+    }
+}

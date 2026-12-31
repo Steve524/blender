@@ -1,0 +1,103 @@
+// SPDX-FileCopyrightText: 2024 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/editors/sculpt_paint/mesh/brushes/snake_hook.cc@c8f57bef3da85a2400dda9a17c6b93e989f07bb2
+// port-uses: source/blender/editors/sculpt_paint/mesh/sculpt.cc@09097240a2bfeed3c45fbc1997541c9067569cf2
+// port-uses: source/blender/blenlib/BLI_math_quaternion.hh@d778c8dfb3c27a92116e2be8cb5c66adc7dc9be9
+// port-uses: source/blender/blenlib/intern/math_vector.cc@e9e556092168708ac542509aa097be61785fc2a5
+
+/// Pulls vertices along with the cursor.
+namespace blender.sculpt_snake_hook
+
+@repr(C)
+@derive(Copy)
+pub struct Settings {
+    location: blender.geom.V3
+    view_normal: blender.geom.V3
+    grab_delta: blender.geom.V3
+    radius: f32
+    /// Pinches below 0.5, and inflates above it.
+    pinch_factor: f32
+    /// Rotates along with the stroke.
+    rake_axis: blender.geom.V3
+    rake_half_angle: f32
+    use_rake: bool
+    use_tube: bool
+}
+
+/// Moves vertices towards the line of the stroke, or away from it.
+fn pinch(s: Settings, positions: [blender.geom.V3], factors: [f32], mut translations: [blender.geom.V3]) {
+    let pinch = 2.0 * (0.5 - s.pinch_factor) * s.grab_delta.length() / s.radius
+    let len_sq = s.grab_delta.dot(s.grab_delta)
+    let project = if len_sq > 1.1920929e-7 { -1.0 / len_sq } else { 0.0 }
+    for i in 0..translations.len() {
+        let d = positions[i].sub(s.location)
+        if s.use_tube {
+            let mul = d.dot(s.view_normal) / s.view_normal.dot(s.view_normal)
+            d = d.add(s.view_normal.scale(-mul))
+        }
+        // Based on the grabbed location, without the falloff on purpose.
+        d = d.add(s.grab_delta)
+        d = d.add(s.grab_delta.scale(d.dot(s.grab_delta)).scale(project))
+        let fade = pinch * factors[i]
+        if pinch > 0.0 {
+            // Less close to the center, so that vertices don't pinch into nothingness.
+            let distance = d.length() / s.radius
+            let near = if distance < 1.0 { distance } else { 1.0 }
+            fade *= near * near
+        }
+        translations[i] = translations[i].add(d.sub(d.scale(1.0 + fade)))
+    }
+}
+
+/// Rotates a vector by a quaternion with a length of one.
+@inline(always)
+fn rotate(w: f32, q: blender.geom.V3, v: blender.geom.V3) -> blender.geom.V3 {
+    let sw = -q.x * v.x - q.y * v.y - q.z * v.z
+    let sx = w * v.x + q.y * v.z - q.z * v.y
+    let sy = w * v.y + q.z * v.x - q.x * v.z
+    let sz = w * v.z + q.x * v.y - q.y * v.x
+    blender.geom.v3(
+        sw * -q.x + sx * w - sy * q.z + sz * q.y,
+        sw * -q.y + sy * w - sz * q.x + sx * q.z,
+        sw * -q.z + sz * w - sx * q.y + sy * q.x
+    )
+}
+
+fn rake(s: Settings, positions: [blender.geom.V3], factors: [f32], mut translations: [blender.geom.V3]) needs { blender.libm.F32 } {
+    for i in 0..translations.len() {
+        let p = positions[i]
+        let half_angle = factors[i] * s.rake_half_angle
+        let q = s.rake_axis.scale(blender.libm.F32.sin(half_angle))
+        let rotated = rotate(blender.libm.F32.cos(half_angle), q, p.sub(s.location))
+        translations[i] = translations[i].add(rotated.add(s.location).sub(p))
+    }
+}
+
+@export("bld_snake_hook_translations")
+pub fn export_translations(s: Settings, positions: [blender.geom.V3], factors: [f32], mut translations: [blender.geom.V3]) {
+    blender.sculpt_draw.translate(s.grab_delta, factors, mut translations)
+    if s.pinch_factor != 0.5 {
+        pinch(s, positions, factors, mut translations)
+    }
+    if s.use_rake {
+        provide { std.Unsafe } {
+            provide { blender.libm.F32 } {
+                rake(s, positions, factors, mut translations)
+            }
+        }
+    }
+}
+
+/// Makes the translations fall off like an elastic material.
+@export("bld_snake_hook_elastic")
+pub fn export_elastic(params: blender.kelvinlet.Params, location: blender.geom.V3, positions: [blender.geom.V3], factors: [f32], mut translations: [blender.geom.V3]) {
+    for i in 0..translations.len() {
+        let distance = positions[i].sub(location).length()
+        translations[i] = translations[i].scale(blender.kelvinlet.grab_triscale(params, distance)).scale(factors[i])
+    }
+}
+
+@export("bld_snake_hook_limit")
+pub fn export_limit(limits: blender.sculpt.Limits, positions: [blender.geom.V3], mut translations: [blender.geom.V3]) { blender.sculpt.limit(limits, positions, mut translations) }

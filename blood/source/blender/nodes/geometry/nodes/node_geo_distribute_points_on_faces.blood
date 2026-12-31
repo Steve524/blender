@@ -1,0 +1,258 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/nodes/geometry/nodes/node_geo_distribute_points_on_faces.cc@8761a5e7c5a3411668bcb494351d3ce4c6f39aff
+// port-uses: source/blender/blenlib/BLI_rand.hh@a808d209d4f03276b7c724f891ba8fae5c75aa76
+// port-uses: source/blender/blenlib/intern/rand.cc@d15a607183fd4270ac116f24819d015bdbe61656
+
+namespace blender.nodes.geo.distribute_points
+
+/// `RandomNumberGenerator`
+@derive(Copy)
+priv struct Random {
+    state: u64
+}
+
+@inline
+priv fn seeded(seed: u32) -> Random { Random { state: (seed.to_u64() << 16) | 0x330E } }
+
+@inline
+priv fn Random.step(mut r: Random) { r.state = (r.state.wrapping_mul(0x5DEECE66D) + 0xB) & 0xFFFFFFFFFFFF }
+
+/// From 0 to 1, but never 1.
+@inline
+priv fn Random.float(mut r: Random) -> f32 {
+    r.step()
+    (r.state >> 17).to_u32().to_f32() / 2147483648.0
+}
+
+/// The same numbers for a triangle every time.
+@inline
+@overflow(wrap)
+priv fn random_of_tri(tri: u64, seed: i32) -> Random {
+    seeded(blender.noise_hash.hash2(tri.to_u32(), seed.to_u32()))
+}
+
+/// Three corners of a face.
+@repr(C)
+@derive(Copy)
+pub struct Tri {
+    pub a: i32
+    pub b: i32
+    pub c: i32
+}
+
+@derive(Copy)
+priv struct Points {
+    a: blender.vec3.V3
+    b: blender.vec3.V3
+    c: blender.vec3.V3
+}
+
+@inline
+priv fn Tri.points(t: Tri, positions: [blender.vec3.V3], corner_verts: [i32]) -> Points {
+    Points {
+        a: positions[corner_verts[t.a.to_u64()].to_u64()],
+        b: positions[corner_verts[t.b.to_u64()].to_u64()],
+        c: positions[corner_verts[t.c.to_u64()].to_u64()]
+    }
+}
+
+/// How many points each triangle gets. The part after the decimal point is the chance for another one.
+/// `densities` is for corners, or a single value.
+pub fn count_points(
+    positions: [blender.vec3.V3],
+    corner_verts: [i32],
+    tris: [Tri],
+    densities: [f32],
+    seed: i32,
+    first_tri: u64,
+    mut counts: [i32]
+) {
+    for i in 0..counts.len() {
+        let t = tris[first_tri + i]
+        let density = if densities.len() == 1 {
+            densities[0]
+        } else {
+            (densities[t.a.to_u64()] + densities[t.b.to_u64()] + densities[t.c.to_u64()]) / 3.0
+        }
+        let p = t.points(positions, corner_verts)
+        let area = p.a.sub(p.b).cross(p.b.sub(p.c)).length() * 0.5
+        let random = random_of_tri(first_tri + i, seed)
+        let count = area * density
+        let extra: i32 = if count - std.f32.floor(count) > random.float() { 1 } else { 0 }
+        counts[i] = blender.imbuf.pixel.to_int(count).wrapping_add(extra)
+    }
+}
+
+/// Places the points in some triangles. The output slices are for all points.
+pub fn place_points(
+    positions: [blender.vec3.V3],
+    corner_verts: [i32],
+    tris: [Tri],
+    point_offsets: [i32],
+    seed: i32,
+    first_tri: u64,
+    tri_count: u64,
+    mut points: [blender.vec3.V3],
+    mut weights: [blender.vec3.V3],
+    mut point_tris: [i32]
+) {
+    for tri in first_tri..first_tri + tri_count {
+        let p = tris[tri].points(positions, corner_verts)
+        let random = random_of_tri(tri, seed)
+        // `count_points` used the first number.
+        random.step()
+        for i in point_offsets[tri].to_u64()..point_offsets[tri + 1].to_u64() {
+            let x = random.float()
+            let y = random.float()
+            if x + y > 1.0 {
+                x = 1.0 - x
+                y = 1.0 - y
+            }
+            let w = blender.vec3.V3 { x: x, y: y, z: 1.0 - x - y }
+            points[i] = p.a.scale(w.x).add(p.b.scale(w.y)).add(p.c.scale(w.z))
+            weights[i] = w
+            point_tris[i] = tri.to_i32()
+        }
+    }
+}
+
+/// `noise::hash_float`
+@inline
+priv fn hash_vector(v: blender.vec3.V3) -> u32 {
+    blender.noise_hash.hash3(v.x.to_bits(), v.y.to_bits(), v.z.to_bits())
+}
+
+/// Removes points at random, where the density of the corners is low.
+pub fn thin_out(
+    tris: [Tri],
+    densities: [f32],
+    weights: [blender.vec3.V3],
+    point_tris: [i32],
+    mut removed: [u8]
+) {
+    for i in 0..weights.len() {
+        if removed[i] != 0 {
+            continue
+        }
+        let t = tris[point_tris[i].to_u64()]
+        let w = weights[i]
+        let density = densities[t.a.to_u64()] * w.x + densities[t.b.to_u64()] * w.y + densities[t.c.to_u64()] * w.z
+        if blender.noise_hash.unit(hash_vector(w)) > density {
+            removed[i] = 1
+        }
+    }
+}
+
+/// Removes the points, and puts the last ones in their place. Returns how many there are now.
+pub fn compact(
+    removed: [u8],
+    mut points: [blender.vec3.V3],
+    mut weights: [blender.vec3.V3],
+    mut point_tris: [i32]
+) -> u64 {
+    let count = points.len()
+    for back in 0..removed.len() {
+        let i = removed.len() - 1 - back
+        if removed[i] != 0 {
+            count -= 1
+            points[i] = points[count]
+            weights[i] = weights[count]
+            point_tris[i] = point_tris[count]
+        }
+    }
+    count
+}
+
+/// An ID for each point, that stays the same when others are added.
+@overflow(wrap)
+pub fn make_ids(weights: [blender.vec3.V3], point_tris: [i32], mut ids: [i32]) {
+    for i in 0..ids.len() {
+        ids[i] = blender.noise_hash.hash2(hash_vector(weights[i]), point_tris[i].to_u32()).to_i32()
+    }
+}
+
+/// The normals of the triangles.
+pub fn tri_normals(
+    positions: [blender.vec3.V3],
+    corner_verts: [i32],
+    tris: [Tri],
+    point_tris: [i32],
+    mut normals: [blender.vec3.V3]
+) {
+    for i in 0..normals.len() {
+        let p = tris[point_tris[i].to_u64()].points(positions, corner_verts)
+        normals[i] = blender.geom3.tri_normal(p.a, p.b, p.c)
+    }
+}
+
+@export("bld_node_distribute_points_count")
+pub fn export_count_points(
+    positions: [blender.vec3.V3],
+    corner_verts: [i32],
+    tris: [Tri],
+    densities: [f32],
+    seed: i32,
+    first_tri: u64,
+    mut counts: [i32]
+) {
+    count_points(positions, corner_verts, tris, densities, seed, first_tri, mut counts)
+}
+
+@export("bld_node_distribute_points_place")
+pub fn export_place_points(
+    positions: [blender.vec3.V3],
+    corner_verts: [i32],
+    tris: [Tri],
+    point_offsets: [i32],
+    seed: i32,
+    first_tri: u64,
+    tri_count: u64,
+    mut points: [blender.vec3.V3],
+    mut weights: [blender.vec3.V3],
+    mut point_tris: [i32]
+) {
+    place_points(
+        positions, corner_verts, tris, point_offsets, seed, first_tri, tri_count,
+        mut points, mut weights, mut point_tris
+    )
+}
+
+@export("bld_node_distribute_points_thin_out")
+pub fn export_thin_out(
+    tris: [Tri],
+    densities: [f32],
+    weights: [blender.vec3.V3],
+    point_tris: [i32],
+    mut removed: [u8]
+) {
+    thin_out(tris, densities, weights, point_tris, mut removed)
+}
+
+@export("bld_node_distribute_points_compact")
+pub fn export_compact(
+    removed: [u8],
+    mut points: [blender.vec3.V3],
+    mut weights: [blender.vec3.V3],
+    mut point_tris: [i32]
+) -> u64 {
+    compact(removed, mut points, mut weights, mut point_tris)
+}
+
+@export("bld_node_distribute_points_make_ids")
+pub fn export_make_ids(weights: [blender.vec3.V3], point_tris: [i32], mut ids: [i32]) {
+    make_ids(weights, point_tris, mut ids)
+}
+
+@export("bld_node_distribute_points_tri_normals")
+pub fn export_tri_normals(
+    positions: [blender.vec3.V3],
+    corner_verts: [i32],
+    tris: [Tri],
+    point_tris: [i32],
+    mut normals: [blender.vec3.V3]
+) {
+    tri_normals(positions, corner_verts, tris, point_tris, mut normals)
+}

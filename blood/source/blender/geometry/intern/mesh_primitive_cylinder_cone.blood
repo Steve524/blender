@@ -1,0 +1,442 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/geometry/intern/mesh_primitive_cylinder_cone.cc@3e829bb375841f3829d6338d7e3df02fa04ac034
+// port-uses: source/blender/geometry/GEO_mesh_primitive_cylinder_cone.hh@4c8e0f3745a8fd8f434f01f050221d3db833bcd1
+
+// The mesh is built from the top down: the center of the top (a vertex, an n-gon or nothing), rings of quads for
+// the top fill, the side and the bottom fill, and then the center of the bottom.
+//
+// A cone tip and the center of a triangle fan have the same topology, so both are a "center vertex" here.
+//
+// If both ends are points then there are no faces. The C++ side makes a line or a single vertex instead.
+
+namespace blender.mesh_primitive_cylinder_cone
+
+@repr(C)
+@derive(Copy)
+pub struct Float2 {
+    pub x: f32
+    pub y: f32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Float3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Edge {
+    pub a: i32
+    pub b: i32
+}
+
+// `ConeFillType`.
+const FILL_NONE: i32 = 0
+const FILL_NGON: i32 = 1
+const FILL_TRIANGLES: i32 = 2
+
+@repr(C)
+@derive(Copy)
+pub struct Config {
+    pub radius_top: f32
+    pub radius_bottom: f32
+    /// Half of the total height.
+    pub height: f32
+    pub circle_segments: i32
+    pub side_segments: i32
+    pub fill_segments: i32
+    pub fill_type: i32
+
+    pub top_is_point: bool
+    pub bottom_is_point: bool
+    pub top_has_center_vert: bool
+    pub bottom_has_center_vert: bool
+
+    pub tot_quad_rings: i32
+    pub tot_edge_rings: i32
+    pub tot_verts: i32
+    pub tot_edges: i32
+    pub tot_corners: i32
+    pub tot_faces: i32
+
+    pub first_ring_verts_start: i32
+    pub last_ring_verts_start: i32
+    pub last_vert: i32
+
+    pub first_ring_edges_start: i32
+    pub last_ring_edges_start: i32
+    pub last_fan_edges_start: i32
+    pub last_edge: i32
+
+    pub top_faces_len: i32
+    pub side_faces_start: i32
+    pub side_faces_len: i32
+    pub bottom_faces_start: i32
+    pub bottom_faces_len: i32
+}
+
+@export("bld_mesh_primitive_cylinder_cone_config")
+@overflow(wrap)
+pub fn config(
+    radius_top: f32, radius_bottom: f32, depth: f32, circle_segments: i32, side_segments: i32, fill_segments: i32
+    fill_type: i32
+) -> Config {
+    let n = circle_segments
+    let top_is_point = radius_top == 0.0
+    let bottom_is_point = radius_bottom == 0.0
+    let is_line = top_is_point && bottom_is_point
+    let top_center = top_is_point || fill_type == FILL_TRIANGLES
+    let bottom_center = bottom_is_point || fill_type == FILL_TRIANGLES
+
+    let quad_rings: i32 = 0
+    let edge_rings: i32 = 0
+    let verts = side_segments + 1
+    let edges = side_segments
+    let corners: i32 = 0
+    if !is_line {
+        quad_rings = if top_is_point || bottom_is_point { side_segments - 1 } else { side_segments }
+        edge_rings = side_segments - 1
+        if !top_is_point {
+            quad_rings += fill_segments - 1
+            edge_rings += fill_segments
+        }
+        if !bottom_is_point {
+            quad_rings += fill_segments - 1
+            edge_rings += fill_segments
+        }
+        verts = n * edge_rings
+        edges = n * (quad_rings * 2 + 1)
+        corners = quad_rings * (n * 4)
+        if top_center {
+            verts += 1
+            edges += n
+            corners += n * 3
+        } else if fill_type == FILL_NGON {
+            corners += n
+        }
+        if bottom_center {
+            verts += 1
+            edges += n
+            corners += n * 3
+        } else if fill_type == FILL_NGON {
+            corners += n
+        }
+    }
+
+    let top_faces = fill_faces(n, fill_segments, fill_type, top_is_point, top_center)
+    let side_faces = if is_line { 0 } else { side_segments * n }
+    let bottom_faces = fill_faces(n, fill_segments, fill_type, bottom_is_point, bottom_center)
+    let first_ring_edges_start = if top_center { n } else { 0 }
+    Config {
+        radius_top, radius_bottom, circle_segments, side_segments, fill_segments, fill_type
+        height: 0.5 * depth
+        top_is_point, bottom_is_point
+        top_has_center_vert: top_center
+        bottom_has_center_vert: bottom_center
+        tot_quad_rings: quad_rings
+        tot_edge_rings: edge_rings
+        tot_verts: verts
+        tot_edges: edges
+        tot_corners: corners
+        tot_faces: top_faces + side_faces + bottom_faces
+        first_ring_verts_start: if top_center { 1 } else { 0 }
+        last_ring_verts_start: verts - 1 - n
+        last_vert: verts - 1
+        first_ring_edges_start
+        last_ring_edges_start: first_ring_edges_start + quad_rings * n * 2
+        last_fan_edges_start: edges - n
+        last_edge: edges - 1
+        top_faces_len: top_faces
+        side_faces_start: top_faces
+        side_faces_len: side_faces
+        bottom_faces_start: top_faces + side_faces
+        bottom_faces_len: bottom_faces
+    }
+}
+
+/// The number of faces that close the top or the bottom.
+@overflow(wrap)
+priv fn fill_faces(n: i32, fill_segments: i32, fill_type: i32, is_point: bool, has_center_vert: bool) -> i32 {
+    if is_point {
+        return 0
+    }
+    let center = if has_center_vert { n } else if fill_type == FILL_NGON { 1 } else { 0 }
+    (fill_segments - 1) * n + center
+}
+
+/// Points on a circle around the origin.
+priv fn fill_circle(radius: f32, mut circle: [Float2]) needs { blender.libm.F32 } {
+    let angle_delta = (2.0 * (std.f64.PI / circle.len().to_f32().to_f64())).to_f32()
+    let angle: f32 = 0.0
+    for i in 0..circle.len() {
+        circle[i] = Float2 { x: blender.libm.F32.cos(angle) * radius, y: blender.libm.F32.sin(angle) * radius }
+        angle += angle_delta
+    }
+}
+
+priv fn push_ring(circle: [Float2], radius: f32, z: f32, mut positions: [Float3], mut vert: u64) {
+    for i in 0..circle.len() {
+        positions[vert] = Float3 { x: circle[i].x * radius, y: circle[i].y * radius, z }
+        vert += 1
+    }
+}
+
+/// `circle` is memory for one value per circle segment.
+@export("bld_mesh_primitive_cylinder_cone_verts")
+@overflow(wrap)
+pub fn verts(c: Config, mut circle: [Float2], mut positions: [Float3]) {
+    provide { blender.libm.F32 } { fill_circle(1.0, mut circle) }
+    let vert: u64 = 0
+
+    if c.top_has_center_vert {
+        positions[vert] = Float3 { x: 0.0, y: 0.0, z: c.height }
+        vert += 1
+    }
+
+    // Top fill, with the outer edge of the fill.
+    if !c.top_is_point {
+        let radius_delta = c.radius_top / c.fill_segments.to_f32()
+        for i in 0..c.fill_segments {
+            push_ring(circle, radius_delta * (i + 1).to_f32(), c.height, mut positions, mut vert)
+        }
+    }
+
+    // Rings along the side.
+    let radius_delta = (c.radius_bottom - c.radius_top) / c.side_segments.to_f32()
+    let height_delta = 2.0 * c.height / c.side_segments.to_f32()
+    for i in 0..c.side_segments - 1 {
+        let step = (i + 1).to_f32()
+        let radius = c.radius_top + (radius_delta * step)
+        push_ring(circle, radius, c.height - (height_delta * step), mut positions, mut vert)
+    }
+
+    // Bottom fill, with the outer edge of the fill.
+    if !c.bottom_is_point {
+        let fill_delta = c.radius_bottom / c.fill_segments.to_f32()
+        for i in 0..c.fill_segments {
+            push_ring(circle, c.radius_bottom - (i.to_f32() * fill_delta), -c.height, mut positions, mut vert)
+        }
+    }
+
+    if c.bottom_has_center_vert {
+        positions[vert] = Float3 { x: 0.0, y: 0.0, z: -c.height }
+    }
+}
+
+@export("bld_mesh_primitive_cylinder_cone_edges")
+@overflow(wrap)
+pub fn edges(c: Config, mut edges: [Edge]) {
+    let n = c.circle_segments
+    let e: u64 = 0
+
+    if c.top_has_center_vert {
+        for i in 0..n {
+            edges[e] = Edge { a: 0, b: c.first_ring_verts_start + i }
+            e += 1
+        }
+    }
+
+    for ring in 0..c.tot_edge_rings {
+        let vert = c.first_ring_verts_start + ring * n
+        for i in 0..n {
+            let next = if i + 1 == n { 0 } else { i + 1 }
+            edges[e] = Edge { a: vert + i, b: vert + next }
+            e += 1
+        }
+        // Edges to the next ring.
+        if ring < c.tot_edge_rings - 1 {
+            for i in 0..n {
+                edges[e] = Edge { a: vert + i, b: vert + n + i }
+                e += 1
+            }
+        }
+    }
+
+    if c.bottom_has_center_vert {
+        for i in 0..n {
+            edges[e] = Edge { a: c.last_ring_verts_start + i, b: c.last_vert }
+            e += 1
+        }
+    }
+}
+
+/// One corner of a face, by its vertex and the edge after it.
+priv fn push_corner(vert: i32, edge: i32, mut corner_verts: [i32], mut corner_edges: [i32], mut corner: u64) {
+    corner_verts[corner] = vert
+    corner_edges[corner] = edge
+    corner += 1
+}
+
+@export("bld_mesh_primitive_cylinder_cone_faces")
+@overflow(wrap)
+pub fn faces(c: Config, mut corner_verts: [i32], mut corner_edges: [i32], mut face_sizes: [i32]) {
+    let n = c.circle_segments
+    let corner: u64 = 0
+    let face: u64 = 0
+
+    if c.top_has_center_vert {
+        let verts = c.first_ring_verts_start
+        for i in 0..n {
+            let next = if i + 1 == n { 0 } else { i + 1 }
+            push_corner(verts + i, c.first_ring_edges_start + i, mut corner_verts, mut corner_edges, mut corner)
+            push_corner(verts + next, next, mut corner_verts, mut corner_edges, mut corner)
+            push_corner(0, i, mut corner_verts, mut corner_edges, mut corner)
+            face_sizes[face] = 3
+            face += 1
+        }
+    } else if c.fill_type == FILL_NGON {
+        for i in 0..n {
+            push_corner(i, i, mut corner_verts, mut corner_edges, mut corner)
+        }
+        face_sizes[face] = n
+        face += 1
+    }
+
+    // Quads connect each edge ring to the next one.
+    for ring in 0..c.tot_quad_rings {
+        let vert = c.first_ring_verts_start + ring * n
+        let next_vert = vert + n
+        let edge = c.first_ring_edges_start + ring * 2 * n
+        let connection = edge + n
+        let next_edge = edge + 2 * n
+        for i in 0..n {
+            let next = if i + 1 == n { 0 } else { i + 1 }
+            push_corner(vert + i, connection + i, mut corner_verts, mut corner_edges, mut corner)
+            push_corner(next_vert + i, next_edge + i, mut corner_verts, mut corner_edges, mut corner)
+            push_corner(next_vert + next, connection + next, mut corner_verts, mut corner_edges, mut corner)
+            push_corner(vert + next, edge + i, mut corner_verts, mut corner_edges, mut corner)
+            face_sizes[face] = 4
+            face += 1
+        }
+    }
+
+    if c.bottom_has_center_vert {
+        let verts = c.last_ring_verts_start
+        let fan = c.last_fan_edges_start
+        for i in 0..n {
+            let next = if i + 1 == n { 0 } else { i + 1 }
+            push_corner(verts + i, fan + i, mut corner_verts, mut corner_edges, mut corner)
+            push_corner(c.last_vert, fan + next, mut corner_verts, mut corner_edges, mut corner)
+            push_corner(verts + next, c.last_ring_edges_start + i, mut corner_verts, mut corner_edges, mut corner)
+            face_sizes[face] = 3
+            face += 1
+        }
+    } else if c.fill_type == FILL_NGON {
+        // Go backwards to reverse the normal.
+        for i in 0..n {
+            let next = if i + 1 == n { 0 } else { i + 1 }
+            push_corner(c.last_vert - i, c.last_edge - next, mut corner_verts, mut corner_edges, mut corner)
+        }
+        face_sizes[face] = n
+    }
+}
+
+/// `p * factor + center`
+@inline(always)
+priv fn on_circle(p: Float2, factor: f32, center: Float2) -> Float2 {
+    Float2 { x: factor * p.x + center.x, y: factor * p.y + center.y }
+}
+
+/// Fills in the UVs of a ring of quads. The first and last corner of each quad are at `first`, the others
+/// at `second`.
+priv fn push_ring_uvs(
+    circle: [Float2], first: f32, second: f32, center: Float2, mut uvs: [Float2], mut corner: u64
+) {
+    for i in 0..circle.len() {
+        let p = circle[i]
+        let next = circle[if i + 1 == circle.len() { 0 } else { i + 1 }]
+        uvs[corner] = on_circle(p, first, center)
+        uvs[corner + 1] = on_circle(p, second, center)
+        uvs[corner + 2] = on_circle(next, second, center)
+        uvs[corner + 3] = on_circle(next, first, center)
+        corner += 4
+    }
+}
+
+/// If the top is a cone tip or has a fill, it is unwrapped into a circle in the lower left quadrant of the UV map.
+/// The bottom goes into the lower right quadrant. If neither end is a point, the side is unwrapped into a rectangle
+/// that fills the top half, or everything if there are no fills.
+///
+/// `circle` is memory for one value per circle segment.
+@export("bld_mesh_primitive_cylinder_cone_uvs")
+@overflow(wrap)
+pub fn uvs(c: Config, mut circle: [Float2], mut uvs: [Float2]) {
+    provide { blender.libm.F32 } { fill_circle(0.225, mut circle) }
+    let n = circle.len()
+    let corner: u64 = 0
+
+    if c.top_is_point || c.fill_type != FILL_NONE {
+        let center = Float2 { x: 0.25, y: 0.25 }
+        let rings = if c.top_is_point { c.side_segments } else { c.fill_segments }
+        let delta = 1.0 / rings.to_f32()
+        if c.top_has_center_vert {
+            for i in 0..n {
+                uvs[corner] = on_circle(circle[i], delta, center)
+                uvs[corner + 1] = on_circle(circle[if i + 1 == n { 0 } else { i + 1 }], delta, center)
+                uvs[corner + 2] = center
+                corner += 3
+            }
+        } else if c.fill_type == FILL_NGON {
+            for i in 0..n {
+                uvs[corner] = on_circle(circle[i], delta, center)
+                corner += 1
+            }
+        }
+        for ring in 1..rings {
+            let inner = ring.to_f32() * delta
+            let outer = (ring + 1).to_f32() * delta
+            push_ring_uvs(circle, inner, outer, center, mut uvs, mut corner)
+        }
+    }
+
+    if !c.top_is_point && !c.bottom_is_point {
+        let bottom = if c.fill_type == FILL_NONE { 0.0 } else { 0.5 }
+        let x_delta = 1.0 / c.circle_segments.to_f32()
+        let y_delta = (1.0 - bottom) / c.side_segments.to_f32()
+        for i in 0..c.side_segments {
+            let y = i.to_f32() * y_delta + bottom
+            let y_next = (i + 1).to_f32() * y_delta + bottom
+            for j in 0..c.circle_segments {
+                let x = j.to_f32() * x_delta
+                let x_next = (j + 1).to_f32() * x_delta
+                uvs[corner] = Float2 { x, y }
+                uvs[corner + 1] = Float2 { x, y: y_next }
+                uvs[corner + 2] = Float2 { x: x_next, y: y_next }
+                uvs[corner + 3] = Float2 { x: x_next, y }
+                corner += 4
+            }
+        }
+    }
+
+    if c.bottom_is_point || c.fill_type != FILL_NONE {
+        let center = Float2 { x: 0.75, y: 0.25 }
+        let rings = if c.bottom_is_point { c.side_segments } else { c.fill_segments }
+        let delta = 1.0 / rings.to_f32()
+        // From the outside in, to match the order of the corners.
+        for ring in 0..rings - 1 {
+            let outer = 1.0 - ring.to_f32() * delta
+            let inner = 1.0 - (ring + 1).to_f32() * delta
+            push_ring_uvs(circle, outer, inner, center, mut uvs, mut corner)
+        }
+        if c.bottom_has_center_vert {
+            for i in 0..n {
+                uvs[corner] = on_circle(circle[i], delta, center)
+                uvs[corner + 1] = center
+                uvs[corner + 2] = on_circle(circle[if i + 1 == n { 0 } else { i + 1 }], delta, center)
+                corner += 3
+            }
+        } else if c.fill_type == FILL_NGON {
+            // Go backwards, because the normal is reversed.
+            for i in 0..n {
+                uvs[corner] = on_circle(circle[n - 1 - i], delta, center)
+                corner += 1
+            }
+        }
+    }
+}

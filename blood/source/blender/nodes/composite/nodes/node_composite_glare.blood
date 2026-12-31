@@ -1,0 +1,786 @@
+// SPDX-FileCopyrightText: 2006 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/nodes/composite/nodes/node_composite_glare.cc@eb92dcac5db523b1cb867c5fa549599849d85026
+
+namespace blender.nodes.composite.glare
+
+@inline(always)
+priv fn color(r: f32, g: f32, b: f32, a: f32) -> simd<f32, 4> { std.simd.f32x4.from_array([r, g, b, a]) }
+
+/// Copies the color channels, with an alpha of 1.
+@inline(always)
+priv fn opaque(c: simd<f32, 4>) -> simd<f32, 4> {
+    color(std.simd.f32x4.lane(c, 0), std.simd.f32x4.lane(c, 1), std.simd.f32x4.lane(c, 2), 1.0)
+}
+
+/// Center of a pixel, from 0 to 1 over the image.
+@inline(always)
+priv fn center(i: i32, size: i32) -> f32 { (i.to_f32() + 0.5) / size.to_f32() }
+
+// ---------------------------------------------------------------------------------------------
+// Highlights
+
+/// What counts as a highlight.
+@repr(C)
+@derive(Copy)
+pub struct Highlights {
+    /// Size of the image, and of the result. The result is smaller for a lower quality.
+    pub input_size: blender.nodes.composite.Size
+    pub size: blender.nodes.composite.Size
+    /// 0 for the full size, 1 for half of it, 2 for a quarter.
+    pub quality: i32
+    pub threshold: f32
+    pub smoothness: f32
+    pub max_brightness: f32
+}
+
+/// A smooth minimum with a quadratic polynomial, see https://iquilezles.org/articles/smin/. Not
+/// normalized, since `smooth_clamp` needs it that way.
+@inline
+priv fn smooth_min(a: f32, b: f32, smoothness: f32) -> f32 {
+    let least = blender.nodes.composite.min(a, b)
+    if smoothness == 0.0 {
+        return least
+    }
+    let h = blender.nodes.composite.max(smoothness - (a - b).abs(), 0.0) / smoothness
+    least - h * h * smoothness * (1.0 / 4.0)
+}
+
+/// Clamps with smooth transitions. Those are at most as wide as the distance between the limits, and to
+/// zero. Otherwise zero, or the lower limit itself, could end up above the lower limit.
+@inline
+priv fn smooth_clamp(x: f32, low: f32, high: f32, smoothness: f32) -> f32 {
+    let range = (low - high).abs()
+    let at_low = blender.nodes.composite.min(smoothness, blender.nodes.composite.min(low.abs(), range))
+    let at_high = blender.nodes.composite.min(smoothness, blender.nodes.composite.min(high.abs(), range))
+    smooth_min(high, -smooth_min(-low, -x, at_low), at_high)
+}
+
+/// Takes the bright parts of the image, relative to the threshold.
+pub fn find_highlights(input: [f32], o: Highlights, first_row: i32, mut rows: [f32]) {
+    let input_width = o.input_size.width.to_f32()
+    let input_height = o.input_size.height.to_f32()
+    for row in 0..(rows.len() / 4 / o.size.width.to_u64()).to_i32() {
+        let y = first_row + row
+        for x in 0..o.size.width {
+            let c = blender.nodes.composite.zero()
+            if o.quality == 0 {
+                c = blender.nodes.composite.color_at(input, o.input_size.index(x, y))
+            } else if o.quality == 1 {
+                // The average of 2x2 pixels, from the interpolation at their center.
+                c = blender.nodes.composite.sample_extended(
+                    input,
+                    o.input_size,
+                    (x.to_f32() * 2.0 + 1.0) / input_width,
+                    (y.to_f32() * 2.0 + 1.0) / input_height
+                )
+            } else {
+                // The average of 4x4 pixels, from four such samples.
+                let left = (x.to_f32() * 4.0 + 1.0) / input_width
+                let right = (x.to_f32() * 4.0 + 3.0) / input_width
+                let lower = (y.to_f32() * 4.0 + 1.0) / input_height
+                let upper = (y.to_f32() * 4.0 + 3.0) / input_height
+                let c1 = blender.nodes.composite.sample_extended(input, o.input_size, left, upper)
+                let c2 = blender.nodes.composite.sample_extended(input, o.input_size, right, upper)
+                let c3 = blender.nodes.composite.sample_extended(input, o.input_size, left, lower)
+                let c4 = blender.nodes.composite.sample_extended(input, o.input_size, right, lower)
+                let sum = blender.nodes.composite.add(
+                    blender.nodes.composite.add(blender.nodes.composite.add(c1, c2), c3),
+                    c4
+                )
+                c = blender.nodes.composite.divide(sum, 4.0)
+            }
+            let hsv = blender.imbuf.pixel.rgb_to_hsv(
+                std.simd.f32x4.lane(c, 0),
+                std.simd.f32x4.lane(c, 1),
+                std.simd.f32x4.lane(c, 2)
+            )
+            let value = smooth_clamp(hsv[2], o.threshold, o.max_brightness, o.smoothness) - o.threshold
+            let rgb = blender.imbuf.pixel.hsv_to_rgb(hsv[0], hsv[1], value)
+            blender.nodes.composite.store(mut rows, o.size.index(x, row), color(rgb[0], rgb[1], rgb[2], 1.0))
+        }
+    }
+}
+
+/// Scales an image with 1 or 4 channels, with bilinear interpolation.
+pub fn resample(
+    input: [f32],
+    input_size: blender.nodes.composite.Size,
+    size: blender.nodes.composite.Size,
+    channels: u64,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    for row in 0..(rows.len() / channels / size.width.to_u64()).to_i32() {
+        let v = center(first_row + row, size.height) * input_size.height.to_f32() - 0.5
+        for x in 0..size.width {
+            let u = center(x, size.width) * input_size.width.to_f32() - 0.5
+            let c = blender.imbuf.interp.bilinear_float(
+                input,
+                input_size.width,
+                input_size.height,
+                channels,
+                u,
+                v,
+                false
+            )
+            if channels == 4 {
+                blender.nodes.composite.store(mut rows, size.index(x, row), c)
+            } else {
+                rows[size.index(x, row)] = std.simd.f32x4.lane(c, 0)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Simple star
+
+/// A line of pixels through the image: a row, a column or a diagonal.
+@repr(C)
+@derive(Copy)
+pub struct Line {
+    pub start: u64
+    /// How far it is to the next pixel. Can be negative.
+    pub step: i64
+    pub count: u64
+}
+
+@inline(always)
+priv fn Line.pixel(l: Line, i: u64) -> u64 { (l.start.to_i64() + l.step * i.to_i64()).to_u64() }
+
+/// Mixes a pixel with the average of the ones `offset` before and after it.
+@inline(always)
+priv fn mix_neighbors(mut pixels: [f32], l: Line, i: u64, offset: u64, fade: f32) {
+    let at = l.pixel(i)
+    let c = blender.nodes.composite.color_at(pixels, at)
+    let before = if i >= offset {
+        blender.nodes.composite.color_at(pixels, l.pixel(i - offset))
+    } else {
+        blender.nodes.composite.zero()
+    }
+    let after = if i + offset < l.count {
+        blender.nodes.composite.color_at(pixels, l.pixel(i + offset))
+    } else {
+        blender.nodes.composite.zero()
+    }
+    let average = blender.nodes.composite.divide(blender.nodes.composite.add(before, after), 2.0)
+    let result = blender.nodes.composite.add(
+        blender.nodes.composite.scale(c, 1.0 - fade),
+        blender.nodes.composite.scale(average, fade)
+    )
+    blender.nodes.composite.store(mut pixels, at, result)
+}
+
+/// Spreads the pixels along a line. Each iteration goes forward and then back, in place, so that a pixel
+/// uses the new values of the ones before it. Then adds the pixels of `other`, unless it is empty.
+pub fn filter_line(mut pixels: [f32], other: [f32], l: Line, iterations: i32, fade: f32) {
+    for iteration in 0..iterations {
+        let offset = iteration.to_u64()
+        for i in 0..l.count {
+            mix_neighbors(mut pixels, l, i, offset, fade)
+        }
+        for i in 0..l.count {
+            mix_neighbors(mut pixels, l, l.count - 1 - i, offset, fade)
+        }
+    }
+    if other.len() != 0 {
+        for i in 0..l.count {
+            let at = l.pixel(i)
+            let sum = blender.nodes.composite.add(
+                blender.nodes.composite.color_at(other, at),
+                blender.nodes.composite.color_at(pixels, at)
+            )
+            blender.nodes.composite.store(mut pixels, at, opaque(sum))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Streaks
+
+@repr(C)
+@derive(Copy)
+pub struct Streak {
+    pub size: blender.nodes.composite.Size
+    /// Distance to the neighbors, in pixels.
+    pub vector: [f32; 2]
+    /// Multiplies two channels of each neighbor, which looks like chromatic aberration.
+    pub modulator: f32
+    /// Weights of the three neighbors.
+    pub fades: [f32; 3]
+}
+
+/// Averages each pixel with three others in the direction of the streak.
+pub fn filter_streak(input: [f32], o: Streak, first_row: i32, mut rows: [f32]) {
+    let dx = o.vector[0] / o.size.width.to_f32()
+    let dy = o.vector[1] / o.size.height.to_f32()
+    let m = o.modulator
+    let factor1 = color(1.0, m, m, 1.0)
+    let factor2 = color(m, m, 1.0, 1.0)
+    let factor3 = color(m, 1.0, m, 1.0)
+    for row in 0..(rows.len() / 4 / o.size.width.to_u64()).to_i32() {
+        let v = center(first_row + row, o.size.height)
+        for x in 0..o.size.width {
+            let u = center(x, o.size.width)
+            let c1 = blender.nodes.composite.sample_zero(input, o.size, u + dx, v + dy)
+            let c2 = blender.nodes.composite.sample_zero(input, o.size, u + dx * 2.0, v + dy * 2.0)
+            let c3 = blender.nodes.composite.sample_zero(input, o.size, u + dx * 3.0, v + dy * 3.0)
+            let sum = blender.nodes.composite.scale(blender.nodes.composite.mul(c1, factor1), o.fades[0])
+            sum = blender.nodes.composite.add(
+                sum,
+                blender.nodes.composite.scale(blender.nodes.composite.mul(c2, factor2), o.fades[1])
+            )
+            sum = blender.nodes.composite.add(
+                sum,
+                blender.nodes.composite.scale(blender.nodes.composite.mul(c3, factor3), o.fades[2])
+            )
+            let c = blender.nodes.composite.sample_zero(input, o.size, u, v)
+            let result = blender.nodes.composite.divide(blender.nodes.composite.add(c, sum), 2.0)
+            blender.nodes.composite.store(mut rows, o.size.index(x, row), result)
+        }
+    }
+}
+
+/// Adds an image to another, with a factor.
+pub fn accumulate(input: [f32], factor: f32, mut pixels: [f32]) {
+    for i in 0..pixels.len() / 4 {
+        let c = blender.nodes.composite.scale(blender.nodes.composite.color_at(input, i), factor)
+        let sum = blender.nodes.composite.add(blender.nodes.composite.color_at(pixels, i), c)
+        blender.nodes.composite.store(mut pixels, i, opaque(sum))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Ghosts
+
+@inline(always)
+priv fn distance_to_center(u: f32, v: f32) -> f32 {
+    let dx = u - 0.5
+    let dy = v - 0.5
+    (dx * dx + dy * dy).sqrt() * 2.0
+}
+
+/// Samples an image that is scaled around its center. It gets darker further from the center.
+@inline(always)
+priv fn sample_ghost(
+    input: [f32],
+    size: blender.nodes.composite.Size,
+    u: f32,
+    v: f32,
+    scale: f32
+) -> simd<f32, 4> {
+    blender.nodes.composite.sample_zero(input, size, (u - 0.5) * scale + 0.5, (v - 0.5) * scale + 0.5)
+}
+
+/// Adds a small ghost, and a big one that is flipped. The scales are chosen by how it looks.
+pub fn combine_ghosts(
+    small: [f32],
+    big: [f32],
+    size: blender.nodes.composite.Size,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    let small_scale: f32 = 2.13
+    let big_scale: f32 = -0.97
+    for row in 0..(rows.len() / 4 / size.width.to_u64()).to_i32() {
+        let v = center(first_row + row, size.height)
+        for x in 0..size.width {
+            let u = center(x, size.width)
+            let distance = distance_to_center(u, v)
+            let a = blender.nodes.composite.max(0.0, 1.0 - distance * small_scale)
+            let b = blender.nodes.composite.max(0.0, 1.0 - distance * big_scale.abs())
+            let sum = blender.nodes.composite.add(
+                blender.nodes.composite.scale(sample_ghost(small, size, u, v, small_scale), a),
+                blender.nodes.composite.scale(sample_ghost(big, size, u, v, big_scale), b)
+            )
+            blender.nodes.composite.store(mut rows, size.index(x, row), sum)
+        }
+    }
+}
+
+/// Adds four ghosts of an image with other scales. Three have two of their channels modulated.
+pub fn add_ghosts(
+    input: [f32],
+    size: blender.nodes.composite.Size,
+    scales: [f32],
+    modulator: f32,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    let m = modulator
+    let modulators = [color(1.0, 1.0, 1.0, 1.0), color(1.0, m, m, 1.0), color(m, m, 1.0, 1.0), color(m, 1.0, m, 1.0)]
+    for row in 0..(rows.len() / 4 / size.width.to_u64()).to_i32() {
+        let v = center(first_row + row, size.height)
+        for x in 0..size.width {
+            let u = center(x, size.width)
+            let distance = distance_to_center(u, v)
+            let sum = blender.nodes.composite.zero()
+            for i in 0u64..4 {
+                let factor = blender.nodes.composite.max(0.0, 1.0 - distance * scales[i].abs()) / 4.0
+                let ghost = blender.nodes.composite.mul(
+                    sample_ghost(input, size, u, v, scales[i]),
+                    blender.nodes.composite.scale(modulators[i], factor)
+                )
+                sum = blender.nodes.composite.add(sum, ghost)
+            }
+            let i = size.index(x, row)
+            let result = blender.nodes.composite.add(blender.nodes.composite.color_at(rows, i), sum)
+            blender.nodes.composite.store(mut rows, i, opaque(result))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bloom. The filters are from "Next Generation Post Processing in Call of Duty: Advanced Warfare", see
+// https://www.iryoku.com/next-generation-post-processing-in-call-of-duty-advanced-warfare
+
+/// Samples around a pixel, at offsets in pixels.
+@derive(Copy)
+priv struct Around {
+    size: blender.nodes.composite.Size
+    u: f32
+    v: f32
+    /// The size of a pixel, for the offsets.
+    dx: f32
+    dy: f32
+}
+
+@inline(always)
+priv fn Around.at(a: Around, input: [f32], x: f32, y: f32) -> simd<f32, 4> {
+    blender.nodes.composite.sample_extended(input, a.size, a.u + a.dx * x, a.v + a.dy * y)
+}
+
+@inline(always)
+priv fn sum4(a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>, d: simd<f32, 4>) -> simd<f32, 4> {
+    blender.nodes.composite.add(blender.nodes.composite.add(blender.nodes.composite.add(a, b), c), d)
+}
+
+@inline(always)
+priv fn brightest(c: simd<f32, 4>) -> f32 {
+    blender.nodes.composite.max(
+        blender.nodes.composite.max(std.simd.f32x4.lane(c, 0), std.simd.f32x4.lane(c, 1)),
+        std.simd.f32x4.lane(c, 2)
+    )
+}
+
+/// An average that gives bright pixels less weight, so that single ones don't stand out. See
+/// https://graphicrants.blogspot.com/2013/12/tone-mapping.html.
+@inline(always)
+priv fn karis_average(a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>, d: simd<f32, 4>) -> simd<f32, 4> {
+    let wa = 1.0 / (brightest(a) + 1.0)
+    let wb = 1.0 / (brightest(b) + 1.0)
+    let wc = 1.0 / (brightest(c) + 1.0)
+    let wd = 1.0 / (brightest(d) + 1.0)
+    let total = wa + wb + wc + wd
+    let sum = sum4(
+        blender.nodes.composite.scale(a, wa),
+        blender.nodes.composite.scale(b, wb),
+        blender.nodes.composite.scale(c, wc),
+        blender.nodes.composite.scale(d, wd)
+    )
+    blender.nodes.composite.scale(sum, if total != 0.0 { 1.0 / total } else { 0.0 })
+}
+
+/// Scales an image down to half its size. Takes 6x6 pixels, as 13 samples in overlapping groups of four.
+/// The first pass uses the Karis average for the groups.
+pub fn downsample(
+    input: [f32],
+    input_size: blender.nodes.composite.Size,
+    size: blender.nodes.composite.Size,
+    karis: bool,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    for row in 0..(rows.len() / 4 / size.width.to_u64()).to_i32() {
+        for x in 0..size.width {
+            let a = Around {
+                size: input_size,
+                u: center(x, size.width),
+                v: center(first_row + row, size.height),
+                dx: 1.0 / input_size.width.to_f32(),
+                dy: 1.0 / input_size.height.to_f32()
+            }
+            let middle = blender.nodes.composite.sample_extended(input, input_size, a.u, a.v)
+            let near_ul = a.at(input, -1.0, 1.0)
+            let near_ur = a.at(input, 1.0, 1.0)
+            let near_ll = a.at(input, -1.0, -1.0)
+            let near_lr = a.at(input, 1.0, -1.0)
+            let left = a.at(input, -2.0, 0.0)
+            let right = a.at(input, 2.0, 0.0)
+            let upper = a.at(input, 0.0, 2.0)
+            let lower = a.at(input, 0.0, -2.0)
+            let ul = a.at(input, -2.0, 2.0)
+            let ur = a.at(input, 2.0, 2.0)
+            let ll = a.at(input, -2.0, -2.0)
+            let lr = a.at(input, 2.0, -2.0)
+            let result = if karis {
+                let corners = sum4(
+                    karis_average(ul, upper, middle, left),
+                    karis_average(upper, ur, right, middle),
+                    karis_average(left, middle, lower, ll),
+                    karis_average(middle, right, lr, lower)
+                )
+                blender.nodes.composite.add(
+                    blender.nodes.composite.scale(karis_average(near_ul, near_ur, near_lr, near_ll), 4.0 / 8.0),
+                    blender.nodes.composite.scale(corners, 1.0 / 8.0)
+                )
+            } else {
+                sum4(
+                    blender.nodes.composite.scale(middle, 4.0 / 32.0),
+                    blender.nodes.composite.scale(sum4(near_ul, near_ur, near_ll, near_lr), 4.0 / 32.0),
+                    blender.nodes.composite.scale(sum4(left, right, upper, lower), 2.0 / 32.0),
+                    blender.nodes.composite.scale(sum4(ul, ur, ll, lr), 1.0 / 32.0)
+                )
+            }
+            blender.nodes.composite.store(mut rows, size.index(x, row), result)
+        }
+    }
+}
+
+/// Offsets and weights of a 3x3 tent filter.
+const TENT: [[f32; 3]; 9] = [
+    [0.0, 0.0, 0.25],
+    [-1.0, 0.0, 0.125],
+    [0.0, 1.0, 0.125],
+    [1.0, 0.0, 0.125],
+    [0.0, -1.0, 0.125],
+    [-1.0, -1.0, 0.0625],
+    [-1.0, 1.0, 0.0625],
+    [1.0, -1.0, 0.0625],
+    [1.0, 1.0, 0.0625]
+]
+
+/// Scales an image up with a tent filter, and adds it to the rows.
+pub fn add_upsampled(
+    input: [f32],
+    input_size: blender.nodes.composite.Size,
+    size: blender.nodes.composite.Size,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    for row in 0..(rows.len() / 4 / size.width.to_u64()).to_i32() {
+        for x in 0..size.width {
+            let a = Around {
+                size: input_size,
+                u: center(x, size.width),
+                v: center(first_row + row, size.height),
+                dx: 1.0 / size.width.to_f32(),
+                dy: 1.0 / size.height.to_f32()
+            }
+            let sum = blender.nodes.composite.zero()
+            for i in 0u64..9 {
+                let c = a.at(input, TENT[i][0], TENT[i][1])
+                sum = blender.nodes.composite.add(sum, blender.nodes.composite.scale(c, TENT[i][2]))
+            }
+            let i = size.index(x, row)
+            let result = blender.nodes.composite.add(blender.nodes.composite.color_at(rows, i), sum)
+            blender.nodes.composite.store(mut rows, i, opaque(result))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fog glow. FFTW does the transforms, which need each color channel as a separate plane.
+
+/// Copies a color channel of an image to a larger plane, and fills the rest with zeros.
+pub fn channel_to_plane(
+    input: [f32],
+    size: blender.nodes.composite.Size,
+    plane_width: u64,
+    channel: u64,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    let width = size.width.to_u64()
+    for row in 0..rows.len() / plane_width {
+        let y = first_row.to_u64() + row
+        let start = row * plane_width
+        let used = if y < size.height.to_u64() { width } else { 0 }
+        for x in 0..used {
+            rows[start + x] = input[(y * width + x) * 4 + channel]
+        }
+        for x in used..plane_width {
+            rows[start + x] = 0.0
+        }
+    }
+}
+
+/// Multiplies complex numbers with the ones of the kernel, divided by `scale`.
+pub fn multiply_frequencies(kernel: [f32], scale: f32, mut values: [f32]) {
+    for i in 0..values.len() / 2 {
+        let kr = kernel[i * 2] / scale
+        let ki = kernel[i * 2 + 1] / scale
+        let r = values[i * 2]
+        let im = values[i * 2 + 1]
+        values[i * 2] = r * kr - im * ki
+        values[i * 2 + 1] = r * ki + im * kr
+    }
+}
+
+/// Copies the three planes back to colors. Alpha comes from the input.
+pub fn planes_to_colors(
+    planes: [f32],
+    plane_width: u64,
+    plane_size: u64,
+    input: [f32],
+    size: blender.nodes.composite.Size,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    let width = size.width.to_u64()
+    for row in 0..rows.len() / 4 / width {
+        let y = first_row.to_u64() + row
+        let from = y * plane_width
+        for x in 0..width {
+            let at = from + x
+            let c = color(
+                planes[at],
+                planes[at + plane_size],
+                planes[at + plane_size * 2],
+                input[(y * width + x) * 4 + 3]
+            )
+            blender.nodes.composite.store(mut rows, row * width + x, c)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sun beams
+
+@repr(C)
+@derive(Copy)
+pub struct Beams {
+    pub size: blender.nodes.composite.Size
+    /// From 0 to 1 over the image.
+    pub source: [f32; 2]
+    /// 0 for no jitter.
+    pub jitter: f32
+    pub max_steps: i32
+}
+
+/// Averages the pixels from each pixel towards the source. The ones further away count less.
+pub fn sun_beams(input: [f32], o: Beams, first_row: i32, mut rows: [f32]) {
+    let use_jitter = o.jitter != 0.0
+    let range = 1.0 - o.jitter
+    for row in 0..(rows.len() / 4 / o.size.width.to_u64()).to_i32() {
+        let y = first_row + row
+        for x in 0..o.size.width {
+            let dx = x.to_f32() - o.source[0] * o.size.width.to_f32()
+            let dy = y.to_f32() - o.source[1] * o.size.height.to_f32()
+            let distance = blender.nodes.composite.max(1.0, (dx * dx + dy * dy).sqrt())
+            let steps = blender.nodes.composite.to_int(distance)
+            steps = if steps < o.max_steps { steps } else { o.max_steps }
+
+            // The steps are for the whole distance, so fewer of them make the beam shorter.
+            let u = center(x, o.size.width)
+            let v = center(y, o.size.height)
+            let step_x = (o.source[0] - u) / distance
+            let step_y = (o.source[1] - v) / distance
+            let count = blender.nodes.composite.to_int((1.0 - o.jitter) * steps.to_f32())
+            let random = blender.nodes.composite.hash2(x, y)
+
+            let weights: f32 = 0.0
+            let sum = blender.nodes.composite.zero()
+            for i in 0..count + 1 {
+                let position = i.to_f32()
+                if use_jitter {
+                    position = if range != 0.0 { (i.to_f32() + random) / range } else { 0.0 }
+                }
+                let pu = u + position * step_x
+                let pv = v + position * step_y
+                if pu < 0.0 || pv < 0.0 || pu > 1.0 || pv > 1.0 {
+                    // All further steps are outside the image too.
+                    break
+                }
+                let c = blender.nodes.composite.sample_zero(input, o.size, pu, pv)
+                let rest = 1.0 - position / steps.to_f32()
+                let weight = rest * rest
+                weights += weight
+                sum = blender.nodes.composite.add(sum, blender.nodes.composite.scale(c, weight))
+            }
+            let result = if weights != 0.0 {
+                blender.nodes.composite.divide(sum, weights)
+            } else {
+                blender.nodes.composite.sample_zero(input, o.size, u, v)
+            }
+            blender.nodes.composite.store(mut rows, o.size.index(x, row), result)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Results
+
+/// How to add the glare to the image.
+@repr(C)
+@derive(Copy)
+pub struct Mix {
+    pub size: blender.nodes.composite.Size
+    pub glare_size: blender.nodes.composite.Size
+    pub saturation: f32
+    pub tint: [f32; 3]
+}
+
+/// Scales the glare to the size of the image, and adds it. Without an image, writes only the glare.
+pub fn mix(input: [f32], glare: [f32], o: Mix, first_row: i32, mut rows: [f32]) {
+    for row in 0..(rows.len() / 4 / o.size.width.to_u64()).to_i32() {
+        let y = first_row + row
+        for x in 0..o.size.width {
+            let c = blender.nodes.composite.sample_extended(
+                glare,
+                o.glare_size,
+                center(x, o.size.width),
+                center(y, o.size.height)
+            )
+            let hsv = blender.imbuf.pixel.rgb_to_hsv(
+                std.simd.f32x4.lane(c, 0),
+                std.simd.f32x4.lane(c, 1),
+                std.simd.f32x4.lane(c, 2)
+            )
+            let saturation = blender.nodes.composite.clamp(hsv[1] * o.saturation, 0.0, 1.0)
+            let rgb = blender.imbuf.pixel.hsv_to_rgb(hsv[0], saturation, hsv[2])
+            let result = color(rgb[0] * o.tint[0], rgb[1] * o.tint[1], rgb[2] * o.tint[2], 1.0)
+            if input.len() != 0 {
+                // Negative colors would make the glare darker.
+                let p = std.simd.f32x4.to_array(blender.nodes.composite.color_at(input, o.size.index(x, y)))
+                result = color(
+                    blender.nodes.composite.max(0.0, p[0]) + rgb[0] * o.tint[0],
+                    blender.nodes.composite.max(0.0, p[1]) + rgb[1] * o.tint[1],
+                    blender.nodes.composite.max(0.0, p[2]) + rgb[2] * o.tint[2],
+                    blender.nodes.composite.max(0.0, p[3])
+                )
+            }
+            blender.nodes.composite.store(mut rows, o.size.index(x, row), result)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Exports
+
+@export("bld_node_glare_highlights")
+pub fn export_highlights(input: [f32], o: Highlights, first_row: i32, mut rows: [f32]) {
+    find_highlights(input, o, first_row, mut rows)
+}
+
+@export("bld_node_glare_resample")
+pub fn export_resample(
+    input: [f32],
+    input_size: blender.nodes.composite.Size,
+    size: blender.nodes.composite.Size,
+    channels: u64,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    if channels == 4 {
+        resample(input, input_size, size, 4, first_row, mut rows)
+    } else {
+        resample(input, input_size, size, 1, first_row, mut rows)
+    }
+}
+
+@export("bld_node_glare_filter_line")
+pub fn export_filter_line(mut pixels: [f32], other: [f32], l: Line, iterations: i32, fade: f32) {
+    filter_line(mut pixels, other, l, iterations, fade)
+}
+
+@export("bld_node_glare_filter_streak")
+pub fn export_filter_streak(input: [f32], o: Streak, first_row: i32, mut rows: [f32]) {
+    filter_streak(input, o, first_row, mut rows)
+}
+
+@export("bld_node_glare_accumulate")
+pub fn export_accumulate(input: [f32], factor: f32, mut pixels: [f32]) { accumulate(input, factor, mut pixels) }
+
+@export("bld_node_glare_combine_ghosts")
+pub fn export_combine_ghosts(
+    small: [f32],
+    big: [f32],
+    size: blender.nodes.composite.Size,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    combine_ghosts(small, big, size, first_row, mut rows)
+}
+
+@export("bld_node_glare_add_ghosts")
+pub fn export_add_ghosts(
+    input: [f32],
+    size: blender.nodes.composite.Size,
+    scales: [f32],
+    modulator: f32,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    add_ghosts(input, size, scales, modulator, first_row, mut rows)
+}
+
+@export("bld_node_glare_downsample")
+pub fn export_downsample(
+    input: [f32],
+    input_size: blender.nodes.composite.Size,
+    size: blender.nodes.composite.Size,
+    karis: bool,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    if karis {
+        downsample(input, input_size, size, true, first_row, mut rows)
+    } else {
+        downsample(input, input_size, size, false, first_row, mut rows)
+    }
+}
+
+@export("bld_node_glare_add_upsampled")
+pub fn export_add_upsampled(
+    input: [f32],
+    input_size: blender.nodes.composite.Size,
+    size: blender.nodes.composite.Size,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    add_upsampled(input, input_size, size, first_row, mut rows)
+}
+
+@export("bld_node_glare_channel_to_plane")
+pub fn export_channel_to_plane(
+    input: [f32],
+    size: blender.nodes.composite.Size,
+    plane_width: u64,
+    channel: u64,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    channel_to_plane(input, size, plane_width, channel, first_row, mut rows)
+}
+
+@export("bld_node_glare_multiply_frequencies")
+pub fn export_multiply_frequencies(kernel: [f32], scale: f32, mut values: [f32]) {
+    multiply_frequencies(kernel, scale, mut values)
+}
+
+@export("bld_node_glare_planes_to_colors")
+pub fn export_planes_to_colors(
+    planes: [f32],
+    plane_width: u64,
+    plane_size: u64,
+    input: [f32],
+    size: blender.nodes.composite.Size,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    planes_to_colors(planes, plane_width, plane_size, input, size, first_row, mut rows)
+}
+
+@export("bld_node_glare_sun_beams")
+pub fn export_sun_beams(input: [f32], o: Beams, first_row: i32, mut rows: [f32]) {
+    sun_beams(input, o, first_row, mut rows)
+}
+
+@export("bld_node_glare_mix")
+pub fn export_mix(input: [f32], glare: [f32], o: Mix, first_row: i32, mut rows: [f32]) {
+    mix(input, glare, o, first_row, mut rows)
+}

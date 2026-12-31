@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-of: source/blender/blenkernel/intern/image_gen.cc@814e8e2937dfeb0cd132ec125d587d630f71cefa
-// port-uses: source/blender/blenlib/intern/math_color.cc@116e869f64a4ea73f64d4f9585b7040ad3ff2da4
 // port-uses: source/blender/blenlib/intern/math_base_inline.cc@ccc897c0bd5d3b4497a7b39fe5fea3f17304ac8e
 
 // The patterns of generated images. The shim splits the rows over threads, draws the text, and
@@ -16,17 +15,6 @@ const CHECKER_SIZE: u64 = 32
 extern service Host {
     /// Converts colors in place, to the scene linear color space.
     @indirect fn to_scene_linear(fp: u64, mut colors: [[f32; 3]])
-}
-
-@inline
-priv fn clamped(x: f32) -> f32 { if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x } }
-
-/// `hsv_to_rgb`.
-priv fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
-    let r = clamped((h * 6.0 - 3.0).abs() - 1.0)
-    let g = clamped(2.0 - (h * 6.0 - 2.0).abs())
-    let b = clamped(2.0 - (h * 6.0 - 4.0).abs())
-    [((r - 1.0) * s + 1.0) * v, ((g - 1.0) * s + 1.0) * v, ((b - 1.0) * s + 1.0) * v]
 }
 
 @inline
@@ -91,7 +79,7 @@ pub fn checker(
     let colors: [[f32; 3]; 8] = [[0.0, 0.0, 0.0]; 8]
     let packed: [u32; 8] = [0; 8]
     for i in 0u64..8 {
-        colors[i] = hsv_to_rgb(0.125 * i.to_f32(), 0.9, 0.9)
+        colors[i] = blender.imbuf.pixel.hsv_to_rgb(0.125 * i.to_f32(), 0.9, 0.9)
         packed[i] = pack(colors[i])
     }
     if has_floats {
@@ -176,7 +164,7 @@ pub fn color_grid(
         let value = (0.1 + y.to_f64() * (0.4 / total_height.to_f64())).to_f32()
         for i in 0..hues.len() {
             let hue = (i.to_f64() / width.to_f64() * hue_step.to_f64()).to_f32()
-            hues[i] = hsv_to_rgb(hue, 1.0, value)
+            hues[i] = blender.imbuf.pixel.hsv_to_rgb(hue, 1.0, value)
             packed[i] = pack(hues[i])
         }
         if has_floats {

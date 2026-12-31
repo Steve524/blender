@@ -1,0 +1,93 @@
+// SPDX-FileCopyrightText: 2024 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/editors/sculpt_paint/mesh/brushes/plane.cc@fd633b1bed3a802b69b886c005d1a88195661357
+// port-uses: source/blender/editors/sculpt_paint/mesh/sculpt.cc@09097240a2bfeed3c45fbc1997541c9067569cf2
+
+/// Moves vertices above and below a plane towards it.
+namespace blender.sculpt_plane
+
+@repr(C)
+@derive(Copy)
+pub struct Settings {
+    normal: blender.geom.V3
+    strength: f32
+    /// How far above and below the plane it reaches, relative to the radius.
+    height: f32
+    depth: f32
+}
+
+/// Distances where a vertex that is `reach` away from the plane has a distance of one.
+@inline(always)
+fn distance(p: blender.geom.V3, reach_rcp: f32, roundness: f32, roundness_rcp: f32, hardness: f32) -> f32 {
+    if roundness == 1.0 {
+        return blender.geom.v3(p.x, p.y, p.z * reach_rcp).length()
+    }
+    let x = blender.sculpt.abs(p.x)
+    let y = blender.sculpt.abs(p.y)
+    if (if y > x { y } else { x }) > 1.0 {
+        return 1.0
+    }
+    let excess_x = blender.sculpt.max(x - hardness, 0.0)
+    let excess_y = blender.sculpt.max(y - hardness, 0.0)
+    blender.geom.v3(excess_x * roundness_rcp, excess_y * roundness_rcp, p.z * reach_rcp).length()
+}
+
+/// Fills in the positions relative to the tip, and scales the factors by the falloff.
+@export("bld_plane_factors")
+pub fn export_factors(
+    s: blender.sculpt.Falloff,
+    height: f32,
+    depth: f32,
+    positions: [blender.geom.V3],
+    normals: [blender.geom.V3],
+    normal_verts: [u32],
+    mut local: [blender.geom.V3],
+    mut factors: [f32],
+    mut distances: [f32]
+) {
+    if s.use_front_face {
+        blender.sculpt.front_face(s.view_normal, normals, normal_verts, mut factors)
+    }
+    blender.sculpt.tip_positions(s, positions, mut local)
+    let roundness_rcp = blender.sculpt.safe_rcp(s.roundness)
+    let hardness = 1.0 - s.roundness
+    let height_rcp = 1.0 / height
+    let depth_rcp = 1.0 / depth
+    for i in 0..distances.len() {
+        let p = local[i]
+        let is_above = p.z >= 0.0
+        distances[i] = if (if is_above { height } else { depth }) == 0.0 {
+            1.0
+        } else {
+            distance(p, if is_above { height_rcp } else { depth_rcp }, s.roundness, roundness_rcp, hardness)
+        }
+    }
+    blender.sculpt.falloff(s, 1.0, mut distances, mut factors)
+}
+
+/// The way to the plane is `-z * radius * normal`, where `z` is relative to the tip.
+@export("bld_plane_translations")
+pub fn export_translations(
+    s: Settings,
+    radius: f32,
+    limits: blender.sculpt.Limits,
+    positions: [blender.geom.V3],
+    local: [blender.geom.V3],
+    mut factors: [f32],
+    mut translations: [blender.geom.V3]
+) {
+    // Without a height or depth the factors are zero already.
+    let height = if s.height == 0.0 { 1.0 } else { s.height }
+    let depth = if s.depth == 0.0 { 1.0 } else { s.depth }
+    for i in 0..factors.len() {
+        let z = local[i].z
+        let f = factors[i]
+        let scaled = if z > 0.0 { f * height } else if z < 0.0 { f * depth } else { f }
+        factors[i] = scaled * z
+    }
+    let offset = blender.geom.v3(-s.normal.x, -s.normal.y, -s.normal.z).scale(radius).scale(s.strength)
+    blender.sculpt_draw.translate(offset, factors, mut translations)
+    blender.sculpt.limit(limits, positions, mut translations)
+}

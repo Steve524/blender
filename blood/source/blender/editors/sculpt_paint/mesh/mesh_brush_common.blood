@@ -1,0 +1,312 @@
+// SPDX-FileCopyrightText: 2006 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-uses: source/blender/editors/sculpt_paint/mesh/sculpt.cc@09097240a2bfeed3c45fbc1997541c9067569cf2
+// port-uses: source/blender/editors/sculpt_paint/mesh/mesh_brush_common.hh@83da008e1d7d35e6315bfd4dc8c765d383c4e8d4
+// port-uses: source/blender/blenkernel/intern/brush.cc@ef7fdcf73373e45075c05d2aa6e033c3befa2951
+// port-uses: source/blender/makesdna/DNA_brush_enums.h@fb7b8f76b720b3e7f507ad5a6ef966734ef236c7
+
+/// The math that sculpt brushes share. All of it works on the vertices of one node.
+namespace blender.sculpt
+
+/// `float4x4`, each vector is a column.
+@repr(C)
+@derive(Copy)
+pub struct M4 {
+    x: blender.geom.V3
+    xw: f32
+    y: blender.geom.V3
+    yw: f32
+    z: blender.geom.V3
+    zw: f32
+    location: blender.geom.V3
+    w: f32
+}
+
+@inline(always)
+pub fn M4.transform(m: M4, p: blender.geom.V3) -> blender.geom.V3 {
+    m.x.scale(p.x).add(m.y.scale(p.y)).add(m.z.scale(p.z)).add(m.location)
+}
+
+/// How the strength of a brush falls off.
+@repr(C)
+@derive(Copy)
+pub struct Falloff {
+    location: blender.geom.V3
+    view_normal: blender.geom.V3
+    /// To the space of the tip, where it goes from -1 to 1. Only for square tips.
+    tip_mat: M4
+    radius: f32
+    hardness: f32
+    roundness: f32
+    /// `eBrushCurvePreset`
+    curve: i32
+    use_square_tip: bool
+    /// Ignores the depth, from the point of view of the user.
+    use_tube: bool
+    use_front_face: bool
+}
+
+/// What limits the movement along each axis.
+@repr(C)
+@derive(Copy)
+pub struct Limits {
+    /// To the space of the mirror plane, and back.
+    mirror: M4
+    mirror_inverse: M4
+    /// Vertices closer to the mirror plane than this stay on it.
+    tolerance: blender.geom.V3
+    /// A bit for each axis that can't move.
+    lock: u32
+    /// A bit for each axis with a mirror plane.
+    clip: u32
+}
+
+/// Moves a point onto the plane through `location`, along its `normal`.
+@inline(always)
+pub fn project(p: blender.geom.V3, normal: blender.geom.V3, w: f32) -> blender.geom.V3 { p.add(normal.scale(-(p.dot(normal) + w))) }
+
+// Factors.
+
+/// Fills in the positions of the vertices, and `1 - mask`, or zero for hidden ones.
+pub fn gather(hide: [u8], mask: [f32], src: [blender.geom.V3], verts: [u32], mut positions: [blender.geom.V3], mut factors: [f32]) {
+    let count = verts.len()
+    for i in 0..count {
+        positions[i] = src[verts[i].to_u64()]
+    }
+    if mask.is_empty() {
+        std.slice.fill(mut factors, 1.0)
+    } else {
+        for i in 0..count {
+            factors[i] = 1.0 - mask[verts[i].to_u64()]
+        }
+    }
+    if !hide.is_empty() {
+        for i in 0..count {
+            if hide[verts[i].to_u64()] != 0 {
+                factors[i] = 0.0
+            }
+        }
+    }
+}
+
+@inline(always)
+fn facing(view_normal: blender.geom.V3, normal: blender.geom.V3) -> f32 {
+    let d = view_normal.dot(normal)
+    if d < 0.0 { 0.0 } else { d }
+}
+
+/// Fades out what faces away. `verts` are for the normals, when there are more of them.
+pub fn front_face(view_normal: blender.geom.V3, normals: [blender.geom.V3], verts: [u32], mut factors: [f32]) {
+    if verts.is_empty() {
+        for i in 0..factors.len() {
+            factors[i] *= facing(view_normal, normals[i])
+        }
+    } else {
+        for i in 0..factors.len() {
+            factors[i] *= facing(view_normal, normals[verts[i].to_u64()])
+        }
+    }
+}
+
+/// Fills in the positions relative to the tip.
+pub fn tip_positions(s: Falloff, positions: [blender.geom.V3], mut out: [blender.geom.V3]) {
+    if s.use_tube {
+        let w = -s.view_normal.dot(s.location)
+        for i in 0..out.len() {
+            out[i] = s.tip_mat.transform(project(positions[i], s.view_normal, w))
+        }
+    } else {
+        for i in 0..out.len() {
+            out[i] = s.tip_mat.transform(positions[i])
+        }
+    }
+}
+
+pub fn round_distances(s: Falloff, positions: [blender.geom.V3], mut distances: [f32]) {
+    if s.use_tube {
+        let w = -s.view_normal.dot(s.location)
+        for i in 0..distances.len() {
+            distances[i] = project(positions[i], s.view_normal, w).sub(s.location).length()
+        }
+    } else {
+        for i in 0..distances.len() {
+            distances[i] = s.location.sub(positions[i]).length()
+        }
+    }
+}
+
+@inline(always)
+pub fn max(a: f32, b: f32) -> f32 { if a < b { b } else { a } }
+
+/// Like `max`, but takes the first one for NaN.
+@inline(always)
+fn higher(a: f32, b: f32) -> f32 { if b > a { b } else { a } }
+
+/// `std::abs` for what can't be negative zero.
+@inline(always)
+pub fn abs(a: f32) -> f32 { if a >= 0.0 { a } else { -a } }
+
+/// Distances from a square with rounded corners. They go from zero to one.
+fn square_distances(roundness: f32, local: [blender.geom.V3], mut distances: [f32]) {
+    let roundness_rcp = safe_rcp(roundness)
+    let hardness = 1.0 - roundness
+    for i in 0..distances.len() {
+        let p = local[i]
+        let x = abs(p.x)
+        let y = abs(p.y)
+        let z = abs(p.z)
+        let excess = blender.geom.v3(max(x - hardness, 0.0), max(y - hardness, 0.0), max(z - hardness, 0.0))
+        let distance = excess.length() * roundness_rcp
+        distances[i] = if higher(higher(x, y), z) > 1.0 {
+            1.0
+        } else if higher(higher(excess.x, excess.y), excess.z) == 0.0 {
+            0.0
+        } else if 1.0 < distance {
+            1.0
+        } else {
+            distance
+        }
+    }
+}
+
+@inline(always)
+pub fn safe_rcp(a: f32) -> f32 { if a != 0.0 { 1.0 / a } else { 0.0 } }
+
+/// Applies the hardness, and then the curve to the part that is not hard.
+@inline(always)
+fn apply_curve(radius: f32, hardness: f32, mut distances: [f32], mut factors: [f32], curve: f32 -> f32) {
+    let threshold = hardness * radius
+    let radius_rcp = 1.0 / radius
+    let hardness_rcp = 1.0 / (1.0 - hardness)
+    for i in 0..factors.len() {
+        let d = distances[i]
+        let soft = if hardness == 0.0 {
+            d
+        } else if d < threshold {
+            0.0
+        } else if hardness == 1.0 {
+            radius
+        } else {
+            (d * radius_rcp - hardness) * hardness_rcp * radius
+        }
+        let factor = factors[i] * curve(1.0 - soft * radius_rcp)
+        distances[i] = soft
+        factors[i] = if d >= radius || soft >= radius { 0.0 } else { factor }
+    }
+}
+
+/// Scales the factors by the falloff at each distance. Custom curves stay in C++, they only get the
+/// distances ready.
+pub fn falloff(s: Falloff, radius: f32, mut distances: [f32], mut factors: [f32]) {
+    let h = s.hardness
+    match s.curve {
+        1 => apply_curve(radius, h, mut distances, mut factors, { f => 3.0 * f * f - 2.0 * f * f * f }),
+        2 => apply_curve(radius, h, mut distances, mut factors, { f => (2.0 * f - f * f).sqrt() }),
+        3 => apply_curve(radius, h, mut distances, mut factors, { f => f.sqrt() }),
+        4 => apply_curve(radius, h, mut distances, mut factors, { f => f * f }),
+        5 => apply_curve(radius, h, mut distances, mut factors, { f => f }),
+        6 => apply_curve(radius, h, mut distances, mut factors, { f => f * f * f * f }),
+        7 => apply_curve(radius, h, mut distances, mut factors, { f => f * (2.0 - f) }),
+        9 => apply_curve(radius, h, mut distances, mut factors, { f => f * f * f * (f * (f * 6.0 - 15.0) + 10.0) }),
+        // Custom and constant.
+        _ => apply_curve(radius, h, mut distances, mut factors, { _ => 1.0 }),
+    }
+}
+
+/// Scales the factors by everything that depends on where the vertices are.
+pub fn calc_factors(s: Falloff, positions: [blender.geom.V3], normals: [blender.geom.V3], normal_verts: [u32], mut factors: [f32], mut distances: [f32]) {
+    if s.use_front_face {
+        front_face(s.view_normal, normals, normal_verts, mut factors)
+    }
+    if s.use_square_tip {
+        let local = Vec.filled<blender.geom.V3>(positions.len(), blender.geom.ZERO)
+        tip_positions(s, positions, mut local)
+        square_distances(s.roundness, local, mut distances)
+        // The radius is part of the tip positions.
+        falloff(s, 1.0, mut distances, mut factors)
+    } else {
+        round_distances(s, positions, mut distances)
+        falloff(s, s.radius, mut distances, mut factors)
+    }
+}
+
+// Translations.
+
+/// Removes the part along `normal`.
+pub fn project_all(mut translations: [blender.geom.V3], normal: blender.geom.V3) {
+    let len_sq = normal.dot(normal)
+    if len_sq < 1.1920929e-7 {
+        return
+    }
+    let factor = -(1.0 / len_sq)
+    for i in 0..translations.len() {
+        let t = translations[i]
+        translations[i] = t.add(normal.scale(t.dot(normal)).scale(factor))
+    }
+}
+
+@inline(always)
+fn get(v: blender.geom.V3, axis: u32) -> f32 {
+    match axis {
+        0 => v.x,
+        1 => v.y,
+        _ => v.z,
+    }
+}
+
+@inline(always)
+fn set(mut v: blender.geom.V3, axis: u32, value: f32) {
+    match axis {
+        0 => { v.x = value },
+        1 => { v.y = value },
+        _ => { v.z = value },
+    }
+}
+
+/// Locks axes, and keeps vertices on mirror planes.
+pub fn limit(s: Limits, positions: [blender.geom.V3], mut translations: [blender.geom.V3]) {
+    for axis in 0u32..3 {
+        if s.lock >> axis & 1 != 0 {
+            for i in 0..translations.len() {
+                set(mut translations[i], axis, 0.0)
+            }
+        } else if s.clip >> axis & 1 != 0 {
+            let tolerance = get(s.tolerance, axis)
+            for i in 0..translations.len() {
+                let mirrored = s.mirror.transform(positions[i])
+                if get(mirrored, axis).abs() > tolerance {
+                    continue
+                }
+                // Put it on the plane.
+                set(mut mirrored, axis, 0.0)
+                let local = s.mirror_inverse.transform(mirrored)
+                set(mut translations[i], axis, get(local, axis) - get(positions[i], axis))
+            }
+        }
+    }
+}
+
+/// Like `math::normalize`, which divides.
+@inline(always)
+pub fn direction(v: blender.geom.V3) -> blender.geom.V3 {
+    let d = v.dot(v)
+    if d > 1.0e-35 {
+        let len = d.sqrt()
+        blender.geom.v3(v.x / len, v.y / len, v.z / len)
+    } else {
+        blender.geom.ZERO
+    }
+}
+
+// Exports.
+
+@export("bld_mesh_brush_common_front_face")
+pub fn export_front_face(view_normal: blender.geom.V3, normals: [blender.geom.V3], normal_verts: [u32], mut factors: [f32]) { front_face(view_normal, normals, normal_verts, mut factors) }
+
+@export("bld_mesh_brush_common_gather")
+pub fn export_gather(hide: [u8], mask: [f32], src: [blender.geom.V3], verts: [u32], mut positions: [blender.geom.V3], mut factors: [f32]) { gather(hide, mask, src, verts, mut positions, mut factors) }
+
+@export("bld_mesh_brush_common_factors")
+pub fn export_factors(s: Falloff, positions: [blender.geom.V3], normals: [blender.geom.V3], normal_verts: [u32], mut factors: [f32], mut distances: [f32]) { calc_factors(s, positions, normals, normal_verts, mut factors, mut distances) }

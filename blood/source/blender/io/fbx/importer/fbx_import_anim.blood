@@ -1,0 +1,209 @@
+// SPDX-FileCopyrightText: 2025 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/io/fbx/importer/fbx_import_anim.cc@e100e51f6ff464e4b034c62432e19eae9574add5
+// port-uses: source/blender/blenlib/BLI_math_matrix.hh@fd1323318a926538dc9c5910d78ca85fa08827cb
+// port-uses: source/blender/blenlib/BLI_math_quaternion.hh@d778c8dfb3c27a92116e2be8cb5c66adc7dc9be9
+// port-uses: extern/ufbx/ufbx.h@1a3cb3564da12c5021b1226f7e6a60b7dbd431a9
+
+/// Converts the animation of FBX files. C++ has `ufbx` evaluate it, and makes the F-curves.
+namespace blender.io.fbx_anim
+
+/// `ufbx_keyframe`.
+@repr(C)
+@derive(Copy)
+pub struct Key {
+    time: f64
+    value: f64
+    interpolation: i32
+    tangents: [f32; 4]
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Sample {
+    time: f64
+    value: f32
+}
+
+/// How values of FBX are converted.
+const CONVERT_SCALE: i32 = 0
+/// Field of view in degrees to a focal length.
+const CONVERT_FOV: i32 = 1
+/// Visibility to whether it is hidden.
+const CONVERT_HIDDEN: i32 = 2
+const CONVERT_INT: i32 = 3
+
+const DEG_TO_RAD: f64 = 3.14159265358979323846 / 180.0
+
+/// `factor` is the scale, or the size of the film.
+@inline(always)
+priv fn convert_value(value: f64, convert: i32, factor: f64) -> f64 needs { blender.libm.F64 } {
+    if convert == CONVERT_FOV {
+        let half_tan = blender.libm.F64.tan(value * DEG_TO_RAD * 0.5)
+        return if half_tan > 0.0 { factor * 0.5 / half_tan } else { 0.0 }
+    }
+    if convert == CONVERT_HIDDEN {
+        // Visible when the integer part is not zero.
+        return if value > -1.0 && value < 1.0 { 1.0 } else { 0.0 }
+    }
+    if convert == CONVERT_INT {
+        let limit: f64 = 9223372036854775808.0
+        return if value > -limit && value < limit { value.to_i64().to_f64() } else { -limit }
+    }
+    value * factor
+}
+
+/// Whether all the samples are the same as the value without animation.
+@export("bld_fbx_import_anim_is_static")
+pub fn is_static(samples: [Sample], value: f32) -> bool {
+    let limit = 1.0e-5 * (if value.abs() > 1.0 { value.abs() } else { 1.0 })
+    for s in samples {
+        if !((s.value - value).abs() <= limit) {
+            return false
+        }
+    }
+    true
+}
+
+@export("bld_fbx_import_anim_samples")
+pub fn read_samples(keys: [Key], convert: i32, factor: f64, mut samples: [Sample]) {
+    provide { std.Unsafe } {
+        provide { blender.libm.F64 } {
+            for i in 0..keys.len() {
+                samples[i].time = keys[i].time
+                samples[i].value = convert_value(keys[i].value, convert, factor).to_f32()
+            }
+        }
+    }
+}
+
+/// Sorts the times and removes duplicates. Returns how many are left.
+@export("bld_fbx_import_anim_unique_times")
+pub fn unique_times(mut times: [f64]) -> u64 {
+    // Most curves are sorted already.
+    let is_sorted = for i in 1..times.len() {
+        if times[i] < times[i - 1] {
+            break false
+        }
+    } else {
+        true
+    }
+    if !is_sorted {
+        std.slice.sort_unstable_by(mut times) { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    }
+    let n: u64 = 0
+    for i in 0..times.len() {
+        if n == 0 || times[i] != times[n - 1] {
+            times[n] = times[i]
+            n += 1
+        }
+    }
+    n
+}
+
+/// `ufbx_transform`.
+@repr(C)
+@derive(Copy)
+pub struct Transform {
+    translation: [f64; 3]
+    /// The last one is the real part.
+    rotation: [f64; 4]
+    scale: [f64; 3]
+}
+
+// `eRotationModes`. Everything else is an Euler rotation.
+const ROT_MODE_QUAT: i32 = 0
+const ROT_MODE_AXISANGLE: i32 = -1
+
+@inline(always)
+priv fn sign(x: f32) -> f32 { if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 } }
+
+/// Same as `math::to_axis_angle`, with the angle first.
+priv fn to_axis_angle(q: [f32; 4]) -> [f32; 4] needs { blender.libm.F32 } {
+    let length = (q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt()
+    // Prevent division by zero.
+    if length < 0.0005 {
+        let s = sign(q[0])
+        return [0.0, 0.0 * s, s, 0.0 * s]
+    }
+    [blender.libm.F32.atan2(length, q[0]) * 2.0, q[1] / length, q[2] / length, q[3] / length]
+}
+
+/// Same as `math::to_euler`.
+priv fn to_euler(q: [f32; 4]) -> [f32; 3] needs { blender.libm.F32 } {
+    let sqrt2: f64 = 1.41421356237309504880
+    let q0 = sqrt2 * q[0].to_f64()
+    let q1 = sqrt2 * q[1].to_f64()
+    let q2 = sqrt2 * q[2].to_f64()
+    let q3 = sqrt2 * q[3].to_f64()
+    // The rotation matrix, as far as it is needed.
+    let m00 = (1.0 - q2 * q2 - q3 * q3).to_f32()
+    let m01 = (q0 * q3 + q1 * q2).to_f32()
+    let m02 = (-(q0 * q2) + q1 * q3).to_f32()
+    let m11 = (1.0 - q1 * q1 - q3 * q3).to_f32()
+    let m12 = (q0 * q1 + q2 * q3).to_f32()
+    let m21 = (-(q0 * q1) + q2 * q3).to_f32()
+    let m22 = (1.0 - q1 * q1 - q2 * q2).to_f32()
+
+    // Same as `hypotf`, which can't overflow in double precision.
+    let cy = (m00.to_f64() * m00.to_f64() + m01.to_f64() * m01.to_f64()).sqrt().to_f32()
+    if !(cy > 16.0 * std.f32.EPSILON) {
+        return [blender.libm.F32.atan2(-m21, m11), blender.libm.F32.atan2(-m02, cy), 0.0]
+    }
+    // Two rotations are the same. Use the one with the lowest values.
+    let a = [blender.libm.F32.atan2(m12, m22), blender.libm.F32.atan2(-m02, cy), blender.libm.F32.atan2(m01, m00)]
+    let b = [blender.libm.F32.atan2(-m12, -m22), blender.libm.F32.atan2(-m02, -cy), blender.libm.F32.atan2(-m01, -m00)]
+    if a[0].abs() + a[1].abs() + a[2].abs() > b[0].abs() + b[1].abs() + b[2].abs() { b } else { a }
+}
+
+/// Fills the curves of a transform, one after the other: scale, then the location and rotation
+/// unless `only_scale`. All of them have a key for every transform.
+@export("bld_fbx_import_anim_transforms")
+pub fn read_transforms(transforms: [Transform], rot_mode: i32, only_scale: bool, mut values: [f32]) {
+    let n = transforms.len()
+    for i in 0..n {
+        let t = transforms[i]
+        values[i] = t.scale[0].to_f32()
+        values[n + i] = t.scale[1].to_f32()
+        values[n * 2 + i] = t.scale[2].to_f32()
+        if !only_scale {
+            values[n * 3 + i] = t.translation[0].to_f32()
+            values[n * 4 + i] = t.translation[1].to_f32()
+            values[n * 5 + i] = t.translation[2].to_f32()
+        }
+    }
+    if only_scale {
+        return
+    }
+    let r0 = n * 6
+    let prev: [f32; 4] = [1.0, 0.0, 0.0, 0.0]
+    provide { std.Unsafe } {
+        provide { blender.libm.F32 } {
+            for i in 0..n {
+                let r = transforms[i].rotation
+                let q = [r[3].to_f32(), r[0].to_f32(), r[1].to_f32(), r[2].to_f32()]
+                if rot_mode == ROT_MODE_QUAT {
+                    // Use the shortest path between consecutive quaternions.
+                    if i != 0 && q[0] * prev[0] + q[1] * prev[1] + q[2] * prev[2] + q[3] * prev[3] < 0.0 {
+                        q = [-q[0], -q[1], -q[2], -q[3]]
+                    }
+                    prev = q
+                } else if rot_mode == ROT_MODE_AXISANGLE {
+                    q = to_axis_angle(q)
+                } else {
+                    let e = to_euler(q)
+                    values[r0 + i] = e[0]
+                    values[r0 + n + i] = e[1]
+                    values[r0 + n * 2 + i] = e[2]
+                    continue
+                }
+                values[r0 + i] = q[0]
+                values[r0 + n + i] = q[1]
+                values[r0 + n * 2 + i] = q[2]
+                values[r0 + n * 3 + i] = q[3]
+            }
+        }
+    }
+}

@@ -1,0 +1,49 @@
+// SPDX-FileCopyrightText: 2024-2025 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/sequencer/intern/modifiers/MOD_hue_correct.cc@62250e3faabfa9699cf4f652f6f2a5cac685f43c
+
+namespace blender.seq.hue_correct
+
+/// Changes hue, saturation and value with curves over the hue. A value of 0.5 changes nothing.
+pub fn apply(
+    m: blender.curve_mapping.Mapping,
+    tables: [f32],
+    v: blender.seq.modifier.View,
+    mask_bytes: [blender.seq.B4],
+    mask_floats: [blender.seq.F4],
+    mut bytes: [blender.seq.B4],
+    mut floats: [blender.seq.F4]
+) {
+    for y in 0..blender.seq.modifier.rows(v, bytes, floats) {
+        for x in 0..v.width {
+            let i = y * v.width + x
+            // Colors should not be premultiplied here, but float ones are. Kept for compatibility.
+            let old = blender.seq.modifier.load_raw(bytes, floats, i)
+            let hsv = blender.imbuf.pixel.rgb_to_hsv(old.r, old.g, old.b)
+            let hue = hsv[0] + (m.evaluate_clipped(tables, 0, hsv[0]) - 0.5)
+            let saturation = hsv[1] * (m.evaluate_clipped(tables, 1, hue) * 2.0)
+            let value = hsv[2] * (m.evaluate_clipped(tables, 2, hue) * 2.0)
+            hue = hue - std.f32.floor(hue)
+            saturation = if saturation < 0.0 { 0.0 } else if saturation > 1.0 { 1.0 } else { saturation }
+            let c = blender.imbuf.pixel.hsv_to_rgb(hue, saturation, value)
+            let new = blender.seq.F4 { r: c[0], g: c[1], b: c[2], a: old.a }
+            let result = v.blend(mask_bytes, mask_floats, x, y, old, new)
+            blender.seq.modifier.store_raw(mut bytes, mut floats, i, result)
+        }
+    }
+}
+
+@export("bld_seq_hue_correct_apply")
+pub fn export_apply(
+    m: blender.curve_mapping.Mapping,
+    tables: [f32],
+    v: blender.seq.modifier.View,
+    mask_bytes: [blender.seq.B4],
+    mask_floats: [blender.seq.F4],
+    mut bytes: [blender.seq.B4],
+    mut floats: [blender.seq.F4]
+) {
+    apply(m, tables, v, mask_bytes, mask_floats, mut bytes, mut floats)
+}

@@ -1,0 +1,152 @@
+// SPDX-FileCopyrightText: 2000 `Bruno Levy <levy@loria.fr>`
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// The Original Code is:
+// - GXML/Graphite: Geometry and Graphics Programming Library + Utilities.
+
+// port-of: source/blender/freestyle/intern/geometry/matrix_util.cpp@19429f195ca553037426291a313e7525020622fb
+
+namespace blender.matrix_util
+
+const EPS: f64 = 0.00001
+const MAX_ITER: u64 = 100
+const QUARTER_PI: f64 = 0.785398163397448309616
+
+/// Where row `i` starts in a triangle of values.
+@inline(always)
+priv fn row(i: u64) -> u64 { i * (i + 1) / 2 }
+
+/// The place of a value in a symmetric matrix.
+@inline(always)
+priv fn at(i: u64, j: u64) -> u64 {
+    if i < j { i + row(j) } else { j + row(i) }
+}
+
+/// Jacobi's method. `a` is the lower half of a symmetric matrix, and gets the eigenvalues on its
+/// diagonal. `v` gets `n` eigenvectors.
+@inline(always)
+priv fn diagonalize(n: u64, mut a: [f64], mut v: [f64]) needs { blender.libm.F64 } {
+    for i in 0..n {
+        for j in 0..n {
+            v[i * n + j] = if i == j { 1.0 } else { 0.0 }
+        }
+    }
+    let norm: f64 = 0.0
+    for i in 0..n {
+        for j in 0..i {
+            let value = a[row(i) + j]
+            norm += value * value
+        }
+    }
+    if norm == 0.0 {
+        return
+    }
+    let limit = norm * EPS
+    let left = norm
+    let iteration: u64 = 0
+    while left > limit && iteration < MAX_ITER {
+        iteration += 1
+        let skip = left / row(n).to_f64()
+        for l in 0..n {
+            for m in l + 1..n {
+                let lm = l + row(m)
+                let a_lm = a[lm]
+                let squared = a_lm * a_lm
+                if squared < skip {
+                    continue
+                }
+                rotate(n, l, m, mut a, mut v)
+                left = (left - squared).abs()
+            }
+        }
+    }
+}
+
+/// Makes the value at `l`, `m` zero.
+@inline(always)
+priv fn rotate(n: u64, l: u64, m: u64, mut a: [f64], mut v: [f64]) needs { blender.libm.F64 } {
+    let ll = l + row(l)
+    let mm = m + row(m)
+    let lm = l + row(m)
+    let a_ll = a[ll]
+    let a_mm = a[mm]
+    let a_lm = a[lm]
+    let delta = a_ll - a_mm
+    let angle = if delta == 0.0 {
+        -QUARTER_PI
+    } else {
+        -blender.libm.F64.atan((a_lm + a_lm) / delta) / 2.0
+    }
+    let s = blender.libm.F64.sin(angle)
+    let c = blender.libm.F64.cos(angle)
+    for i in 0..n {
+        if i != l && i != m {
+            let im = at(i, m)
+            let il = at(i, l)
+            let a_im = a[im]
+            let a_il = a[il]
+            a[il] = a_il * c - a_im * s
+            a[im] = a_il * s + a_im * c
+        }
+        let v_l = v[n * l + i]
+        let v_m = v[n * m + i]
+        v[n * l + i] = c * v_l - s * v_m
+        v[n * m + i] = s * v_l + c * v_m
+    }
+    let x = a_lm * (s * c)
+    x += x
+    a[ll] = a_ll * (c * c) + a_mm * (s * s) - x
+    a[mm] = a_ll * (s * s) + a_mm * (c * c) + x
+    a[lm] = 0.0
+}
+
+/// Eigenvalues from large to small, and their vectors one after another. `mat` is the lower half of
+/// a matrix with `n` rows.
+@inline(always)
+priv fn eigen(n: u64, mut a: [f64], mut v: [f64], mut order: [u64], mut vectors: [f64], mut values: [f64]) needs {
+    blender.libm.F64
+} {
+    diagonalize(n, mut a, mut v)
+    for i in 0..n {
+        values[i] = a[i + row(i)]
+        order[i] = i
+    }
+    for i in 0..n {
+        let best = i
+        for j in i + 1..n {
+            if values[best] < values[j] {
+                best = j
+            }
+        }
+        let value = values[best]
+        values[best] = values[i]
+        values[i] = value
+        let index = order[best]
+        order[best] = order[i]
+        order[i] = index
+    }
+    for k in 0..n {
+        for i in 0..n {
+            vectors[k * n + i] = v[order[k] * n + i]
+        }
+    }
+}
+
+@export("bld_matrix_util_eigen")
+pub fn export_eigen(n: u64, mat: [f64], mut vectors: [f64], mut values: [f64]) {
+    provide { blender.libm.F64 } {
+        // The only size that Blender uses, so it gets its own copy of the code.
+        if n == 3 {
+            let a: [f64; 6] = [mat[0], mat[1], mat[2], mat[3], mat[4], mat[5]]
+            let v: [f64; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            let order: [u64; 3] = [0, 0, 0]
+            eigen(3, mut a, mut v, mut order, mut vectors, mut values)
+        } else {
+            let a = mat.to_vec()
+            let v = Vec.filled<f64>(n * n, 0.0)
+            let order = Vec.filled<u64>(n, 0)
+            eigen(n, mut a.view_of_mut(), mut v.view_of_mut(), mut order.view_of_mut(), mut vectors, mut values)
+        }
+    }
+}

@@ -1,0 +1,144 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/io/ply/importer/ply_import_buffer.cc@2fdab20233d3d74d6b55668df9874db6f577d237
+
+/// Reads a file in large chunks, as lines of text or as bytes. C++ has the file and the memory.
+namespace blender.io.ply_buffer
+
+pub extern service Input {
+    /// Reads the next part of the file into `out`. Returns how much there was.
+    @indirect fn read(fp: u64, ctx: u64, mut out: [u8]) -> u64;
+}
+
+/// Where in the buffer the reading is.
+@repr(C)
+@derive(Copy)
+pub struct State {
+    ctx: u64
+    /// The address of `Input.read`.
+    read: u64
+    pos: u64
+    /// How much of the buffer has data.
+    used: u64
+    /// The end of the last whole line, for text.
+    last_newline: u64
+    at_eof: bool
+    is_binary: bool
+}
+
+/// A line in the buffer, without the newline characters.
+@repr(C)
+@derive(Copy)
+pub struct Line {
+    start: u64
+    end: u64
+}
+
+const OK: i32 = 0
+const END_OF_FILE: i32 = 1
+/// A line is longer than the buffer.
+const ERROR_LONG_LINE: i32 = 2
+
+/// Reads more of the file, after what is not used yet.
+priv fn refill(mut s: State, mut buffer: [u8]) -> i32 needs { Input } {
+    if s.at_eof {
+        return END_OF_FILE
+    }
+    // The buffer is only empty before the first read, since reading nothing sets `at_eof`.
+    let is_file_start = s.used == 0
+
+    // Move what is left to the start.
+    let keep = s.used - s.pos
+    if keep > 0 && s.pos > 0 {
+        for i in 0..keep {
+            buffer[i] = buffer[s.pos + i]
+        }
+    }
+    let count = keep + Input.read(s.read, s.ctx, mut buffer[keep..])
+    s.at_eof = count < buffer.len()
+    s.pos = 0
+    s.used = count
+    if s.is_binary {
+        return OK
+    }
+
+    // Newlines at the start of later chunks are kept, as empty lines are valid rows for elements
+    // without properties.
+    if is_file_start {
+        while s.pos < count && buffer[s.pos] == '\n' {
+            s.pos += 1
+        }
+    }
+    let end = count
+    if !s.at_eof {
+        while end > 0 && buffer[end - 1] != '\n' {
+            end -= 1
+        }
+        if end == 0 {
+            return ERROR_LONG_LINE
+        }
+        end -= 1
+    }
+    s.last_newline = end
+    OK
+}
+
+/// Finds the next line.
+@export("bld_ply_import_buffer_next_line")
+pub fn next_line(mut s: State, mut buffer: [u8], mut line: Line) -> i32 {
+    provide { std.Unsafe } {
+        provide { Input } {
+            if s.pos >= s.last_newline && refill(mut s, mut buffer) == ERROR_LONG_LINE {
+                return ERROR_LONG_LINE
+            }
+            // Again, in case there were only newlines.
+            while s.pos >= s.used {
+                let status = refill(mut s, mut buffer)
+                if status != OK {
+                    return status
+                }
+            }
+        }
+    }
+    let start = s.pos
+    let end = start
+    if start < s.last_newline {
+        end = std.bytes.find_byte(buffer, start, s.last_newline, '\n')
+    }
+    s.pos = end
+    if end < s.used && buffer[end] == '\n' {
+        s.pos += 1
+    }
+    if end > start && buffer[end - 1] == '\r' {
+        end -= 1
+    }
+    line.start = start
+    line.end = end
+    OK
+}
+
+/// Fills `out`. False when the file does not have that many bytes.
+@export("bld_ply_import_buffer_read_bytes")
+pub fn read_bytes(mut s: State, mut buffer: [u8], mut out: [u8]) -> i32 {
+    let done: u64 = 0
+    provide { std.Unsafe } {
+        provide { Input } {
+            while done < out.len() {
+                let size = out.len() - done
+                if s.pos + size > s.used {
+                    let status = refill(mut s, mut buffer)
+                    if status != OK {
+                        return status
+                    }
+                }
+                let n = std.num.min(size, s.used - s.pos)
+                let _ = std.slice.copy_bytes(mut out[done..done + n], buffer[s.pos..s.pos + n])
+                s.pos += n
+                done += n
+            }
+        }
+    }
+    OK
+}

@@ -213,7 +213,9 @@ void BLI_uniquename_cb(FunctionRef<bool(StringRefNull)> unique_check,
   const size_t name_size = size_t(name.size());
 
   if (name[0] == '\0') {
-    bld_string_utils_copy_utf8(text_data(defname), strlen(defname), name_data, name_size);
+    const size_t defname_len = strlen(defname);
+    const Input input(defname, defname_len, name);
+    bld_string_utils_copy_utf8(input.data, defname_len, name_data, name_size);
   }
   if (!unique_check(name.data())) {
     return;

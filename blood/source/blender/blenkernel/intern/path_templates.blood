@@ -1,0 +1,221 @@
+// SPDX-FileCopyrightText: 2025 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenkernel/intern/path_templates.cc@823eaa7076dad5920995cca7d1d238d310501c12
+
+/// Parses the templates in paths, like `{name:##.##}`, and writes numbers for them. C++ has the
+/// variables.
+namespace blender.path_templates
+
+// `FormatSpecifierType`.
+const FORMAT_NONE: i32 = 0
+/// Only `#`, like `####`.
+const FORMAT_INTEGER: i32 = 1
+/// `#` with a single dot, like `##.###`.
+const FORMAT_FLOAT: i32 = 2
+const FORMAT_ERROR: i32 = 3
+
+// `TokenType`.
+const TOKEN_VARIABLE: i32 = 0
+const TOKEN_LEFT_BRACE: i32 = 1
+const TOKEN_RIGHT_BRACE: i32 = 2
+const TOKEN_VARIABLE_ERROR: i32 = 3
+const TOKEN_BRACE_ERROR: i32 = 4
+
+/// How to write a number.
+@repr(C)
+@derive(Copy)
+pub struct Format {
+    kind: i32
+    /// The number of digits before the point, or zero when any number is fine.
+    whole_digits: u8
+    fraction_digits: u8
+    has_whole_digits: bool
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Token {
+    kind: i32
+    format: Format
+    start: u64
+    end: u64
+    name_start: u64
+    name_end: u64
+}
+
+/// Parses what is after the `:`.
+@export("bld_path_templates_parse_format")
+pub fn parse_format(text: [u8]) -> Format {
+    let format = Format { kind: FORMAT_ERROR, whole_digits: 0, fraction_digits: 0, has_whole_digits: false }
+    let dot = text.len()
+    for i in 0..text.len() {
+        if text[i] == '.' && dot == text.len() {
+            dot = i
+        } else if text[i] != '#' {
+            return format
+        }
+    }
+    // C++ keeps the numbers of digits in a byte.
+    if text.len() == 0 || dot + 1 == text.len() {
+        // The digits after the point are needed.
+        return format
+    }
+    format.whole_digits = (dot & 0xff).to_u8()
+    format.has_whole_digits = dot > 0
+    if dot == text.len() {
+        format.kind = FORMAT_INTEGER
+    } else {
+        format.kind = FORMAT_FLOAT
+        format.fraction_digits = ((text.len() - dot - 1) & 0xff).to_u8()
+    }
+    format
+}
+
+/// Finds the next token from `from` on. False when there is none.
+@export("bld_path_templates_next_token")
+pub fn next_token(path: [u8], from: u64, mut token: Token) -> bool {
+    let n = path.len()
+    token.kind = TOKEN_VARIABLE
+    token.format = Format { kind: FORMAT_NONE, whole_digits: 0, fraction_digits: 0, has_whole_digits: false }
+    token.name_start = 0
+    token.name_end = 0
+
+    // Braces that are not part of a variable.
+    let i = from
+    while i < n && path[i] != '{' && path[i] != '}' {
+        i += 1
+    }
+    if i >= n {
+        return false
+    }
+    token.start = i
+    token.end = i + 2
+    if i + 1 < n && path[i + 1] == path[i] {
+        token.kind = if path[i] == '{' { TOKEN_LEFT_BRACE } else { TOKEN_RIGHT_BRACE }
+        return true
+    }
+    if path[i] == '}' {
+        token.kind = TOKEN_BRACE_ERROR
+        token.end = i + 1
+        return true
+    }
+
+    let colon = n
+    i += 1
+    while i < n && path[i] != '}' {
+        if path[i] == '{' {
+            // Already inside of a variable.
+            token.kind = TOKEN_VARIABLE_ERROR
+            token.end = i
+            return true
+        }
+        if path[i] == ':' && colon == n {
+            colon = i
+        }
+        i += 1
+    }
+    if i == n {
+        token.kind = TOKEN_VARIABLE_ERROR
+        token.end = n
+        return true
+    }
+    token.end = i + 1
+    token.name_start = token.start + 1
+    token.name_end = std.num.min(colon, i)
+    if colon < n {
+        token.format = parse_format(path[colon + 1..i])
+        if token.format.kind == FORMAT_ERROR {
+            token.kind = TOKEN_VARIABLE_ERROR
+        }
+    }
+    true
+}
+
+/// Same as `{:0<width>}` in `fmt`.
+priv fn write_int(mut out: std.bytes.Bytes, value: i64, width: u8) {
+    let digits: [u8; 20] = [0; 20]
+    let first: u64 = 20
+    let rest = if value < 0 { 0u64.wrapping_sub(value.to_u64()) } else { value.to_u64() }
+    while rest > 0 || first == 20 {
+        first -= 1
+        digits[first] = (rest % 10).to_u8() + '0'
+        rest = rest / 10
+    }
+    let used = 20 - first
+    if value < 0 {
+        out.push_byte('-')
+        used += 1
+    }
+    while used < width.to_u64() {
+        out.push_byte('0')
+        used += 1
+    }
+    out.push_bytes(digits[first..20])
+}
+
+/// Copies what fits, and ends it with a zero. Returns the length.
+priv fn finish(mut out: [u8], text: std.bytes.Bytes) -> u64 { blender.text.copy(mut out, text.view_of()) }
+
+@export("bld_path_templates_format_int")
+pub fn format_int(format: Format, value: i64, mut out: [u8]) -> u64 {
+    let text = std.bytes.Bytes.with_capacity(64)
+    write_int(mut text, value, if format.has_whole_digits { format.whole_digits } else { 0 })
+    if format.kind == FORMAT_FLOAT {
+        // Not as a float, since that would not be exact for very large numbers.
+        text.push_byte('.')
+        for _ in 0..format.fraction_digits {
+            text.push_byte('0')
+        }
+    }
+    finish(mut out, text)
+}
+
+@export("bld_path_templates_format_float")
+pub fn format_float(format: Format, value: f64, mut out: [u8]) -> u64 {
+    let text = std.bytes.Bytes.with_capacity(64)
+    if format.kind == FORMAT_NONE {
+        // Whole numbers end with ".0", as in Python.
+        blender.io.numbers.write_f64(mut text, value)
+        let is_whole = true
+        for c in text.view_of() {
+            is_whole = is_whole && (c == '-' || (c >= '0' && c <= '9'))
+        }
+        if is_whole {
+            text.push_bytes(b".0")
+        }
+        return finish(mut out, text)
+    }
+    if format.kind == FORMAT_INTEGER {
+        // Same as `std::round`, and as the conversion to `int64_t` on x86.
+        let rounded = value.trunc()
+        if (value - rounded).abs() >= 0.5 {
+            rounded += if value < 0.0 { -1.0 } else { 1.0 }
+        }
+        let limit: f64 = 9223372036854775808.0
+        let whole: i64 = if rounded >= -limit && rounded < limit { rounded.to_i64() } else { std.i64.MIN }
+        return format_int(format, whole, mut out)
+    }
+    blender.io.numbers.write_f64_fixed(mut text, value, format.fraction_digits.to_u64())
+    let width: u64 = 0
+    if format.has_whole_digits {
+        width = format.whole_digits.to_u64() + format.fraction_digits.to_u64() + 1
+    }
+    let digits = text.view_of()
+    if digits.len() >= width {
+        return finish(mut out, text)
+    }
+    let padded = std.bytes.Bytes.with_capacity(width)
+    let sign: u64 = if digits[0] == '-' { 1 } else { 0 }
+    if value.is_finite() {
+        padded.push_bytes(digits[..sign])
+    } else {
+        sign = 0
+    }
+    for _ in digits.len()..width {
+        padded.push_byte(if value.is_finite() { '0' } else { ' ' })
+    }
+    padded.push_bytes(digits[sign..])
+    finish(mut out, padded)
+}

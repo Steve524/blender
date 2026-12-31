@@ -1,0 +1,617 @@
+// SPDX-FileCopyrightText: 2016 Campbell Barton
+//
+// SPDX-License-Identifier: BSD-3-Clause
+
+// port-of: extern/curve_fit_nd/intern/curve_fit_cubic_refit.c@989ef0007237079e76dd71532b4375f3f6b0e2e3
+// port-uses: extern/curve_fit_nd/curve_fit_nd.h@477a4ef9a61c11a9cdbb362314dc2f7720c46772
+
+/// Slower but better curve fitting, see the C file for an overview: first removes knots as long as
+/// the error allows, then may turn sharp turns into corners, then moves knots to better points.
+namespace blender.curve_fit_refit
+
+const NONE: u32 = 0xffffffff
+
+/// `CURVE_FIT_CALC_CYCLIC`
+const CALC_CYCLIC: u32 = 2
+
+const MAX: f64 = 1.7976931348623157e308
+const PI: f64 = 3.14159265358979323846
+
+/// The length of two handles, along their tangents.
+@derive(Copy)
+struct Handles {
+    l: f64
+    r: f64
+}
+
+const NO_HANDLES: Handles = Handles { l: 0.0, r: 0.0 }
+
+/// There is one for each point.
+@derive(Copy)
+struct Knot<P> {
+    prev: u32
+    next: u32
+    can_remove: bool
+    is_removed: bool
+    is_corner: bool
+    handles: Handles
+    /// Of the curve between this knot and the next.
+    error_sq_next: f64
+    tan_l: P
+    tan_r: P
+}
+
+/// The curves before and after a knot.
+@derive(Copy)
+struct Adjacent {
+    prev: Handles
+    next: Handles
+    error_sq_prev: f64
+    error_sq_next: f64
+}
+
+const NO_ADJACENT: Adjacent = Adjacent { prev: NO_HANDLES, next: NO_HANDLES, error_sq_prev: 0.0, error_sq_next: 0.0 }
+
+@inline(always)
+fn Adjacent.max(a: Adjacent) -> f64 { blender.curve_fit.max(a.error_sq_prev, a.error_sq_next) }
+
+@inline(always)
+fn Adjacent.min(a: Adjacent) -> f64 { blender.curve_fit.min(a.error_sq_prev, a.error_sq_next) }
+
+@derive(Copy)
+struct Fitted {
+    handles: Handles
+    error_sq: f64
+    /// The point that is furthest from the curve.
+    index: u32
+}
+
+struct Line<P> {
+    /// Twice for cyclic curves, to go across the end.
+    points: Vec<P>
+    /// How many there are, once.
+    len: u32
+    /// Per point, the distance to the one before.
+    lengths: Vec<f64>
+    knots: Vec<Knot<P>>
+    remaining: u32
+    scratch: blender.curve_fit_cubic.Scratch
+}
+
+/// Fits a curve from point `l` to `r`.
+fn Line.fit<P: blender.curve_fit.Point + std.Copy + std.Storable>(mut line: Line<P>, l: u32, r: u32, tan_l: P, tan_r: P) -> Fitted needs { blender.libm.F64 } {
+    let count = (if l <= r { r - l } else { r + line.len - l }) + 1
+    let start = l.to_u64()
+    let end = start + count.to_u64()
+    if count == 2 {
+        // No points between.
+        let third = line.lengths[start] / 3.0
+        return Fitted { handles: Handles { l: third, r: third }, error_sq: 0.0, index: 0 }
+    }
+    let result = blender.curve_fit_cubic.fit(line.points[start..end], line.lengths[start..end], tan_l, tan_r, 0.0, mut line.scratch)
+    let index = result.split.to_u32() + l
+    if index >= line.len {
+        index -= line.len
+    }
+    Fitted {
+        handles: Handles {
+            l: blender.curve_fit.dot(tan_l, result.cubic.p1.sub(line.points[start]))
+            r: blender.curve_fit.dot(tan_r, result.cubic.p2.sub(line.points[end - 1]))
+        }
+        error_sq: result.error_sq
+        index
+    }
+}
+
+/// Fits a curve between two knots, with their own tangents.
+@inline(always)
+fn Line.fit_knots<P: blender.curve_fit.Point + std.Copy + std.Storable>(mut line: Line<P>, l: u32, r: u32) -> Fitted needs { blender.libm.F64 } {
+    let tan_l = line.knots[l.to_u64()].tan_r
+    let tan_r = line.knots[r.to_u64()].tan_l
+    line.fit(l, r, tan_l, tan_r)
+}
+
+/// The curves on both sides of `k` if they are both better than `limit_sq`.
+fn Line.fit_adjacent<P: blender.curve_fit.Point + std.Copy + std.Storable>(mut line: Line<P>, prev: u32, k: u32, next: u32, limit_sq: f64) -> Option<Adjacent> needs { blender.libm.F64 } {
+    let a = line.fit_knots(prev, k)
+    if a.error_sq >= limit_sq {
+        return .None
+    }
+    let b = line.fit_knots(k, next)
+    if b.error_sq >= limit_sq {
+        return .None
+    }
+    .Some(Adjacent { prev: a.handles, next: b.handles, error_sq_prev: a.error_sq, error_sq_next: b.error_sq })
+}
+
+/// Whether knot `i` can still be taken out.
+@inline(always)
+fn Line.is_movable<P: blender.curve_fit.Point + std.Copy + std.Storable>(line: Line<P>, i: u32) -> bool {
+    let k = line.knots[i.to_u64()]
+    k.can_remove && !k.is_corner && k.prev != NONE && k.next != NONE
+}
+
+/// Takes a knot out of the list, which leaves its neighbors as they are.
+fn Line.unlink<P: blender.curve_fit.Point + std.Copy + std.Storable>(mut line: Line<P>, i: u32) {
+    let at = i.to_u64()
+    line.knots[at].next = NONE
+    line.knots[at].prev = NONE
+    line.knots[at].is_removed = true
+}
+
+fn Line.link<P: blender.curve_fit.Point + std.Copy + std.Storable>(mut line: Line<P>, l: u32, r: u32) {
+    line.knots[r.to_u64()].prev = l
+    line.knots[l.to_u64()].next = r
+}
+
+// Removing knots.
+
+fn simplify_update<P: blender.curve_fit.Point + std.Copy + std.Storable>(mut line: Line<P>, mut heap: blender.curve_fit_heap.Heap, mut states: [Handles], i: u32, limit_sq: f64) needs { blender.libm.F64 } {
+    let k = line.knots[i.to_u64()]
+    let fitted = line.fit_knots(k.prev, k.next)
+    if fitted.error_sq < limit_sq {
+        states[i.to_u64()] = fitted.handles
+        heap.insert_or_update(i, fitted.error_sq)
+    } else {
+        heap.remove(i)
+    }
+}
+
+fn simplify<P: blender.curve_fit.Point + std.Copy + std.Storable>(mut line: Line<P>, limit_sq: f64) needs { blender.libm.F64 } {
+    let len = line.len.to_u64()
+    let heap = blender.curve_fit_heap.Heap.new(len)
+    let states = Vec.filled<Handles>(len, NO_HANDLES)
+    for i in 0..line.len {
+        let k = line.knots[i.to_u64()]
+        if k.can_remove && !k.is_removed && !k.is_corner {
+            simplify_update(mut line, mut heap, mut states, i, limit_sq)
+        }
+    }
+    while !heap.is_empty() {
+        let error_sq = heap.top_value()
+        let i = heap.pop()
+        if line.remaining <= 2 {
+            continue
+        }
+        let prev = line.knots[i.to_u64()].prev
+        let next = line.knots[i.to_u64()].next
+        line.knots[prev.to_u64()].handles.r = states[i.to_u64()].l
+        line.knots[next.to_u64()].handles.l = states[i.to_u64()].r
+        line.knots[prev.to_u64()].error_sq_next = error_sq
+
+        line.link(prev, next)
+        line.unlink(i)
+        if line.is_movable(prev) {
+            simplify_update(mut line, mut heap, mut states, prev, limit_sq)
+        }
+        if line.is_movable(next) {
+            simplify_update(mut line, mut heap, mut states, next, limit_sq)
+        }
+        line.remaining -= 1
+    }
+}
+
+// Moving knots.
+
+@derive(Copy)
+struct Refit {
+    /// `NONE` to remove the knot.
+    index: u32
+    fit: Adjacent
+}
+
+/// Tries the points next to `index` as long as they are better, in one direction.
+fn refine<P: blender.curve_fit.Point + std.Copy + std.Storable>(mut line: Line<P>, prev: u32, next: u32, index: u32, forward: bool, limit_sq: f64) -> Option<Refit> needs { blender.libm.F64 } {
+    let end = if forward { next } else { prev }
+    let limit = limit_sq
+    let result: Option<Refit> = .None
+    let i = index
+    loop {
+        i = if forward {
+            if i + 1 >= line.len { 0 } else { i + 1 }
+        } else {
+            if i == 0 { line.len - 1 } else { i - 1 }
+        }
+        if i == end {
+            return result
+        }
+        let .Some(fit) = line.fit_adjacent(prev, i, next, limit) else { return result }
+        limit = fit.max()
+        result = .Some(Refit { index: i, fit })
+    }
+}
+
+/// Finds a better point for a knot, or `None`.
+fn find_refit<P: blender.curve_fit.Point + std.Copy + std.Storable>(mut line: Line<P>, i: u32, max_error_index: u32) -> Option<Refit> needs { blender.libm.F64 } {
+    let k = line.knots[i.to_u64()]
+    let source_sq = blender.curve_fit.max(line.knots[k.prev.to_u64()].error_sq_next, k.error_sq_next)
+
+    // Try different ways to find a split point, and take the best.
+    let best: Option<Refit> = .None
+    let best_sq = MAX
+    let tried: [u32; 4] = [NONE, NONE, NONE, NONE]
+    for method in 0..4 {
+        let points = line.points[0..line.len.to_u64()]
+        let index = match method {
+            0 => max_error_index,
+            1 => blender.curve_fit_cubic.find_max_distance(points, k.prev, k.next),
+            // Both of these are for curves in the shape of an S, and may find nothing.
+            2 => blender.curve_fit_cubic.find_inflection(points, k.prev, k.next),
+            _ => blender.curve_fit_cubic.find_sign_change(points, k.prev, k.next),
+        }
+        if index == NONE || index == i || index == tried[0] || index == tried[1] || index == tried[2] {
+            continue
+        }
+        tried[method] = index
+        let .Some(fit) = line.fit_adjacent(k.prev, index, k.next, source_sq) else { continue }
+        if fit.max() < best_sq {
+            best_sq = fit.max()
+            best = .Some(Refit { index, fit })
+            if best_sq == 0.0 {
+                break
+            }
+        }
+    }
+    let .Some(found) = best else { return .None }
+    if !(found.fit.max() > 0.0) {
+        return best
+    }
+
+    // Search both directions independently to avoid bias.
+    let a = refine(mut line, k.prev, k.next, found.index, false, found.fit.max())
+    let b = refine(mut line, k.prev, k.next, found.index, true, found.fit.max())
+    let .Some(left) = a else { return if b.is_some() { b } else { best } }
+    let .Some(right) = b else { return a }
+    let left_wins = if left.fit.max() < right.fit.max() {
+        true
+    } else if right.fit.max() < left.fit.max() {
+        false
+    } else {
+        left.fit.min() <= right.fit.min()
+    }
+    if left_wins { a } else { b }
+}
+
+fn refit_update<P: blender.curve_fit.Point + std.Copy + std.Storable>(mut line: Line<P>, mut heap: blender.curve_fit_heap.Heap, mut states: [Refit], i: u32, limit_sq: f64) needs { blender.libm.F64 } {
+    let k = line.knots[i.to_u64()]
+    let source_sq = blender.curve_fit.max(line.knots[k.prev.to_u64()].error_sq_next, k.error_sq_next)
+    // See if it can go first, to refit and remove at the same time.
+    let without = line.fit_knots(k.prev, k.next)
+    if without.error_sq < limit_sq {
+        states[i.to_u64()] = Refit {
+            index: NONE
+            fit: Adjacent {
+                prev: Handles { l: without.handles.l, r: 0.0 }
+                next: Handles { l: 0.0, r: without.handles.r }
+                error_sq_prev: without.error_sq
+                error_sq_next: without.error_sq
+            }
+        }
+        // Negative, so that removing goes before refitting.
+        heap.insert_or_update(i, without.error_sq - limit_sq)
+        return
+    }
+    let .Some(refit) = find_refit(mut line, i, without.index) else {
+        heap.remove(i)
+        return
+    }
+    states[i.to_u64()] = refit
+    heap.insert_or_update(i, source_sq - refit.fit.max())
+}
+
+fn simplify_refit<P: blender.curve_fit.Point + std.Copy + std.Storable>(mut line: Line<P>, limit_sq: f64) needs { blender.libm.F64 } {
+    let len = line.len.to_u64()
+    let heap = blender.curve_fit_heap.Heap.new(len)
+    let states = Vec.filled<Refit>(len, Refit { index: NONE, fit: NO_ADJACENT })
+    for i in 0..line.len {
+        if line.is_movable(i) && !line.knots[i.to_u64()].is_removed {
+            refit_update(mut line, mut heap, mut states, i, limit_sq)
+        }
+    }
+    while !heap.is_empty() {
+        let i = heap.pop()
+        if line.remaining <= 2 {
+            continue
+        }
+        let prev = line.knots[i.to_u64()].prev
+        let next = line.knots[i.to_u64()].next
+        let r = states[i.to_u64()]
+        line.knots[prev.to_u64()].handles.r = r.fit.prev.l
+        line.knots[next.to_u64()].handles.l = r.fit.next.r
+        line.knots[prev.to_u64()].error_sq_next = r.fit.error_sq_prev
+        line.unlink(i)
+        if r.index == NONE {
+            line.link(prev, next)
+            line.remaining -= 1
+        } else {
+            let at = r.index.to_u64()
+            line.knots[at].handles = Handles { l: r.fit.prev.r, r: r.fit.next.l }
+            line.knots[at].error_sq_next = r.fit.error_sq_next
+            line.knots[at].is_removed = false
+            line.link(prev, r.index)
+            line.link(r.index, next)
+        }
+        if line.is_movable(prev) {
+            refit_update(mut line, mut heap, mut states, prev, limit_sq)
+        }
+        if line.is_movable(next) {
+            refit_update(mut line, mut heap, mut states, next, limit_sq)
+        }
+    }
+}
+
+// Corners.
+
+@derive(Copy)
+struct Corner {
+    prev: u32
+    next: u32
+    fit: Adjacent
+}
+
+/// Whether `a` and `b` are close to each other along `axis`.
+@inline(always)
+fn is_close_along<P: blender.curve_fit.Point + std.Copy + std.Storable>(a: P, b: P, axis: P, limit_sq: f64) -> bool {
+    let pa = axis.scale(blender.curve_fit.dot(a, axis))
+    let pb = axis.scale(blender.curve_fit.dot(b, axis))
+    blender.curve_fit.dist_squared(pa, pb) < limit_sq
+}
+
+/// Collapses close knots into corners, as long as the error stays under the limit. Returns how many
+/// there are.
+fn simplify_corners<P: blender.curve_fit.Point + std.Copy + std.Storable>(mut line: Line<P>, limit_sq: f64, collapse_sq: f64, angle: f64) -> u32 needs { blender.libm.F64 } {
+    let len = line.len.to_u64()
+    let heap = blender.curve_fit_heap.Heap.new(len)
+    let states = Vec.filled<Corner>(len, Corner { prev: NONE, next: NONE, fit: NO_ADJACENT })
+    let angle_cos = blender.libm.F64.cos(angle)
+    for prev in 0..line.len {
+        let k_prev = line.knots[prev.to_u64()]
+        let next = k_prev.next
+        if k_prev.is_removed || !k_prev.can_remove || next == NONE {
+            continue
+        }
+        let k_next = line.knots[next.to_u64()]
+        if !k_next.can_remove || !(blender.curve_fit.dot(k_prev.tan_l, k_next.tan_r) < angle_cos) {
+            continue
+        }
+        // Measure along the tangents, since the points may be offset along them.
+        let axis = k_next.tan_l.sub(k_prev.tan_r)
+        let split = blender.curve_fit_cubic.find_max_on_axis(line.points[0..len], prev, next, axis)
+        if split == NONE {
+            continue
+        }
+        let p = line.points[split.to_u64()]
+        if !is_close_along(line.points[prev.to_u64()], p, k_prev.tan_r, collapse_sq)
+            || !is_close_along(line.points[next.to_u64()], p, k_next.tan_l, collapse_sq) {
+            continue
+        }
+        let a = line.fit(prev, split, k_prev.tan_r, k_prev.tan_r)
+        if a.error_sq < limit_sq {
+            let b = line.fit(split, next, k_next.tan_l, k_next.tan_l)
+            if b.error_sq < limit_sq {
+                let fit = Adjacent { prev: a.handles, next: b.handles, error_sq_prev: a.error_sq, error_sq_next: b.error_sq }
+                states[split.to_u64()] = Corner { prev, next, fit }
+                heap.insert_or_update(split, fit.max())
+                continue
+            }
+        }
+        heap.remove(split)
+    }
+
+    let count: u32 = 0
+    while !heap.is_empty() {
+        let i = heap.pop()
+        let c = states[i.to_u64()]
+        let at = i.to_u64()
+        line.knots[at].is_removed = false
+        line.link(c.prev, i)
+        line.link(i, c.next)
+        line.knots[at].tan_l = line.knots[c.prev.to_u64()].tan_r
+        line.knots[at].tan_r = line.knots[c.next.to_u64()].tan_l
+        line.knots[c.prev.to_u64()].handles.r = c.fit.prev.l
+        line.knots[at].handles = Handles { l: c.fit.prev.r, r: c.fit.next.l }
+        line.knots[c.next.to_u64()].handles.l = c.fit.next.r
+        line.knots[c.prev.to_u64()].error_sq_next = c.fit.error_sq_prev
+        line.knots[at].error_sq_next = c.fit.error_sq_next
+        line.knots[at].is_corner = true
+        line.remaining += 1
+        count += 1
+    }
+    count
+}
+
+// Setup.
+
+fn init_knots<P: blender.curve_fit.Point + std.Copy + std.Storable>(points: [P], cyclic: bool) -> Vec<Knot<P>> {
+    let len = points.len()
+    let knots = Vec.with_capacity<Knot<P>>(len)
+    for i in 0..len {
+        let is_end = !cyclic && (i == 0 || i + 1 == len)
+        knots.push(Knot<P> {
+            prev: if i > 0 { (i - 1).to_u32() } else if cyclic { (len - 1).to_u32() } else { NONE }
+            next: if i + 1 < len { (i + 1).to_u32() } else if cyclic { 0 } else { NONE }
+            // Always keep the ends.
+            can_remove: !is_end
+            is_removed: false
+            is_corner: false
+            handles: NO_HANDLES
+            error_sq_next: 0.0
+            tan_l: blender.curve_fit.Point.zero<P>()
+            tan_r: blender.curve_fit.Point.zero<P>()
+        })
+    }
+    knots
+}
+
+/// Marks the corners between the ends, with tangents that are not aligned.
+fn init_corners<P: blender.curve_fit.Point + std.Copy + std.Storable>(points: [P], cyclic: bool, corners: [u32], mut knots: [Knot<P>]) {
+    if corners.is_empty() {
+        return
+    }
+    let last = points.len() - 1
+    let range = if cyclic { corners } else { corners[1..if corners.len() > 1 { corners.len() - 1 } else { 1 }] }
+    for corner in range {
+        let i = corner.to_u64()
+        let prev = if cyclic && i == 0 { last } else { i - 1 }
+        let next = if cyclic && i == last { 0 } else { i + 1 }
+        let tan_l = points[prev].sub(points[i])
+        let tan_r = points[i].sub(points[next])
+        let l = blender.curve_fit.normalize(mut tan_l) / 3.0
+        let r = blender.curve_fit.normalize(mut tan_r) / -3.0
+        knots[i].tan_l = tan_l
+        knots[i].tan_r = tan_r
+        knots[i].handles = Handles { l, r }
+        knots[i].is_corner = true
+    }
+}
+
+@inline(always)
+fn set_smooth<P: blender.curve_fit.Point + std.Copy + std.Storable>(mut k: Knot<P>, tan: P, len_prev: f64, len_next: f64) {
+    if !k.is_corner {
+        k.tan_l = tan
+        k.tan_r = tan
+        k.handles = Handles { l: len_prev / 3.0, r: len_next / -3.0 }
+    }
+}
+
+/// Sets the tangents and handles, some of them may not collapse. Returns the distance from each point
+/// to the one before it.
+fn init_tangents<P: blender.curve_fit.Point + std.Copy + std.Storable>(points: [P], cyclic: bool, mut knots: [Knot<P>]) -> Vec<f64> {
+    let len = points.len()
+    let lengths = Vec.filled<f64>(len, 0.0)
+    if len < 2 {
+        return lengths
+    }
+    let tan_prev = if cyclic { points[len - 2].sub(points[len - 1]) } else { points[0].sub(points[1]) }
+    let len_prev = blender.curve_fit.normalize(mut tan_prev)
+    let i = if cyclic { len - 1 } else { 1 }
+    if !cyclic {
+        lengths[1] = len_prev
+        set_smooth(mut knots[0], tan_prev, len_prev, len_prev)
+    }
+    let start: u64 = if cyclic { 0 } else { 2 }
+    for next in start..len {
+        let tan_next = points[i].sub(points[next])
+        let len_next = blender.curve_fit.normalize(mut tan_next)
+        lengths[next] = len_next
+        let tan = tan_prev.add(tan_next)
+        let _ = blender.curve_fit.normalize(mut tan)
+        set_smooth(mut knots[i], tan, len_prev, len_next)
+        tan_prev = tan_next
+        len_prev = len_next
+        i = next
+    }
+    if !cyclic {
+        set_smooth(mut knots[len - 1], tan_prev, len_prev, len_prev)
+    }
+    lengths
+}
+
+@derive(Copy)
+struct Settings {
+    threshold: f64
+    corner_angle: f64
+    cyclic: bool
+    /// Whether there were corners, which may be none.
+    has_corners: bool
+}
+
+/// Returns how many knots there are.
+fn refit<P: blender.curve_fit.Point + std.Copy + std.Storable>(points: [f64], len: u64, s: Settings, corners: [u32], mut r_cubics: [f64], mut r_orig_index: [u32], mut r_corners: [u32], mut r_corners_len: u32) -> u64 needs { blender.libm.F64 } {
+    let cyclic = s.cyclic && len > 2
+    let loaded = blender.curve_fit.load_all<P>(points, len)
+    let knots = init_knots<P>(loaded, cyclic)
+    init_corners<P>(loaded, cyclic, corners, mut knots)
+    let lengths = init_tangents<P>(loaded, cyclic, mut knots)
+    if cyclic {
+        for i in 0..len {
+            loaded.push(blender.curve_fit.Point.load<P>(points, i))
+            lengths.push(lengths[i])
+        }
+    }
+    let line = Line<P> {
+        points: loaded
+        len: len.to_u32()
+        lengths
+        knots
+        remaining: len.to_u32()
+        scratch: blender.curve_fit_cubic.Scratch.new(len + 1)
+    }
+    let limit_sq = s.threshold * s.threshold
+
+    // The refit could do all of it, but is very slow.
+    simplify(mut line, limit_sq)
+    let detect = s.corner_angle < PI
+    r_corners_len = corners.len().to_u32()
+    if detect {
+        let collapse = s.threshold * 3.0
+        r_corners_len = simplify_corners(mut line, limit_sq, collapse * collapse, s.corner_angle)
+    }
+    simplify_refit(mut line, limit_sq)
+
+    if detect || s.has_corners {
+        if !cyclic && !s.has_corners {
+            r_corners_len += 2
+        }
+        let count: u64 = 0
+        let knot: u32 = 0
+        for i in 0..len {
+            let is_end = !cyclic && (i == 0 || i + 1 == len)
+            let k = line.knots[i]
+            if is_end || (!k.is_removed && k.is_corner) {
+                r_corners[count] = knot
+                count += 1
+            }
+            if is_end || !k.is_removed {
+                knot += 1
+            }
+        }
+    } else {
+        r_corners_len = 0
+    }
+
+    let first: u32 = 0
+    while line.knots[first.to_u64()].is_removed {
+        first += 1
+    }
+    if !cyclic {
+        // Not essential, but nice.
+        let last = first
+        while line.knots[last.to_u64()].next != NONE {
+            last = line.knots[last.to_u64()].next
+        }
+        line.knots[first.to_u64()].handles.l = -line.knots[first.to_u64()].handles.r
+        line.knots[last.to_u64()].handles.r = -line.knots[last.to_u64()].handles.l
+    }
+    let i = first
+    for n in 0..line.remaining.to_u64() {
+        let k = line.knots[i.to_u64()]
+        let p = line.points[i.to_u64()]
+        if !r_orig_index.is_empty() {
+            r_orig_index[n] = i
+        }
+        p.add(k.tan_l.scale(k.handles.l)).store(mut r_cubics, n * 3)
+        p.store(mut r_cubics, n * 3 + 1)
+        p.add(k.tan_r.scale(k.handles.r)).store(mut r_cubics, n * 3 + 2)
+        i = k.next
+    }
+    line.remaining.to_u64()
+}
+
+/// Fits curves to a flat array of points. The results need space for every point, `r_orig_index` is
+/// optional. Returns how many knots there are.
+@export("bld_curve_fit_refit")
+pub fn export_refit(points: [f64], dims: u32, threshold: f64, cyclic: bool, has_corners: bool, corners: [u32], corner_angle: f64, mut r_cubics: [f64], mut r_orig_index: [u32], mut r_corners: [u32], mut r_corners_len: u32) -> u64 {
+    let len = points.len() / dims.to_u64()
+    let s = Settings { threshold, corner_angle, cyclic, has_corners }
+    provide { std.Unsafe } {
+        provide { blender.libm.F64 } {
+            match dims {
+                2 => refit<blender.curve_fit.P2>(points, len, s, corners, mut r_cubics, mut r_orig_index, mut r_corners, mut r_corners_len),
+                3 => refit<blender.curve_fit.P3>(points, len, s, corners, mut r_cubics, mut r_orig_index, mut r_corners, mut r_corners_len),
+                4 => refit<blender.curve_fit.P4>(points, len, s, corners, mut r_cubics, mut r_orig_index, mut r_corners, mut r_corners_len),
+                _ => 0,
+            }
+        }
+    }
+}

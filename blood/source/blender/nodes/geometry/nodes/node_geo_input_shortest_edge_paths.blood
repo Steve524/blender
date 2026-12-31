@@ -1,0 +1,148 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/nodes/geometry/nodes/node_geo_input_shortest_edge_paths.cc@7c98cf90fed24a118bc9720d1b883537f41d0c08
+
+namespace blender.nodes.geo.shortest_edge_paths
+
+/// The vertex on the other side of each edge of some vertices.
+pub fn find_neighbors(
+    edges: [blender.nodes.geo.mesh.Edge],
+    vert_offsets: [i32],
+    vert_edges: [i32],
+    first_vert: u64,
+    vert_count: u64,
+    mut neighbors: [i32]
+) {
+    for vert in first_vert..first_vert + vert_count {
+        for i in vert_offsets[vert].to_u64()..vert_offsets[vert + 1].to_u64() {
+            neighbors[i] = edges[vert_edges[i].to_u64()].other(vert.to_i32())
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Item {
+    cost: f32
+    vert: i32
+}
+
+@inline
+priv fn Item.before(a: Item, b: Item) -> bool { a.cost < b.cost || (a.cost == b.cost && a.vert < b.vert) }
+
+/// Adds an item to a heap with the smallest one first.
+@inline
+priv fn push(mut heap: Vec<Item>, item: Item) {
+    let i = heap.len()
+    heap.push(item)
+    while i > 0 {
+        let parent = (i - 1) / 2
+        let other = heap[parent]
+        if !item.before(other) {
+            break
+        }
+        heap[i] = other
+        i = parent
+    }
+    heap[i] = item
+}
+
+/// Removes the first item.
+@inline
+priv fn pop(mut heap: Vec<Item>) -> Item {
+    let first = heap[0]
+    let count = heap.len() - 1
+    let last = heap[count]
+    heap.truncate(count)
+    if count == 0 {
+        return first
+    }
+    let i: u64 = 0
+    while true {
+        let child = i * 2 + 1
+        if child >= count {
+            break
+        }
+        let item = heap[child]
+        if child + 1 < count {
+            let right = heap[child + 1]
+            if right.before(item) {
+                item = right
+                child += 1
+            }
+        }
+        if !item.before(last) {
+            break
+        }
+        heap[i] = item
+        i = child
+    }
+    heap[i] = last
+    first
+}
+
+/// Dijkstra's algorithm from all end vertices. `costs` must have the largest float, and `next` -1. Vertices
+/// that can't reach an end keep those.
+pub fn find_paths(
+    ends: [i32],
+    vert_offsets: [i32],
+    vert_edges: [i32],
+    neighbors: [i32],
+    edge_costs: [f32],
+    mut next: [i32],
+    mut costs: [f32]
+) {
+    let visited: Vec<u8> = Vec.filled(costs.len(), 0)
+    let heap: Vec<Item> = Vec.new()
+    for vert in ends {
+        costs[vert.to_u64()] = 0.0
+        push(mut heap, Item { cost: 0.0, vert: vert })
+    }
+    while heap.len() > 0 {
+        let item = pop(mut heap)
+        let vert = item.vert.to_u64()
+        if visited[vert] != 0 {
+            continue
+        }
+        visited[vert] = 1
+        for i in vert_offsets[vert].to_u64()..vert_offsets[vert + 1].to_u64() {
+            let neighbor = neighbors[i].to_u64()
+            if visited[neighbor] != 0 {
+                continue
+            }
+            let edge_cost = edge_costs[vert_edges[i].to_u64()]
+            let cost = item.cost + (if 0.0 < edge_cost { edge_cost } else { 0.0 })
+            if cost < costs[neighbor] {
+                costs[neighbor] = cost
+                next[neighbor] = item.vert
+                push(mut heap, Item { cost: cost, vert: neighbors[i] })
+            }
+        }
+    }
+}
+
+@export("bld_node_shortest_edge_paths_neighbors")
+pub fn export_find_neighbors(
+    edges: [blender.nodes.geo.mesh.Edge],
+    vert_offsets: [i32],
+    vert_edges: [i32],
+    first_vert: u64,
+    vert_count: u64,
+    mut neighbors: [i32]
+) {
+    find_neighbors(edges, vert_offsets, vert_edges, first_vert, vert_count, mut neighbors)
+}
+
+@export("bld_node_shortest_edge_paths")
+pub fn export_find_paths(
+    ends: [i32],
+    vert_offsets: [i32],
+    vert_edges: [i32],
+    neighbors: [i32],
+    edge_costs: [f32],
+    mut next: [i32],
+    mut costs: [f32]
+) {
+    find_paths(ends, vert_offsets, vert_edges, neighbors, edge_costs, mut next, mut costs)
+}

@@ -1,0 +1,292 @@
+// SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-uses: source/blender/blenlib/intern/math_base_inline.cc@ccc897c0bd5d3b4497a7b39fe5fea3f17304ac8e
+// port-uses: source/blender/blenlib/intern/math_base_safe_inline.cc@c2957887e7145226a8205bcfdcd6887bfbddcb22
+// port-uses: source/blender/blenlib/intern/math_geom.cc@18e763eadcaa9fb8e9cdccab7c145f61647707d0
+// port-uses: source/blender/blenlib/intern/math_geom_inline.cc@25f4363c4923c080ed957f174b2d03ccc9528733
+// port-uses: source/blender/blenlib/intern/math_vector.cc@e9e556092168708ac542509aa097be61785fc2a5
+// port-uses: source/blender/blenlib/intern/math_vector_inline.cc@324f696b11cd5a226207164705c9d19b48dc0814
+
+/// The parts of the BLI math library that the modifier ports share.
+/// Every result is the same as in C++, down to the last bit.
+namespace blender.mod_math
+
+pub const FLT_EPSILON: f32 = 1.1920928955078125e-7
+pub const FLT_MAX: f32 = 3.4028234663852886e38
+/// `float(M_PI)`
+pub const PI: f32 = 3.1415927410125732
+/// `M_PI`
+pub const PI_F64: f64 = 3.14159265358979323846
+/// `float(M_PI * 2.0)`
+const TWO_PI: f32 = 6.2831854820251465
+/// `float(M_2_PI)`
+const TWO_OVER_PI: f32 = 0.63661977236758134308
+
+/// `float3`
+@repr(C)
+@derive(Copy)
+pub struct V3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+/// `int2`, the vertices of an edge.
+@repr(C)
+@derive(Copy)
+pub struct Edge {
+    pub a: i32
+    pub b: i32
+}
+
+/// `float2`
+@repr(C)
+@derive(Copy)
+pub struct V2 {
+    pub x: f32
+    pub y: f32
+}
+
+/// The upper part of `float4x4`: three axes and the location.
+@repr(C)
+@derive(Copy)
+pub struct M4 {
+    pub x: V3
+    pub y: V3
+    pub z: V3
+    pub loc: V3
+}
+
+pub const ZERO: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+
+@inline(always)
+pub fn min_ff(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+
+@inline(always)
+pub fn max_ff(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+@inline(always)
+pub fn clamp_f(v: f32, lo: f32, hi: f32) -> f32 { if v > hi { hi } else if v < lo { lo } else { v } }
+
+@inline(always)
+pub fn clamp_i(v: i32, lo: i32, hi: i32) -> i32 { if v < lo { lo } else if v > hi { hi } else { v } }
+
+@inline(always)
+pub fn V3.add(a: V3, b: V3) -> V3 { V3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+
+@inline(always)
+pub fn V3.sub(a: V3, b: V3) -> V3 { V3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+
+@inline(always)
+pub fn V3.scale(a: V3, f: f32) -> V3 { V3 { x: a.x * f, y: a.y * f, z: a.z * f } }
+
+/// `a + b * f`
+@inline(always)
+pub fn V3.madd(a: V3, b: V3, f: f32) -> V3 { V3 { x: a.x + b.x * f, y: a.y + b.y * f, z: a.z + b.z * f } }
+
+@inline(always)
+pub fn V3.neg(a: V3) -> V3 { V3 { x: -a.x, y: -a.y, z: -a.z } }
+
+@inline(always)
+pub fn V3.dot(a: V3, b: V3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+@inline(always)
+pub fn V3.len_squared(a: V3) -> f32 { a.dot(a) }
+
+@inline(always)
+pub fn V3.length(a: V3) -> f32 { a.dot(a).sqrt() }
+
+@inline(always)
+pub fn V3.cross(a: V3, b: V3) -> V3 {
+    V3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+
+/// `normalize_v3`. Returns the old length, or zero for a tiny vector or `nan`.
+@inline(always)
+pub fn V3.normalize(mut v: V3) -> f32 {
+    let d = v.dot(v)
+    if d > 1.0e-35 {
+        let len = d.sqrt()
+        v = v.scale(1.0 / len)
+        len
+    } else {
+        v = ZERO
+        0.0
+    }
+}
+
+@inline(always)
+pub fn V3.normalized(v: V3) -> V3 {
+    let r = v
+    let _ = r.normalize()
+    r
+}
+
+@inline(always)
+priv fn clamp_unit(v: f32) -> f32 { if v < -1.0 { -1.0 } else if v > 1.0 { 1.0 } else { v } }
+
+pub fn safe_asin(v: f32) -> f32 needs { blender.libm.F32 } { blender.libm.F32.asin(clamp_unit(v)) }
+
+pub fn safe_acos(v: f32) -> f32 needs { blender.libm.F32 } { blender.libm.F32.acos(clamp_unit(v)) }
+
+/// `angle_normalized_v3v3`
+pub fn angle_normalized(a: V3, b: V3) -> f32 needs { blender.libm.F32 } {
+    if a.dot(b) >= 0.0 {
+        return 2.0 * safe_asin(a.sub(b).length() / 2.0)
+    }
+    PI - 2.0 * safe_asin(a.sub(b.neg()).length() / 2.0)
+}
+
+/// `angle_v3v3`
+pub fn angle(a: V3, b: V3) -> f32 needs { blender.libm.F32 } { angle_normalized(a.normalized(), b.normalized()) }
+
+/// `angle_v3v3v3`: the angle at `b`.
+pub fn corner_angle(a: V3, b: V3, c: V3) -> f32 needs { blender.libm.F32 } { angle(b.sub(a), b.sub(c)) }
+
+/// `project_plane_normalized_v3_v3v3`
+@inline(always)
+pub fn V3.on_plane(p: V3, plane: V3) -> V3 { p.madd(plane, -p.dot(plane)) }
+
+/// `angle_signed_on_axis_v3v3_v3`
+pub fn angle_signed_on_axis(a: V3, b: V3, axis: V3) -> f32 needs { blender.libm.F32 } {
+    let a2 = a.on_plane(axis)
+    let b2 = b.on_plane(axis)
+    let r = angle(a2, b2)
+    if b2.cross(a2).dot(axis) < 0.0 { TWO_PI - r } else { r }
+}
+
+/// `mid_v3_v3v3_angle_weighted`
+pub fn mid_angle_weighted(a: V3, b: V3) -> V3 needs { blender.libm.F32 } {
+    let r = a.add(b)
+    let len = r.normalize()
+    r.scale(TWO_OVER_PI * 2.0 * blender.libm.F32.acos(len / 2.0))
+}
+
+/// `shell_v3v3_normalized_to_dist`
+pub fn shell_dist(a: V3, b: V3) -> f32 {
+    let c = a.dot(b).abs()
+    if c < 1.0e-8 { 1.0 } else { 1.0 / c }
+}
+
+/// `mid_v3_v3v3`
+@inline(always)
+pub fn V3.mid(a: V3, b: V3) -> V3 { a.add(b).scale(0.5) }
+
+/// `interp_v3_v3v3`
+@inline(always)
+pub fn V3.lerp(a: V3, b: V3, t: f32) -> V3 {
+    let s = 1.0 - t
+    V3 { x: s * a.x + t * b.x, y: s * a.y + t * b.y, z: s * a.z + t * b.z }
+}
+
+/// `add_newell_cross_v3_v3v3`: adds one edge of a polygon to its normal.
+@inline(always)
+pub fn V3.add_newell(n: V3, prev: V3, curr: V3) -> V3 {
+    V3 {
+        x: n.x + (prev.y - curr.y) * (prev.z + curr.z),
+        y: n.y + (prev.z - curr.z) * (prev.x + curr.x),
+        z: n.z + (prev.x - curr.x) * (prev.y + curr.y),
+    }
+}
+
+/// `normal_quad_v3`
+pub fn normal_quad(a: V3, b: V3, c: V3, d: V3) -> V3 { a.sub(c).cross(b.sub(d)).normalized() }
+
+/// `rotate_normalized_v3_v3v3fl`
+pub fn rotate_normalized(p: V3, axis: V3, angle: f32) -> V3 needs { blender.libm.F32 } {
+    let c = blender.libm.F32.cos(angle)
+    let s = blender.libm.F32.sin(angle)
+    let i = 1.0 - c
+    V3 {
+        x: (c + i * axis.x * axis.x) * p.x + (i * axis.x * axis.y - axis.z * s) * p.y + (i * axis.x * axis.z + axis.y * s) * p.z,
+        y: (i * axis.x * axis.y + axis.z * s) * p.x + (c + i * axis.y * axis.y) * p.y + (i * axis.y * axis.z - axis.x * s) * p.z,
+        z: (i * axis.x * axis.z - axis.y * s) * p.x + (i * axis.y * axis.z + axis.x * s) * p.y + (c + i * axis.z * axis.z) * p.z,
+    }
+}
+
+/// `mul_mat3_m4_v3`: only the rotation and scale.
+@inline(always)
+pub fn M4.rotate(m: M4, v: V3) -> V3 {
+    V3 {
+        x: v.x * m.x.x + v.y * m.y.x + m.z.x * v.z,
+        y: v.x * m.x.y + v.y * m.y.y + m.z.y * v.z,
+        z: v.x * m.x.z + v.y * m.y.z + m.z.z * v.z,
+    }
+}
+
+/// `mul_m4_v3`
+@inline(always)
+pub fn M4.apply(m: M4, v: V3) -> V3 { m.rotate(v).add(m.loc) }
+
+/// `closest_to_line_v3`: where on the line the point is, 0 is `a` and 1 is `b`.
+@inline(always)
+pub fn line_factor(p: V3, a: V3, b: V3) -> f32 {
+    let dir = b.sub(a)
+    if dir.x == 0.0 && dir.y == 0.0 && dir.z == 0.0 { 0.0 } else { dir.dot(p.sub(a)) / dir.dot(dir) }
+}
+
+/// `normal_tri_v3`
+pub fn normal_tri(a: V3, b: V3, c: V3) -> V3 { a.sub(b).cross(b.sub(c)).normalized() }
+
+/// `normal_poly_v3`
+pub fn normal_poly(verts: [V3]) -> V3 {
+    let n = ZERO
+    let prev = verts[verts.len() - 1]
+    for v in verts {
+        n = n.add_newell(prev, v)
+        prev = v
+    }
+    n.normalized()
+}
+
+/// `mid_v3_v3_array`
+pub fn center_poly(verts: [V3]) -> V3 {
+    let f = 1.0 / verts.len().to_f32()
+    let r = ZERO
+    for v in verts {
+        r = r.madd(v, f)
+    }
+    r
+}
+
+@inline(always)
+pub fn V2.add(a: V2, b: V2) -> V2 { V2 { x: a.x + b.x, y: a.y + b.y } }
+
+@inline(always)
+pub fn V2.sub(a: V2, b: V2) -> V2 { V2 { x: a.x - b.x, y: a.y - b.y } }
+
+@inline(always)
+pub fn V2.scale(a: V2, f: f32) -> V2 { V2 { x: a.x * f, y: a.y * f } }
+
+@inline(always)
+pub fn V2.dot(a: V2, b: V2) -> f32 { a.x * b.x + a.y * b.y }
+
+@inline(always)
+pub fn V2.length(a: V2) -> f32 { a.dot(a).sqrt() }
+
+/// `mid_v2_v2v2`
+@inline(always)
+pub fn V2.mid(a: V2, b: V2) -> V2 { a.add(b).scale(0.5) }
+
+/// `normalize_v2`. Returns the old length, or zero for a tiny vector or `nan`.
+@inline(always)
+pub fn V2.normalize(mut v: V2) -> f32 {
+    let d = v.dot(v)
+    if d > 1.0e-35 {
+        let len = d.sqrt()
+        v = v.scale(1.0 / len)
+        len
+    } else {
+        v = V2 { x: 0.0, y: 0.0 }
+        0.0
+    }
+}
+
+@inline(always)
+pub fn V2.normalized(v: V2) -> V2 {
+    let r = v
+    let _ = r.normalize()
+    r
+}

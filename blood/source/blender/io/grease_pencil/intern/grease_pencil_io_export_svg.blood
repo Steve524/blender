@@ -1,0 +1,67 @@
+// SPDX-FileCopyrightText: 2024 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/io/grease_pencil/intern/grease_pencil_io_export_svg.cc@a09aaa67baa016ad88d7b44315c72db0d8930b7e
+// port-uses: source/blender/io/grease_pencil/intern/grease_pencil_io.cc@f9ad83c7ea3d491296c7ce8ec129364c0cfc36ea
+
+/// Writes the paths of SVG files as text. C++ projects the points, and makes the XML.
+///
+/// Every point is two numbers of up to 15 characters, with up to 5 characters around them.
+namespace blender.io.svg_export
+
+/// SVG has an inverted Y axis, so `height` is where it starts.
+@inline
+priv fn write_point(mut text: std.bytes.Bytes, coords: [f32], i: u64, height: f32) {
+    blender.io.numbers.write_f32(mut text, coords[i * 2])
+    text.push_byte(',')
+    blender.io.numbers.write_f32(mut text, height - coords[i * 2 + 1])
+}
+
+priv fn finish(mut out: [u8], text: std.bytes.Bytes) -> u64 { std.slice.copy_bytes(mut out, text.view_of()) }
+
+/// Writes a curve of straight lines. Returns the length of the text.
+@export("bld_svg_export_poly")
+pub fn write_poly(positions: [f32], height: f32, cyclic: bool, mut out: [u8]) -> u64 {
+    let text = std.bytes.Bytes.with_capacity(out.len())
+    text.push_byte('M')
+    for i in 0..positions.len() / 2 {
+        if i > 0 {
+            text.push_byte('L')
+        }
+        write_point(mut text, positions, i, height)
+    }
+    if cyclic {
+        text.push_byte('z')
+    }
+    finish(mut out, text)
+}
+
+@export("bld_svg_export_bezier")
+pub fn write_bezier(positions: [f32], left: [f32], right: [f32], height: f32, cyclic: bool, mut out: [u8]) -> u64 {
+    let text = std.bytes.Bytes.with_capacity(out.len())
+    let n = positions.len() / 2
+    text.push_byte('M')
+    for i in 1..n {
+        write_point(mut text, positions, i - 1, height)
+        text.push_bytes(b" C ")
+        write_point(mut text, right, i - 1, height)
+        text.push_bytes(b", ")
+        write_point(mut text, left, i, height)
+        if i + 1 < n {
+            text.push_bytes(b", ")
+        }
+    }
+    text.push_bytes(b", ")
+    write_point(mut text, positions, n - 1, height)
+    if cyclic {
+        text.push_bytes(b" C ")
+        write_point(mut text, right, n - 1, height)
+        text.push_bytes(b", ")
+        write_point(mut text, left, 0, height)
+        text.push_bytes(b", ")
+        write_point(mut text, positions, 0, height)
+        text.push_byte('z')
+    }
+    finish(mut out, text)
+}

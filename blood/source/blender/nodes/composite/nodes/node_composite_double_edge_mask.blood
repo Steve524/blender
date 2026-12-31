@@ -1,0 +1,123 @@
+// SPDX-FileCopyrightText: 2011 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/nodes/composite/nodes/node_composite_double_edge_mask.cc@fbd73d3c084d9ecf432f63eb6e932eb7044e20cf
+
+namespace blender.nodes.composite.double_edge_mask
+
+/// Marks the edges of the masks, as input for jump flooding. An edge has its own position, all other
+/// pixels have -1. There are two values for each pixel.
+///
+/// Inner edges only count inside the outer mask, unless `all_inner` is set. Outer edges don't count
+/// inside the inner mask.
+pub fn find_edges(
+    inner: [f32],
+    outer: [f32],
+    size: blender.nodes.composite.Size,
+    all_inner: bool,
+    image_edges: bool,
+    first_row: i32,
+    mut inner_edges: [i32],
+    mut outer_edges: [i32]
+) {
+    for row in 0..(inner_edges.len() / 2 / size.width.to_u64()).to_i32() {
+        let y = first_row + row
+        for x in 0..size.width {
+            let at_inner = inner[size.index(x, y)] > 0.0
+            let at_outer = outer[size.index(x, y)] > 0.0
+            // Whether one of the 8 neighbors is not masked.
+            let near_inner = false
+            let near_outer = false
+            if at_inner || at_outer {
+                for j in -1i32..2 {
+                    for i in -1i32..2 {
+                        if i == 0 && j == 0 {
+                            continue
+                        }
+                        if inner[size.closest(x + i, y + j)] == 0.0 {
+                            near_inner = true
+                        }
+                        // The outer mask can end at the edges of the image, or go on after them.
+                        if size.contains(x + i, y + j) {
+                            if outer[size.index(x + i, y + j)] == 0.0 {
+                                near_outer = true
+                            }
+                        } else if image_edges {
+                            near_outer = true
+                        }
+                    }
+                }
+            }
+            let at = size.index(x, row) * 2
+            let is_inner = at_inner && near_inner && (at_outer || all_inner)
+            inner_edges[at] = if is_inner { x } else { -1 }
+            inner_edges[at + 1] = if is_inner { y } else { -1 }
+            let is_outer = at_outer && !at_inner && near_outer
+            outer_edges[at] = if is_outer { x } else { -1 }
+            outer_edges[at + 1] = if is_outer { y } else { -1 }
+        }
+    }
+}
+
+@inline(always)
+priv fn distance(x: i32, y: i32, to_x: i32, to_y: i32) -> f32 {
+    let dx = x.to_f32() - to_x.to_f32()
+    let dy = y.to_f32() - to_y.to_f32()
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// Goes from 0 at the outer edge to 1 at the inner edge: the distance to the outer edge, divided by the
+/// sum of both distances. `near_inner` and `near_outer` have the position of the closest edge.
+pub fn gradient(
+    inner: [f32],
+    outer: [f32],
+    near_inner: [i32],
+    near_outer: [i32],
+    size: blender.nodes.composite.Size,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    for row in 0..(rows.len() / size.width.to_u64()).to_i32() {
+        let y = first_row + row
+        for x in 0..size.width {
+            let i = size.index(x, y)
+            rows[size.index(x, row)] = if inner[i] != 0.0 {
+                1.0
+            } else if outer[i] == 0.0 {
+                0.0
+            } else {
+                let to_inner = distance(x, y, near_inner[i * 2], near_inner[i * 2 + 1])
+                let to_outer = distance(x, y, near_outer[i * 2], near_outer[i * 2 + 1])
+                to_outer / (to_outer + to_inner)
+            }
+        }
+    }
+}
+
+@export("bld_node_double_edge_mask_find_edges")
+pub fn export_find_edges(
+    inner: [f32],
+    outer: [f32],
+    size: blender.nodes.composite.Size,
+    all_inner: bool,
+    image_edges: bool,
+    first_row: i32,
+    mut inner_edges: [i32],
+    mut outer_edges: [i32]
+) {
+    find_edges(inner, outer, size, all_inner, image_edges, first_row, mut inner_edges, mut outer_edges)
+}
+
+@export("bld_node_double_edge_mask_gradient")
+pub fn export_gradient(
+    inner: [f32],
+    outer: [f32],
+    near_inner: [i32],
+    near_outer: [i32],
+    size: blender.nodes.composite.Size,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    gradient(inner, outer, near_inner, near_outer, size, first_row, mut rows)
+}

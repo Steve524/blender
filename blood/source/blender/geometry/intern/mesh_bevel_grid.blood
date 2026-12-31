@@ -1,0 +1,428 @@
+// SPDX-FileCopyrightText: 2026 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-uses: source/blender/geometry/intern/mesh_bevel.cc@5f5e446ff3d434e6a5e18cdd0e1d968726aa3b5a
+// port-uses: source/blender/blenlib/intern/math_geom.cc@18e763eadcaa9fb8e9cdccab7c145f61647707d0
+
+// The grid of vertices that fills the corner of a bevel, see `mesh_bevel.blood`.
+//
+// A corner has `n` sides, one for each profile around it. Each side `i` has a grid of rings `j`, from the outside
+// in, and segments `k` along the profile. So `(i, 0, k)` is on profile `i`. The grids of neighboring sides overlap,
+// and only the "canonical" one of the overlapping points is stored first, then copied to the others.
+//
+// Subdivision starts with 2 segments and doubles them, and at the end the grid is sampled for the real number.
+
+namespace blender.mesh_bevel
+
+@derive(Copy)
+pub struct Shape {
+    n: u64
+    seg: u64
+}
+
+@inline
+pub fn Shape.size(s: Shape) -> u64 { s.n * (s.seg / 2 + 1) * (s.seg + 1) }
+
+@inline
+pub fn Shape.at(s: Shape, i: u64, j: u64, k: u64) -> u64 { (i * (s.seg / 2 + 1) + j) * (s.seg + 1) + k }
+
+/// The canonical position of any point, also with `j` up to the number of segments.
+@inline
+pub fn Shape.canonical(s: Shape, i: u64, j: u64, k: u64) -> u64 {
+    let half = s.seg / 2
+    let odd = s.seg % 2
+    if odd == 0 && j == half && k == half {
+        s.at(0, j, k)
+    } else if j + 1 <= half + odd && k <= half {
+        s.at(i, j, k)
+    } else if k <= half {
+        s.at((i + s.n - 1) % s.n, k, s.seg - j)
+    } else {
+        s.at((i + 1) % s.n, s.seg - k, j)
+    }
+}
+
+@inline
+pub fn Shape.is_canonical(s: Shape, i: u64, j: u64, k: u64) -> bool {
+    let half = s.seg / 2
+    if s.seg % 2 == 1 {
+        j <= half && k <= half
+    } else {
+        (j < half && k <= half) || (j == half && k == half && i == 0)
+    }
+}
+
+pub struct Grid {
+    shape: Shape
+    co: Vec<V3>
+}
+
+pub fn Grid.new(n: u64, seg: u64) -> Grid {
+    let shape = Shape { n, seg }
+    Grid { shape, co: Vec.filled(shape.size(), ZERO) }
+}
+
+@inline
+pub fn Grid.at(g: Grid, i: u64, j: u64, k: u64) -> V3 { g.co[g.shape.at(i, j, k)] }
+
+@inline
+pub fn Grid.canonical(g: Grid, i: u64, j: u64, k: u64) -> V3 { g.co[g.shape.canonical(i, j, k)] }
+
+@inline
+pub fn Grid.set(mut g: Grid, i: u64, j: u64, k: u64, co: V3) { g.co[g.shape.at(i, j, k)] = co }
+
+/// Copies the canonical points to the other ones at the same place.
+pub fn Grid.copy_equivalent(mut g: Grid) {
+    let s = g.shape
+    for i in 0..s.n {
+        for j in 0..=s.seg / 2 {
+            for k in 0..=s.seg {
+                if !s.is_canonical(i, j, k) {
+                    g.co[s.at(i, j, k)] = g.co[s.canonical(i, j, k)]
+                }
+            }
+        }
+    }
+}
+
+pub fn Grid.center(g: Grid) -> V3 {
+    let half = g.shape.seg / 2
+    if g.shape.seg % 2 == 0 {
+        return g.at(0, half, half)
+    }
+    let sum = ZERO
+    for i in 0..g.shape.n {
+        sum = sum.add(g.at(i, half, half))
+    }
+    sum.scale(1.0 / g.shape.n.to_f32())
+}
+
+@inline
+pub fn average(a: V3, b: V3, c: V3, d: V3) -> V3 { a.add(b).add(c).add(d).scale(0.25) }
+
+// -----------------------------------------------------------------------------
+// Profiles in 3D.
+
+/// One profile around a corner. Its points are in a pool that all profiles of the corner share.
+@derive(Copy)
+pub struct Arc {
+    start: V3
+    end: V3
+    /// Where the points start, for the real number of segments and for subdivision.
+    points: u64
+    fine_points: u64
+}
+
+/// What is the same for all profiles of a mesh.
+@derive(Copy)
+pub struct Segments {
+    num: u64
+    fine: u64
+    is_custom: bool
+}
+
+/// The point `i` of a profile with `seg` segments, which is the real number or a smaller power of two.
+@inline
+pub fn Arc.point(a: Arc, s: Segments, pool: [V3], i: u64, seg: u64) -> V3 {
+    if s.num == 1 {
+        if i == 0 { a.start } else { a.end }
+    } else if seg == s.num {
+        pool[a.points + i]
+    } else {
+        pool[a.fine_points + i * (s.fine / seg)]
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Subdivision.
+
+/// One step of cubic subdivision (Levin 1999). Also changes the outer ring of the input.
+pub fn Grid.subdivided(
+    mut g: Grid, s: Segments, pool: [V3], arcs: [Arc]
+) -> Grid needs { blender.libm.F64 } {
+    let n = g.shape.n
+    let seg = g.shape.seg
+    let half = seg / 2
+    let seg_out = 2 * seg
+    let out = Grid.new(n, seg_out)
+
+    // The even vertices of the outer ring. Custom profiles are not smoothed.
+    for i in 0..n {
+        out.set(i, 0, 0, g.at(i, 0, 0))
+        for k in 1..seg {
+            let co = g.at(i, 0, k)
+            if !s.is_custom {
+                let neighbors = g.at(i, 0, k - 1).add(g.at(i, 0, k + 1))
+                co = co.add(neighbors.add(co.scale(-2.0)).scale(-1.0 / 6.0))
+            }
+            out.co[out.shape.canonical(i, 0, 2 * k)] = co
+        }
+    }
+    // The odd ones, from the profile.
+    for i in 0..n {
+        let k: u64 = 1
+        while k < seg_out {
+            let co = arcs[i].point(s, pool, k, seg_out)
+            if !s.is_custom {
+                let neighbors = out.canonical(i, 0, k - 1).add(out.canonical(i, 0, k + 1))
+                co = co.add(neighbors.add(co.scale(-2.0)).scale(-1.0 / 6.0))
+            }
+            out.co[out.shape.canonical(i, 0, k)] = co
+            k += 2
+        }
+    }
+    out.copy_equivalent()
+
+    for i in 0..n {
+        for k in 0..seg {
+            g.set(i, 0, k, out.at(i, 0, 2 * k))
+        }
+    }
+    g.copy_equivalent()
+
+    // New vertices in faces.
+    for i in 0..n {
+        for j in 0..half {
+            for k in 0..half {
+                let co = average(g.at(i, j, k), g.at(i, j, k + 1), g.at(i, j + 1, k), g.at(i, j + 1, k + 1))
+                out.set(i, 2 * j + 1, 2 * k + 1, co)
+            }
+        }
+    }
+    // New vertices on edges, first across the rings and then along them.
+    for i in 0..n {
+        for j in 0..half {
+            for k in 1..=half {
+                let co = average(
+                    g.at(i, j, k), g.at(i, j + 1, k)
+                    out.canonical(i, 2 * j + 1, 2 * k - 1), out.canonical(i, 2 * j + 1, 2 * k + 1)
+                )
+                out.set(i, 2 * j + 1, 2 * k, co)
+            }
+        }
+    }
+    for i in 0..n {
+        for j in 1..half {
+            for k in 0..half {
+                let co = average(
+                    g.at(i, j, k), g.at(i, j, k + 1)
+                    out.canonical(i, 2 * j - 1, 2 * k + 1), out.canonical(i, 2 * j + 1, 2 * k + 1)
+                )
+                out.set(i, 2 * j, 2 * k + 1, co)
+            }
+        }
+    }
+    // Vertices of the input that are not on the outer ring.
+    for i in 0..n {
+        for j in 1..half {
+            for k in 1..=half {
+                let near = average(
+                    out.canonical(i, 2 * j, 2 * k - 1), out.canonical(i, 2 * j, 2 * k + 1)
+                    out.canonical(i, 2 * j - 1, 2 * k), out.canonical(i, 2 * j + 1, 2 * k)
+                )
+                let diagonal = average(
+                    out.canonical(i, 2 * j - 1, 2 * k - 1), out.canonical(i, 2 * j + 1, 2 * k - 1)
+                    out.canonical(i, 2 * j - 1, 2 * k + 1), out.canonical(i, 2 * j + 1, 2 * k + 1)
+                )
+                out.set(i, 2 * j, 2 * k, near.add(diagonal.scale(-0.25)).add(g.at(i, j, k).scale(0.25)))
+            }
+        }
+    }
+    out.copy_equivalent()
+
+    // The center has any number of neighbors.
+    let gamma = sabin_gamma(n)
+    let near = ZERO
+    let diagonal = ZERO
+    for i in 0..n {
+        near = near.add(out.at(i, seg, seg - 1))
+        diagonal = diagonal.add(out.at(i, seg - 1, seg - 1))
+        diagonal = diagonal.add(out.at(i, seg - 1, seg + 1))
+    }
+    let sides = n.to_f32()
+    let center = near.scale(1.0 / sides).add(diagonal.scale(-gamma / (2.0 * sides)))
+        .add(g.at(0, half, half).scale(gamma))
+    for i in 0..n {
+        out.set(i, seg, seg, center)
+    }
+
+    // The outer ring must be on the profile.
+    for i in 0..n {
+        for k in 0..=seg_out {
+            let co = arcs[i].point(s, pool, k, seg_out)
+            out.set(i, 0, k, co)
+            if k >= seg && k < seg_out {
+                out.set((i + 1) % n, seg_out - k, 0, co)
+            }
+        }
+    }
+    out
+}
+
+/// Turns the distances between points into the fraction of the total up to each point.
+pub fn accumulate_fractions(mut fractions: [f32]) {
+    let total: f32 = 0.0
+    for i in 0..fractions.len() {
+        total += fractions[i]
+        fractions[i] = total
+    }
+    if total > 0.0 {
+        for i in 1..fractions.len() {
+            fractions[i] = fractions[i] / total
+        }
+    } else {
+        fractions[fractions.len() - 1] = 1.0
+    }
+}
+
+pub fn Grid.fractions(g: Grid, i: u64, mut fractions: [f32]) {
+    fractions[0] = 0.0
+    for k in 0..g.shape.seg {
+        fractions[k + 1] = g.at(i, 0, k).distance(g.at(i, 0, k + 1))
+    }
+    accumulate_fractions(mut fractions)
+}
+
+pub fn Arc.fractions(a: Arc, s: Segments, pool: [V3], mut fractions: [f32]) {
+    let seg = fractions.len() - 1
+    fractions[0] = 0.0
+    let co = a.start
+    for k in 0..seg {
+        let next = a.point(s, pool, k + 1, seg)
+        fractions[k + 1] = co.distance(next)
+        co = next
+    }
+    accumulate_fractions(mut fractions)
+}
+
+/// A place between two points, as the first one and the rest from 0 to 1.
+@derive(Copy)
+pub struct Place {
+    i: u64
+    rest: f32
+}
+
+pub fn find_place(fractions: [f32], f: f32) -> Place {
+    let n = fractions.len() - 1
+    for i in 0..n {
+        if f <= fractions[i + 1] {
+            let rest = f - fractions[i]
+            if rest != 0.0 {
+                rest = rest / (fractions[i + 1] - fractions[i])
+            }
+            if i == n - 1 && rest == 1.0 {
+                break
+            }
+            return Place { i, rest }
+        }
+    }
+    Place { i: n, rest: 0.0 }
+}
+
+/// Samples the grid for another number of segments.
+pub fn Grid.resampled(g: Grid, seg: u64, s: Segments, pool: [V3], arcs: [Arc]) -> Grid {
+    let n = g.shape.n
+    let seg_in = g.shape.seg
+    let half = seg / 2
+    let odd = seg % 2
+    let out = Grid.new(n, seg)
+    let prev_in: Vec<f32> = Vec.filled(seg_in + 1, 0.0)
+    let curr_in: Vec<f32> = Vec.filled(seg_in + 1, 0.0)
+    let prev_out: Vec<f32> = Vec.filled(seg + 1, 0.0)
+    let curr_out: Vec<f32> = Vec.filled(seg + 1, 0.0)
+    g.fractions(n - 1, mut prev_in)
+    arcs[n - 1].fractions(s, pool, mut prev_out)
+
+    for i in 0..n {
+        g.fractions(i, mut curr_in)
+        arcs[i].fractions(s, pool, mut curr_out)
+        for j in 0..half + odd {
+            // The rings are measured along the profile before this one, which goes the other way.
+            let across = find_place(prev_in, prev_out[seg - j])
+            let j_in = seg_in - across.i
+            let rest_j = -across.rest
+            if rest_j > -EPSILON_D {
+                rest_j = 0.0
+            } else {
+                j_in -= 1
+                rest_j = 1.0 + rest_j
+            }
+            for k in 0..=half {
+                let along = find_place(curr_in, curr_out[k])
+                let k_in = along.i
+                let rest_k = along.rest
+                let co = g.canonical(i, j_in, k_in)
+                if !(rest_j < EPSILON_D && rest_k < EPSILON_D) {
+                    let j_next = if rest_j < EPSILON_D || j_in == seg_in { j_in } else { j_in + 1 }
+                    let k_next = if rest_k < EPSILON_D || k_in == seg_in { k_in } else { k_in + 1 }
+                    co = co.scale((1.0 - rest_k) * (1.0 - rest_j))
+                        .add(g.canonical(i, j_in, k_next).scale(rest_k * (1.0 - rest_j)))
+                        .add(g.canonical(i, j_next, k_next).scale(rest_k * rest_j))
+                        .add(g.canonical(i, j_next, k_in).scale((1.0 - rest_k) * rest_j))
+                }
+                out.set(i, j, k, co)
+            }
+        }
+        for k in 0..=seg_in {
+            prev_in[k] = curr_in[k]
+        }
+        for k in 0..=seg {
+            prev_out[k] = curr_out[k]
+        }
+    }
+    if odd == 0 {
+        out.set(0, half, half, g.center())
+    }
+    out.copy_equivalent()
+    out
+}
+
+/// Builds a grid from its center and the profiles around it.
+pub fn grid_from_center(
+    center: V3, s: Segments, pool: [V3], arcs: [Arc], always_subdivide: bool
+) -> Grid needs { blender.libm.F64 } {
+    let g = Grid.new(arcs.len(), 2)
+    for i in 0..arcs.len() {
+        g.set(i, 0, 0, arcs[i].start)
+        g.set(i, 0, 1, arcs[i].point(s, pool, 1, 2))
+    }
+    g.set(0, 1, 1, center)
+    g.copy_equivalent()
+    if always_subdivide {
+        g = g.subdivided(s, pool, arcs)
+    }
+    while g.shape.seg < s.num {
+        g = g.subdivided(s, pool, arcs)
+    }
+    if g.shape.seg != s.num {
+        g = g.resampled(s.num, s, pool, arcs)
+    }
+    g
+}
+
+/// The corner of a cube with a square profile, where all sides are flat.
+pub fn cube_corner_square(seg: u64) -> Grid {
+    let g = Grid.new(3, seg)
+    let half = seg / 2
+    for i in 0..3 {
+        for j in 0..=half {
+            for k in 0..=half {
+                if g.shape.is_canonical(i, j, k) {
+                    let along = k.to_f32() * 2.0 / seg.to_f32()
+                    let across = j.to_f32() * 2.0 / seg.to_f32()
+                    let co = if i == 0 {
+                        v3(1.0, along, across)
+                    } else if i == 1 {
+                        v3(across, 1.0, along)
+                    } else {
+                        v3(along, across, 1.0)
+                    }
+                    g.set(i, j, k, co)
+                }
+            }
+        }
+    }
+    g.copy_equivalent()
+    g
+}

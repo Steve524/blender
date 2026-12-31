@@ -1,0 +1,589 @@
+// SPDX-FileCopyrightText: 2025 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/geometry/intern/mesh_boolean_manifold.cc@17272cd9b5d9ba694b3d6317f28054ba79f7ed13
+// port-uses: source/blender/geometry/intern/mesh_boolean.cc@168a0e785902599a757f1d188ba74937df295bc6
+
+// The Manifold library returns triangles, and the input face that each of them comes from. This file turns them
+// back into the largest possible faces, and finds the input elements that the ones in the result come from.
+//
+// The C++ side talks to Manifold, owns the meshes and their attributes, and splits the work over threads. Indices
+// of input elements are for all input meshes together. -1 means that there is none.
+
+namespace blender.mesh_boolean_manifold
+
+@repr(C)
+@derive(Copy)
+pub struct Float3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Edge {
+    pub a: i32
+    pub b: i32
+}
+
+/// Three vertices.
+@repr(C)
+@derive(Copy)
+pub struct Tri {
+    pub a: u32
+    pub b: u32
+    pub c: u32
+}
+
+@inline
+priv fn Tri.at(t: Tri, i: u64) -> i32 { (if i == 0 { t.a } else if i == 1 { t.b } else { t.c }).to_i32() }
+
+/// Removes triangles that use a vertex twice, or one that doesn't exist. Manifold returns those sometimes, see
+/// #155657. Returns how many are left, which are moved to the start.
+@export("bld_mesh_boolean_manifold_clean")
+pub fn clean(verts_num: u32, mut tris: [Tri], mut face_ids: [u32]) -> u64 {
+    let num: u64 = 0
+    for i in 0..tris.len() {
+        let t = tris[i]
+        if t.a < verts_num && t.b < verts_num && t.c < verts_num && t.a != t.b && t.a != t.c && t.b != t.c {
+            if num != i {
+                tris[num] = t
+                face_ids[num] = face_ids[i]
+            }
+            num += 1
+        }
+    }
+    num
+}
+
+/// Groups the triangles by the face they come from. `offsets` has one more value than there are faces.
+@export("bld_mesh_boolean_manifold_group")
+pub fn group(face_ids: [u32], mut offsets: [i32], mut indices: [i32]) {
+    for i in 0..offsets.len() {
+        offsets[i] = 0
+    }
+    // Count into the value after the next one, so that filling in the indices moves each start to its place.
+    let last = offsets.len() - 1
+    for id in face_ids {
+        if id.to_u64() + 2 <= last {
+            offsets[id.to_u64() + 2] += 1
+        }
+    }
+    for i in 2..offsets.len() {
+        offsets[i] += offsets[i - 1]
+    }
+    for t in 0..face_ids.len() {
+        let next = face_ids[t].to_u64() + 1
+        indices[offsets[next].to_u64()] = t.to_i32()
+        offsets[next] += 1
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Merging triangles.
+
+/// Merges the triangles of one group. The corner `i` of triangle `t` is `3 * t + i`. Corners of a face are linked by
+/// `next`, and stay the same when faces are merged.
+priv struct Merger {
+    verts: Vec<i32>
+    next: Vec<u64>
+    /// The first corner of each face.
+    first: Vec<u64>
+    /// The face that each one was merged into, which is itself at first.
+    merged_to: Vec<u64>
+    /// The first corner with an edge between two vertices.
+    edges: Map<u64, u64>
+}
+
+@inline
+priv fn edge_key(v1: i32, v2: i32) -> u64 { v1.to_u32().to_u64() << 32 | v2.to_u32().to_u64() }
+
+/// The corner of a face with a vertex. There must be one.
+priv fn Merger.find(m: Merger, face: u64, v: i32) -> u64 {
+    let c = m.first[face]
+    while m.verts[c] != v {
+        c = m.next[c]
+    }
+    c
+}
+
+/// If two faces have another vertex in common than the ones of the edge between them.
+priv fn Merger.overlaps(m: Merger, f1: u64, f2: u64, v1: i32, v2: i32) -> bool {
+    let c1 = m.first[f1]
+    loop {
+        let v = m.verts[c1]
+        if v != v1 && v != v2 {
+            let c2 = m.first[f2]
+            loop {
+                if m.verts[c2] == v {
+                    return true
+                }
+                c2 = m.next[c2]
+                if c2 == m.first[f2] {
+                    break
+                }
+            }
+        }
+        c1 = m.next[c1]
+        if c1 == m.first[f1] {
+            return false
+        }
+    }
+}
+
+/// Merges two faces at an edge, which is from `v1` to `v2` in the first one. Does nothing if the result would have
+/// a vertex twice.
+priv fn Merger.merge(mut m: Merger, f1: u64, f2: u64, v1: i32, v2: i32) {
+    if m.overlaps(f1, f2, v1, v2) {
+        return
+    }
+    // Put the corners of the second face between the two of the edge, without its own corners for them.
+    let start1 = m.find(f1, v1)
+    let end1 = m.next[start1]
+    let end2 = m.find(f2, v2)
+    let first2 = m.next[m.next[end2]]
+    let last2 = first2
+    while m.next[last2] != end2 {
+        last2 = m.next[last2]
+    }
+    m.next[start1] = first2
+    m.next[last2] = end1
+    if end1 == m.first[f1] {
+        // C++ inserts them at the start in this case.
+        m.first[f1] = first2
+    }
+    m.merged_to[f2] = f1
+}
+
+priv fn Merger.current(m: Merger, face: u64) -> u64 {
+    let f = face
+    while m.merged_to[f] != f {
+        f = m.merged_to[f]
+    }
+    f
+}
+
+/// Merges as many triangles as possible. They are already in `verts`.
+priv fn Merger.merge_all(mut m: Merger) {
+    let faces_num = m.verts.len() / 3
+    m.next.clear()
+    m.first.clear()
+    m.merged_to.clear()
+    m.edges.clear()
+    for f in 0..faces_num {
+        m.next.push(3 * f + 1)
+        m.next.push(3 * f + 2)
+        m.next.push(3 * f)
+        m.first.push(3 * f)
+        m.merged_to.push(f)
+    }
+    // Look for the other side of each edge first, because merging doesn't change the order they are used in.
+    let shared: Vec<u64> = []
+    for c in 0..m.verts.len() {
+        let v1 = m.verts[c]
+        let v2 = m.verts[if c % 3 == 2 { c - 2 } else { c + 1 }]
+        let other: u64 = 0
+        let found = false
+        if faces_num <= 8 {
+            for c2 in 0..c {
+                if m.verts[c2] == v2 && m.verts[if c2 % 3 == 2 { c2 - 2 } else { c2 + 1 }] == v1 {
+                    other = c2
+                    found = true
+                    break
+                }
+            }
+        } else {
+            m.edges.insert(edge_key(v1, v2), c)
+            if m.edges.lookup(edge_key(v2, v1)) is .Some(c2) {
+                other = c2
+                found = true
+            }
+        }
+        if found {
+            shared.push(if v1 < v2 { c } else { other })
+            shared.push(if v1 < v2 { other } else { c })
+        }
+    }
+    let i: u64 = 0
+    while i < shared.len() {
+        let c1 = shared[i]
+        let c2 = shared[i + 1]
+        m.merge(m.current(c1 / 3), m.current(c2 / 3), m.verts[c1], m.verts[c2])
+        i += 2
+    }
+}
+
+/// Two triangles become a quad if they share an edge. This starts at another corner than `Merger`.
+priv fn merge_pair(t1: Tri, t2: Tri, mut verts: [i32]) -> bool {
+    for i1 in 0..3 {
+        for i2 in 0..3 {
+            if t1.at(i1) != t2.at(i2) {
+                continue
+            }
+            // The corners where the edge starts, in each triangle.
+            let c1 = i1
+            let c2 = (i2 + 2) % 3
+            if t1.at((i1 + 1) % 3) != t2.at(c2) {
+                c1 = (i1 + 2) % 3
+                c2 = i2
+                if t1.at(c1) != t2.at((i2 + 1) % 3) {
+                    continue
+                }
+            }
+            let v1 = t1.at((c1 + 2) % 3)
+            let v2 = t2.at((c2 + 2) % 3)
+            if v1 == v2 {
+                return false
+            }
+            verts[0] = t1.at((c1 + 1) % 3)
+            verts[1] = v1
+            verts[2] = t1.at(c1)
+            verts[3] = v2
+            return true
+        }
+    }
+    false
+}
+
+/// Merges the triangles in the groups from `start` on. A group of `n` triangles has room for `n` faces with `3 * n`
+/// corners in total. `face_sizes` and `corner_verts` start at the first group.
+@export("bld_mesh_boolean_manifold_merge")
+pub fn merge(
+    start: u64, offsets: [i32], indices: [i32], tris: [Tri], mut faces_num: [i32], mut face_sizes: [i32]
+    mut corner_verts: [i32]
+) {
+    let base = offsets[start].to_u64()
+    let m = Merger { verts: [], next: [], first: [], merged_to: [], edges: Map.new() }
+    for g in 0..faces_num.len() {
+        let first = offsets[start + g].to_u64()
+        let num = offsets[start + g + 1].to_u64() - first
+        let face = first - base
+        let corner = 3 * face
+        if num == 2 {
+            let t1 = tris[indices[first].to_u64()]
+            let t2 = tris[indices[first + 1].to_u64()]
+            if merge_pair(t1, t2, mut corner_verts[corner..corner + 4]) {
+                faces_num[g] = 1
+                face_sizes[face] = 4
+                continue
+            }
+        }
+        if num <= 2 {
+            for i in 0..num {
+                let t = tris[indices[first + i].to_u64()]
+                face_sizes[face + i] = 3
+                for k in 0..3 {
+                    corner_verts[corner + 3 * i + k] = t.at(k)
+                }
+            }
+            faces_num[g] = num.to_i32()
+            continue
+        }
+
+        m.verts.clear()
+        for i in 0..num {
+            let t = tris[indices[first + i].to_u64()]
+            m.verts.push(t.at(0))
+            m.verts.push(t.at(1))
+            m.verts.push(t.at(2))
+        }
+        m.merge_all()
+        faces_num[g] = 0
+        for f in 0..num {
+            if m.merged_to[f] != f {
+                continue
+            }
+            let size: i32 = 0
+            let c = m.first[f]
+            loop {
+                corner_verts[corner] = m.verts[c]
+                corner += 1
+                size += 1
+                c = m.next[c]
+                if c == m.first[f] {
+                    break
+                }
+            }
+            face_sizes[face] = size
+            face += 1
+            faces_num[g] += 1
+        }
+    }
+}
+
+/// Copies the faces of all groups together. Returns the number of corners. The arrays for the result have room for
+/// all triangles.
+@export("bld_mesh_boolean_manifold_gather")
+pub fn gather(
+    offsets: [i32], faces_num: [i32], face_sizes: [i32], mut corner_verts: [i32], mut face_ids: [i32]
+    mut face_offsets: [i32]
+) -> i32 {
+    let face: u64 = 0
+    let corner: u64 = 0
+    for g in 0..faces_num.len() {
+        let first = offsets[g].to_u64()
+        let from = 3 * first
+        for i in 0..faces_num[g].to_u64() {
+            face_ids[face] = g.to_i32()
+            face_offsets[face] = corner.to_i32()
+            face += 1
+            for _ in 0..face_sizes[first + i] {
+                corner_verts[corner] = corner_verts[from]
+                corner += 1
+                from += 1
+            }
+        }
+    }
+    face_offsets[face] = corner.to_i32()
+    corner.to_i32()
+}
+
+// -----------------------------------------------------------------------------
+// Removing vertices.
+
+priv fn direction(from: Float3, to: Float3) -> Float3 {
+    let d = Float3 { x: to.x - from.x, y: to.y - from.y, z: to.z - from.z }
+    let squared = d.x * d.x + d.y * d.y + d.z * d.z
+    if squared > 1.0e-35 {
+        let length = squared.sqrt()
+        Float3 { x: d.x / length, y: d.y / length, z: d.z / length }
+    } else {
+        Float3 { x: 0.0, y: 0.0, z: 0.0 }
+    }
+}
+
+/// If three points are almost on a straight line.
+priv fn in_line(p0: Float3, p1: Float3, p2: Float3) -> bool {
+    let a = direction(p0, p1)
+    let b = direction(p1, p2)
+    ((a.x * b.x + a.y * b.y + a.z * b.z).to_f64() - 1.0).abs() < 1e-4
+}
+
+/// Removes vertices that only have two edges, if those are in line. They are left over where the edges of triangles
+/// met the edges of the result. Returns the number of vertices that stay. The corners are moved to the start, and
+/// the new number of them is at the end of `face_offsets`.
+@export("bld_mesh_boolean_manifold_dissolve")
+pub fn dissolve(mut positions: [Float3], mut face_offsets: [i32], mut corner_verts: [i32]) -> i32 {
+    let faces_num = face_offsets.len() - 1
+    // A vertex may go if all faces have the same neighbors for it. That can only be two faces.
+    let can_go: Vec<bool> = Vec.filled(positions.len(), false)
+    let neighbors: Vec<Edge> = Vec.filled(positions.len(), Edge { a: -1, b: -1 })
+    for f in 0..faces_num {
+        let verts = corner_verts[face_offsets[f].to_u64()..face_offsets[f + 1].to_u64()]
+        let n = verts.len()
+        for i in 0..n {
+            let prev = verts[if i == 0 { n - 1 } else { i - 1 }]
+            let next = verts[if i + 1 == n { 0 } else { i + 1 }]
+            let v = verts[i].to_u64()
+            if neighbors[v].a == -1 {
+                neighbors[v] = Edge { a: prev, b: next }
+                can_go[v] = n > 3
+            } else if n == 3 || prev != neighbors[v].b || next != neighbors[v].a {
+                can_go[v] = false
+            }
+        }
+    }
+    // Each face must keep three.
+    for f in 0..faces_num {
+        let verts = corner_verts[face_offsets[f].to_u64()..face_offsets[f + 1].to_u64()]
+        let left: u64 = 0
+        for v in verts {
+            if !can_go[v.to_u64()] {
+                left += 1
+            }
+        }
+        if left < 3 {
+            for v in verts {
+                can_go[v.to_u64()] = false
+            }
+        }
+    }
+
+    // The new index of each vertex, or -1.
+    let indices: Vec<i32> = Vec.with_capacity(positions.len())
+    let num: i32 = 0
+    for v in 0..positions.len() {
+        if can_go[v] && in_line(
+            positions[neighbors[v].a.to_u64()], positions[v], positions[neighbors[v].b.to_u64()]
+        ) {
+            indices.push(-1)
+        } else {
+            indices.push(num)
+            num += 1
+        }
+    }
+    if num.to_u64() == positions.len() {
+        return num
+    }
+    for v in 0..positions.len() {
+        if indices[v] != -1 {
+            positions[indices[v].to_u64()] = positions[v]
+        }
+    }
+    let corner: u64 = 0
+    let start = face_offsets[0].to_u64()
+    for f in 0..faces_num {
+        let end = face_offsets[f + 1].to_u64()
+        for c in start..end {
+            let v = indices[corner_verts[c].to_u64()]
+            if v != -1 {
+                corner_verts[corner] = v
+                corner += 1
+            }
+        }
+        start = end
+        face_offsets[f + 1] = corner.to_i32()
+    }
+    num
+}
+
+// -----------------------------------------------------------------------------
+// Finding the input elements.
+
+/// Finds the input vertex at the same place for each vertex, from the faces.
+@export("bld_mesh_boolean_manifold_map_verts")
+pub fn map_verts(
+    face_map: [i32], in_face_offsets: [i32], in_corner_verts: [i32], in_positions: [Float3]
+    face_offsets: [i32], corner_verts: [i32], positions: [Float3], mut vert_map: [i32]
+) {
+    for v in 0..vert_map.len() {
+        vert_map[v] = -1
+    }
+    for f in 0..face_map.len() {
+        let in_f = face_map[f].to_u64()
+        for v in corner_verts[face_offsets[f].to_u64()..face_offsets[f + 1].to_u64()] {
+            if vert_map[v.to_u64()] != -1 {
+                continue
+            }
+            let p = positions[v.to_u64()]
+            for in_v in in_corner_verts[in_face_offsets[in_f].to_u64()..in_face_offsets[in_f + 1].to_u64()] {
+                let q = in_positions[in_v.to_u64()]
+                if p.x == q.x && p.y == q.y && p.z == q.z {
+                    vert_map[v.to_u64()] = in_v
+                    break
+                }
+            }
+        }
+    }
+}
+
+/// Finds the corner of the input face with the same vertex for each corner of the faces from `start` on, up to `end`.
+@export("bld_mesh_boolean_manifold_map_corners")
+pub fn map_corners(
+    start: u64, end: u64, face_map: [i32], in_face_offsets: [i32], in_corner_verts: [i32], vert_map: [i32]
+    face_offsets: [i32], corner_verts: [i32], mut corner_map: [i32]
+) {
+    for f in start..end {
+        let in_f = face_map[f].to_u64()
+        for c in face_offsets[f].to_u64()..face_offsets[f + 1].to_u64() {
+            corner_map[c] = -1
+            let in_v = vert_map[corner_verts[c].to_u64()]
+            if in_v == -1 {
+                continue
+            }
+            for in_c in in_face_offsets[in_f]..in_face_offsets[in_f + 1] {
+                if in_corner_verts[in_c.to_u64()] == in_v {
+                    corner_map[c] = in_c
+                    break
+                }
+            }
+        }
+    }
+}
+
+/// The input mesh that a face belongs to, or -1. `face_starts` has one more value than there are meshes.
+priv fn mesh_of_face(face_starts: [i32], f: i32) -> i32 {
+    for i in 1..face_starts.len() {
+        if f >= face_starts[i - 1] && f < face_starts[i] {
+            return i.to_i32() - 1
+        }
+    }
+    -1
+}
+
+/// If two edges have the same or the opposite direction. True if one has no length.
+priv fn same_direction(a: Edge, a_positions: [Float3], b: Edge, b_positions: [Float3]) -> bool {
+    let p1 = a_positions[a.a.to_u64()]
+    let p2 = a_positions[a.b.to_u64()]
+    let q1 = b_positions[b.a.to_u64()]
+    let q2 = b_positions[b.b.to_u64()]
+    let p = Float3 { x: p1.x - p2.x, y: p1.y - p2.y, z: p1.z - p2.z }
+    let q = Float3 { x: q1.x - q2.x, y: q1.y - q2.y, z: q1.z - q2.z }
+    let lengths = (p.x * p.x + p.y * p.y + p.z * p.z).sqrt() * (q.x * q.x + q.y * q.y + q.z * q.z).sqrt()
+    if lengths == 0.0 {
+        return true
+    }
+    (((p.x * q.x + p.y * q.y + p.z * q.z) / lengths).abs() - 1.0).abs() <= 1e-5
+}
+
+@inline
+priv fn starting_at(edge: Edge, v: i32) -> Edge { if edge.a == v { edge } else { Edge { a: edge.b, b: edge.a } } }
+
+/// Finds the input edge for each edge. It must be in the input face, and start at the same vertex. If the other end
+/// is a new vertex, then the direction must be the same.
+@export("bld_mesh_boolean_manifold_map_edges")
+pub fn map_edges(
+    face_map: [i32], vert_map: [i32], corner_map: [i32], vert_starts: [i32], face_starts: [i32]
+    in_face_offsets: [i32], in_corner_verts: [i32], in_corner_edges: [i32], in_edges: [Edge]
+    in_positions: [Float3], face_offsets: [i32], corner_verts: [i32], corner_edges: [i32], edges: [Edge]
+    positions: [Float3], mut edge_map: [i32]
+) {
+    for e in 0..edge_map.len() {
+        edge_map[e] = -1
+    }
+    for f in 0..face_map.len() {
+        let in_f = face_map[f]
+        let mesh = mesh_of_face(face_starts, in_f)
+        let in_start = in_face_offsets[in_f.to_u64()]
+        let in_end = in_face_offsets[in_f.to_u64() + 1]
+        for c in face_offsets[f].to_u64()..face_offsets[f + 1].to_u64() {
+            let e = corner_edges[c].to_u64()
+            let in_c = corner_map[c]
+            if in_c == -1 || edge_map[e] != -1 {
+                continue
+            }
+            let edge = starting_at(edges[e], corner_verts[c])
+            let end = vert_map[edge.b.to_u64()]
+            let in_e = in_corner_edges[in_c.to_u64()]
+            let in_edge = starting_at(in_edges[in_e.to_u64()], in_corner_verts[in_c.to_u64()])
+            let is_new = mesh == -1 || end < vert_starts[mesh.to_u64()] || end >= vert_starts[mesh.to_u64() + 1]
+            if end == in_edge.b || (is_new && same_direction(edge, positions, in_edge, in_positions)) {
+                edge_map[e] = in_e
+                continue
+            }
+            // The face may have the other direction now, so also try the edge before.
+            let in_prev = if in_c == in_start { in_end - 1 } else { in_c - 1 }
+            let in_e_prev = in_corner_edges[in_prev.to_u64()]
+            let prev_edge = starting_at(in_edges[in_e_prev.to_u64()], in_corner_verts[in_prev.to_u64()])
+            if vert_map[edge.a.to_u64()] == prev_edge.b
+                && (end == prev_edge.a || (end == -1 && same_direction(edge, positions, prev_edge, in_positions))) {
+                edge_map[e] = in_e_prev
+            }
+        }
+    }
+}
+
+/// Finds the edges between faces from different meshes. Returns how many there are.
+@export("bld_mesh_boolean_manifold_intersections")
+pub fn intersections(
+    face_map: [i32], face_starts: [i32], face_offsets: [i32], corner_edges: [i32], edges_num: u64
+    mut intersecting: [i32]
+) -> u64 {
+    let num: u64 = 0
+    let first_face: Vec<i32> = Vec.filled(edges_num, -1)
+    for f in 0..face_map.len() {
+        for e in corner_edges[face_offsets[f].to_u64()..face_offsets[f + 1].to_u64()] {
+            let other = first_face[e.to_u64()]
+            if other == -1 {
+                first_face[e.to_u64()] = f.to_i32()
+            } else if mesh_of_face(face_starts, face_map[f])
+                != mesh_of_face(face_starts, face_map[other.to_u64()]) {
+                intersecting[num] = e
+                num += 1
+            }
+        }
+    }
+    num
+}

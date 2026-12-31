@@ -1,0 +1,160 @@
+// SPDX-FileCopyrightText: 2016 Blender Foundation. All rights reserved.
+//
+// SPDX-License-Identifier: BSD-3-Clause
+
+// port-uses: extern/curve_fit_nd/intern/curve_fit_inline.h@af43166ce63cf207df90e21f52e856ff7fab283a
+
+/// Vector math shared by the curve fitting files. They work in 2, 3 or 4 dimensions, 4 being a point
+/// with a radius. Terms are added in the same order as in C, so that the rounding is the same.
+namespace blender.curve_fit
+
+pub trait Point {
+    fn zero() -> Self
+    /// Reads point `i` of a flat array.
+    fn load(p: [f64], i: u64) -> Self
+    fn store(a: Self, mut p: [f64], i: u64)
+    fn add(a: Self, b: Self) -> Self
+    fn sub(a: Self, b: Self) -> Self
+    fn scale(a: Self, f: f64) -> Self
+    /// The dot product, added to `acc` one term at a time.
+    fn fold(a: Self, acc: f64, b: Self) -> f64
+    fn equals(a: Self, b: Self) -> bool
+}
+
+@derive(Copy)
+pub struct P2 {
+    x: f64
+    y: f64
+}
+
+impl Point for P2 {
+    @inline(always)
+    fn zero() -> P2 { P2 { x: 0.0, y: 0.0 } }
+    @inline(always)
+    fn load(p: [f64], i: u64) -> P2 { P2 { x: p[i * 2], y: p[i * 2 + 1] } }
+    @inline(always)
+    fn store(a: P2, mut p: [f64], i: u64) {
+        p[i * 2] = a.x
+        p[i * 2 + 1] = a.y
+    }
+    @inline(always)
+    fn add(a: P2, b: P2) -> P2 { P2 { x: a.x + b.x, y: a.y + b.y } }
+    @inline(always)
+    fn sub(a: P2, b: P2) -> P2 { P2 { x: a.x - b.x, y: a.y - b.y } }
+    @inline(always)
+    fn scale(a: P2, f: f64) -> P2 { P2 { x: a.x * f, y: a.y * f } }
+    @inline(always)
+    fn fold(a: P2, acc: f64, b: P2) -> f64 { acc + a.x * b.x + a.y * b.y }
+    @inline(always)
+    fn equals(a: P2, b: P2) -> bool { a.x == b.x && a.y == b.y }
+}
+
+@derive(Copy)
+pub struct P3 {
+    x: f64
+    y: f64
+    z: f64
+}
+
+impl Point for P3 {
+    @inline(always)
+    fn zero() -> P3 { P3 { x: 0.0, y: 0.0, z: 0.0 } }
+    @inline(always)
+    fn load(p: [f64], i: u64) -> P3 { P3 { x: p[i * 3], y: p[i * 3 + 1], z: p[i * 3 + 2] } }
+    @inline(always)
+    fn store(a: P3, mut p: [f64], i: u64) {
+        p[i * 3] = a.x
+        p[i * 3 + 1] = a.y
+        p[i * 3 + 2] = a.z
+    }
+    @inline(always)
+    fn add(a: P3, b: P3) -> P3 { P3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+    @inline(always)
+    fn sub(a: P3, b: P3) -> P3 { P3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+    @inline(always)
+    fn scale(a: P3, f: f64) -> P3 { P3 { x: a.x * f, y: a.y * f, z: a.z * f } }
+    @inline(always)
+    fn fold(a: P3, acc: f64, b: P3) -> f64 { acc + a.x * b.x + a.y * b.y + a.z * b.z }
+    @inline(always)
+    fn equals(a: P3, b: P3) -> bool { a.x == b.x && a.y == b.y && a.z == b.z }
+}
+
+@derive(Copy)
+pub struct P4 {
+    x: f64
+    y: f64
+    z: f64
+    w: f64
+}
+
+impl Point for P4 {
+    @inline(always)
+    fn zero() -> P4 { P4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 } }
+    @inline(always)
+    fn load(p: [f64], i: u64) -> P4 { P4 { x: p[i * 4], y: p[i * 4 + 1], z: p[i * 4 + 2], w: p[i * 4 + 3] } }
+    @inline(always)
+    fn store(a: P4, mut p: [f64], i: u64) {
+        p[i * 4] = a.x
+        p[i * 4 + 1] = a.y
+        p[i * 4 + 2] = a.z
+        p[i * 4 + 3] = a.w
+    }
+    @inline(always)
+    fn add(a: P4, b: P4) -> P4 { P4 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z, w: a.w + b.w } }
+    @inline(always)
+    fn sub(a: P4, b: P4) -> P4 { P4 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z, w: a.w - b.w } }
+    @inline(always)
+    fn scale(a: P4, f: f64) -> P4 { P4 { x: a.x * f, y: a.y * f, z: a.z * f, w: a.w * f } }
+    @inline(always)
+    fn fold(a: P4, acc: f64, b: P4) -> f64 { acc + a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w }
+    @inline(always)
+    fn equals(a: P4, b: P4) -> bool { a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w }
+}
+
+/// Reads a flat array.
+pub fn load_all<P: Point + std.Copy + std.Storable>(points: [f64], len: u64) -> Vec<P> {
+    let out = Vec.with_capacity<P>(len)
+    for i in 0..len {
+        out.push(Point.load<P>(points, i))
+    }
+    out
+}
+
+@inline(always)
+pub fn dot<P: Point + std.Copy + std.Storable>(a: P, b: P) -> f64 { a.fold(0.0, b) }
+
+@inline(always)
+pub fn len_squared<P: Point + std.Copy + std.Storable>(a: P) -> f64 { a.fold(0.0, a) }
+
+@inline(always)
+pub fn len<P: Point + std.Copy + std.Storable>(a: P) -> f64 { len_squared(a).sqrt() }
+
+@inline(always)
+pub fn dist_squared<P: Point + std.Copy + std.Storable>(a: P, b: P) -> f64 { len_squared(a.sub(b)) }
+
+@inline(always)
+pub fn dist<P: Point + std.Copy + std.Storable>(a: P, b: P) -> f64 { len(a.sub(b)) }
+
+/// Returns the length it had.
+@inline(always)
+pub fn normalize<P: Point + std.Copy + std.Storable>(mut a: P) -> f64 {
+    let d = len(a)
+    if d != 0.0 {
+        a = a.scale(1.0 / d)
+    }
+    d
+}
+
+/// `v` without the part along `plane`, which has a length of one.
+@inline(always)
+pub fn project_plane<P: Point + std.Copy + std.Storable>(v: P, plane: P) -> P { v.sub(plane.scale(dot(v, plane))) }
+
+/// Like the `max` macro in C, which matters for NaN.
+@inline(always)
+pub fn max(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+@inline(always)
+pub fn min(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+
+@inline(always)
+pub fn sq(a: f64) -> f64 { a * a }

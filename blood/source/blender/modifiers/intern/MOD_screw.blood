@@ -1,0 +1,588 @@
+// SPDX-FileCopyrightText: 2005 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/modifiers/intern/MOD_screw.cc@27fa0611514a7ef1aeed7369842f04ed9827d5d8
+// port-uses: source/blender/blenlib/intern/math_matrix_c.cc@3fc9daf0844fdfb52e5f853a1768f5558259bb02
+// port-uses: source/blender/blenlib/intern/math_rotation_c.cc@a1d3a91ed0b77bc40fbcc32f6e95ecd7eec4f7d7
+// port-uses: source/blender/blenlib/intern/math_geom.cc@18e763eadcaa9fb8e9cdccab7c145f61647707d0
+// port-uses: source/blender/blenlib/intern/math_geom_inline.cc@25f4363c4923c080ed957f174b2d03ccc9528733
+
+// The C++ side owns the meshes and copies custom data.
+//
+// The result has a slice of the original vertices for every step. Every edge makes a strip of
+// quads. Edges are in this order: the original ones, those between slices, and then for each
+// original edge its copies in the other slices.
+
+namespace blender.screw
+
+const NONE: u32 = 0xffff_ffff
+
+@repr(C)
+@derive(Copy)
+pub struct Settings {
+    pub verts_num: u32
+    pub edges_num: u32
+    pub steps: u32
+    pub iter: u32
+    pub axis: i32
+    pub angle: f32
+    pub screw_ofs: f32
+    /// From the axis object to this object, if there is one.
+    pub object_mat: blender.mod_math.M4
+    pub has_object: bool
+    pub object_offset: bool
+    pub flip: bool
+    pub stretch_u: bool
+    pub stretch_v: bool
+}
+
+/// What does not change after the start.
+@repr(C)
+@derive(Copy)
+pub struct Plan {
+    pub axis: blender.mod_math.V3
+    pub angle: f32
+    pub screw_ofs: f32
+    pub uv_u_scale: f32
+    pub steps: u32
+    pub verts_num: u32
+    pub edges_num: u32
+    pub faces_num: u32
+    /// Faces in the strip of one edge.
+    pub strip: u32
+    /// The last slice connects to the first.
+    pub close: bool
+}
+
+@inline(always)
+priv fn component(v: blender.mod_math.V3, axis: i32) -> f32 { if axis == 0 { v.x } else if axis == 1 { v.y } else { v.z } }
+
+@overflow(wrap)
+pub fn make_plan(s: Settings) -> Plan {
+    let axis = blender.mod_math.V3 {
+        x: if s.axis == 0 { 1.0 } else { 0.0 },
+        y: if s.axis == 1 { 1.0 } else { 0.0 },
+        z: if s.axis == 2 { 1.0 } else { 0.0 },
+    }
+    let angle = s.angle
+    let ofs = s.screw_ofs
+    if s.has_object {
+        axis = s.object_mat.rotate(axis).normalized()
+        if s.object_offset {
+            // Find the offset along this axis relative to this objects matrix.
+            ofs = if s.object_mat.loc.length() != 0.0 {
+                blender.mod_math.line_factor(s.object_mat.loc, blender.mod_math.ZERO, axis)
+            } else {
+                0.0
+            }
+        }
+    }
+    let iter = s.iter.to_f32()
+    angle *= iter
+    ofs *= iter
+    let uv_u_scale = 1.0 / s.steps.to_f32()
+    let steps = (s.steps + 1) * s.iter - (s.iter - 1)
+
+    // Smaller than `FLT_EPSILON * 100` gives problems with float precision so its never closed.
+    let limit = blender.mod_math.FLT_EPSILON * 100.0
+    let two_pi = blender.mod_math.PI * 2.0
+    let close = ofs.abs() <= limit && (angle.abs() - two_pi).abs() <= limit && steps > 3
+    if close {
+        steps -= 1
+        ofs = 0.0
+    } else if steps < 2 {
+        steps = 2
+    }
+    let strip = if close { steps } else { steps - 1 }
+    if !s.stretch_u {
+        uv_u_scale = (uv_u_scale / iter) * (angle / two_pi)
+    }
+    Plan {
+        axis,
+        angle,
+        screw_ofs: ofs,
+        uv_u_scale,
+        steps,
+        verts_num: s.verts_num * steps,
+        edges_num: s.verts_num * strip + s.edges_num * steps,
+        faces_num: s.edges_num * strip,
+        strip,
+        close,
+    }
+}
+
+/// For each edge its face, and for each vertex a corner. Also orders the edges like the faces do.
+pub fn link_faces(
+    face_offsets: [i32],
+    corner_verts: [i32],
+    corner_edges: [i32],
+    mut edges: [blender.mod_math.Edge],
+    mut edge_faces: [u32],
+    mut vert_corners: [u32]
+) {
+    for i in 0..edge_faces.len() {
+        edge_faces[i] = NONE
+    }
+    for i in 0..vert_corners.len() {
+        vert_corners[i] = NONE
+    }
+    for face in 1..face_offsets.len() {
+        for corner in face_offsets[face - 1].to_u64()..face_offsets[face].to_u64() {
+            let v = corner_verts[corner]
+            let e = corner_edges[corner].to_u64()
+            edge_faces[e] = face.to_u32() - 1
+            vert_corners[v.to_u64()] = corner.to_u32()
+            if edges[e].a != v {
+                edges[e] = blender.mod_math.Edge { a: edges[e].b, b: edges[e].a }
+            }
+        }
+    }
+}
+
+// Normal calculation, by ordering the edges along each loop.
+
+const UNUSED: u32 = 0xffff_ffff
+/// More than two edges at a vertex.
+const INVALID: u32 = 0xffff_fffe
+
+@inline(always)
+priv fn is_valid(v: u32) -> bool { v < INVALID }
+
+/// Used for gathering edge connectivity.
+@derive(Copy)
+priv struct Connect {
+    co: blender.mod_math.V3
+    /// Distance from the center axis.
+    dist_sq: f32
+    /// The vertices on either side of this one, and the edges to them.
+    v0: u32
+    v1: u32
+    e0: u32
+    e1: u32
+    flag: u8
+}
+
+/// Walks along connected vertices.
+@derive(Copy)
+priv struct Walk {
+    v: u32
+    v_other: u32
+    e: u32
+    /// The end was reached.
+    done: bool
+}
+
+priv fn Walk.start(connect: Vec<Connect>, v: u32, dir: u32) -> Walk {
+    if !is_valid(v) {
+        return Walk { v, v_other: 0, e: NONE, done: true }
+    }
+    let c = connect[v.to_u64()]
+    if dir == 0 { Walk { v, v_other: c.v0, e: c.e1, done: false } } else { Walk { v, v_other: c.v1, e: c.e0, done: false } }
+}
+
+priv fn Walk.step(mut w: Walk, connect: Vec<Connect>) {
+    let c = connect[w.v.to_u64()]
+    if c.v0 == w.v_other {
+        w.v_other = w.v
+        w.v = c.v1
+    } else if c.v1 == w.v_other {
+        w.v_other = w.v
+        w.v = c.v0
+    }
+    if is_valid(w.v) {
+        let next = connect[w.v.to_u64()]
+        w.e = if next.e0 == w.e { next.e1 } else { next.e0 }
+    } else {
+        w.e = NONE
+        w.done = true
+    }
+}
+
+priv fn add_neighbor(mut c: Connect, v: i32, e: u64) {
+    if c.v0 == UNUSED {
+        c.v0 = v.to_u32()
+        c.e0 = e.to_u32()
+    } else if c.v1 == UNUSED {
+        c.v1 = v.to_u32()
+        c.e1 = e.to_u32()
+    } else {
+        c.v0 = INVALID
+        c.v1 = INVALID
+    }
+}
+
+/// Whether the edges at the vertex that is furthest from the axis have to be flipped.
+priv fn is_flipped(connect: Vec<Connect>, best: Connect, axis: i32) -> bool {
+    let here = component(best.co, axis)
+    if is_valid(best.v0) && is_valid(best.v1) {
+        let a = connect[best.v0.to_u64()].co
+        let b = connect[best.v1.to_u64()].co
+        let ha = component(a, axis)
+        let hb = component(b, axis)
+        if ha < here && here < hb {
+            return false
+        }
+        if ha > here && here > hb {
+            return true
+        }
+        // Not so simple to work out which edge is higher.
+        return component(a.sub(best.co).normalized(), axis) < component(b.sub(best.co).normalized(), axis)
+    }
+    is_valid(best.v0) && component(connect[best.v0.to_u64()].co, axis) < here
+}
+
+/// Orders the vertices of all edges so that the resulting faces point outwards.
+pub fn order_edges(s: Settings, angle: f32, positions: [blender.mod_math.V3], mut edges: [blender.mod_math.Edge]) {
+    let connect: Vec<Connect> = Vec.with_capacity(positions.len())
+    for p in positions {
+        let co = if s.has_object { s.object_mat.apply(p) } else { p }
+        let a = if s.axis == 0 { co.y } else { co.x }
+        let b = if s.axis == 0 || s.axis == 1 { co.z } else { co.y }
+        connect.push(Connect { co, dist_sq: a * a + b * b, v0: UNUSED, v1: UNUSED, e0: NONE, e1: NONE, flag: 0 })
+    }
+    for i in 0..edges.len() {
+        let e = edges[i]
+        add_neighbor(mut connect[e.a.to_u64()], e.b, i)
+        add_neighbor(mut connect[e.b.to_u64()], e.a, i)
+    }
+
+    for i in 0..positions.len() {
+        if connect[i].flag != 0 {
+            continue
+        }
+        // Find the vertex that is furthest from the axis.
+        let linked: u32 = 0
+        let best_v = UNUSED
+        let best_dist: f32 = -1.0
+        let closed = false
+        for side in 0u32..2 {
+            let w = Walk.start(connect, i.to_u32(), side)
+            if side == 1 {
+                w.step(connect)
+            }
+            while !w.done {
+                let c = connect[w.v.to_u64()]
+                if c.flag != 0 {
+                    closed = true
+                    break
+                }
+                connect[w.v.to_u64()].flag = 1
+                linked += 1
+                if best_dist <= c.dist_sq {
+                    best_dist = c.dist_sq
+                    best_v = w.v
+                }
+                w.step(connect)
+            }
+        }
+        if linked <= 1 {
+            continue
+        }
+
+        // Then flip the edges in both directions from there.
+        let best = connect[best_v.to_u64()]
+        let flip = is_flipped(connect, best, s.axis)
+        if angle < 0.0 {
+            flip = !flip
+        }
+        for side in (if closed { 1u32 } else { 0u32 })..2 {
+            let w = Walk.start(connect, best_v, side)
+            // So that an open loop will traverse the other side.
+            connect[best_v.to_u64()].flag = 1
+            if side == 1 && is_valid(best.v0) && is_valid(best.v1) {
+                flip = !flip
+            }
+            while !w.done && connect[w.v.to_u64()].flag != 2 {
+                connect[w.v.to_u64()].flag = 2
+                if w.e != NONE {
+                    let e = edges[w.e.to_u64()]
+                    if (w.v == e.a.to_u32() && !flip) || (w.v != e.a.to_u32() && w.v == e.b.to_u32() && flip) {
+                        edges[w.e.to_u64()] = blender.mod_math.Edge { a: e.b, b: e.a }
+                    }
+                }
+                w.step(connect)
+            }
+        }
+    }
+}
+
+// The new geometry.
+
+/// `axis_angle_normalized_to_mat3`
+priv fn turn_mat(axis: blender.mod_math.V3, sin: f32, cos: f32) -> blender.mod_math.M4 {
+    let i = 1.0 - cos
+    let n = axis.scale(sin)
+    let n01 = axis.x * axis.y * i
+    let n02 = axis.x * axis.z * i
+    let n12 = axis.y * axis.z * i
+    blender.mod_math.M4 {
+        x: blender.mod_math.V3 { x: axis.x * axis.x * i + cos, y: n01 + n.z, z: n02 - n.y },
+        y: blender.mod_math.V3 { x: n01 - n.z, y: axis.y * axis.y * i + cos, z: n12 + n.x },
+        z: blender.mod_math.V3 { x: n02 + n.y, y: n12 - n.x, z: axis.z * axis.z * i + cos },
+        loc: blender.mod_math.ZERO,
+    }
+}
+
+/// `axis_angle_to_mat3_single`
+priv fn turn_mat_single(axis: i32, sin: f32, cos: f32) -> blender.mod_math.M4 {
+    if axis == 0 {
+        blender.mod_math.M4 {
+            x: blender.mod_math.V3 { x: 1.0, y: 0.0, z: 0.0 },
+            y: blender.mod_math.V3 { x: 0.0, y: cos, z: sin },
+            z: blender.mod_math.V3 { x: 0.0, y: -sin, z: cos },
+            loc: blender.mod_math.ZERO,
+        }
+    } else if axis == 1 {
+        blender.mod_math.M4 {
+            x: blender.mod_math.V3 { x: cos, y: 0.0, z: -sin },
+            y: blender.mod_math.V3 { x: 0.0, y: 1.0, z: 0.0 },
+            z: blender.mod_math.V3 { x: sin, y: 0.0, z: cos },
+            loc: blender.mod_math.ZERO,
+        }
+    } else {
+        blender.mod_math.M4 {
+            x: blender.mod_math.V3 { x: cos, y: sin, z: 0.0 },
+            y: blender.mod_math.V3 { x: -sin, y: cos, z: 0.0 },
+            z: blender.mod_math.V3 { x: 0.0, y: 0.0, z: 1.0 },
+            loc: blender.mod_math.ZERO,
+        }
+    }
+}
+
+/// Places all slices after the first, which is in `positions` already, and adds the edges between
+/// slices. Those start at the first of `edges`.
+@overflow(wrap)
+pub fn spin(s: Settings, p: Plan, mut positions: [blender.mod_math.V3], mut edges: [blender.mod_math.Edge]) needs { blender.libm.F32 } {
+    let verts_num = s.verts_num.to_u64()
+    let total_steps = if p.close { p.steps } else { p.steps - 1 }
+    let at: u64 = 0
+    for step in 1..p.steps {
+        let angle = p.angle / total_steps.to_f32() * step.to_f32()
+        let cos = blender.libm.F32.cos(angle)
+        let sin = blender.libm.F32.sin(angle)
+        let mat = if s.has_object { turn_mat(p.axis, sin, cos) } else { turn_mat_single(s.axis, sin, cos) }
+        if p.screw_ofs != 0.0 {
+            mat.loc = blender.mod_math.ZERO.madd(p.axis, p.screw_ofs * (step.to_f32() / (p.steps - 1).to_f32()))
+        }
+        let first = step.to_u64() * verts_num
+        for v in 0..verts_num {
+            let co = positions[v]
+            positions[first + v] = if s.has_object {
+                mat.apply(co.sub(s.object_mat.loc)).add(s.object_mat.loc)
+            } else {
+                mat.apply(co)
+            }
+            let here = (first + v).to_i32()
+            edges[at] = blender.mod_math.Edge { a: here, b: here - s.verts_num.to_i32() }
+            at += 1
+        }
+    }
+    if p.close {
+        let last = (p.steps - 1).to_u64() * verts_num
+        for v in 0..verts_num {
+            edges[at] = blender.mod_math.Edge { a: v.to_i32(), b: (last + v).to_i32() }
+            at += 1
+        }
+    }
+}
+
+/// Adds the faces, and the copies of the original edges. `edges` has all edges.
+@overflow(wrap)
+pub fn build_faces(
+    s: Settings,
+    p: Plan,
+    mut edges: [blender.mod_math.Edge],
+    mut face_offsets: [i32],
+    mut corner_verts: [i32],
+    mut corner_edges: [i32]
+) {
+    let verts_num = s.verts_num
+    let copies = p.steps - 1
+    let first_copy = s.edges_num + verts_num * p.strip
+    // Where the corners and edges of a quad go.
+    let vo: [u64; 4] = if s.flip { [3, 2, 1, 0] } else { [0, 1, 2, 3] }
+    let eo: [u64; 4] = if s.flip { [2, 1, 0, 3] } else { [0, 1, 2, 3] }
+    let face: u64 = 0
+    for i in 0..s.edges_num {
+        let e = edges[i.to_u64()]
+        // The edge at a step.
+        let own = first_copy + i * copies
+        let a = e.a.to_u32()
+        let b = e.b.to_u32()
+        for step in 0..p.strip {
+            let last = p.close && step == p.strip - 1
+            let a2 = if last { e.a.to_u32() } else { a + verts_num }
+            let b2 = if last { e.b.to_u32() } else { b + verts_num }
+            let at = face * 4
+            face_offsets[face] = at.to_i32()
+            corner_verts[at + vo[0]] = a.to_i32()
+            corner_verts[at + vo[1]] = b.to_i32()
+            corner_verts[at + vo[2]] = b2.to_i32()
+            corner_verts[at + vo[3]] = a2.to_i32()
+            corner_edges[at + eo[0]] = (if step == 0 { i } else { own + step - 1 }).to_i32()
+            corner_edges[at + eo[1]] = (s.edges_num + b).to_i32()
+            corner_edges[at + eo[2]] = (if last { i } else { own + step }).to_i32()
+            corner_edges[at + eo[3]] = (s.edges_num + a).to_i32()
+            if !last {
+                edges[(own + step).to_u64()] = blender.mod_math.Edge { a: a2.to_i32(), b: b2.to_i32() }
+            }
+            a = a2
+            b = b2
+            face += 1
+        }
+    }
+}
+
+// UV maps.
+
+priv fn signed_sqrt(v: f32) -> f32 { if v >= 0.0 { v.sqrt() } else { -(-v).sqrt() } }
+
+/// `plane_point_side_v3`, for a plane through the origin.
+@inline(always)
+priv fn side(p: blender.mod_math.V3, normal: blender.mod_math.V3) -> f32 { p.dot(normal) + -normal.dot(blender.mod_math.ZERO) }
+
+/// `dist_signed_to_plane_v3`
+priv fn height(p: blender.mod_math.V3, normal: blender.mod_math.V3) -> f32 {
+    let len_sq = normal.len_squared()
+    len_sq.sqrt() * (side(p, normal) / len_sq)
+}
+
+/// Fills in one map. Corners that had an original one already have its value. `edges` are only
+/// the first ones, and `edge_faces` is empty without original faces.
+pub fn build_uvs(
+    s: Settings,
+    p: Plan,
+    orig_positions: [blender.mod_math.V3],
+    edges: [blender.mod_math.Edge],
+    edge_faces: [u32],
+    mut uvs: [blender.mod_math.V2]
+) {
+    let v_min = blender.mod_math.FLT_MAX
+    let v_max = -blender.mod_math.FLT_MAX
+    if s.stretch_v {
+        for co in orig_positions {
+            // `dist_signed_squared_to_plane_v3`
+            let len_sq = p.axis.len_squared()
+            let d = side(co, p.axis)
+            let f = d / len_sq
+            let v = (len_sq * (f * f)).copysign(d)
+            v_min = blender.mod_math.min_ff(v, v_min)
+            v_max = blender.mod_math.max_ff(v, v_max)
+        }
+        v_min = signed_sqrt(v_min)
+        v_max = signed_sqrt(v_max)
+    }
+    let range = v_max - v_min
+    let range_inv: f32 = if range != 0.0 { 1.0 / range } else { 0.0 }
+
+    let vo: [u64; 4] = if s.flip { [3, 2, 1, 0] } else { [0, 1, 2, 3] }
+    let at: u64 = 0
+    for i in 0..edges.len() {
+        let has_face = edge_faces.len() > 0 && edge_faces[i] != NONE
+        let va = height(orig_positions[edges[i].a.to_u64()], p.axis)
+        let vb = height(orig_positions[edges[i].b.to_u64()], p.axis)
+        if s.stretch_v {
+            va = (va - v_min) * range_inv
+            vb = (vb - v_min) * range_inv
+        }
+        for step in 0..p.strip {
+            let ua = step.to_f32() * p.uv_u_scale
+            let ub = (step + 1).to_f32() * p.uv_u_scale
+            if has_face {
+                uvs[at + vo[0]].x += ua
+                uvs[at + vo[1]].x += ua
+                uvs[at + vo[2]].x += ub
+                uvs[at + vo[3]].x += ub
+            } else {
+                uvs[at + vo[0]] = blender.mod_math.V2 { x: ua, y: va }
+                uvs[at + vo[1]] = blender.mod_math.V2 { x: ua, y: vb }
+                uvs[at + vo[2]] = blender.mod_math.V2 { x: ub, y: vb }
+                uvs[at + vo[3]] = blender.mod_math.V2 { x: ub, y: va }
+            }
+            at += 4
+        }
+    }
+}
+
+/// Moves vertices of the first slice that are close to the axis onto it, and maps those of all
+/// other slices to them. Returns how many are on the axis.
+pub fn merge_on_axis(s: Settings, p: Plan, threshold: f32, mut positions: [blender.mod_math.V3], mut map: [i32]) -> u32 {
+    let threshold_sq = threshold * threshold
+    let verts_num = s.verts_num.to_u64()
+    let count: u32 = 0
+    for i in 0..map.len() {
+        map[i] = i.to_i32()
+    }
+    for v in 0..verts_num {
+        let co = positions[v]
+        let on_axis = if s.has_object {
+            let rel = co.sub(s.object_mat.loc)
+            p.axis.scale(rel.dot(p.axis)).add(s.object_mat.loc)
+        } else {
+            p.axis.scale(co.dot(p.axis))
+        }
+        if on_axis.sub(co).len_squared() <= threshold_sq {
+            positions[v] = on_axis
+            count += 1
+            for step in 1..p.steps {
+                map[step.to_u64() * verts_num + v] = v.to_i32()
+            }
+        }
+    }
+    count
+}
+
+@export("bld_screw_plan")
+pub fn export_plan(s: Settings, mut plan: Plan) { plan = make_plan(s) }
+
+@export("bld_screw_link_faces")
+pub fn export_link_faces(
+    face_offsets: [i32],
+    corner_verts: [i32],
+    corner_edges: [i32],
+    mut edges: [blender.mod_math.Edge],
+    mut edge_faces: [u32],
+    mut vert_corners: [u32]
+) {
+    link_faces(face_offsets, corner_verts, corner_edges, mut edges, mut edge_faces, mut vert_corners)
+}
+
+@export("bld_screw_order_edges")
+pub fn export_order_edges(s: Settings, angle: f32, positions: [blender.mod_math.V3], mut edges: [blender.mod_math.Edge]) {
+    order_edges(s, angle, positions, mut edges)
+}
+
+@export("bld_screw_spin")
+pub fn export_spin(s: Settings, p: Plan, mut positions: [blender.mod_math.V3], mut edges: [blender.mod_math.Edge]) {
+    provide { blender.libm.F32 } { spin(s, p, mut positions, mut edges) }
+}
+
+@export("bld_screw_build_faces")
+pub fn export_build_faces(
+    s: Settings,
+    p: Plan,
+    mut edges: [blender.mod_math.Edge],
+    mut face_offsets: [i32],
+    mut corner_verts: [i32],
+    mut corner_edges: [i32]
+) {
+    build_faces(s, p, mut edges, mut face_offsets, mut corner_verts, mut corner_edges)
+}
+
+@export("bld_screw_build_uvs")
+pub fn export_build_uvs(
+    s: Settings,
+    p: Plan,
+    orig_positions: [blender.mod_math.V3],
+    edges: [blender.mod_math.Edge],
+    edge_faces: [u32],
+    mut uvs: [blender.mod_math.V2]
+) {
+    build_uvs(s, p, orig_positions, edges, edge_faces, mut uvs)
+}
+
+@export("bld_screw_merge_on_axis")
+pub fn export_merge_on_axis(s: Settings, p: Plan, threshold: f32, mut positions: [blender.mod_math.V3], mut map: [i32]) -> u32 {
+    merge_on_axis(s, p, threshold, mut positions, mut map)
+}

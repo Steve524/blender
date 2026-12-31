@@ -11,7 +11,14 @@ function(cycles_set_solution_folder target)
 endfunction()
 
 function(cycles_add_library target library_deps)
-  add_library(${target} ${ARGN})
+  set(_sources ${ARGN})
+  if(COMMAND blood_swap_sources)
+    blood_swap_sources(_sources _has_blood)
+  endif()
+  add_library(${target} ${_sources})
+  if(_has_blood)
+    target_link_libraries(${target} PRIVATE blender_blood)
+  endif()
 
   # On Windows certain libraries have two sets of binaries: one for debug builds and one for
   # release builds. The root of this requirement goes into ABI, I believe, but that's outside

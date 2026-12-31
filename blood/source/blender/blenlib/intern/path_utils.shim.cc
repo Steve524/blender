@@ -143,7 +143,7 @@ int BLI_path_sequence_decode(const char *path,
                              std::optional<MutableCStr> tail,
                              ushort *r_digits_len)
 {
-  blender_path_utils_Sequence r;
+  blender_path_utils_Sequence r = {};
   bld_path_utils_sequence_decode(ARG_TEXT(path), &r);
   if (tail) {
     STRNCPY(*tail, path + r.digits_end);

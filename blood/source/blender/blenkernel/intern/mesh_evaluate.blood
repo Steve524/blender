@@ -17,14 +17,14 @@ namespace blender.mesh_evaluate
 
 /// The vertices of a face.
 @inline(always)
-priv fn face_at(face_offsets: [i32], corner_verts: [i32], i: u64) -> [i32] {
+pub fn face_at(face_offsets: [i32], corner_verts: [i32], i: u64) -> [i32] {
     corner_verts[face_offsets[i].to_u64()..face_offsets[i + 1].to_u64()]
 }
 
 @inline(always)
 priv fn vert(positions: [blender.geom.V3], face: [i32], i: u64) -> blender.geom.V3 { positions[face[i].to_u64()] }
 
-priv fn face_area(positions: [blender.geom.V3], face: [i32]) -> f32 {
+pub fn face_area(positions: [blender.geom.V3], face: [i32]) -> f32 {
     if face.len() == 3 {
         return blender.geom.area_tri(vert(positions, face, 0), vert(positions, face, 1), vert(positions, face, 2))
     }

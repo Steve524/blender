@@ -1,0 +1,412 @@
+// SPDX-FileCopyrightText: 2006 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/nodes/composite/nodes/node_composite_vector_blur.cc@2b1d242b124219a63855c30bd91ebc22326d876a
+
+// Motion blur from "Next Generation Post Processing in Call of Duty: Advanced Warfare", see
+// http://www.iryoku.com/next-generation-post-processing-in-call-of-duty-advanced-warfare.
+//
+// A velocity has four channels: the motion since the previous frame, and until the next one.
+
+namespace blender.nodes.composite.vector_blur
+
+const TILE: i32 = 32
+
+@derive(Copy)
+priv struct V2 {
+    x: f32
+    y: f32
+}
+
+@inline(always)
+priv fn V2.length_squared(v: V2) -> f32 { v.x * v.x + v.y * v.y }
+
+@inline(always)
+priv fn V2.length(v: V2) -> f32 { v.length_squared().sqrt() }
+
+@inline(always)
+priv fn V2.scaled(v: V2, f: f32) -> V2 { V2 { x: v.x * f, y: v.y * f } }
+
+/// Motion since the previous frame.
+@inline(always)
+priv fn previous(c: simd<f32, 4>) -> V2 { V2 { x: std.simd.f32x4.lane(c, 0), y: std.simd.f32x4.lane(c, 1) } }
+
+/// Motion until the next frame.
+@inline(always)
+priv fn next(c: simd<f32, 4>) -> V2 { V2 { x: std.simd.f32x4.lane(c, 2), y: std.simd.f32x4.lane(c, 3) } }
+
+@inline(always)
+priv fn both(a: V2, b: V2) -> simd<f32, 4> { std.simd.f32x4.from_array([a.x, a.y, b.x, b.y]) }
+
+/// Loads a color from an image that can be a single value.
+@inline(always)
+priv fn load(src: [f32], pixel: u64) -> simd<f32, 4> {
+    blender.nodes.composite.color_at(src, if src.len() == 4 { 0 } else { pixel })
+}
+
+// ---------------------------------------------------------------------------------------------
+// The fastest motion of each tile
+
+/// Finds the fastest motions in each tile of 32x32 pixels.
+pub fn tile_maximum(
+    velocity: [f32],
+    size: blender.nodes.composite.Size,
+    tiles: blender.nodes.composite.Size,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    for row in 0..(rows.len() / 4 / tiles.width.to_u64()).to_i32() {
+        for tile in 0..tiles.width {
+            let a = V2 { x: 0.0, y: 0.0 }
+            let b = V2 { x: 0.0, y: 0.0 }
+            let a_length: f32 = 0.0
+            let b_length: f32 = 0.0
+            for j in 0..TILE {
+                for i in 0..TILE {
+                    let at = size.closest(tile * TILE + i, (first_row + row) * TILE + j)
+                    let v = blender.nodes.composite.color_at(velocity, at)
+                    let p = previous(v)
+                    let n = next(v)
+                    let p_length = p.length_squared()
+                    let n_length = n.length_squared()
+                    if p_length > a_length {
+                        a = p
+                        a_length = p_length
+                    }
+                    if n_length > b_length {
+                        b = n
+                        b_length = n_length
+                    }
+                }
+            }
+            blender.nodes.composite.store(mut rows, tiles.index(tile, row), both(a, b))
+        }
+    }
+}
+
+/// A number to compare motions with: the rounded length, then the position of the tile. It has the
+/// limited precision of the GPU code, which compares with atomic integers.
+@inline(always)
+@overflow(wrap)
+priv fn rank(motion: V2, x: i32, y: i32) -> u32 {
+    let length = std.f32.ceil(motion.length())
+    // Like the conversion on x86-64, which keeps the lower bits.
+    let bits = if length < 9.2e18 { length.to_i64().to_u32() } else { 0 }
+    let limited: u32 = if bits < 0x3fff { bits } else { 0x3fff }
+    (limited << 18) | ((x & 0x1ff).to_u32() << 9) | (y & 0x1ff).to_u32()
+}
+
+/// The first and last tile that a motion touches, on one axis.
+@inline(always)
+@overflow(wrap)
+priv fn touched(tile: i32, motion: f32, count: i32) -> [i32; 2] {
+    let sign: f32 = if motion > 0.0 { 1.0 } else if motion < 0.0 { -1.0 } else { 0.0 }
+    let end = tile + blender.nodes.composite.to_int(sign * std.f32.ceil(motion.abs() / TILE.to_f32()))
+    let first = if end < tile { end } else { tile }
+    let last = if end < tile { tile } else { end }
+    [if first < 0 { 0 } else { first }, if last > count - 1 { count - 1 } else { last }]
+}
+
+/// Spreads the motions of a tile along one of them, over all tiles that it touches.
+priv fn spread(
+    mut output: [f32],
+    size: blender.nodes.composite.Size,
+    x: i32,
+    y: i32,
+    along: V2,
+    p: V2,
+    n: V2
+) {
+    let p_rank = rank(p, x, y)
+    let n_rank = rank(n, x, y)
+    let length = along.length()
+    let direction = if length != 0.0 { V2 { x: along.x / length, y: along.y / length } } else { along }
+    let columns = touched(x, along.x, size.width)
+    let lines = touched(y, along.y, size.height)
+    for ty in lines[0]..lines[1] + 1 {
+        for tx in columns[0]..columns[1] + 1 {
+            // Distance from the line to the center of the tile. Both have the radius of the circle around
+            // a tile.
+            let distance = -direction.y * (x.to_f32() - tx.to_f32()) + direction.x * (y.to_f32() - ty.to_f32())
+            if !(distance.abs() < 1.4142135) {
+                continue
+            }
+            let at = size.index(tx, ty)
+            let old = blender.nodes.composite.color_at(output, at)
+            let old_p = previous(old)
+            let old_n = next(old)
+            let new_p = if rank(old_p, tx, ty) > p_rank { old_p } else { p }
+            let new_n = if rank(old_n, tx, ty) > n_rank { old_n } else { n }
+            blender.nodes.composite.store(mut output, at, both(new_p, new_n))
+        }
+    }
+}
+
+/// A motion can go further than its own tile, so this spreads the maximums along their path. The output
+/// must be zero. It also applies the shutter speed, and turns the next motion around.
+pub fn dilate(maximum: [f32], size: blender.nodes.composite.Size, shutter: f32, mut output: [f32]) {
+    for y in 0..size.height {
+        for x in 0..size.width {
+            let motion = blender.nodes.composite.color_at(maximum, size.index(x, y))
+            let p = previous(motion).scaled(shutter)
+            let n = next(motion).scaled(-shutter)
+            spread(mut output, size, x, y, p, p, n)
+            spread(mut output, size, x, y, n, p, n)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Blur
+
+@repr(C)
+@derive(Copy)
+pub struct Blur {
+    pub size: blender.nodes.composite.Size
+    /// Size of the image of maximum motions.
+    pub tiles: blender.nodes.composite.Size
+    pub samples: i32
+    pub shutter: f32
+    /// Whether the images are a single value. An image with one pixel isn't, since the interpolation rounds.
+    pub single_depth: bool
+    pub single_velocity: bool
+}
+
+/// The images to sample. Depth and velocity can be a single value.
+@derive(Copy)
+priv struct Images {
+    color: [f32]
+    depth: [f32]
+    velocity: [f32]
+    single_depth: bool
+    single_velocity: bool
+    size: blender.nodes.composite.Size
+}
+
+/// The pixel to blur.
+@derive(Copy)
+priv struct Center {
+    u: f32
+    v: f32
+    depth: f32
+    motion: V2
+    length: f32
+}
+
+@derive(Copy)
+priv struct Sum {
+    foreground: simd<f32, 4>
+    background: simd<f32, 4>
+    foreground_weight: f32
+    background_weight: f32
+    /// Weight of all samples that go the right way.
+    total: f32
+}
+
+@inline(always)
+priv fn unit(x: f32) -> f32 { blender.nodes.composite.clamp(x, 0.0, 1.0) }
+
+/// Adds the sample at an offset from the center.
+@inline(always)
+priv fn gather_sample(
+    images: Images,
+    c: Center,
+    offset: V2,
+    offset_length: f32,
+    is_next: bool,
+    shutter: f32,
+    mut sum: Sum
+) {
+    let size = images.size
+    // Position for the interpolation, in pixels.
+    let x = (c.u - offset.x / size.width.to_f32()) * size.width.to_f32() - 0.5
+    let y = (c.v - offset.y / size.height.to_f32()) * size.height.to_f32() - 0.5
+    let velocity = if images.single_velocity {
+        blender.nodes.composite.color_at(images.velocity, 0)
+    } else {
+        blender.imbuf.interp.bilinear_float(images.velocity, size.width, size.height, 4, x, y, false)
+    }
+    let motion = if is_next { next(velocity).scaled(-shutter) } else { previous(velocity).scaled(shutter) }
+    let length = motion.length()
+    let depth = if images.single_depth {
+        images.depth[0]
+    } else {
+        std.simd.f32x4.lane(
+            blender.imbuf.interp.bilinear_float(images.depth, size.width, size.height, 1, x, y, false),
+            0
+        )
+    }
+    let color = blender.imbuf.interp.bilinear_float(images.color, size.width, size.height, 4, x, y, false)
+
+    // Is it behind or in front of the center, and does its motion or the one of the center reach?
+    let further = depth - c.depth
+    let background = unit(0.5 + 100.0 * further) * unit(c.length - offset_length + 1.0)
+    let foreground = unit(0.5 + -100.0 * further) * unit(length - offset_length + 1.0)
+    // Samples that move the other way don't count.
+    let same_way = length < 0.5 || offset.x * motion.x + offset.y * motion.y > 0.0
+    let weight: f32 = if same_way { 1.0 } else { 0.0 }
+    background *= weight
+    foreground *= weight
+
+    sum.foreground = blender.nodes.composite.add(
+        sum.foreground,
+        blender.nodes.composite.scale(color, foreground)
+    )
+    sum.background = blender.nodes.composite.add(
+        sum.background,
+        blender.nodes.composite.scale(color, background)
+    )
+    sum.background_weight += background
+    sum.foreground_weight += foreground
+    sum.total += weight
+}
+
+/// Samples along the fastest motion of the tile, and then along the motion of the center. That helps
+/// where the foreground and background move in different directions.
+@inline
+priv fn gather(
+    images: Images,
+    c: Center,
+    tile_motion: V2,
+    random: f32,
+    is_next: bool,
+    samples: i32,
+    shutter: f32,
+    mut sum: Sum
+) {
+    // The tile is random near its border, so it can be one with less motion than the center.
+    let motion = tile_motion
+    let length = motion.length()
+    if length < c.length {
+        motion = c.motion
+        length = c.length
+    }
+    if length < 0.5 {
+        return
+    }
+    let step = 1.0 / samples.to_f32()
+    let t = random * step
+    for i in 0..samples {
+        gather_sample(images, c, motion.scaled(t), length * t, is_next, shutter, mut sum)
+        t += step
+    }
+    if c.length < 0.5 {
+        return
+    }
+    t = random * step
+    for i in 0..samples {
+        gather_sample(images, c, c.motion.scaled(t), c.length * t, is_next, shutter, mut sum)
+        t += step
+    }
+}
+
+@inline(always)
+priv fn fraction(x: f32) -> f32 { x - std.f32.floor(x) }
+
+pub fn blur(
+    color: [f32],
+    depth: [f32],
+    velocity: [f32],
+    maximum: [f32],
+    o: Blur,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    let size = o.size
+    let images = Images {
+        color: color,
+        depth: depth,
+        velocity: velocity,
+        single_depth: o.single_depth,
+        single_velocity: o.single_velocity,
+        size: size
+    }
+    for row in 0..(rows.len() / 4 / size.width.to_u64()).to_i32() {
+        let y = first_row + row
+        for x in 0..size.width {
+            let at = size.index(x, y)
+            let original = blender.nodes.composite.color_at(color, at)
+            let motions = load(velocity, at)
+            let p = previous(motions).scaled(o.shutter)
+            let n = next(motions).scaled(-o.shutter)
+            let c = Center {
+                u: (x.to_f32() + 0.5) / size.width.to_f32(),
+                v: (y.to_f32() + 0.5) / size.height.to_f32(),
+                depth: blender.nodes.composite.value_at(depth, at),
+                motion: p,
+                length: p.length()
+            }
+
+            // Interleaved gradient noise. It moves the borders of the tiles, or they would be visible.
+            let random = fraction(52.9829189 * fraction(0.06711056 * x.to_f32() + 0.00583715 * y.to_f32()))
+            let shift = blender.nodes.composite.to_int(random * 2.0 - TILE.to_f32() * 0.25)
+            let tile = o.tiles.index((x + shift) / TILE, (y + shift) / TILE)
+            let fastest = load(maximum, tile)
+
+            let sum = Sum {
+                foreground: blender.nodes.composite.zero(),
+                background: blender.nodes.composite.zero(),
+                foreground_weight: 0.0,
+                background_weight: 0.0,
+                total: 1.0
+            }
+            gather(images, c, previous(fastest), random, false, o.samples, o.shutter, mut sum)
+            c.motion = n
+            c.length = n.length()
+            gather(images, c, next(fastest), random, true, o.samples, o.shutter, mut sum)
+
+            // A bit of the center, to avoid a division by zero.
+            let w = 1.0 / (50.0 * o.samples.to_f32() * 4.0)
+            let background = blender.nodes.composite.add(
+                sum.background,
+                blender.nodes.composite.scale(original, w)
+            )
+            let background_weight = sum.background_weight + w
+            // The background stands in for samples that didn't count. It knows more than the center.
+            let fill = blender.nodes.composite.divide(background, background_weight)
+            let weight = sum.foreground_weight + background_weight
+            let missing = unit(1.0 - weight / sum.total)
+            let result = blender.nodes.composite.add(
+                blender.nodes.composite.divide(
+                    blender.nodes.composite.add(sum.foreground, background),
+                    sum.total
+                ),
+                blender.nodes.composite.scale(fill, missing)
+            )
+            blender.nodes.composite.store(mut rows, size.index(x, row), result)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Exports
+
+@export("bld_node_vector_blur_tile_maximum")
+pub fn export_tile_maximum(
+    velocity: [f32],
+    size: blender.nodes.composite.Size,
+    tiles: blender.nodes.composite.Size,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    tile_maximum(velocity, size, tiles, first_row, mut rows)
+}
+
+@export("bld_node_vector_blur_dilate")
+pub fn export_dilate(maximum: [f32], size: blender.nodes.composite.Size, shutter: f32, mut output: [f32]) {
+    dilate(maximum, size, shutter, mut output)
+}
+
+@export("bld_node_vector_blur_blur")
+pub fn export_blur(
+    color: [f32],
+    depth: [f32],
+    velocity: [f32],
+    maximum: [f32],
+    o: Blur,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    blur(color, depth, velocity, maximum, o, first_row, mut rows)
+}

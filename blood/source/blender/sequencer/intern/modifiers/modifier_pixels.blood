@@ -1,0 +1,232 @@
+// SPDX-FileCopyrightText: 2025 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-uses: source/blender/sequencer/intern/modifiers/modifier.hh@95e15e3c27e5010b65baae5ee6ae4fb9b8f6e125
+// port-uses: source/blender/sequencer/intern/modifiers/modifier.cc@f80638278a11a461868c9ddd191008514a909c47
+// port-uses: source/blender/blenlib/BLI_math_interp.hh@50e9c54befcffa9b847fc62e281d8222c41567b9
+// port-uses: source/blender/blenlib/intern/math_interp.cc@e1843c9b27da6946a3ea5b1604604c5a76de9a48
+
+// Pixels and masks for the strip modifiers in this folder.
+//
+// A modifier gets a range of rows. The image has bytes or floats, and the other slice is empty.
+// The same goes for the mask, which always comes as a whole.
+
+namespace blender.seq.modifier
+
+const NO_MASK: i32 = 0
+const DIRECT: i32 = 1
+
+/// The rows to change, and how to read the mask for them.
+@repr(C)
+@derive(Copy)
+pub struct View {
+    pub width: u64
+    /// Index of the first row.
+    pub first_row: u64
+    /// 0 for no mask, 1 for a mask of the same size, 2 for a mask that gets transformed.
+    pub mask_kind: i32
+    pub mask_width: i32
+    pub mask_height: i32
+    /// Where the image starts in the mask, and how far to go for each pixel and row.
+    pub start: [f32; 2]
+    pub add_x: [f32; 2]
+    pub add_y: [f32; 2]
+}
+
+@inline(always)
+pub fn rows(v: View, bytes: [blender.seq.B4], floats: [blender.seq.F4]) -> u64 {
+    if v.width == 0 { 0 } else if bytes.len() != 0 { bytes.len() / v.width } else { floats.len() / v.width }
+}
+
+/// Loads a pixel with premultiplied alpha.
+@inline(always)
+pub fn load(bytes: [blender.seq.B4], floats: [blender.seq.F4], i: u64) -> blender.seq.F4 {
+    if bytes.len() != 0 { bytes[i].to_premul() } else { floats[i] }
+}
+
+@inline(always)
+pub fn store(mut bytes: [blender.seq.B4], mut floats: [blender.seq.F4], i: u64, c: blender.seq.F4) {
+    if bytes.len() != 0 {
+        bytes[i] = c.to_straight()
+    } else {
+        floats[i] = c
+    }
+}
+
+/// Loads a pixel as it is, so bytes don't get premultiplied.
+@inline(always)
+pub fn load_raw(bytes: [blender.seq.B4], floats: [blender.seq.F4], i: u64) -> blender.seq.F4 {
+    if bytes.len() != 0 { to_unit(bytes[i]) } else { floats[i] }
+}
+
+@inline(always)
+pub fn store_raw(mut bytes: [blender.seq.B4], mut floats: [blender.seq.F4], i: u64, c: blender.seq.F4) {
+    if bytes.len() != 0 {
+        bytes[i] = blender.seq.B4 {
+            r: blender.seq.unit_to_byte(c.r),
+            g: blender.seq.unit_to_byte(c.g),
+            b: blender.seq.unit_to_byte(c.b),
+            a: blender.seq.unit_to_byte(c.a)
+        }
+    } else {
+        floats[i] = c
+    }
+}
+
+@inline(always)
+priv fn to_unit(c: blender.seq.B4) -> blender.seq.F4 {
+    let f: f32 = 1.0 / 255.0
+    blender.seq.F4 { r: c.r.to_f32() * f, g: c.g.to_f32() * f, b: c.b.to_f32() * f, a: c.a.to_f32() * f }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Masks
+
+/// Position in the mask for a pixel, in mask pixels.
+@inline(always)
+priv fn View.mask_position(v: View, x: u64, y: u64) -> [f32; 2] {
+    let row = (v.first_row + y).to_f32() + 0.5
+    let column = x.to_f32()
+    [
+        v.start[0] + row * v.add_y[0] + 0.5 * v.add_x[0] + column * v.add_x[0] - 0.5,
+        v.start[1] + row * v.add_y[1] + 0.5 * v.add_x[1] + column * v.add_x[1] - 0.5
+    ]
+}
+
+/// The mask for a pixel. Outside a transformed mask it is black.
+@inline(always)
+pub fn View.mask(
+    v: View,
+    mask_bytes: [blender.seq.B4],
+    mask_floats: [blender.seq.F4],
+    x: u64,
+    y: u64
+) -> blender.seq.F4 {
+    if v.mask_kind == DIRECT {
+        let i = (v.first_row + y) * v.width + x
+        return if mask_bytes.len() != 0 { to_unit(mask_bytes[i]) } else { mask_floats[i] }
+    }
+    let p = v.mask_position(x, y)
+    if mask_bytes.len() != 0 {
+        to_unit(sample_bytes(mask_bytes, v.mask_width, v.mask_height, p[0], p[1]))
+    } else {
+        sample_floats(mask_floats, v.mask_width, v.mask_height, p[0], p[1])
+    }
+}
+
+/// Mixes the old and new color of a pixel with the mask. Alpha is the one of the result.
+@inline(always)
+pub fn View.blend(
+    v: View,
+    mask_bytes: [blender.seq.B4],
+    mask_floats: [blender.seq.F4],
+    x: u64,
+    y: u64,
+    old: blender.seq.F4,
+    new: blender.seq.F4
+) -> blender.seq.F4 {
+    if v.mask_kind == NO_MASK {
+        return new
+    }
+    let m = v.mask(mask_bytes, mask_floats, x, y)
+    blender.seq.F4 {
+        r: old.r * (1.0 - m.r) + new.r * m.r,
+        g: old.g * (1.0 - m.g) + new.g * m.g,
+        b: old.b * (1.0 - m.b) + new.b * m.b,
+        a: new.a
+    }
+}
+
+@inline(always)
+priv fn weights(u: f32, v: f32) -> [f32; 4] {
+    let a = u - std.f32.floor(u)
+    let b = v - std.f32.floor(v)
+    [(1.0 - a) * (1.0 - b), (1.0 - a) * b, a * (1.0 - b), a * b]
+}
+
+/// Adds up four samples in the same order as upstream, for the points `x1 y1`, `x1 y2`, `x2 y1` and
+/// `x2 y2`.
+@inline(always)
+priv fn weighted(
+    s1: blender.seq.F4,
+    s2: blender.seq.F4,
+    s3: blender.seq.F4,
+    s4: blender.seq.F4,
+    w: [f32; 4]
+) -> blender.seq.F4 {
+    let first = s1.mix(w[0], s3, w[2])
+    let second = s2.mix(w[1], s4, w[3])
+    blender.seq.F4 { r: first.r + second.r, g: first.g + second.g, b: first.b + second.b, a: first.a + second.a }
+}
+
+const ZERO: blender.seq.F4 = blender.seq.F4 { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+
+@inline(always)
+priv fn float_at(src: [blender.seq.F4], inside: bool, i: u64) -> blender.seq.F4 { if inside { src[i] } else { ZERO } }
+
+@inline(always)
+priv fn byte_at(src: [blender.seq.B4], inside: bool, i: u64) -> blender.seq.F4 {
+    if !inside {
+        return ZERO
+    }
+    let c = src[i]
+    blender.seq.F4 { r: c.r.to_f32(), g: c.g.to_f32(), b: c.b.to_f32(), a: c.a.to_f32() }
+}
+
+/// `interpolate_bilinear_border_fl`.
+@inline(always)
+priv fn sample_floats(src: [blender.seq.F4], width: i32, height: i32, u: f32, v: f32) -> blender.seq.F4 {
+    let in_x1 = u >= 0.0 && u < width.to_f32()
+    let in_x2 = u + 1.0 >= 0.0 && u + 1.0 < width.to_f32()
+    let in_y1 = v >= 0.0 && v < height.to_f32()
+    let in_y2 = v + 1.0 >= 0.0 && v + 1.0 < height.to_f32()
+    if !((in_x1 || in_x2) && (in_y1 || in_y2)) {
+        return outside(u, v)
+    }
+    let x1 = u.to_u64()
+    let x2 = (u + 1.0).to_u64()
+    let row1 = v.to_u64() * width.to_u64()
+    let row2 = (v + 1.0).to_u64() * width.to_u64()
+    weighted(
+        float_at(src, in_x1 && in_y1, row1 + x1),
+        float_at(src, in_x1 && in_y2, row2 + x1),
+        float_at(src, in_x2 && in_y1, row1 + x2),
+        float_at(src, in_x2 && in_y2, row2 + x2),
+        weights(u, v)
+    )
+}
+
+/// Black, unless the position is not a number.
+priv fn outside(u: f32, v: f32) -> blender.seq.F4 { weighted(ZERO, ZERO, ZERO, ZERO, weights(u, v)) }
+
+/// `interpolate_bilinear_border_byte`.
+@inline(always)
+priv fn sample_bytes(src: [blender.seq.B4], width: i32, height: i32, u: f32, v: f32) -> blender.seq.B4 {
+    let x1 = blender.imbuf.pixel.to_int(std.f32.floor(u))
+    let y1 = blender.imbuf.pixel.to_int(std.f32.floor(v))
+    let x2 = x1.wrapping_add(1)
+    let y2 = y1.wrapping_add(1)
+    let in_x1 = x1 >= 0 && x1 < width
+    let in_x2 = x2 >= 0 && x2 < width
+    let in_y1 = y1 >= 0 && y1 < height
+    let in_y2 = y2 >= 0 && y2 < height
+    if !((in_x1 || in_x2) && (in_y1 || in_y2)) {
+        return blender.seq.B4 { r: 0, g: 0, b: 0, a: 0 }
+    }
+    let row1 = y1.to_i64().wrapping_mul(width.to_i64())
+    let row2 = row1.wrapping_add(width.to_i64())
+    let c = weighted(
+        byte_at(src, in_x1 && in_y1, row1.wrapping_add(x1.to_i64()).to_u64()),
+        byte_at(src, in_x1 && in_y2, row2.wrapping_add(x1.to_i64()).to_u64()),
+        byte_at(src, in_x2 && in_y1, row1.wrapping_add(x2.to_i64()).to_u64()),
+        byte_at(src, in_x2 && in_y2, row2.wrapping_add(x2.to_i64()).to_u64()),
+        weights(u, v)
+    )
+    blender.seq.B4 {
+        r: (c.r + 0.5).to_u8(),
+        g: (c.g + 0.5).to_u8(),
+        b: (c.b + 0.5).to_u8(),
+        a: (c.a + 0.5).to_u8()
+    }
+}

@@ -1,0 +1,65 @@
+// SPDX-FileCopyrightText: 2021 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/draw/intern/mesh_extractors/extract_mesh_vbo_edituv_stretch_area.cc@e45980d87a4ad0043579aa62bc939e3afb2a7974
+// port-uses: source/blender/blenkernel/intern/mesh_evaluate.cc@fda264fbdefa030e9e524f980e269b6cdab9f431
+// port-uses: source/blender/blenlib/intern/math_geom.cc@18e763eadcaa9fb8e9cdccab7c145f61647707d0
+
+/// How much the area of faces differs from their area in the UV map.
+namespace blender.extract_edituv_stretch_area
+
+const EPSILON: f32 = 1.1920929e-7
+
+@repr(C)
+@derive(Copy)
+pub struct Totals {
+    area: f32
+    uv_area: f32
+}
+
+/// The trapezium area rule.
+@inline(always)
+fn uv_area(uvs: [blender.geom.V2]) -> f32 {
+    let cross: f32 = 0.0
+    let prev = uvs[uvs.len() - 1]
+    for curr in uvs {
+        cross += (prev.x - curr.x) * (curr.y + prev.y)
+        prev = curr
+    }
+    (cross * 0.5).abs()
+}
+
+/// Adds the areas to `totals`.
+@export("bld_extract_mesh_vbo_edituv_stretch_area_ratios")
+pub fn export_ratios(
+    positions: [blender.geom.V3],
+    face_offsets: [i32],
+    corner_verts: [i32],
+    uv_map: [blender.geom.V2],
+    mut totals: Totals,
+    mut out: [f32]
+) {
+    let sum = totals
+    for i in 0..out.len() {
+        let area = blender.mesh_evaluate.face_area(positions, blender.mesh_evaluate.face_at(face_offsets, corner_verts, i))
+        let uvs = uv_area(uv_map[face_offsets[i].to_u64()..face_offsets[i + 1].to_u64()])
+        sum.area += area
+        sum.uv_area += uvs
+        out[i] = if area >= EPSILON && uvs >= EPSILON { uvs / area } else { 0.0 }
+    }
+    totals = sum
+}
+
+/// Copies the value of each face to its corners.
+@export("bld_extract_mesh_vbo_edituv_stretch_area_to_corners")
+pub fn export_to_corners(face_offsets: [i32], ratios: [f32], mut out: [f32]) {
+    let at: u64 = 0
+    for i in 0..ratios.len() {
+        let end = at + (face_offsets[i + 1] - face_offsets[i]).to_u64()
+        for corner in at..end {
+            out[corner] = ratios[i]
+        }
+        at = end
+    }
+}
