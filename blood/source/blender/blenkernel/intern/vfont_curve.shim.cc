@@ -666,40 +666,13 @@ static_assert(CU_ALIGN_X_LEFT == 0 && CU_ALIGN_X_MIDDLE == 1 && CU_ALIGN_X_RIGHT
 static_assert(CU_ALIGN_Y_TOP_BASELINE == 0 && CU_ALIGN_Y_TOP == 1 && CU_ALIGN_Y_CENTER == 2 &&
               CU_ALIGN_Y_BOTTOM_BASELINE == 3 && CU_ALIGN_Y_BOTTOM == 4);
 static_assert(CU_OVERFLOW_NONE == 0 && CU_OVERFLOW_SCALE == 1 && CU_OVERFLOW_TRUNCATE == 2);
+/* GCC and Clang pack the flags of `CharTrans` right after `wordnr`, unlike MSVC. Then Blood gets a
+ * copy of the characters. */
+constexpr bool chars_need_copy = sizeof(CharTrans) != sizeof(BloodChar);
+static_assert(offsetof(CharTrans, linenr) == offsetof(BloodChar, line) &&
+              offsetof(CharTrans, wordnr) == offsetof(BloodChar, word));
 static_assert(sizeof(TextBox) == sizeof(BloodBox));
 static_assert(sizeof(EditFontSelBox) == sizeof(BloodSelection));
-
-/* Copied by field, as compilers pack the bit-fields of #CharTrans differently. */
-static void chars_to_blood(const Span<CharTrans> src, MutableSpan<BloodChar> dst)
-{
-  for (const int64_t i : src.index_range()) {
-    const CharTrans &ct = src[i];
-    dst[i].x = ct.offset.x;
-    dst[i].y = ct.offset.y;
-    dst[i].rotate = ct.rotate;
-    dst[i].line = ct.linenr;
-    dst[i].column = ct.charnr;
-    dst[i].word = ct.wordnr;
-    dst[i].bits = uint32_t(ct.do_break) | uint32_t(ct.is_overflow) << 1 |
-                  uint32_t(ct.is_wrap) << 2 | uint32_t(ct.is_smallcaps) << 3;
-  }
-}
-
-static void chars_from_blood(const Span<BloodChar> src, MutableSpan<CharTrans> dst)
-{
-  for (const int64_t i : src.index_range()) {
-    CharTrans &ct = dst[i];
-    ct.offset = {src[i].x, src[i].y};
-    ct.rotate = src[i].rotate;
-    ct.linenr = src[i].line;
-    ct.charnr = src[i].column;
-    ct.wordnr = src[i].word;
-    ct.do_break = src[i].bits & 1;
-    ct.is_overflow = (src[i].bits >> 1) & 1;
-    ct.is_wrap = (src[i].bits >> 2) & 1;
-    ct.is_smallcaps = (src[i].bits >> 3) & 1;
-  }
-}
 
 struct VFontToCurveIter {
   bool ok = true;
@@ -918,10 +891,9 @@ static bool vfont_to_curve(Object *ob,
 
   /* Calculate the offset of each char. */
   chartransdata = MEM_new_array_zeroed<CharTrans>(size_t(slen) + 1, "buildtext");
-  Array<BloodChar> blood_chars_buffer(int64_t(slen) + 1);
-  BloodChar *blood_chars = blood_chars_buffer.data();
-  MutableSpan<CharTrans> chars_span(chartransdata, int64_t(slen) + 1);
-  chars_to_blood(chars_span, blood_chars_buffer);
+  Array<BloodChar> chars_copy(chars_need_copy ? slen + 1 : 0, BloodChar{});
+  BloodChar *blood_chars = chars_need_copy ? chars_copy.data() :
+                                             reinterpret_cast<BloodChar *>(chartransdata);
   const size_t chars_num = size_t(slen) + 1;
 
   /* We assume the worst case: 1 character per line. */
@@ -967,7 +939,19 @@ static bool vfont_to_curve(Object *ob,
                                                  selections_num,
                                                  tb_bounds.data(),
                                                  size_t(tb_bounds.size()));
-  chars_from_blood(blood_chars_buffer, chars_span);
+  for (const int char_i : chars_copy.index_range()) {
+    const BloodChar &src = chars_copy[char_i];
+    CharTrans &dst = chartransdata[char_i];
+    dst.offset = float2(src.x, src.y);
+    dst.rotate = src.rotate;
+    dst.linenr = src.line;
+    dst.charnr = src.column;
+    dst.wordnr = src.word;
+    dst.do_break = (src.bits & 1) != 0;
+    dst.is_overflow = (src.bits & 2) != 0;
+    dst.is_wrap = (src.bits & 4) != 0;
+    dst.is_smallcaps = (src.bits & 8) != 0;
+  }
 
   if (ef && selboxes) {
     /* Set combined style flags for the selected string. Start with all styles then
@@ -1105,8 +1089,12 @@ static bool vfont_to_curve(Object *ob,
     }
   }
 
-  /* Text on a curve moved the characters. */
-  chars_to_blood(chars_span, blood_chars_buffer);
+  /* Text on a curve was moved. */
+  for (const int char_i : chars_copy.index_range()) {
+    chars_copy[char_i].x = chartransdata[char_i].offset.x;
+    chars_copy[char_i].y = chartransdata[char_i].offset.y;
+    chars_copy[char_i].rotate = chartransdata[char_i].rotate;
+  }
 
   if (selboxes) {
     bld_vfont_place_selection(
