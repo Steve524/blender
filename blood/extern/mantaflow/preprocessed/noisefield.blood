@@ -1,0 +1,190 @@
+// SPDX-FileCopyrightText: 2011 Tobias Pfaff, Nils Thuerey
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// port-of: extern/mantaflow/preprocessed/noisefield.cpp@bf4a5952d028442b8cacb9fd7b8eb9a0ee1c5c86
+// port-uses: extern/mantaflow/preprocessed/noisefield.h@6ed8ac0012d6ff4c1331ce8f733e8ebef435caaf
+
+// Wavelet noise, for the Mantaflow solver.
+//
+// noisefield.shim.cc has the class, which makes the random numbers and calls these functions.
+
+namespace blender.manta_noisefield
+
+const DOWN: [f32; 32] = [
+    0.000334, -0.001528, 0.000410, 0.003545, -0.000938, -0.008233, 0.002172, 0.019120
+    -0.005040, -0.044412, 0.011655, 0.103311, -0.025936, -0.243780, 0.033979, 0.655340
+    0.655340, 0.033979, -0.243780, -0.025936, 0.103311, 0.011655, -0.044412, -0.005040
+    0.019120, 0.002172, -0.008233, -0.000938, 0.003546, 0.000410, -0.001528, 0.000334
+]
+
+/// `_pCoeffs`, times 0.5.
+const UP: [f64; 4] = [0.125, 0.375, 0.375, 0.125]
+
+/// Lines of numbers in a grid: how many numbers there are on a line, the distance between them, and how many lines
+/// are next to each other.
+@derive(Copy)
+struct Lines {
+    size: i32
+    step: u64
+    width: u64
+    /// Whether the lines start again at their end. If not, the last number goes on.
+    is_periodic: bool
+}
+
+/// The place on a line for `i`, which can be off the end.
+@inline(always)
+fn Lines.place(l: Lines, i: i32, size: i32) -> u64 {
+    if l.is_periodic {
+        let m = i % size
+        return (if m < 0 { m + size } else { m }).to_u64()
+    }
+    (if i < 0 { 0 } else if i > size - 1 { size - 1 } else { i }).to_u64()
+}
+
+/// Makes lines half as long.
+fn downsample(l: Lines, from: [f32], mut to: [f32], start: u64) {
+    for i in 0..l.size / 2 {
+        let out = start + i.to_u64() * l.step
+        for x in 0..l.width {
+            to[out + x] = 0.0
+        }
+        for n in 0..32 {
+            let c = start + l.place(2 * i - 16 + n.to_i32(), l.size) * l.step
+            add_scaled(mut to[out..out + l.width], from[c..c + l.width], DOWN[n])
+        }
+    }
+}
+
+@inline(always)
+fn add_scaled(mut out: [f32], from: [f32], f: f32) {
+    for i in 0..out.len() {
+        out[i] = out[i] + f * from[i]
+    }
+}
+
+/// Makes lines twice as long.
+fn upsample(l: Lines, from: [f32], mut to: [f32], start: u64) {
+    for i in 0..l.size {
+        let out = start + i.to_u64() * l.step
+        for x in 0..l.width {
+            to[out + x] = 0.0
+        }
+        for n in 0..4 {
+            let c = start + l.place(i / 2 - 1 + n.to_i32(), l.size / 2) * l.step
+            add_scaled_rounded(mut to[out..out + l.width], from[c..c + l.width], UP[n])
+        }
+    }
+}
+
+/// C++ adds these with double, and rounds each sum.
+@inline(always)
+fn add_scaled_rounded(mut out: [f32], from: [f32], f: f64) {
+    for i in 0..out.len() {
+        out[i] = (out[i].to_f64() + f * from[i].to_f64()).to_f32()
+    }
+}
+
+/// `downsample` and `upsample` for a single line of numbers that are next to each other.
+fn smooth_line(l: Lines, from: [f32], mut half: [f32], mut to: [f32]) {
+    for i in 0..l.size / 2 {
+        let first = 2 * i - 16
+        let sum: f32 = 0.0
+        if first >= 0 && first + 32 <= l.size {
+            let near = from[first.to_u64()..first.to_u64() + 32]
+            for n in 0..32 {
+                sum += DOWN[n] * near[n]
+            }
+        } else {
+            for n in 0..32 {
+                sum += DOWN[n] * from[l.place(first + n.to_i32(), l.size)]
+            }
+        }
+        half[i.to_u64()] = sum
+    }
+    let size = l.size / 2
+    for i in 0..l.size {
+        let first = i / 2 - 1
+        let sum: f32 = 0.0
+        for n in 0..4 {
+            let x = half[l.place(first + n.to_i32(), size)]
+            sum = (sum.to_f64() + UP[n] * x.to_f64()).to_f32()
+        }
+        to[i.to_u64()] = sum
+    }
+}
+
+/// Finds the part of the numbers without small details. The result is in `smooth`. `half` is only room for it.
+fn remove_details(
+    from: [f32], mut half: [f32], mut smooth: [f32], x: i32, y: i32, z: i32, is_3d: bool, is_periodic: bool
+) {
+    let row = x.to_u64()
+    let slab = row * y.to_u64()
+    let on_x = Lines { size: x, step: 1, width: 1, is_periodic }
+    for n in 0..y.to_u64() * z.to_u64() {
+        let start = n * row
+        smooth_line(on_x, from[start..start + row], mut half[start..start + row], mut smooth[start..start + row])
+    }
+    let on_y = Lines { size: y, step: row, width: row, is_periodic }
+    for n in 0..z.to_u64() {
+        downsample(on_y, smooth, mut half, n * slab)
+        upsample(on_y, half, mut smooth, n * slab)
+    }
+    if is_3d {
+        // One row at a time, so that the numbers stay in the cache.
+        let on_z = Lines { size: z, step: slab, width: row, is_periodic }
+        for n in 0..y.to_u64() {
+            downsample(on_z, smooth, mut half, n * row)
+            upsample(on_z, half, mut smooth, n * row)
+        }
+    }
+}
+
+/// Turns random numbers into a tile of noise with 128 cells on each side. `half` and `smooth` are room for as many.
+@export("bld_noisefield_make_tile")
+pub fn make_tile(mut noise: [f32], mut half: [f32], mut smooth: [f32]) {
+    remove_details(noise, mut half, mut smooth, 128, 128, 128, true, true)
+    for i in 0..noise.len() {
+        noise[i] = noise[i] - smooth[i]
+    }
+    // Adds the noise again from another place, because even and odd cells are different. C++ swaps x and z here.
+    let i: u64 = 0
+    for x in 0..128 {
+        for y in 0..128 {
+            for z in 0..128 {
+                half[i] = noise[((x + 65) & 127) + ((y + 65) & 127) * 128 + ((z + 65) & 127) * 16384]
+                i += 1
+            }
+        }
+    }
+    for n in 0..noise.len() {
+        noise[n] = noise[n] + half[n]
+    }
+}
+
+/// Finds how much small detail there is around each cell. The cells at the border keep their value.
+@export("bld_noisefield_find_details")
+pub fn find_details(s: blender.manta.Size, mut values: [f32], mut half: [f32], mut smooth: [f32]) {
+    remove_details(values, mut half, mut smooth, s.x, s.y, s.z, s.is_3d(), false)
+    for i in 0..values.len() {
+        half[i] = (values[i] - smooth[i]).abs().sqrt()
+    }
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    let first_z: i32 = if s.is_3d() { 1 } else { 0 }
+    let end_z: i32 = if s.is_3d() { s.z - 1 } else { 1 }
+    let factor: f32 = if s.is_3d() { 1.0 / 6.0 } else { 0.25 }
+    for k in first_z..end_z {
+        for j in 1..s.y - 1 {
+            for i in 1..s.x - 1 {
+                let at = s.index(i, j, k)
+                let sum = half[at - 1] + half[at + 1]
+                sum += half[at - row] + half[at + row]
+                if s.is_3d() {
+                    sum += half[at - slab] + half[at + slab]
+                }
+                values[at] = sum * factor
+            }
+        }
+    }
+}

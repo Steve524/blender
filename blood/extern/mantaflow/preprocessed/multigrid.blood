@@ -1,0 +1,811 @@
+// SPDX-FileCopyrightText: 2011 Tobias Pfaff, Nils Thuerey
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// port-of: extern/mantaflow/preprocessed/multigrid.cpp@9e35c6f93686b6603b417c4b5bbb8e437ea45399
+// port-uses: extern/mantaflow/preprocessed/multigrid.h@12cc4d9abce4a3beb1d6a21e34e20131cf4e2acd
+
+// Solves the pressure equation on grids that get coarser and coarser, for the Mantaflow solver.
+//
+// Level 0 is the grid of the simulation. Its matrix has 4 numbers for each cell (3 in 2D): for the cell itself, and for
+// the next cell on each axis. The other levels have 14 (5 in 2D): for the cell and for the half of the 26 cells around
+// it that comes after it. The other half has the same numbers as the cells there.
+//
+// multigrid.shim.cc has the class. It calls the functions with `begin` and `count` from several threads.
+
+namespace blender.manta_multigrid
+
+/// `GridMg::VertexType`.
+const INACTIVE: u8 = 0
+const ACTIVE: u8 = 1
+const TRIVIAL: u8 = 2
+const REMOVED: u8 = 3
+const ZERO: u8 = 4
+const FREE: u8 = 5
+
+/// One level: its size, and how many numbers the matrix has for each cell.
+@repr(C)
+@derive(Copy)
+pub struct Level {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub numbers: i32
+    pub is_3d: bool
+    pub is_base: bool
+}
+
+@derive(Copy)
+struct Cell {
+    x: i32
+    y: i32
+    z: i32
+}
+
+@inline(always)
+fn Level.cell(l: Level, at: u64) -> Cell {
+    let i = at.to_i32()
+    Cell { x: i % l.x, y: i / l.x % l.y, z: i / (l.x * l.y) }
+}
+
+/// The cell with the next index.
+@inline(always)
+fn Level.after(l: Level, c: Cell) -> Cell {
+    if c.x + 1 < l.x {
+        Cell { x: c.x + 1, y: c.y, z: c.z }
+    } else if c.y + 1 < l.y {
+        Cell { x: 0, y: c.y + 1, z: c.z }
+    } else {
+        Cell { x: 0, y: 0, z: c.z + 1 }
+    }
+}
+
+@inline(always)
+fn Level.index(l: Level, x: i32, y: i32, z: i32) -> u64 { (x + l.x * (y + l.y * z)).to_u64() }
+
+@inline(always)
+fn Level.has(l: Level, x: i32, y: i32, z: i32) -> bool {
+    x >= 0 && y >= 0 && z >= 0 && x < l.x && y < l.y && z < l.z
+}
+
+@inline(always)
+fn larger(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+
+@inline(always)
+fn smaller(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+
+/// The weight between a cell and the ones it belongs to on the next level: half for each odd place.
+@inline(always)
+fn weight(x: i32, y: i32, z: i32) -> f32 { 1.0 / (1 << ((x & 1) + (y & 1) + (z & 1))).to_f32() }
+
+// -----------------------------------------------------------------------------
+// The base level.
+
+/// Copies the matrix from separate grids. `next_z` is empty in 2D.
+@export("bld_multigrid_copy_matrix")
+pub fn copy_matrix(
+    begin: u64, count: u64, mut matrix: [f32], diagonal: [f32], next_x: [f32], next_y: [f32], next_z: [f32]
+) {
+    let numbers: u64 = if next_z.len() > 0 { 4 } else { 3 }
+    for at in begin..begin + count {
+        let i = at * numbers
+        matrix[i] = diagonal[at]
+        matrix[i + 1] = next_x[at]
+        matrix[i + 2] = next_y[at]
+        if numbers == 4 {
+            matrix[i + 3] = next_z[at]
+        }
+    }
+}
+
+/// Finds the cells that have an equation. Scales down the ones that only say what the value is. Returns 1 if the
+/// numbers of any equation don't add up to 0, plus 2 if any was scaled.
+@export("bld_multigrid_activate")
+pub fn activate(l: Level, begin: u64, count: u64, mut kinds: [u8], mut matrix: [f32], scale: f32) -> i32 {
+    let numbers = l.numbers.to_u64()
+    let row = l.x.to_u64()
+    let slab = row * l.y.to_u64()
+    let found: i32 = 0
+    let c = l.cell(begin)
+    for at in begin..begin + count {
+        let i = at * numbers
+        let own = matrix[i]
+        if own == 0.0 {
+            kinds[at] = INACTIVE
+        } else {
+            let zero: f32 = 0.0
+            let a = [
+                own
+                matrix[i + 1]
+                matrix[i + 2]
+                if l.is_3d { matrix[i + 3] } else { zero }
+                if c.x != 0 { matrix[(at - 1) * numbers + 1] } else { zero }
+                if c.y != 0 { matrix[(at - row) * numbers + 2] } else { zero }
+                if c.z != 0 && l.is_3d { matrix[(at - slab) * numbers + 3] } else { zero }
+            ]
+            let sum: f32 = 0.0
+            let most: f32 = 0.0
+            let is_trivial = own == 1.0
+            for n in 0..7 {
+                sum += a[n]
+                let size = a[n].abs()
+                if most < size {
+                    most = size
+                }
+                if n > 0 && !(a[n] == 0.0) {
+                    is_trivial = false
+                }
+            }
+            if (sum / most).abs() > 1e-6 {
+                found = found | 1
+            }
+            if is_trivial {
+                kinds[at] = TRIVIAL
+                matrix[i] = own * scale
+                found = found | 2
+            } else {
+                kinds[at] = ACTIVE
+            }
+        }
+        c = l.after(c)
+    }
+    found
+}
+
+/// Copies the right side of the equations.
+@export("bld_multigrid_set_rhs")
+pub fn set_rhs(mut b: [f32], rhs: [f32], kinds: [u8], scale: f32) {
+    for i in 0..b.len() {
+        b[i] = if kinds[i] == TRIVIAL { rhs[i] * scale } else { rhs[i] }
+    }
+}
+
+@export("bld_multigrid_add")
+pub fn add(mut x: [f32], other: [f32]) {
+    for i in 0..x.len() {
+        x[i] = x[i] + other[i]
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Choosing the cells of a coarser level.
+
+/// Numbers with a key, in one list for each key. The first entries are the starts of the lists.
+@derive(Copy)
+struct Heap {
+    keys: i32
+    size: i32
+    least: i32
+}
+
+const NONE: i32 = -1
+
+/// Finds the first list with something in it, from the last known one on.
+@inline(always)
+fn Heap.search(h: Heap, next: [i32]) -> i32 {
+    let least = h.least
+    while least < h.keys && next[least.to_u64()] == NONE {
+        least += 1
+    }
+    least
+}
+
+@inline(always)
+fn Heap.unlink(h: Heap, entry: i32, mut key: [i32], mut last: [i32], mut next: [i32]) -> Heap {
+    let e = entry.to_u64()
+    let before = last[e]
+    let after = next[e]
+    next[before.to_u64()] = after
+    if after != NONE {
+        last[after.to_u64()] = before
+    }
+    let result = h
+    if key[e] == h.least {
+        result.least = if h.size == 1 { NONE } else { h.search(next) }
+    }
+    result.size -= 1
+    key[e] = NONE
+    last[e] = NONE
+    next[e] = NONE
+    result
+}
+
+@inline(always)
+fn Heap.insert(h: Heap, entry: i32, k: i32, mut key: [i32], mut last: [i32], mut next: [i32]) -> Heap {
+    let e = entry.to_u64()
+    let first = next[k.to_u64()]
+    key[e] = k
+    next[k.to_u64()] = entry
+    last[e] = k
+    next[e] = first
+    if first != NONE {
+        last[first.to_u64()] = entry
+    }
+    Heap { keys: h.keys, size: h.size + 1, least: if h.least == NONE || k < h.least { k } else { h.least } }
+}
+
+/// Finds the cells to use on a coarser level. Every cell of the finer one needs at least one. It starts with the cells
+/// that have the fewest left to choose from. `key`, `last` and `next` have room for all cells of the finer level and 9
+/// more, and are -1.
+@export("bld_multigrid_choose_cells")
+pub fn choose_cells(
+    fine: Level, coarse: Level, fine_kinds: [u8], mut kinds: [u8], mut key: [i32], mut last: [i32], mut next: [i32]
+) {
+    for i in 0..kinds.len() {
+        kinds[i] = FREE
+    }
+    let keys: i32 = if fine.is_3d { 9 } else { 5 }
+    let h = Heap { keys, size: 0, least: NONE }
+    let c = fine.cell(0)
+    for at in 0..fine_kinds.len() {
+        if fine_kinds[at] != INACTIVE {
+            let choices = 1 << ((c.x & 1) + (c.y & 1) + (c.z & 1))
+            h = h.insert(keys + at.to_i32(), choices, mut key, mut last, mut next)
+        }
+        c = fine.after(c)
+    }
+    while h.size > 0 {
+        let entry = next[h.least.to_u64()]
+        h = h.unlink(entry, mut key, mut last, mut next)
+        let v = fine.cell((entry - keys).to_u64())
+        let is_done = false
+        for z in v.z / 2..(v.z + 1) / 2 + 1 {
+            for y in v.y / 2..(v.y + 1) / 2 + 1 {
+                for x in v.x / 2..(v.x + 1) / 2 + 1 {
+                    let i = coarse.index(x, y, z)
+                    if kinds[i] != FREE {
+                        continue
+                    }
+                    kinds[i] = if is_done { REMOVED } else { ZERO }
+                    is_done = true
+                    h = h.take_choice(fine, x, y, z, mut key, mut last, mut next)
+                }
+            }
+        }
+    }
+    for i in 0..kinds.len() {
+        let kind = kinds[i]
+        if kind == ZERO {
+            kinds[i] = ACTIVE
+        } else if kind == FREE || kind == REMOVED {
+            kinds[i] = INACTIVE
+        }
+    }
+}
+
+/// A coarse cell isn't free anymore, so the fine cells around it have one choice less.
+fn Heap.take_choice(
+    h: Heap, fine: Level, x: i32, y: i32, z: i32, mut key: [i32], mut last: [i32], mut next: [i32]
+) -> Heap {
+    let result = h
+    for k in larger(0, z * 2 - 1)..smaller(fine.z - 1, z * 2 + 1) + 1 {
+        for j in larger(0, y * 2 - 1)..smaller(fine.y - 1, y * 2 + 1) + 1 {
+            for i in larger(0, x * 2 - 1)..smaller(fine.x - 1, x * 2 + 1) + 1 {
+                let entry = h.keys + fine.index(i, j, k).to_i32()
+                let choices = key[entry.to_u64()]
+                if choices == NONE {
+                    continue
+                }
+                result = result.unlink(entry, mut key, mut last, mut next)
+                if choices > 1 {
+                    result = result.insert(entry, choices - 1, mut key, mut last, mut next)
+                }
+            }
+        }
+    }
+    result
+}
+
+// -----------------------------------------------------------------------------
+// The matrix of a coarser level.
+
+/// `GridMg::CoarseningPath`: a way from a coarse cell to another one, through two fine cells.
+@repr(C)
+@derive(Copy)
+pub struct Path {
+    ux: i32
+    uy: i32
+    uz: i32
+    wx: i32
+    wy: i32
+    wz: i32
+    nx: i32
+    ny: i32
+    nz: i32
+    coarse_number: i32
+    fine_number: i32
+    first_weight: f32
+    second_weight: f32
+    is_at_first: bool
+}
+
+/// A path as distances between indices, for cells that are not at the border.
+@repr(C)
+@derive(Copy)
+pub struct Step {
+    coarse: i32
+    first: i32
+    second: i32
+    from: i32
+}
+
+/// Prepares the paths for the sizes of two levels.
+@export("bld_multigrid_prepare_paths")
+pub fn prepare_paths(fine: Level, coarse: Level, paths: [Path], mut steps: [Step]) {
+    for i in 0..paths.len() {
+        let p = paths[i]
+        let first = p.ux + fine.x * (p.uy + fine.y * p.uz)
+        let second = p.wx + fine.x * (p.wy + fine.y * p.wz)
+        steps[i] = Step {
+            coarse: p.nx + coarse.x * (p.ny + coarse.y * p.nz)
+            first
+            second
+            from: (if p.is_at_first { first } else { second }) * fine.numbers + p.fine_number
+        }
+    }
+}
+
+/// Whether all paths from a cell stay in both grids.
+@inline(always)
+fn is_inner(v: i32, coarse: i32, fine: i32) -> bool { v >= 1 && v < coarse - 1 && v * 2 + 2 < fine }
+
+/// Builds the matrix of level 1 from the base level.
+@export("bld_multigrid_coarsen_base")
+pub fn coarsen_base(
+    fine: Level, coarse: Level, begin: u64, count: u64, fine_kinds: [u8], kinds: [u8], fine_matrix: [f32]
+    mut matrix: [f32], paths: [Path], steps: [Step]
+) {
+    let numbers = coarse.numbers.to_u64()
+    let fine_numbers = fine.numbers.to_u64()
+    let c = coarse.cell(begin)
+    for at in begin..begin + count {
+        let v = c
+        c = coarse.after(c)
+        if kinds[at] == INACTIVE {
+            continue
+        }
+        for i in 0..numbers {
+            matrix[at * numbers + i] = 0.0
+        }
+        if is_inner(v.x, coarse.x, fine.x) && is_inner(v.y, coarse.y, fine.y)
+            && (!coarse.is_3d || is_inner(v.z, coarse.z, fine.z)) {
+            let own = at.to_i32()
+            let twice = fine.index(v.x * 2, v.y * 2, v.z * 2).to_i32()
+            for i in 0..paths.len() {
+                let t = steps[i]
+                if kinds[(own + t.coarse).to_u64()] == INACTIVE || fine_kinds[(twice + t.first).to_u64()] == INACTIVE
+                    || fine_kinds[(twice + t.second).to_u64()] == INACTIVE {
+                    continue
+                }
+                let p = paths[i]
+                let to = at * numbers + p.coarse_number.to_u64()
+                let from = (twice * fine.numbers + t.from).to_u64()
+                matrix[to] = matrix[to] + p.first_weight * fine_matrix[from] * p.second_weight
+            }
+            continue
+        }
+        for p in paths {
+            let nx = v.x + p.nx
+            let ny = v.y + p.ny
+            let nz = v.z + p.nz
+            if !coarse.has(nx, ny, nz) || kinds[coarse.index(nx, ny, nz)] == INACTIVE {
+                continue
+            }
+            let ux = v.x * 2 + p.ux
+            let uy = v.y * 2 + p.uy
+            let uz = v.z * 2 + p.uz
+            if !fine.has(ux, uy, uz) {
+                continue
+            }
+            let u = fine.index(ux, uy, uz)
+            let wx = v.x * 2 + p.wx
+            let wy = v.y * 2 + p.wy
+            let wz = v.z * 2 + p.wz
+            if fine_kinds[u] == INACTIVE || !fine.has(wx, wy, wz) {
+                continue
+            }
+            let w = fine.index(wx, wy, wz)
+            if fine_kinds[w] == INACTIVE {
+                continue
+            }
+            let from = (if p.is_at_first { u } else { w }) * fine_numbers + p.fine_number.to_u64()
+            let to = at * numbers + p.coarse_number.to_u64()
+            matrix[to] = matrix[to] + p.first_weight * fine_matrix[from] * p.second_weight
+        }
+    }
+}
+
+/// Builds the matrix of a level from the one before it, for levels from 2 on.
+@export("bld_multigrid_coarsen")
+pub fn coarsen(
+    fine: Level, coarse: Level, begin: u64, count: u64, fine_kinds: [u8], kinds: [u8], fine_matrix: [f32]
+    mut matrix: [f32]
+) {
+    let numbers = coarse.numbers.to_u64()
+    let half = coarse.numbers - 1
+    let mid_z: i32 = if coarse.is_3d { 1 } else { 0 }
+    let c = coarse.cell(begin)
+    for at in begin..begin + count {
+        let v = c
+        c = coarse.after(c)
+        if kinds[at] == INACTIVE {
+            continue
+        }
+        for i in 0..numbers {
+            matrix[at * numbers + i] = 0.0
+        }
+        for uz in larger(0, v.z * 2 - 1)..smaller(fine.z - 1, v.z * 2 + 1) + 1 {
+            for uy in larger(0, v.y * 2 - 1)..smaller(fine.y - 1, v.y * 2 + 1) + 1 {
+                for ux in larger(0, v.x * 2 - 1)..smaller(fine.x - 1, v.x * 2 + 1) + 1 {
+                    let u = fine.index(ux, uy, uz)
+                    if fine_kinds[u] == INACTIVE {
+                        continue
+                    }
+                    let first_weight = weight(ux, uy, uz)
+                    for nz in (uz - 1) / 2..smaller(coarse.z - 1, (uz + 2) / 2) + 1 {
+                        for ny in (uy - 1) / 2..smaller(coarse.y - 1, (uy + 2) / 2) + 1 {
+                            for nx in (ux - 1) / 2..smaller(coarse.x - 1, (ux + 2) / 2) + 1 {
+                                let number = nx - v.x + 1 + 3 * (ny - v.y + 1) + 9 * (nz - v.z + mid_z)
+                                if number < half || kinds[coarse.index(nx, ny, nz)] == INACTIVE {
+                                    continue
+                                }
+                                let to = at * numbers + (number - half).to_u64()
+                                matrix[to] = add_ways(
+                                    fine, fine_kinds, fine_matrix, ux, uy, uz, nx, ny, nz, mid_z, first_weight
+                                    matrix[to]
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Adds all ways from the fine cell `u` to the coarse cell `n`, through one more fine cell.
+@inline(always)
+fn add_ways(
+    fine: Level, kinds: [u8], matrix: [f32], ux: i32, uy: i32, uz: i32, nx: i32, ny: i32, nz: i32, mid_z: i32
+    first_weight: f32, start: f32
+) -> f32 {
+    let numbers = fine.numbers.to_u64()
+    let half = fine.numbers - 1
+    let u = fine.index(ux, uy, uz)
+    let sum = start.clone()
+    for wz in larger(0, larger(uz - 1, nz * 2 - 1))..smaller(fine.z - 1, smaller(uz + 1, nz * 2 + 1)) + 1 {
+        for wy in larger(0, larger(uy - 1, ny * 2 - 1))..smaller(fine.y - 1, smaller(uy + 1, ny * 2 + 1)) + 1 {
+            for wx in larger(0, larger(ux - 1, nx * 2 - 1))..smaller(fine.x - 1, smaller(ux + 1, nx * 2 + 1)) + 1 {
+                let w = fine.index(wx, wy, wz)
+                if kinds[w] == INACTIVE {
+                    continue
+                }
+                let number = wx - ux + 1 + 3 * (wy - uy + 1) + 9 * (wz - uz + mid_z)
+                let from = if number <= half {
+                    w * numbers + (half - number).to_u64()
+                } else {
+                    u * numbers + (number - half).to_u64()
+                }
+                sum += first_weight * matrix[from] * weight(wx, wy, wz)
+            }
+        }
+    }
+    sum
+}
+
+// -----------------------------------------------------------------------------
+// The matrix times a vector, for one cell.
+
+/// How to continue a sum: the solver on the coarsest level adds with double, the rest subtracts with float.
+trait Number {
+    fn next(sum: Self, factor: f32, x: Self) -> Self
+}
+
+impl Number for f32 {
+    @inline(always)
+    fn next(sum: f32, factor: f32, x: f32) -> f32 { sum - factor * x }
+}
+
+impl Number for f64 {
+    @inline(always)
+    fn next(sum: f64, factor: f32, x: f64) -> f64 { sum + factor.to_f64() * x }
+}
+
+/// Continues a sum with the cells next to a cell on the base level.
+@inline(always)
+fn add_beside<T: Number + std.Copy>(l: Level, matrix: [f32], x: [T], at: u64, c: Cell, start: T) -> T {
+    let numbers = l.numbers.to_u64()
+    let row = l.x.to_u64()
+    let own = at * numbers
+    let sum = start.clone()
+    if c.x > 0 {
+        sum = Number.next<T>(sum, matrix[own - numbers + 1], x[at - 1])
+    }
+    if c.x < l.x - 1 {
+        sum = Number.next<T>(sum, matrix[own + 1], x[at + 1])
+    }
+    if c.y > 0 {
+        sum = Number.next<T>(sum, matrix[(at - row) * numbers + 2], x[at - row])
+    }
+    if c.y < l.y - 1 {
+        sum = Number.next<T>(sum, matrix[own + 2], x[at + row])
+    }
+    if l.is_3d {
+        let slab = row * l.y.to_u64()
+        if c.z > 0 {
+            sum = Number.next<T>(sum, matrix[(at - slab) * numbers + 3], x[at - slab])
+        }
+        if c.z < l.z - 1 {
+            sum = Number.next<T>(sum, matrix[own + 3], x[at + slab])
+        }
+    }
+    sum.clone()
+}
+
+/// Continues a sum with the 26 cells around a cell on another level, or 8 in 2D, and with the cell itself if
+/// `with_own`.
+@inline(always)
+fn add_around<T: Number + std.Copy>(
+    l: Level, kinds: [u8], matrix: [f32], x: [T], at: u64, c: Cell, start: T, with_own: bool
+) -> T {
+    let numbers = l.numbers.to_u64()
+    let half = numbers - 1
+    let sum = start.clone()
+    let reach: i32 = if l.is_3d { 1 } else { 0 }
+    let one: i32 = 1
+    let number: u64 = 0
+    for dz in -reach..reach + 1 {
+        for dy in -one..one + 1 {
+            if c.z + dz < 0 || c.z + dz >= l.z || c.y + dy < 0 || c.y + dy >= l.y {
+                number += 3
+                continue
+            }
+            let middle = l.index(c.x, c.y + dy, c.z + dz)
+            for dx in 0..3 {
+                let own_number = number
+                number += 1
+                if (dx == 0 && c.x == 0) || (dx == 2 && c.x == l.x - 1) || (own_number == half && !with_own) {
+                    continue
+                }
+                let n = middle + dx - 1
+                if kinds[n] == INACTIVE {
+                    continue
+                }
+                let from = if own_number <= half {
+                    n * numbers + half - own_number
+                } else {
+                    at * numbers + own_number - half
+                }
+                sum = Number.next<T>(sum, matrix[from], x[n])
+            }
+        }
+    }
+    sum.clone()
+}
+
+// -----------------------------------------------------------------------------
+// The steps of a cycle.
+
+/// Solves the equations of some cells for their own value. The cells are in blocks of 2 on each axis. Each bit of
+/// `corners` stands for a cell in a block. The cells of a call don't depend on each other.
+@export("bld_multigrid_smooth")
+pub fn smooth(
+    l: Level, begin: u64, count: u64, corners: i32, mut x: [f32], b: [f32], kinds: [u8], matrix: [f32]
+) {
+    let width = (l.x + 1) / 2
+    let depth = (l.y + 1) / 2
+    let numbers = l.numbers.to_u64()
+    let block = begin.to_i32()
+    let corners_num: i32 = 8
+    let end = (begin + count).to_i32()
+    while block < end {
+        // The part of a row of blocks.
+        let first = block % width
+        let last = smaller(width, first + end - block)
+        let by = block / width % depth
+        let bz = block / (width * depth)
+        block += last - first
+        for corner in 0..corners_num {
+            let y = by * 2 + (corner >> 1 & 1)
+            let z = bz * 2 + (corner >> 2)
+            if corners >> corner & 1 == 0 || y >= l.y || z >= l.z {
+                continue
+            }
+            for bx in first..last {
+                let c = Cell { x: bx * 2 + (corner & 1), y, z }
+                if c.x >= l.x {
+                    continue
+                }
+                let at = l.index(c.x, y, z)
+                if kinds[at] == INACTIVE {
+                    continue
+                }
+                let sum = if l.is_base {
+                    add_beside(l, matrix, x, at, c, b[at])
+                } else {
+                    add_around(l, kinds, matrix, x, at, c, b[at], false)
+                }
+                x[at] = sum / matrix[at * numbers]
+            }
+        }
+    }
+}
+
+/// Finds what is left of the right side.
+@export("bld_multigrid_residual")
+pub fn residual(
+    l: Level, begin: u64, count: u64, mut result: [f32], x: [f32], b: [f32], kinds: [u8], matrix: [f32]
+) {
+    let numbers = l.numbers.to_u64()
+    let c = l.cell(begin)
+    for at in begin..begin + count {
+        if kinds[at] != INACTIVE {
+            result[at] = if l.is_base {
+                add_beside(l, matrix, x, at, c, b[at]) - matrix[at * numbers] * x[at]
+            } else {
+                add_around(l, kinds, matrix, x, at, c, b[at], true)
+            }
+        }
+        c = l.after(c)
+    }
+}
+
+/// Adds the squares of the active cells to `start`.
+@export("bld_multigrid_sum_squares")
+pub fn sum_squares(values: [f32], kinds: [u8], start: f32) -> f32 {
+    let sum = start.clone()
+    for i in 0..values.len() {
+        if kinds[i] != INACTIVE {
+            sum += values[i] * values[i]
+        }
+    }
+    sum
+}
+
+/// Collects the values of a finer level.
+@export("bld_multigrid_restrict")
+pub fn restrict(
+    fine: Level, coarse: Level, begin: u64, count: u64, mut result: [f32], from: [f32], fine_kinds: [u8], kinds: [u8]
+) {
+    let next = coarse.cell(begin)
+    for at in begin..begin + count {
+        let v = next
+        next = coarse.after(next)
+        if kinds[at] == INACTIVE {
+            continue
+        }
+        let sum: f32 = 0.0
+        for z in larger(0, v.z * 2 - 1)..smaller(fine.z - 1, v.z * 2 + 1) + 1 {
+            for y in larger(0, v.y * 2 - 1)..smaller(fine.y - 1, v.y * 2 + 1) + 1 {
+                for x in larger(0, v.x * 2 - 1)..smaller(fine.x - 1, v.x * 2 + 1) + 1 {
+                    let i = fine.index(x, y, z)
+                    if fine_kinds[i] != INACTIVE {
+                        sum += weight(x, y, z) * from[i]
+                    }
+                }
+            }
+        }
+        result[at] = sum
+    }
+}
+
+/// Spreads the values of a coarser level.
+@export("bld_multigrid_interpolate")
+pub fn interpolate(
+    fine: Level, coarse: Level, begin: u64, count: u64, mut result: [f32], from: [f32], fine_kinds: [u8], kinds: [u8]
+) {
+    let next = fine.cell(begin)
+    for at in begin..begin + count {
+        let v = next
+        next = fine.after(next)
+        if fine_kinds[at] == INACTIVE {
+            continue
+        }
+        let sum: f32 = 0.0
+        for z in v.z / 2..(v.z + 1) / 2 + 1 {
+            for y in v.y / 2..(v.y + 1) / 2 + 1 {
+                for x in v.x / 2..(v.x + 1) / 2 + 1 {
+                    let i = coarse.index(x, y, z)
+                    if kinds[i] != INACTIVE {
+                        sum += from[i]
+                    }
+                }
+            }
+        }
+        result[at] = weight(v.x, v.y, v.z) * sum
+    }
+}
+
+// -----------------------------------------------------------------------------
+// The solver for the coarsest level.
+
+/// How a solve ended.
+@repr(C)
+@derive(Copy)
+pub struct Solved {
+    residual: f64
+    steps: i32
+}
+
+@inline(always)
+fn multiplied(l: Level, kinds: [u8], matrix: [f32], x: [f64], at: u64, c: Cell) -> f64 {
+    if l.is_base {
+        let zero: f64 = 0.0
+        add_beside(l, matrix, x, at, c, zero) + matrix[at * l.numbers.to_u64()].to_f64() * x[at]
+    } else {
+        let zero: f64 = 0.0
+        add_around(l, kinds, matrix, x, at, c, zero, true)
+    }
+}
+
+/// Solves the equations with conjugate gradients. The last four lists are room for the cells, and keep their numbers
+/// between calls.
+@export("bld_multigrid_solve")
+pub fn solve(
+    l: Level, mut result: [f32], b: [f32], kinds: [u8], matrix: [f32], accuracy: f32, mut z: [f64], mut p: [f64]
+    mut x: [f64], mut r: [f64]
+) -> Solved {
+    let numbers = l.numbers.to_u64()
+    let size = result.len()
+    let top: f64 = 0.0
+    let first: f64 = 0.0
+    for i in 0..size {
+        x[i] = result[i].to_f64()
+    }
+    let c = l.cell(0)
+    for i in 0..size {
+        if kinds[i] != INACTIVE {
+            let left = b[i].to_f64() - multiplied(l, kinds, matrix, x, i, c)
+            let scaled = left / matrix[i * numbers].to_f64()
+            r[i] = left
+            z[i] = scaled
+            p[i] = scaled
+            first += left * left
+            top += left * scaled
+        }
+        c = l.after(c)
+    }
+    first = first.sqrt()
+    let residual: f64 = -1.0
+    let steps: i32 = 0
+    while steps < 10000 && first > 1e-12 {
+        let bottom: f64 = 0.0
+        c = l.cell(0)
+        for i in 0..size {
+            if kinds[i] != INACTIVE {
+                let q = multiplied(l, kinds, matrix, p, i, c)
+                z[i] = q
+                bottom += p[i] * q
+            }
+            c = l.after(c)
+        }
+        let alpha = top / bottom
+        let new_top: f64 = 0.0
+        residual = 0.0
+        for i in 0..size {
+            if kinds[i] != INACTIVE {
+                x[i] = x[i] + alpha * p[i]
+                let left = r[i] - alpha * z[i]
+                r[i] = left
+                residual += left * left
+                let scaled = left / matrix[i * numbers].to_f64()
+                z[i] = scaled
+                new_top += left * scaled
+            }
+        }
+        residual = residual.sqrt()
+        if residual / first < accuracy.to_f64() {
+            break
+        }
+        let beta = new_top / top
+        top = new_top
+        for i in 0..size {
+            p[i] = z[i] + beta * p[i]
+        }
+        steps += 1
+    }
+    for i in 0..size {
+        result[i] = x[i].to_f32()
+    }
+    Solved { residual, steps }
+}

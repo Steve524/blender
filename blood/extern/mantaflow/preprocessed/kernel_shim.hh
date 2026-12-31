@@ -22,6 +22,8 @@
 
 namespace Manta {
 
+static_assert(sizeof(Real) == sizeof(float), "The Blood kernels only support single precision");
+
 /* Every slice is a pointer and a size. */
 
 inline size_t cells_num(const GridBase &grid)
@@ -265,7 +267,7 @@ struct CellReduce : public KernelBase {
 };
 
 /** Loops over all cells like #IndexKernel, and collects a result like #CellReduce. */
-struct IndexReduce : public KernelBase {
+struct IndexReduce {
   template<typename Result, typename Fn, typename Join> struct Body {
     const Result &start;
     const Fn &fn;
@@ -287,18 +289,22 @@ struct IndexReduce : public KernelBase {
     }
   };
 
-  IndexReduce(const GridBase &grid) : KernelBase(&grid, 0) {}
-
   /** `fn` gets the result so far, and returns the one with a part of the cells in it. */
+  template<typename Result, typename Fn, typename Join>
+  static Result run_num(
+      const char *name, const IndexInt num, const Result &start, const Fn &fn, const Join &join)
+  {
+    debMsg("Executing kernel " << name << " ", 3);
+    Body<Result, Fn, Join> body(start, fn, join);
+    tbb::parallel_reduce(tbb::blocked_range<IndexInt>(0, num), body);
+    return body.result;
+  }
+
   template<typename Result, typename Fn, typename Join>
   static Result run(
       const char *name, const GridBase &grid, const Result &start, const Fn &fn, const Join &join)
   {
-    const IndexReduce base(grid);
-    debMsg("Executing kernel " << name << " ", 3);
-    Body<Result, Fn, Join> body(start, fn, join);
-    tbb::parallel_reduce(tbb::blocked_range<IndexInt>(0, base.size), body);
-    return body.result;
+    return run_num(name, IndexInt(cells_num(grid)), start, fn, join);
   }
 };
 
