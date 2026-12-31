@@ -279,6 +279,44 @@ for mode, count in (('Bézier', 1), ('Poly', 1), ('Poly', 5)):
                      lambda t: fillet(t, mode, count, radius, limit, bezier), 14)
 
 
+def curve_like(tree, kind):
+    """A star, bent out of its plane, as this kind of curve."""
+    star = tree.node('GeometryNodeCurveStar', {"Points": 7, "Twist": 0.4}).outputs[0]
+    curve = tree.node('GeometryNodeSetPosition', {"Geometry": star, "Offset": tree.random('FLOAT_VECTOR')}).outputs[0]
+    return tree.node('GeometryNodeCurveSplineType', {"Curve": curve}, spline_type=kind).outputs[0]
+
+
+def spline_type(kind, other):
+    result = generate(lambda t: t.node(
+        'GeometryNodeCurveSplineType', {"Curve": curve_like(t, kind)}, spline_type=other).outputs[0], 14)
+    if (kind, other) == ('BEZIER', 'NURBS'):
+        # C++ keeps the handles without filling them in, so they are random.
+        for name in ("handle_left", "handle_right", "handle_type_left", "handle_type_right"):
+            result["curves"][0].pop(name, None)
+    return result
+
+
+KINDS = ('CATMULL_ROM', 'POLY', 'BEZIER', 'NURBS')
+for kind in KINDS:
+    for cuts in (1, 5):
+        case(f"subdivide_curve_{kind}_{cuts}", generate, lambda t: t.node('GeometryNodeSubdivideCurve', {
+            "Curve": curve_like(t, kind), "Cuts": cuts}).outputs[0], 14 * (cuts + 1))
+    for other in KINDS:
+        if other != kind:
+            case(f"spline_type_{kind}_{other}", spline_type, kind, other)
+
+
+def blur_curves(tree, data_type):
+    node = tree.node('GeometryNodeBlurAttribute', {
+        "Value": tree.random(data_type), "Iterations": 3, "Weight": 0.7}, data_type=data_type)
+    return tree.store(curve_like(tree, 'POLY'), "blurred", data_type, 'POINT',
+                      next(s for s in node.outputs if s.enabled))
+
+
+for data_type in ('FLOAT', 'INT', 'FLOAT_VECTOR'):
+    case(f"blur_curves_{data_type}", generate, lambda t: blur_curves(t, data_type), 14)
+
+
 def bevel(tree, shape, settings):
     if shape == "cone":
         mesh = mesh_node('Cone')(tree, {"Vertices": 7, "Radius Top": 0.4})
@@ -388,6 +426,10 @@ def solver(kind, collide):
     effect("pin", 'Blender.Constraint.PinPosition', {
         "selection": ('BOOLEAN', 'POINT', tree.some(0.2)), "position": ('FLOAT_VECTOR', 'POINT', vector()),
         "compliance": ('FLOAT', 'POINT', 1e-3)})
+    if kind == "curves":
+        effect("turn", 'Blender.Constraint.PinRotation', {
+            "selection": ('BOOLEAN', 'POINT', tree.some(0.2)), "rotation": ('QUATERNION', 'POINT', rotation),
+            "compliance": ('FLOAT', 'POINT', 1e-3)})
     effect("damping", 'Blender.Damping', {"linear": ('FLOAT', 'POINT', number(0.0, 3.0))})
     if collide:
         ball = tree.node('GeometryNodeMeshIcoSphere', {"Radius": 1.5, "Subdivisions": 3}).outputs[0]

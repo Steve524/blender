@@ -11,7 +11,9 @@ from pathlib import Path
 import bpy
 
 sys.path.append(str(Path(__file__).parent))
-from common import TMP, case, moved, noise_image, render, require, set_all, uniform
+from common import (
+    TMP, add_camera, case, moved, new_file, noise_image, pixels, primitive, render, require, set_all, uniform,
+    use_cycles)
 
 choice = random.choice
 WIDTH, HEIGHT = 96, 54
@@ -143,6 +145,56 @@ def transformed(method, is_float):
 for method in ('NEAREST', 'BILINEAR', 'CUBIC_BSPLINE', 'CUBIC_MITCHELL', 'BOX', 'AUTO'):
     for is_float in (False, True):
         case(f"transform_{method}_{is_float:d}", transformed, method, is_float)
+
+
+def adjusted(is_float, **settings):
+    strip = image_strip(1, is_float)
+    before = show()
+    set_all(strip, settings)
+    after = show()
+    require(moved(before, after))
+    return after
+
+
+for name, settings in {"saturation": dict(color_saturation=0.3),
+                       "multiply": dict(color_multiply=1.7, multiply_alpha=True),
+                       "deinterlace": dict(use_deinterlace=True),
+                       "flip": dict(use_flip_x=True, use_flip_y=True)}.items():
+    for is_float in (False, True):
+        case(f"{name}_{is_float:d}", adjusted, is_float, **settings)
+
+
+def stereo(mode, **settings):
+    """Two cameras in one picture. EXR files ignore this, so it saves a PNG."""
+    scene = bpy.context.scene
+    primitive("monkey")
+    bpy.ops.object.light_add(type='SUN', rotation=(0.6, 0.3, 0))
+    add_camera().data.stereo.interocular_distance = 1.5
+    use_cycles()
+    render(WIDTH, HEIGHT, use_sequencer=False)  # Sets the size too.
+    scene.render.use_multiview = True
+    output = scene.render.image_settings
+    result = []
+    for depth in ('8', '16'):
+        set_all(output, dict(file_format='PNG', color_depth=depth, views_format='STEREO_3D'))
+        for values in (dict(display_mode='ANAGLYPH', anaglyph_type='GREEN_MAGENTA'),
+                       dict(display_mode=mode) | settings):
+            set_all(output.stereo_3d_format, values)
+            scene.render.filepath = str(new_file("stereo.png"))
+            bpy.ops.render.render(write_still=True)
+            image = bpy.data.images.load(scene.render.filepath, check_existing=False)
+            result.append(pixels(image))
+            bpy.data.images.remove(image)
+        require(moved(result[-1], result[-2]))
+    return result
+
+
+for index, (mode, settings) in enumerate((
+        ('ANAGLYPH', dict(anaglyph_type='RED_CYAN')), ('ANAGLYPH', dict(anaglyph_type='YELLOW_BLUE')),
+        ('INTERLACE', dict(interlace_type='ROW_INTERLEAVED')),
+        ('INTERLACE', dict(interlace_type='CHECKERBOARD_INTERLEAVED')),
+        ('SIDEBYSIDE', {}), ('TOPBOTTOM', dict(use_squeezed_frame=True)))):
+    case(f"stereo_{mode}_{index}", stereo, mode, **settings)
 
 
 # --- Text strips ---
