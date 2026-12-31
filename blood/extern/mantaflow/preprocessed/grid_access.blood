@@ -230,6 +230,19 @@ pub fn length(v: Vec3) -> f32 {
     high * (1.0 + a * a + b * b).sqrt()
 }
 
+/// The length of a vector, but exactly 0 or 1 if it is close to that.
+@inline(always)
+pub fn norm(v: Vec3) -> f32 {
+    let l = length(v)
+    if l <= EPSILON {
+        0.0
+    } else if (l.to_f64() - 1.0).abs() < EPSILON.to_f64() {
+        1.0
+    } else {
+        l
+    }
+}
+
 @inline(always)
 pub fn normalized(v: Vec3) -> Vec3 {
     let l = length(v)
@@ -345,41 +358,55 @@ pub fn around(s: Size, p: Vec3) -> Around {
 
 @inline(always)
 pub fn Around.of<T: Value + std.Copy>(w: Around, data: [T]) -> T {
-    let a = w.at
-    let b = w.at + w.slab
     let y = w.row
-    let near = data[a].times(w.y.a).plus(data[a + y].times(w.y.b)).times(w.x.a)
-        .plus(data[a + 1].times(w.y.a).plus(data[a + 1 + y].times(w.y.b)).times(w.x.b))
-    let far = data[b].times(w.y.a).plus(data[b + y].times(w.y.b)).times(w.x.a)
-        .plus(data[b + 1].times(w.y.a).plus(data[b + 1 + y].times(w.y.b)).times(w.x.b))
+    let a = data[w.at..w.at + y + 2]
+    let b = data[w.at + w.slab..w.at + w.slab + y + 2]
+    let near = a[0].times(w.y.a).plus(a[y].times(w.y.b)).times(w.x.a)
+        .plus(a[1].times(w.y.a).plus(a[y + 1].times(w.y.b)).times(w.x.b))
+    let far = b[0].times(w.y.a).plus(b[y].times(w.y.b)).times(w.x.a)
+        .plus(b[1].times(w.y.a).plus(b[y + 1].times(w.y.b)).times(w.x.b))
     near.times(w.z.a).plus(far.times(w.z.b))
 }
 
 /// Reads one component of the vectors.
 @inline(always)
 pub fn Around.component<A: Axis>(w: Around, d: [Vec3]) -> f32 {
-    let a = w.at
-    let b = w.at + w.slab
     let y = w.row
-    let near = (A.of(d[a]) * w.y.a + A.of(d[a + y]) * w.y.b) * w.x.a
-        + (A.of(d[a + 1]) * w.y.a + A.of(d[a + 1 + y]) * w.y.b) * w.x.b
-    let far = (A.of(d[b]) * w.y.a + A.of(d[b + y]) * w.y.b) * w.x.a
-        + (A.of(d[b + 1]) * w.y.a + A.of(d[b + 1 + y]) * w.y.b) * w.x.b
+    let a = d[w.at..w.at + y + 2]
+    let b = d[w.at + w.slab..w.at + w.slab + y + 2]
+    let near = (A.of(a[0]) * w.y.a + A.of(a[y]) * w.y.b) * w.x.a + (A.of(a[1]) * w.y.a + A.of(a[y + 1]) * w.y.b) * w.x.b
+    let far = (A.of(b[0]) * w.y.a + A.of(b[y]) * w.y.b) * w.x.a + (A.of(b[1]) * w.y.a + A.of(b[y + 1]) * w.y.b) * w.x.b
     near * w.z.a + far * w.z.b
+}
+
+/// The cells around a position in a MAC grid, for each component of the velocity.
+@derive(Copy)
+pub struct MacAround {
+    x: Around
+    y: Around
+    z: Around
+}
+
+@inline(always)
+pub fn around_mac(s: Size, p: Vec3) -> MacAround {
+    let x = Lerp.new(p.x - 0.5, s.x)
+    let y = Lerp.new(p.y - 0.5, s.y)
+    let z = Lerp.new(p.z - 0.5, s.z)
+    MacAround {
+        x: Around.new(s, Lerp.new(p.x, s.x), y, z)
+        y: Around.new(s, x, Lerp.new(p.y, s.y), z)
+        z: Around.new(s, x, y, Lerp.new(p.z, s.z))
+    }
+}
+
+@inline(always)
+pub fn MacAround.of(w: MacAround, vel: [Vec3]) -> Vec3 {
+    vec3(w.x.component<X>(vel), w.y.component<Y>(vel), w.z.component<Z>(vel))
 }
 
 /// The velocity at a position in a MAC grid.
 @inline(always)
-pub fn interpolate_mac(vel: [Vec3], s: Size, p: Vec3) -> Vec3 {
-    let x = Lerp.new(p.x - 0.5, s.x)
-    let y = Lerp.new(p.y - 0.5, s.y)
-    let z = Lerp.new(p.z - 0.5, s.z)
-    vec3(
-        Around.new(s, Lerp.new(p.x, s.x), y, z).component<X>(vel)
-        Around.new(s, x, Lerp.new(p.y, s.y), z).component<Y>(vel)
-        Around.new(s, x, y, Lerp.new(p.z, s.z)).component<Z>(vel)
-    )
-}
+pub fn interpolate_mac(vel: [Vec3], s: Size, p: Vec3) -> Vec3 { around_mac(s, p).of(vel) }
 
 @inline(always)
 fn cubic_row<T: Value + std.Copy>(data: [T], at: u64, t: f32) -> T {
@@ -435,3 +462,33 @@ pub fn cubic_component<A: Axis>(s: Size, src: [Vec3], p: Vec3) -> f32 {
     let shift = A.unit()
     A.of(interpolate_cubic(src, s, vec3(p.x + 0.5 * shift.x, p.y + 0.5 * shift.y, p.z + 0.5 * shift.z)))
 }
+
+// -----------------------------------------------------------------------------
+// Particles.
+
+/// `BasicParticleData`.
+@repr(C)
+@derive(Copy)
+pub struct Particle {
+    pub pos: Vec3
+    pub flag: i32
+}
+
+/// The flag of particles that will be deleted.
+pub const DELETED: i32 = 1024
+
+/// Whether to use a particle. `kinds` can be empty. If not, particles with a kind in `exclude` are left out.
+@inline(always)
+pub fn is_used(particles: [Particle], kinds: [i32], exclude: i32, at: u64) -> bool {
+    particles[at].flag & DELETED == 0 && (kinds.len() == 0 || kinds[at] & exclude == 0)
+}
+
+/// Whether a position is in the grid. In 2D, `z` is from 0 to 1.
+@inline(always)
+pub fn Size.has(s: Size, p: Vec3) -> bool {
+    p.x >= 0.0 && p.y >= 0.0 && p.z >= 0.0 && p.x < s.x.to_f32() && p.y < s.y.to_f32() && p.z < s.z.to_f32()
+}
+
+/// The index of the cell at a position that is in the grid.
+@inline(always)
+pub fn Size.cell_at(s: Size, p: Vec3) -> u64 { s.index(p.x.to_i32(), p.y.to_i32(), p.z.to_i32()) }

@@ -12,6 +12,7 @@
 
 #include "grid.h"
 #include "kernel.h"
+#include "particle.h"
 
 #include "blender_blood.h"
 
@@ -48,6 +49,29 @@ template<typename T> const typename BloodType<T>::type *blood_data(const Grid<T>
 /** The cells that a part of an #IndexKernel is for. */
 #define PART(grid) (blood_data(grid) + begin), num
 #define PART_OR_NONE(grid) ((grid) ? blood_data(*(grid)) + begin : nullptr), ((grid) ? num : 0)
+
+inline const blender_manta_Particle *blood_particles(const BasicParticleSystem &parts)
+{
+  static_assert(sizeof(BasicParticleData) == sizeof(blender_manta_Particle));
+  return parts.size() ? reinterpret_cast<const blender_manta_Particle *>(&parts[0]) : nullptr;
+}
+template<typename T> typename BloodType<T>::type *blood_values(ParticleDataImpl<T> &data)
+{
+  return data.size() ? reinterpret_cast<typename BloodType<T>::type *>(&data[0]) : nullptr;
+}
+template<typename T>
+const typename BloodType<T>::type *blood_values(const ParticleDataImpl<T> &data)
+{
+  return blood_values(const_cast<ParticleDataImpl<T> &>(data));
+}
+
+/** All particles of a system, or all values of particle data. */
+#define PARTICLES(parts) blood_particles(parts), size_t((parts).size())
+#define MUTABLE_PARTICLES(parts) \
+  const_cast<blender_manta_Particle *>(blood_particles(parts)), size_t((parts).size())
+#define VALUES(data) blood_values(data), size_t((data).size())
+#define VALUES_OR_NONE(data) \
+  ((data) ? blood_values(*(data)) : nullptr), ((data) ? size_t((data)->size()) : 0)
 
 inline blender_manta_Vec3 blood_vec(const Vec3 &v)
 {
@@ -89,6 +113,22 @@ struct IndexKernel : public KernelBase {
     debMsg("Executing kernel " << name << " ", 3);
     debMsg("Kernel range"
                << " x " << maxX << " y " << maxY << " z " << minZ << " - " << maxZ << " ",
+           4);
+    tbb::parallel_for(tbb::blocked_range<IndexInt>(0, size),
+                      [&](const tbb::blocked_range<IndexInt> &r) {
+                        fn(size_t(r.begin()), size_t(r.end() - r.begin()));
+                      });
+  }
+};
+
+/** Loops over numbers up to `size`, for example of particles. */
+struct NumberKernel : public KernelBase {
+  template<typename Fn>
+  NumberKernel(const char *name, const IndexInt num, const Fn &fn) : KernelBase(num)
+  {
+    debMsg("Executing kernel " << name << " ", 3);
+    debMsg("Kernel range"
+               << " size " << size << " ",
            4);
     tbb::parallel_for(tbb::blocked_range<IndexInt>(0, size),
                       [&](const tbb::blocked_range<IndexInt> &r) {
