@@ -7,6 +7,8 @@
 // port-uses: source/blender/blenlib/intern/math_vector.cc@e9e556092168708ac542509aa097be61785fc2a5
 // port-uses: source/blender/blenlib/intern/math_vector_inline.cc@324f696b11cd5a226207164705c9d19b48dc0814
 // port-uses: source/blender/blenlib/intern/math_geom_inline.cc@25f4363c4923c080ed957f174b2d03ccc9528733
+// port-uses: source/blender/blenlib/intern/math_matrix_c.cc@3fc9daf0844fdfb52e5f853a1768f5558259bb02
+// port-uses: source/blender/blenkernel/BKE_attribute_math.hh@5f009162507d9972fd880bca0674c10095906c83
 
 // The roots, shape and radius of new curves, which can be a mix of the curves next to them. Finding
 // those curves and the surface below them, other attributes, and the threading are in the C++ shim.
@@ -31,6 +33,8 @@ pub struct Part {
     pub end: u64
     /// Number of curves that aren't new.
     pub old_curves: u64
+    /// Where to start in the first curve. The last one stops where the results are full.
+    pub first_point: u64
 }
 
 /// The points of the surface where the curves start. `tris` has three corners each.
@@ -176,28 +180,34 @@ priv fn Spacing.new(points: u64, new_length: f32, neighbor_length: f32) -> Spaci
 priv fn Spacing.at(s: Spacing, i: u64) -> f32 { i.to_i32().to_f32() * s.factor * s.length }
 
 @inline
-priv fn fill_line(a: [f32; 3], b: [f32; 3], mut result: [[f32; 3]]) {
-    let step = 1.0 / (result.len().to_i64() - 1).to_f32()
+priv fn limit(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+@inline
+priv fn fill_line(a: [f32; 3], b: [f32; 3], points: u64, first: u64, mut result: [[f32; 3]]) {
+    let step = 1.0 / (points.to_i64() - 1).to_f32()
     for i in 0..result.len() {
-        result[i] = blender.curve_math.interpolate(a, b, i.to_i32().to_f32() * step)
+        result[i] = blender.curve_math.interpolate(a, b, (first + i).to_i32().to_f32() * step)
     }
 }
 
-/// Adds the shape of a neighbor, rotated from its normal to the one of the new curve.
+/// Adds the shape of a neighbor, rotated from its normal to the one of the new curve. The result is
+/// for the points from `first`, out of `points`.
 priv fn add_neighbor(
     neighbor: [[f32; 3]],
     rotation: Rotation,
     weight: f32,
     new_length: f32,
+    points: u64,
+    first: u64,
     mut lengths: Vec<f32>,
     mut result: [[f32; 3]]
 ) {
     accumulate_lengths(neighbor, mut lengths)
-    let spacing = Spacing.new(result.len(), new_length, lengths[lengths.len() - 1])
+    let spacing = Spacing.new(points, new_length, lengths[lengths.len() - 1])
     let root = neighbor[0]
     let cursor = blender.curve_math.Cursor.new()
     for i in 0..result.len() {
-        let sample = cursor.sample(lengths, spacing.at(i))
+        let sample = cursor.sample(lengths, spacing.at(first + i))
         if sample.index + 1 >= neighbor.len() {
             // Only for new curves with one point, which stays at the root, and for NaN.
             continue
@@ -232,11 +242,12 @@ pub fn export_positions(
     mut result: [[f32; 3]]
 ) {
     let lengths = Vec.with_capacity<f32>(64)
-    let base = offsets[part.old_curves + part.start].to_u64()
+    let base = offsets[part.old_curves + part.start].to_u64() + part.first_point
     for i in part.start..part.end {
         let points = blender.curve_math.range_of(offsets, part.old_curves + i)
-        let from = points.start - base
-        let to = points.end - base
+        let first = if i == part.start { part.first_point } else { 0u64 }
+        let from = points.start + first - base
+        let to = limit(points.end - base, result.len())
         let root = roots_cu[i]
         let normal = blender.curve_math.normalize(
             blender.curve_math.transform_direction(normals_to_curves.columns, normals_su[i])
@@ -244,7 +255,7 @@ pub fn export_positions(
         let has_neighbors = neighbor_offsets.len() > 0 && neighbor_offsets[i] != neighbor_offsets[i + 1]
         if !has_neighbors {
             let tip = blender.curve_math.add(root, blender.curve_math.scale(normal, lengths_cu[i]))
-            fill_line(root, tip, mut result[from..to])
+            fill_line(root, tip, points.len(), first, mut result[from..to])
             continue
         }
         for k in from..to {
@@ -269,6 +280,8 @@ pub fn export_positions(
                 Rotation.between(neighbor_normal, normal),
                 neighbor_weights[k],
                 lengths_cu[i],
+                points.len(),
+                first,
                 mut lengths,
                 mut result[from..to]
             )
@@ -295,11 +308,12 @@ pub fn export_radii(
     mut result: [f32]
 ) {
     let lengths = Vec.with_capacity<f32>(64)
-    let base = offsets[part.old_curves + part.start].to_u64()
+    let base = offsets[part.old_curves + part.start].to_u64() + part.first_point
     for i in part.start..part.end {
         let points = blender.curve_math.range_of(offsets, part.old_curves + i)
-        let from = points.start - base
-        let to = points.end - base
+        let first = if i == part.start { part.first_point } else { 0u64 }
+        let from = points.start + first - base
+        let to = limit(points.end - base, result.len())
         let neighbors = blender.curve_math.range_of(neighbor_offsets, i)
         let start: f32 = if neighbors.len() == 0 { radius } else { 0.0 }
         for k in from..to {
@@ -319,7 +333,7 @@ pub fn export_radii(
             let spacing = Spacing.new(points.len(), lengths_cu[i], lengths[lengths.len() - 1])
             let cursor = blender.curve_math.Cursor.new()
             for p in from..to {
-                let sample = cursor.sample(lengths, spacing.at(p - from))
+                let sample = cursor.sample(lengths, spacing.at(first + p - from))
                 let at = source.start + sample.index
                 let a = radii[at]
                 let value = if at + 1 < source.end {
