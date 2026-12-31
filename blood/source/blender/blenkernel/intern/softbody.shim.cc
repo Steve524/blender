@@ -191,7 +191,7 @@ static ccd_Mesh *ccd_mesh_make(Object *ob)
   }
   ccd_Mesh *ccdm = MEM_new_zeroed<ccd_Mesh>("ccd_Mesh");
   ccdm->vert_tris = reinterpret_cast<const int3 *>(MEM_dupalloc(cmd->vert_tris));
-  ccdm->tri_bounds = MEM_new_array_uninitialized<ColliderBounds>(size_t(cmd->tri_num),
+  ccdm->tri_bounds = MEM_new_array_zeroed<ColliderBounds>(size_t(cmd->tri_num),
                                                                  "ccd_Mesh_Faces_mima");
   ccdm->collider.vert_num = cmd->mvert_num;
   ccdm->collider.tri_num = cmd->tri_num;
@@ -430,9 +430,9 @@ static void renew_softbody(Object *ob, int totpoint, int totspring)
     sb->totpoint = totpoint;
     sb->totspring = totspring;
 
-    sb->bpoint = MEM_new_array_uninitialized<BodyPoint>(size_t(totpoint), "bodypoint");
+    sb->bpoint = MEM_new_array<BodyPoint>(size_t(totpoint), "bodypoint");
     if (totspring) {
-      sb->bspring = MEM_new_array_uninitialized<BodySpring>(size_t(totspring), "bodyspring");
+      sb->bspring = MEM_new_array_zeroed<BodySpring>(size_t(totspring), "bodyspring");
     }
 
     /* initialize BodyPoint array */

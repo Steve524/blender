@@ -458,7 +458,7 @@ static int resolve_object_pairs(ClothModifierData *clmd,
       if (!collmd->bvhtree) {
         continue;
       }
-      blender_collision_Settings p;
+      blender_collision_Settings p = {};
       p.clamp = clmd->coll_parms->clamp * dt;
       p.time_multiplier = 1.0f / (clmd->sim_parms->dt * clmd->sim_parms->timescale);
       p.min_distance = (clmd->coll_parms->epsilon + BLI_bvhtree_get_epsilon(collmd->bvhtree)) *
@@ -507,7 +507,7 @@ static std::optional<int> self_collisions(ClothModifierData *clmd,
     return std::nullopt;
   }
 
-  blender_collision_Settings p;
+  blender_collision_Settings p = {};
   p.clamp = clmd->coll_parms->self_clamp * dt;
   p.time_multiplier = 1.0f / (clmd->sim_parms->dt * clmd->sim_parms->timescale);
   p.min_distance = (2.0f * epsilon) * (8.0f / 9.0f);

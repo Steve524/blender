@@ -49,6 +49,13 @@ static_assert(sizeof(bke::mesh::CornerNormalSpace) == sizeof(BloodSpace));
 static_assert(offsetof(bke::mesh::CornerNormalSpace, ref_beta) == offsetof(BloodSpace, ref_beta));
 static_assert(sizeof(short2) == sizeof(BloodEncoded));
 
+/* The offsets can be null when there are no items, but there is always one of them. */
+static const int *offsets_ptr(const OffsetIndices<int> offsets)
+{
+  static const int zero = 0;
+  return offsets.data().data() ? offsets.data().data() : &zero;
+}
+
 static const BloodVec *ptr(const float3 *v)
 {
   return reinterpret_cast<const BloodVec *>(v);
@@ -183,7 +190,7 @@ void normals_calc_faces(const Span<float3> positions,
   threading::parallel_for(faces.index_range(), 1024, [&](const IndexRange range) {
     bld_mesh_normals_faces(ptr(positions.data()),
                            positions.size(),
-                           faces.data().data(),
+                           offsets_ptr(faces),
                            faces.data().size(),
                            corner_verts.data(),
                            corner_verts.size(),
@@ -206,11 +213,11 @@ static void calc_verts(const Span<float3> positions,
   threading::parallel_for(positions.index_range(), 1024, [&](const IndexRange range) {
     bld_mesh_normals_verts(ptr(positions.data()),
                            positions.size(),
-                           faces.data().data(),
+                           offsets_ptr(faces),
                            faces.data().size(),
                            corner_verts.data(),
                            corner_verts.size(),
-                           vert_to_face_map.offsets.data().data(),
+                           offsets_ptr(vert_to_face_map.offsets),
                            vert_to_face_map.offsets.data().size(),
                            vert_to_face_map.data.data(),
                            vert_to_face_map.data.size(),
@@ -252,7 +259,7 @@ static void mix_normals_vert_to_face(const OffsetIndices<int> faces,
 {
   PRF_scope(ProfileCategory::Default);
   threading::parallel_for(faces.index_range(), 1024, [&](const IndexRange range) {
-    bld_mesh_normals_verts_to_faces(faces.data().data(),
+    bld_mesh_normals_verts_to_faces(offsets_ptr(faces),
                                     faces.data().size(),
                                     corner_verts.data(),
                                     corner_verts.size(),
@@ -270,7 +277,7 @@ static void mix_normals_corner_to_face(const OffsetIndices<int> faces,
 {
   PRF_scope(ProfileCategory::Default);
   threading::parallel_for(faces.index_range(), 1024, [&](const IndexRange range) {
-    bld_mesh_normals_corners_to_faces(faces.data().data(),
+    bld_mesh_normals_corners_to_faces(offsets_ptr(faces),
                                       faces.data().size(),
                                       ptr(corner_normals.data()),
                                       corner_normals.size(),
@@ -676,7 +683,7 @@ void edges_sharp_from_angle_set(const OffsetIndices<int> faces,
     /* Nothing to do! */
     return;
   }
-  bld_mesh_normals_sharp_edges(faces.data().data(),
+  bld_mesh_normals_sharp_edges(offsets_ptr(faces),
                                faces.data().size(),
                                corner_verts.data(),
                                corner_verts.size(),
@@ -736,13 +743,13 @@ void normals_calc_corners(const Span<float3> vert_positions,
   threading::parallel_for(vert_positions.index_range(), 256, [&](const IndexRange range) {
     bld_mesh_normals_corners(ptr(vert_positions.data()),
                              vert_positions.size(),
-                             faces.data().data(),
+                             offsets_ptr(faces),
                              faces.data().size(),
                              corner_verts.data(),
                              corner_verts.size(),
                              corner_edges.data(),
                              corner_edges.size(),
-                             vert_to_face_map.offsets.data().data(),
+                             offsets_ptr(vert_to_face_map.offsets),
                              vert_to_face_map.offsets.data().size(),
                              vert_to_face_map.data.data(),
                              vert_to_face_map.data.size(),
@@ -874,7 +881,7 @@ static void mesh_normals_corner_custom_set(const Span<float3> positions,
   if (!use_vertices) {
     /* Add sharp edges where the corners of a fan have different normals. Then the fans that are
      * calculated next match the given normals. This *will never* unsharp edges! */
-    bld_mesh_normals_split_fans(faces.data().data(),
+    bld_mesh_normals_split_fans(offsets_ptr(faces),
                                 faces.data().size(),
                                 corner_edges.data(),
                                 corner_edges.size(),

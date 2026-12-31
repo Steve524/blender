@@ -738,6 +738,9 @@ pub fn c_split_fans(
     normals: [blender.vec3.V3],
     mut sharp_edges: [bool]
 ) {
+    if corner_edges.is_empty() {
+        return
+    }
     let corner_faces: Vec<i32> = Vec.filled(corner_edges.len(), 0)
     for face in 0..offsets.len() - 1 {
         for corner in offsets[face].to_u64()..offsets[face + 1].to_u64() {

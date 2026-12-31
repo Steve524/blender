@@ -26,6 +26,13 @@ namespace blender {
 using BloodGroup = blender_mesh_mapping_Group;
 static_assert(sizeof(MeshElemMap) == sizeof(BloodGroup));
 
+/* The offsets can be null when there are no items, but there is always one of them. */
+static const int *offsets_ptr(const OffsetIndices<int> offsets)
+{
+  static const int zero = 0;
+  return offsets.data().data() ? offsets.data().data() : &zero;
+}
+
 static const uint8_t *ptr(const Span<bool> v)
 {
   return reinterpret_cast<const uint8_t *>(v.data());
@@ -77,7 +84,7 @@ void BKE_mesh_origindex_map_create_corner_tri(MeshElemMap **r_map,
 {
   *r_map = MEM_new_array_zeroed<MeshElemMap>(size_t(faces.size()), __func__);
   *r_mem = MEM_new_array_uninitialized<int>(size_t(corner_tris_num), __func__);
-  bld_mesh_mapping_face_tris(faces.data().data(),
+  bld_mesh_mapping_face_tris(offsets_ptr(faces),
                              faces.data().size(),
                              corner_tri_faces,
                              corner_tris_num,
@@ -104,7 +111,7 @@ int calc_uv_verts(const OffsetIndices<int> faces,
   if (use_winding) {
     corner_winding.reinitialize(faces.total_size());
     threading::parallel_for(faces.index_range(), 1024, [&](const IndexRange range) {
-      bld_mesh_mapping_uv_winding(faces.data().data(),
+      bld_mesh_mapping_uv_winding(offsets_ptr(faces),
                                   faces.data().size(),
                                   uvs,
                                   uv_map.size(),
@@ -120,7 +127,7 @@ int calc_uv_verts(const OffsetIndices<int> faces,
       vert_to_corner.index_range(),
       1024,
       [&](const IndexRange range) {
-        bld_mesh_mapping_uv_verts(vert_to_corner.offsets.data().data(),
+        bld_mesh_mapping_uv_verts(offsets_ptr(vert_to_corner.offsets),
                                   vert_to_corner.offsets.data().size(),
                                   vert_to_corner.data.data(),
                                   vert_to_corner.data.size(),
@@ -266,7 +273,7 @@ static int *mesh_calc_smoothgroups(const int edges_num,
   int *face_groups = MEM_new_array_zeroed<int>(size_t(faces.size()), __func__);
   const blender_mesh_mapping_IslandResult result = bld_mesh_mapping_islands(
       &options,
-      faces.data().data(),
+      offsets_ptr(faces),
       faces.data().size(),
       corner_verts.data(),
       corner_verts.size(),
@@ -477,7 +484,7 @@ static bool mesh_calc_islands_loop_face_uv(const int totedge,
   Array<uint32_t> groups(faces.size(), 0);
   Array<uint8_t> boundaries(totedge, 0);
   const int islands_num = bld_mesh_mapping_islands(&options,
-                                                   faces.data().data(),
+                                                   offsets_ptr(faces),
                                                    faces.data().size(),
                                                    nullptr,
                                                    0,
@@ -505,7 +512,7 @@ static bool mesh_calc_islands_loop_face_uv(const int totedge,
   Array<int> island_corners(corner_edges.size());
   Array<int> island_cuts(corner_edges.size());
   Array<blender_mesh_mapping_IslandEnd> ends(islands_num);
-  bld_mesh_mapping_list_islands(faces.data().data(),
+  bld_mesh_mapping_list_islands(offsets_ptr(faces),
                                 faces.data().size(),
                                 corner_edges.data(),
                                 corner_edges.size(),

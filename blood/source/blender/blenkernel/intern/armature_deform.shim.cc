@@ -98,7 +98,7 @@ struct ArmatureDeformParams {
   {
     const Bone &bone = *channel.bone;
     const bPoseChannel &pchan = *channel.pchan;
-    BloodBone data;
+    BloodBone data = {};
     data.head = get_vec3(bone.arm_head);
     data.tail = get_vec3(bone.arm_tail);
     data.radius_head = bone.rad_head;
@@ -143,7 +143,7 @@ struct ArmatureDeformParams {
 static BoneSegment segment_fn(uint64_t userdata, int32_t bone, const BloodVec *co)
 {
   const auto &params = *reinterpret_cast<const ArmatureDeformParams *>(userdata);
-  BoneSegment segment;
+  BoneSegment segment = {};
   BKE_pchan_bbone_deform_segment_index(
       params.channels[bone], &co->x, &segment.index, &segment.blend);
   return segment;

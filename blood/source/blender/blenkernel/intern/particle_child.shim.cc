@@ -64,7 +64,7 @@ static float noise_fn(float size, float x, float y, float z)
 
 static BloodVec voronoi_fn(float x, float y, float z)
 {
-  float da[4], pa[12];
+  float da[4] = {}, pa[12] = {};
   BLI_noise_voronoi(x, y, z, da, pa, 1.0f, 0);
   return {pa[0], pa[1], pa[2]};
 }
