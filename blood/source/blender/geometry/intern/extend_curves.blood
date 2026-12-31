@@ -1,0 +1,396 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/geometry/intern/extend_curves.cc@14221062c2e3bb9cdc8aa44126e4c949299bc82c
+// port-uses: source/blender/blenlib/BLI_math_rotation.hh@00d1d0c86030900cd8ef6f21f94e639628850ed4
+// port-uses: source/blender/blenlib/BLI_math_axis_angle.hh@9576d510384886421353e367ad1f2d59c9ce09a9
+// port-uses: source/blender/blenlib/BLI_math_quaternion.hh@d778c8dfb3c27a92116e2be8cb5c66adc7dc9be9
+// port-uses: source/blender/blenlib/BLI_math_matrix.hh@fd1323318a926538dc9c5910d78ca85fa08827cb
+// port-uses: source/blender/blenlib/intern/math_vector_inline.cc@324f696b11cd5a226207164705c9d19b48dc0814
+
+// Creating the new curves, copying attributes to them, and the threading are in the C++ shim.
+
+namespace blender.extend_curves
+
+const PI: f64 = 3.14159265358979323846
+const SQRT2: f64 = 1.41421356237309504880
+
+@repr(C)
+@derive(Copy)
+pub struct Options {
+    /// The part of the curve that decides the direction and curvature. Finite and above zero.
+    pub used_factor: f32
+    /// Ignore larger angles between segments.
+    pub max_angle: f32
+    /// How much longer segments count for more.
+    pub segment_influence: f32
+    pub invert_curvature: bool
+    /// Continue the curvature instead of a straight line.
+    pub follow_curvature: bool
+}
+
+/// The end of a curve that gets longer.
+@derive(Copy)
+priv struct End {
+    /// How much longer.
+    length: f32
+    /// Number of points to add.
+    points: i32
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sizes
+
+/// Reads the lengths to add. With `use_factor` they are factors of the length of the curve.
+/// `starts` and `ends` are changed in place.
+@export("bld_extend_curves_scale_lengths")
+pub fn export_scale_lengths(
+    curves: [i16],
+    base: u64,
+    evaluated_offsets: [i32],
+    evaluated_lengths: [f32],
+    mut starts: [f32],
+    mut ends: [f32]
+) {
+    for index in curves {
+        let curve = base + index.to_u64()
+        let points = blender.curve_math.range_of(evaluated_offsets, curve)
+        // As upstream, this leaves out the last segment of cyclic curves.
+        let range = blender.curve_math.lengths_range(points, curve, false)
+        let total: f32 = if range.len() == 0 { 0.0 } else { evaluated_lengths[range.end - 1] }
+        starts[curve] = starts[curve] * total
+        ends[curve] = ends[curve] * total
+    }
+}
+
+priv fn points_for_length(length: f32, density: f32) -> i32 {
+    if length > 0.0 { blender.curve_math.to_int((length * density).ceil()) } else { 0 }
+}
+
+/// Finds how many points to add to each end, and adds them to `sizes`.
+@export("bld_extend_curves_count_points")
+pub fn export_count_points(
+    curves: [i16],
+    base: u64,
+    start_lengths: [f32],
+    end_lengths: [f32],
+    density: f32,
+    mut start_points: [i32],
+    mut end_points: [i32],
+    mut sizes: [i32]
+) {
+    for index in curves {
+        let curve = base + index.to_u64()
+        if sizes[curve] <= 2 {
+            // Can't curve. This allows straight extension.
+            start_points[curve] = 1
+            end_points[curve] = 1
+            continue
+        }
+        let at_start = points_for_length(start_lengths[curve], density)
+        let at_end = points_for_length(end_lengths[curve], density)
+        sizes[curve] = sizes[curve].wrapping_add(at_start).wrapping_add(at_end)
+        start_points[curve] = at_start
+        end_points[curve] = at_end
+    }
+}
+
+/// The source point of every result point. New points are copies of the ends.
+@export("bld_extend_curves_source_points")
+pub fn export_source_points(src_offsets: [i32], dst_offsets: [i32], start_points: [i32], mut result: [i32]) {
+    for curve in 0..start_points.len() {
+        let src = blender.curve_math.range_of(src_offsets, curve)
+        let dst = blender.curve_math.range_of(dst_offsets, curve)
+        let first = src_offsets[curve]
+        if src.len() <= 2 {
+            for i in dst.start..dst.end {
+                result[i] = first + (i - dst.start).to_i32()
+            }
+            continue
+        }
+        let middle = dst.start + start_points[curve].to_u64()
+        for i in dst.start..middle {
+            result[i] = first
+        }
+        for i in 0..src.len() {
+            result[middle + i] = first + i.to_i32()
+        }
+        for i in middle + src.len()..dst.end {
+            result[i] = src_offsets[curve + 1] - 1
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Straight
+
+/// Moves the point at `at` away from the point that is `offset` points along the curve.
+/// `inward` is the direction to the rest of the curve.
+@inline
+priv fn move_end(at: i64, inward: i64, offset: f32, first: i64, second: i64, length: f32, mut positions: [[f32; 3]]) {
+    // A curve with a single point uses the points of the curves next to it, as upstream. Without
+    // those, the point stays.
+    let count = positions.len().to_i64()
+    if at + inward < 0 || at + inward >= count || first < 0 || first >= count || second < 0 || second >= count {
+        return
+    }
+    let position = positions[at.to_u64()]
+    // Use the vector between two points as the direction. For better tolerance to jitter, the
+    // vector from a few points back could be better.
+    let along = blender.curve_math.interpolate(positions[first.to_u64()], positions[second.to_u64()], offset)
+    let away = blender.curve_math.sub(along, position)
+    if blender.curve_math.is_zero(away) {
+        away = blender.curve_math.sub(positions[(at + inward).to_u64()], position)
+    }
+    let factor = -length / blender.curve_math.length(away)
+    positions[at.to_u64()] = blender.curve_math.add(position, blender.curve_math.scale(away, factor))
+}
+
+priv fn extend_straight(
+    used_factor: f32,
+    points: blender.curve_math.Range,
+    start: End,
+    end: End,
+    mut positions: [[f32; 3]]
+) {
+    let last = points.len().to_i32() - 1
+    let parameter = used_factor * (points.len().to_i32().to_f32() - 1.0)
+    let below = parameter.floor().to_i64()
+    let above = parameter.ceil().to_i64()
+    let fraction = parameter % 1.0
+    let base = points.start.to_i64()
+    if start.points != 0 {
+        // Never the end itself.
+        let second = if above == 0 { 1 } else { above }
+        move_end(base, 1, fraction, base + below, base + second, start.length, mut positions)
+    }
+    if end.points != 0 {
+        let at = base + last.to_i64()
+        move_end(at, -1, fraction, at - below, at - above, end.length, mut positions)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Curved
+
+/// The angle between two unit vectors.
+priv fn angle_between(a: [f32; 3], b: [f32; 3]) -> f32 needs { blender.libm.F32 } {
+    let cosine = blender.curve_math.dot(a, b)
+    if cosine <= -1.0 {
+        return PI.to_f32()
+    }
+    if cosine >= 1.0 {
+        return 0.0
+    }
+    blender.libm.F32.acos(cosine)
+}
+
+@derive(Copy)
+priv struct Quaternion {
+    w: f32
+    x: f32
+    y: f32
+    z: f32
+}
+
+priv fn Quaternion.new(axis: [f32; 3], angle: f32) -> Quaternion needs { blender.libm.F32 } {
+    let half = angle / 2.0
+    let sin = blender.libm.F32.sin(half)
+    let cos = blender.libm.F32.cos(half)
+    Quaternion { w: cos, x: axis[0] * sin, y: axis[1] * sin, z: axis[2] * sin }
+}
+
+priv fn Quaternion.rotate(q: Quaternion, v: [f32; 3]) -> [f32; 3] {
+    let w = -q.x * v[0] - q.y * v[1] - q.z * v[2]
+    let x = q.w * v[0] + q.y * v[2] - q.z * v[1]
+    let y = q.w * v[1] + q.z * v[0] - q.x * v[2]
+    let z = q.w * v[2] + q.x * v[1] - q.y * v[0]
+    [
+        w * -q.x + x * q.w - y * q.z + z * q.y,
+        w * -q.y + y * q.w - z * q.x + x * q.z,
+        w * -q.z + z * q.w - x * q.y + y * q.x
+    ]
+}
+
+/// The columns of a rotation matrix.
+@derive(Copy)
+priv struct Rotation {
+    x: [f32; 3]
+    y: [f32; 3]
+    z: [f32; 3]
+}
+
+priv fn Quaternion.to_rotation(q: Quaternion) -> Rotation {
+    let q0 = SQRT2 * q.w.to_f64()
+    let q1 = SQRT2 * q.x.to_f64()
+    let q2 = SQRT2 * q.y.to_f64()
+    let q3 = SQRT2 * q.z.to_f64()
+    let da = q0 * q1
+    let db = q0 * q2
+    let dc = q0 * q3
+    let aa = q1 * q1
+    let ab = q1 * q2
+    let ac = q1 * q3
+    let bb = q2 * q2
+    let bc = q2 * q3
+    let cc = q3 * q3
+    Rotation {
+        x: [(1.0 - bb - cc).to_f32(), (dc + ab).to_f32(), (-db + ac).to_f32()],
+        y: [(-dc + ab).to_f32(), (1.0 - aa - cc).to_f32(), (da + bc).to_f32()],
+        z: [(db + ac).to_f32(), (-da + bc).to_f32(), (1.0 - aa - bb).to_f32()]
+    }
+}
+
+@inline
+priv fn Rotation.apply(r: Rotation, v: [f32; 3]) -> [f32; 3] {
+    let x = blender.curve_math.scale(r.x, v[0])
+    let y = blender.curve_math.scale(r.y, v[1])
+    let z = blender.curve_math.scale(r.z, v[2])
+    blender.curve_math.add(blender.curve_math.add(x, y), z)
+}
+
+/// Continues the curve from one end. `positions` are of this curve, with the new points.
+///
+/// `first` is the old end, and `step` goes from there to the rest of the curve. `parameter` is the
+/// fractional number of points for the average curvature, and `used` the whole number.
+priv fn extend_curved(
+    o: Options,
+    first: i64,
+    step: i64,
+    parameter: f32,
+    used: i32,
+    end: End,
+    mut positions: [[f32; 3]]
+) needs { blender.libm.F32 } {
+    let position = positions[first.to_u64()]
+    let segment = blender.curve_math.direction(blender.curve_math.sub(positions[(first + step).to_u64()], position))
+    let segment_length = segment.length
+    let direction = segment.unit
+    let total_angle: [f32; 3] = [0.0, 0.0, 0.0]
+    let total_length: f32 = 0.0
+
+    // Accumulate rotation angle and length.
+    for j in 0..used {
+        // Don't fully add the last segment, so that the result changes smoothly with the factor.
+        let rest = parameter - j.to_f32()
+        let factor: f32 = if 1.0 < rest { 1.0 } else { rest }
+        let i = first + step * j.to_i64()
+        let last_direction = direction
+        let next = blender.curve_math.direction(
+            blender.curve_math.sub(positions[(i + step * 2).to_u64()], positions[(i + step).to_u64()])
+        )
+        direction = next.unit
+        let angle = angle_between(direction, last_direction) * factor
+
+        // Half of both segments at the current angle.
+        let added = (segment_length + next.length) * 0.5 * factor
+        total_length += added
+        segment_length = next.length
+
+        if angle > o.max_angle {
+            continue
+        }
+        let half_turn: f32 = 0.995
+        if angle.to_f64() > PI * half_turn.to_f64() {
+            continue
+        }
+        angle *= blender.libm.F32.pow(added, o.segment_influence)
+        let axis = blender.curve_math.normalize(blender.curve_math.cross(direction, last_direction))
+        total_angle = blender.curve_math.add(total_angle, blender.curve_math.scale(axis, angle))
+    }
+    if total_length == 0.0 {
+        // The used points are all in the same position.
+        return
+    }
+
+    // In general, curvature is the angle divided by the length.
+    let squared = blender.curve_math.dot(total_angle, total_angle)
+    let curvature: f32 = 0.0
+    if squared > 1.0e-35 {
+        curvature = squared.sqrt()
+        total_angle = blender.curve_math.scale(total_angle, 1.0 / curvature)
+    } else {
+        total_angle = [0.0, 0.0, 0.0]
+    }
+    curvature /= total_length
+    // Compensate for the weights that the segment influence added.
+    let segments = if used.to_f32() < parameter { used.to_f32() } else { parameter }
+    curvature /= blender.libm.F32.pow(total_length / segments, o.segment_influence)
+    if o.invert_curvature {
+        curvature = -curvature
+    }
+
+    let angle_step = curvature * end.length / end.points.to_f32()
+    let step_length = end.length / end.points.to_f32()
+    if angle_step.abs() > 1.1920929e-7 {
+        // From the length along the arc to a direct length.
+        step_length *= blender.libm.F32.sin(angle_step * 0.5) / (angle_step * 0.5)
+    } else {
+        total_angle = [0.0, 0.0, 0.0]
+    }
+    let outward = blender.curve_math.direction(
+        blender.curve_math.sub(position, positions[(first + step).to_u64()])
+    )
+    let offset = blender.curve_math.scale(outward.unit, step_length)
+    let rotation = Quaternion.new(total_angle, angle_step).to_rotation()
+
+    // Rotate the starting direction to account for the change in segment lengths.
+    let influence = 1.0 - o.segment_influence.abs()
+    let weight: f32 = if 0.0 < influence { influence } else { 0.0 }
+    let first_angle = weight * (curvature * outward.length - angle_step) / 2.0
+    offset = Quaternion.new(total_angle, first_angle).rotate(offset)
+
+    // Add the points, with a direction that keeps rotating.
+    let last = position
+    for j in 1..end.points.to_i64() + 1 {
+        offset = rotation.apply(offset)
+        last = blender.curve_math.add(offset, last)
+        positions[(first - step * j).to_u64()] = last
+    }
+}
+
+/// Moves the new points of the curves from `start` to `end`. `positions` is for all curves.
+@export("bld_extend_curves_extend")
+pub fn export_extend(
+    o: Options,
+    start: u64,
+    end: u64,
+    src_offsets: [i32],
+    dst_offsets: [i32],
+    start_points: [i32],
+    end_points: [i32],
+    start_lengths: [f32],
+    end_lengths: [f32],
+    mut positions: [[f32; 3]]
+) {
+    provide { std.Unsafe } {
+        provide { blender.libm.F32 } {
+            for curve in start..end {
+                let points = blender.curve_math.range_of(dst_offsets, curve)
+                let front = End { length: start_lengths[curve], points: start_points[curve] }
+                let back = End { length: end_lengths[curve], points: end_points[curve] }
+                if !o.follow_curvature || points.len() == 2 {
+                    extend_straight(o.used_factor, points, front, back, mut positions)
+                    continue
+                }
+                let old = blender.curve_math.range_of(src_offsets, curve).len().to_i32()
+                if old <= 2 {
+                    // A single point has no direction.
+                    continue
+                }
+                let parameter = o.used_factor * (old - 2).to_f32()
+                let used = blender.curve_math.to_int(parameter.ceil())
+                used = if used < 1 { 1 } else if used > old - 2 { old - 2 } else { used }
+                let first = front.points.to_i64()
+                if front.points != 0 {
+                    extend_curved(o, first, 1, parameter, used, front, mut positions[points.start..points.end])
+                }
+                if back.points != 0 {
+                    let last = first + old.to_i64() - 1
+                    extend_curved(o, last, -1, parameter, used, back, mut positions[points.start..points.end])
+                }
+            }
+        }
+    }
+}
