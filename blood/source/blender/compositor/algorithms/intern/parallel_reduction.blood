@@ -88,19 +88,51 @@ pub fn limit_float(pixels: [f32], maximum: bool, before: f32) -> f32 {
     r
 }
 
-/// Only looks at values from `lower` to `upper`.
-pub fn limit_float_in_range(pixels: [f32], maximum: bool, lower: f32, upper: f32, before: f32) -> f32 {
+/// The lanes of `v` that are in range and beyond `r`, and those of `r` for the rest.
+@inline(always)
+priv fn limit_lanes(r: simd<f32, 4>, v: simd<f32, 4>, maximum: bool, lower: simd<f32, 4>, upper: simd<f32, 4>) -> simd<f32, 4> {
+    let v = std.simd.f32x4.select(v <= upper, std.simd.f32x4.select(v >= lower, v, r), r)
+    std.simd.f32x4.select(if maximum { r < v } else { v < r }, v, r)
+}
+
+@inline(always)
+priv fn limit_in_range_loop(pixels: [f32], maximum: bool, lower: f32, upper: f32, before: f32) -> f32 {
+    // Eight values at a time without branches, because branches on noise are hard to predict.
+    let lowers = std.simd.f32x4.splat(lower)
+    let uppers = std.simd.f32x4.splat(upper)
+    let a = std.simd.f32x4.splat(before)
+    let b = a
+    let blocks = pixels.len() / 8
+    for i in 0..blocks {
+        a = limit_lanes(a, std.simd.f32x4.load_slice(pixels, i * 8), maximum, lowers, uppers)
+        b = limit_lanes(b, std.simd.f32x4.load_slice(pixels, i * 8 + 4), maximum, lowers, uppers)
+    }
     let r = before
-    if maximum {
+    for v in std.simd.f32x4.to_array(limit_lanes(a, b, maximum, lowers, uppers)) {
+        r = if maximum { max(r, v) } else { min(r, v) }
+    }
+    for i in blocks * 8..pixels.len() {
+        let v = pixels[i]
+        r = if v <= upper && v >= lower { if maximum { max(r, v) } else { min(r, v) } } else { r }
+    }
+    if r == 0.0 && before != 0.0 {
+        // Of 0.0 and -0.0, the first one wins.
         for v in pixels {
-            r = if v <= upper && v >= lower { max(r, v) } else { r }
-        }
-    } else {
-        for v in pixels {
-            r = if v <= upper && v >= lower { min(r, v) } else { r }
+            if v == 0.0 {
+                return v
+            }
         }
     }
     r
+}
+
+/// Only looks at values from `lower` to `upper`.
+pub fn limit_float_in_range(pixels: [f32], maximum: bool, lower: f32, upper: f32, before: f32) -> f32 {
+    if maximum {
+        limit_in_range_loop(pixels, true, lower, upper, before)
+    } else {
+        limit_in_range_loop(pixels, false, lower, upper, before)
+    }
 }
 
 pub fn maximum_float2(pixels: [f32], mut result: [f32]) {
