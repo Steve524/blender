@@ -14,6 +14,7 @@ import hashlib
 import os
 import random
 import sys
+import tempfile
 import traceback
 from pathlib import Path
 
@@ -22,7 +23,8 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[3]
 FILES = ROOT / "tests" / "files"
-TMP = Path(bpy.app.tempdir)
+TMP_FOLDER = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)  # `case` empties the one from Blender.
+TMP = Path(TMP_FOLDER.name)
 
 VALUES = {  # Attribute type: property to read, numbers per element, type of the numbers.
     'FLOAT': ("value", 1, "f4"), 'INT': ("value", 1, "i4"), 'INT8': ("value", 1, "i4"), 'BOOLEAN': ("value", 1, "?"),
