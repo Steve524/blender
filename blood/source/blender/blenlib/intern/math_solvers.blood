@@ -73,23 +73,6 @@ priv fn eliminate(a: [f32], b: [f32], c: [f32], d: [f32], mut rows: [f64]) {
     }
 }
 
-/// Thomas algorithm. Writes the answer to `r_x`, which may be the same memory as an input, so nothing reads those once it
-/// is written.
-priv fn solve_into(a: [f32], b: [f32], c: [f32], d: [f32], r_x: std.ffi.MutPtr<f32>) -> bool needs { std.Unsafe } {
-    let n = d.len()
-    let rows = Vec.filled<f64>(n * 2, 0.0)
-    eliminate(a, b, c, d, mut rows)
-    let i = n - 1
-    let x = rows[n + i]
-    r_x.write_at(i, x.to_f32())
-    while i > 0 {
-        i -= 1
-        x = rows[n + i] - rows[i] * x
-        r_x.write_at(i, x.to_f32())
-    }
-    x.is_finite()
-}
-
 /// The Thomas algorithm for two right sides at once: `d`, and the ends of a cyclic system, which are
 /// `first`, zeros and `last`. The matrix is only factored once, so this costs little more than
 /// one answer. `row` holds the factors, then pairs of the answer for the ends and for `d`.
@@ -344,15 +327,13 @@ priv fn newton(f: Callbacks, precision: f32, max_iterations: i32, init: V3, mut 
     success
 }
 
-@export("bld_math_solvers_tridiagonal")
-pub fn export_tridiagonal(a: [f32], b: [f32], c: [f32], d: [f32], r_x: std.ffi.MutPtr<f32>, cyclic: bool) -> bool {
+/// Only for cyclic systems. C++ has its own function for others, which is up to 10% faster than `solve`.
+@export("bld_math_solvers_tridiagonal_cyclic")
+pub fn export_tridiagonal_cyclic(a: [f32], b: [f32], c: [f32], d: [f32], r_x: std.ffi.MutPtr<f32>) -> bool {
     if d.is_empty() {
         return false
     }
     provide { std.Unsafe } {
-        if !cyclic {
-            return solve_into(a, b, c, d, r_x)
-        }
         let answer = solve_cyclic(a, b, c, d)
         write(answer, d.len(), r_x)
         answer.is_finite
