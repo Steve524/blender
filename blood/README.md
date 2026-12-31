@@ -69,4 +69,4 @@ Rules that bite:
 
 ## Needs
 
-Blood 0.0.28 or newer and Clang 16 or newer. Only Windows x64 is tested so far.
+Blood 0.0.28 or newer and Clang 16 or newer. Windows x64 is tested most. Linux x64 builds with GCC 14.

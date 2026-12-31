@@ -55,7 +55,8 @@ pub fn area(positions: [blender.geom.V3], face_offsets: [i32], corner_verts: [i3
     total
 }
 
-priv fn face_normal(positions: [blender.geom.V3], face: [i32]) -> blender.geom.V3 {
+/// `face_normal_calc`
+pub fn face_normal(positions: [blender.geom.V3], face: [i32]) -> blender.geom.V3 {
     let n = blender.geom.ZERO
     if face.len() == 4 {
         let a = vert(positions, face, 0).sub(vert(positions, face, 2))
