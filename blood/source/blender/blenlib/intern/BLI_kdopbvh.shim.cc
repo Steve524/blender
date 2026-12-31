@@ -145,10 +145,11 @@ void BLI_bvhtree_update_triangles(BVHTree *tree,
                                   const int tris_num)
 {
   BLI_assert(tree->axis == BOUNDS_NUM);
-  const int leafs_num = std::min(tris_num, tree->leaf_num);
-  if (leafs_num <= 0) {
+  if (tree->leaf_num == 0) {
     return;
   }
+  /* Also without triangles, the branches still have to be updated. */
+  const int leafs_num = std::clamp(tris_num, 0, tree->leaf_num);
   /* All points of a leaf, first those in `positions`. */
   const size_t floats_num = positions_moving ? 18 : 9;
   constexpr int64_t chunk_size = 128;
