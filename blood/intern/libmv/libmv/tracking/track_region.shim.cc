@@ -25,6 +25,8 @@
 
 #include "libmv/tracking/track_region.h"
 
+#include <functional>
+
 namespace libmv {
 namespace {
 
@@ -70,7 +72,7 @@ BLOOD_FOR_EACH_WARP(BLOOD_DECLARE)
 
 }  // namespace
 
-// The upstream version is not used.
+// Only used when the patch shares memory with the image or the mask.
 bool UpstreamSamplePlanarPatch(const FloatImage& image,
                                const double* xs,
                                const double* ys,
@@ -190,6 +192,12 @@ blender_libmv_sample_MvImage to_blood(const FloatImage& image) {
   return {image.Width(), image.Height(), image.Depth()};
 }
 
+bool Overlaps(const FloatImage& image, const float* data, size_t size) {
+  const std::less<const float*> less;
+  return less(image.Data(), data + size) &&
+         less(data, image.Data() + image.Size());
+}
+
 }  // namespace
 
 bool SamplePlanarPatch(const FloatImage& image,
@@ -201,6 +209,21 @@ bool SamplePlanarPatch(const FloatImage& image,
                        FloatImage* patch,
                        double* warped_position_x,
                        double* warped_position_y) {
+  const size_t patch_size =
+      size_t(num_samples_x) * num_samples_y * image.Depth();
+  if (Overlaps(image, patch->Data(), patch_size) ||
+      (mask && Overlaps(*mask, patch->Data(), patch_size))) {
+    return UpstreamSamplePlanarPatch(image,
+                                     xs,
+                                     ys,
+                                     num_samples_x,
+                                     num_samples_y,
+                                     mask,
+                                     patch,
+                                     warped_position_x,
+                                     warped_position_y);
+  }
+
   // Bail early if the points are outside the image.
   if (!AllInBounds(image, xs, ys)) {
     LG << "Can't sample patch: out of bounds.";

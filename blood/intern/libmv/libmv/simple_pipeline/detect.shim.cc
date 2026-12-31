@@ -23,35 +23,29 @@
 ****************************************************************************/
 
 // C++ side of `detect.blood`.
+//
+// Only the Harris detector is in Blood. So this includes the upstream file as it
+// is, and uses that for the others.
 
 #include "libmv/simple_pipeline/detect.h"
 
-#include <queue>
+namespace libmv {
 
-#include "libmv/image/array_nd.h"
-#include "libmv/image/convolve.h"
-#include "libmv/logging/logging.h"
+void UpstreamDetect(const FloatImage& image,
+                    const DetectOptions& options,
+                    vector<Feature>* detected_features);
+
+}  // namespace libmv
+
+#define Detect UpstreamDetect
+#include "libmv/simple_pipeline/detect.cc"
+#undef Detect
 
 #include "blender_blood.h"
 
 namespace libmv {
 
 namespace {
-
-// Default value for FAST minimal trackness in the DetectOptions structure.
-// TODO(sergey): Think of a better default value here.
-int kDefaultFastMinTrackness = 128;
-
-// Default value for Harris threshold in the DetectOptions structure.
-// TODO(sergey): Think of a better default value here.
-double kDefaultHarrisThreshold = 1e-5;
-
-class FeatureComparison {
- public:
-  bool operator()(const Feature& left, const Feature& right) const {
-    return right.score > left.score;
-  }
-};
 
 using BloodFeature = blender_libmv_detect_MvFeature;
 static_assert(sizeof(BloodFeature) == sizeof(Feature), "");
@@ -69,7 +63,7 @@ void StoreFeatures(uint64_t userdata,
 
 // Filter the features so there are no features closer than
 // minimal distance to each other.
-void FilterFeaturesByDistance(const vector<Feature>& all_features,
+void BloodFilterFeaturesByDistance(const vector<Feature>& all_features,
                               int min_distance,
                               vector<Feature>* detected_features) {
   // Use priority queue to sort the features by their score.
@@ -103,32 +97,6 @@ void FilterFeaturesByDistance(const vector<Feature>& all_features,
                 size_t(num_kept - num_before));
 }
 
-void DetectFAST(const FloatImage& grayscale_image,
-                const DetectOptions& options,
-                vector<Feature>* detected_features) {
-  (void)grayscale_image;    // Ignored.
-  (void)options;            // Ignored.
-  (void)detected_features;  // Ignored.
-  LOG(FATAL) << "FAST detector is disabled in this build.";
-}
-
-void DetectMORAVEC(const FloatImage& grayscale_image,
-                   const DetectOptions& options,
-                   vector<Feature>* detected_features) {
-  blender_libmv_detect_MoravecSettings settings = {};
-  settings.width = grayscale_image.Width();
-  settings.min_distance = options.min_distance;
-  settings.margin = options.margin;
-  settings.max_count = options.moravec_max_count;
-  bld_libmv_moravec(grayscale_image.Data(),
-                    size_t(grayscale_image.Size()),
-                    &settings,
-                    options.moravec_pattern,
-                    options.moravec_pattern ? 16 * 16 : 0,
-                    uint64_t(StoreFeatures),
-                    uint64_t(detected_features));
-}
-
 void MultiplyImages(const FloatImage& a, const FloatImage& b, FloatImage* c) {
   c->ResizeLike(a);
   bld_libmv_multiply(a.Data(),
@@ -139,7 +107,7 @@ void MultiplyImages(const FloatImage& a, const FloatImage& b, FloatImage* c) {
                      size_t(c->Size()));
 }
 
-void DetectHarris(const FloatImage& grayscale_image,
+void BloodDetectHarris(const FloatImage& grayscale_image,
                   const DetectOptions& options,
                   vector<Feature>* detected_features) {
   const double sigma = 0.9;
@@ -174,57 +142,31 @@ void DetectHarris(const FloatImage& grayscale_image,
                    uint64_t(StoreFeatures),
                    uint64_t(&all_features));
 
-  FilterFeaturesByDistance(all_features, min_distance, detected_features);
+  BloodFilterFeaturesByDistance(all_features, min_distance, detected_features);
 }
 
 }  // namespace
 
-DetectOptions::DetectOptions()
-    : type(DetectOptions::HARRIS),
-      margin(0),
-      min_distance(120),
-      fast_min_trackness(kDefaultFastMinTrackness),
-      moravec_max_count(0),
-      moravec_pattern(NULL),
-      harris_threshold(kDefaultHarrisThreshold) {
-}
-
 void Detect(const FloatImage& image,
             const DetectOptions& options,
             vector<Feature>* detected_features) {
-  // Currently all the detectors requires image to be grayscale.
-  // Do it here to avoid code duplication.
-  FloatImage grayscale_image;
-  if (image.Depth() != 1) {
-    // Any channels after the first three are ignored.
-    assert(image.Depth() >= 3);
-    grayscale_image.Resize(image.Height(), image.Width());
-    bld_libmv_rgb_to_gray(image.Data(),
-                          size_t(image.Size()),
-                          image.Depth(),
-                          grayscale_image.Data(),
-                          size_t(grayscale_image.Size()));
-  } else {
-    // TODO(sergey): Find a way to avoid such image duplication/
-    grayscale_image = image;
+  if (options.type != DetectOptions::HARRIS) {
+    UpstreamDetect(image, options, detected_features);
+    return;
   }
-
-  if (options.type == DetectOptions::FAST) {
-    DetectFAST(grayscale_image, options, detected_features);
-  } else if (options.type == DetectOptions::MORAVEC) {
-    DetectMORAVEC(grayscale_image, options, detected_features);
-  } else if (options.type == DetectOptions::HARRIS) {
-    DetectHarris(grayscale_image, options, detected_features);
-  } else {
-    LOG(FATAL) << "Unknown detector has been passed to featur detection";
+  if (image.Depth() == 1) {
+    BloodDetectHarris(image, options, detected_features);
+    return;
   }
-}
-
-std::ostream& operator<<(std::ostream& os, const Feature& feature) {
-  os << "x: " << feature.x << ", y: " << feature.y;
-  os << ", score: " << feature.score;
-  os << ", size: " << feature.size;
-  return os;
+  // Any channels after the first three are ignored.
+  assert(image.Depth() >= 3);
+  FloatImage grayscale_image(image.Height(), image.Width());
+  bld_libmv_rgb_to_gray(image.Data(),
+                        size_t(image.Size()),
+                        image.Depth(),
+                        grayscale_image.Data(),
+                        size_t(grayscale_image.Size()));
+  BloodDetectHarris(grayscale_image, options, detected_features);
 }
 
 }  // namespace libmv

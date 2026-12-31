@@ -19,6 +19,7 @@
 // IN THE SOFTWARE.
 
 // port-of: intern/libmv/libmv/tracking/brute_region_tracker.cc@97627bf4875fe26307b63c8ceec52aa5e0afa8e5
+// port-uses: intern/libmv/libmv/image/correlation.h@25123efe8d0c940a4ccc5141088aa18595c101f9
 
 // Finds a pattern by trying all places in an image. The C++ side blurs the images.
 

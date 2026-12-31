@@ -19,7 +19,6 @@
 // IN THE SOFTWARE.
 
 // port-uses: intern/libmv/libmv/image/sample.h@2b57baf27b9a84bdba93bd5dfedf114ee7b81133
-// port-uses: intern/libmv/libmv/image/correlation.h@25123efe8d0c940a4ccc5141088aa18595c101f9
 
 /// Reading images at places between pixels, for the trackers.
 namespace blender.libmv_sample

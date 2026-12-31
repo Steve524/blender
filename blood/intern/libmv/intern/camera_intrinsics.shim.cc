@@ -4,11 +4,15 @@
 
 /* C++ side of `camera_intrinsics.blood`.
  *
- * The loops that warp images are templates in a header, and `camera_intrinsics.cc` is what uses
- * them. This makes its own versions of those first, and then includes that file as it is. */
+ * The loops that warp images are templates in a header, and others can use those too. So the
+ * versions here are only for types that no other file has: the two functions for the directions,
+ * which the header has in an unnamed namespace, and the pixel types below. The C functions in
+ * `camera_intrinsics.cc` get those pixel types, and the rest of that file is used as it is. */
 
 #include <vector>
 
+#include "intern/camera_intrinsics.h"
+#include "intern/utildefines.h"
 #include "libmv/simple_pipeline/camera_intrinsics.h"
 #include "libmv/threading/parallel_for.h"
 
@@ -20,6 +24,32 @@ namespace internal {
 namespace {
 
 using BloodOffset = blender_libmv_warp_WarpOffset;
+
+/* One channel of a pixel. */
+struct BloodByte {
+  unsigned char value;
+};
+struct BloodFloat {
+  float value;
+};
+static_assert(sizeof(BloodByte) == 1 && sizeof(BloodFloat) == sizeof(float), "");
+
+const BloodByte* blood_pixels(const unsigned char* pixels)
+{
+  return reinterpret_cast<const BloodByte*>(pixels);
+}
+BloodByte* blood_pixels(unsigned char* pixels)
+{
+  return reinterpret_cast<BloodByte*>(pixels);
+}
+const BloodFloat* blood_pixels(const float* pixels)
+{
+  return reinterpret_cast<const BloodFloat*>(pixels);
+}
+BloodFloat* blood_pixels(float* pixels)
+{
+  return reinterpret_cast<BloodFloat*>(pixels);
+}
 
 blender_libmv_warp_WarpImage to_blood(const CameraIntrinsics& intrinsics,
                                       int width,
@@ -138,43 +168,43 @@ void LookupWarpGrid::Compute<ApplyIntrinsicsFunction>(const CameraIntrinsics& in
 }
 
 template<>
-void LookupWarpGrid::Apply(const unsigned char* input_buffer,
+void LookupWarpGrid::Apply(const BloodByte* input_buffer,
                            int width,
                            int height,
                            int channels,
-                           unsigned char* output_buffer)
+                           BloodByte* output_buffer)
 {
   const size_t row_size = size_t(width) * channels;
   parallel_for(0, height, [&](const int y) {
-    bld_libmv_warp_bytes(input_buffer,
+    bld_libmv_warp_bytes(&input_buffer->value,
                          row_size * height,
                          width,
                          channels,
                          y,
                          reinterpret_cast<const BloodOffset*>(offset_) + size_t(y) * width,
                          size_t(width),
-                         output_buffer + row_size * y,
+                         &output_buffer->value + row_size * y,
                          row_size);
   });
 }
 
 template<>
-void LookupWarpGrid::Apply(const float* input_buffer,
+void LookupWarpGrid::Apply(const BloodFloat* input_buffer,
                            int width,
                            int height,
                            int channels,
-                           float* output_buffer)
+                           BloodFloat* output_buffer)
 {
   const size_t row_size = size_t(width) * channels;
   parallel_for(0, height, [&](const int y) {
-    bld_libmv_warp_floats(input_buffer,
+    bld_libmv_warp_floats(&input_buffer->value,
                           row_size * height,
                           width,
                           channels,
                           y,
                           reinterpret_cast<const BloodOffset*>(offset_) + size_t(y) * width,
                           size_t(width),
-                          output_buffer + row_size * y,
+                          &output_buffer->value + row_size * y,
                           row_size);
   });
 }
@@ -182,4 +212,20 @@ void LookupWarpGrid::Apply(const float* input_buffer,
 }  // namespace internal
 }  // namespace libmv
 
+#define UndistortBuffer(source, width, height, overscan, channels, destination) \
+  UndistortBuffer(libmv::internal::blood_pixels(source), \
+                  width, \
+                  height, \
+                  overscan, \
+                  channels, \
+                  libmv::internal::blood_pixels(destination))
+#define DistortBuffer(source, width, height, overscan, channels, destination) \
+  DistortBuffer(libmv::internal::blood_pixels(source), \
+                width, \
+                height, \
+                overscan, \
+                channels, \
+                libmv::internal::blood_pixels(destination))
 #include "intern/camera_intrinsics.cc"
+#undef UndistortBuffer
+#undef DistortBuffer

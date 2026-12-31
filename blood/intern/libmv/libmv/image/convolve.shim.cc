@@ -19,59 +19,70 @@
 // IN THE SOFTWARE.
 
 // C++ side of `convolve.blood`.
+//
+// This makes its own versions of the loops, and includes the upstream file for
+// the rest. Upstream also does the filters when the input is the output.
 
 #include "libmv/image/convolve.h"
 
-#include <cmath>
+#include <functional>
 
 #include "libmv/image/image.h"
 
-#include "blender_blood.h"
-
 namespace libmv {
-
-// Compute a Gaussian kernel and derivative, such that you can take the
-// derivative of an image by convolving with the kernel horizontally then the
-// derivative vertically to get (eg) the y derivative.
-void ComputeGaussianKernel(double sigma, Vec* kernel, Vec* derivative) {
-  assert(sigma >= 0.0);
-
-  // 0.004 implies a 3 pixel kernel with 1 pixel sigma.
-  const float truncation_factor = 0.004f;
-
-  // Calculate the kernel size based on sigma such that it is odd.
-  float precisehalfwidth = GaussianInversePositive(truncation_factor, sigma);
-  int width = lround(2 * precisehalfwidth);
-  if (width % 2 == 0) {
-    width++;
-  }
-  // Calculate the gaussian kernel and its derivative.
-  kernel->resize(width);
-  derivative->resize(width);
-  kernel->setZero();
-  derivative->setZero();
-  int halfwidth = width / 2;
-  for (int i = -halfwidth; i <= halfwidth; ++i) {
-    (*kernel)(i + halfwidth) = Gaussian(i, sigma);
-    (*derivative)(i + halfwidth) = GaussianDerivative(i, sigma);
-  }
-  // Since images should not get brighter or darker, normalize.
-  NormalizeL1(kernel);
-
-  // Normalize the derivative differently. See
-  // www.cs.duke.edu/courses/spring03/cps296.1/handouts/Image%20Processing.pdf
-  double factor = 0.;
-  for (int i = -halfwidth; i <= halfwidth; ++i) {
-    factor -= i * (*derivative)(i + halfwidth);
-  }
-  *derivative /= factor;
-}
 
 template <bool vertical>
 void Convolve(const Array3Df& in,
               const Vec& kernel,
               Array3Df* out_pointer,
-              int plane) {
+              int plane);
+template <>
+void Convolve<false>(const Array3Df&, const Vec&, Array3Df*, int);
+template <>
+void Convolve<true>(const Array3Df&, const Vec&, Array3Df*, int);
+
+void UpstreamBoxFilterHorizontal(const Array3Df& in,
+                                 int window_size,
+                                 Array3Df* out_pointer);
+void UpstreamBoxFilterVertical(const Array3Df& in,
+                               int window_size,
+                               Array3Df* out_pointer);
+void UpstreamBoxFilter(const Array3Df& in, int box_width, Array3Df* out);
+void UpstreamLaplaceFilter(unsigned char* src,
+                           unsigned char* dst,
+                           int width,
+                           int height,
+                           int strength);
+
+}  // namespace libmv
+
+#define BoxFilterHorizontal UpstreamBoxFilterHorizontal
+#define BoxFilterVertical UpstreamBoxFilterVertical
+#define BoxFilter UpstreamBoxFilter
+#define LaplaceFilter UpstreamLaplaceFilter
+#include "libmv/image/convolve.cc"
+#undef BoxFilterHorizontal
+#undef BoxFilterVertical
+#undef BoxFilter
+#undef LaplaceFilter
+
+#include "blender_blood.h"
+
+namespace libmv {
+
+namespace {
+
+template <typename T>
+bool Overlaps(const T* a, const T* b, size_t size) {
+  const std::less<const T*> less;
+  return less(a, b + size) && less(b, a + size);
+}
+
+void BloodConvolve(const Array3Df& in,
+                   const Vec& kernel,
+                   Array3Df* out_pointer,
+                   int plane,
+                   bool vertical) {
   Array3Df& out = *out_pointer;
   if (plane == -1) {
     out.ResizeLike(in);
@@ -94,91 +105,22 @@ void Convolve(const Array3Df& in,
                      plane);
 }
 
-void ConvolveHorizontal(const Array3Df& in,
-                        const Vec& kernel,
-                        Array3Df* out_pointer,
-                        int plane) {
-  Convolve<false>(in, kernel, out_pointer, plane);
+}  // namespace
+
+template <>
+void Convolve<false>(const Array3Df& in,
+                     const Vec& kernel,
+                     Array3Df* out_pointer,
+                     int plane) {
+  BloodConvolve(in, kernel, out_pointer, plane, false);
 }
 
-void ConvolveVertical(const Array3Df& in,
-                      const Vec& kernel,
-                      Array3Df* out_pointer,
-                      int plane) {
-  Convolve<true>(in, kernel, out_pointer, plane);
-}
-
-void ConvolveGaussian(const Array3Df& in, double sigma, Array3Df* out_pointer) {
-  Vec kernel, derivative;
-  ComputeGaussianKernel(sigma, &kernel, &derivative);
-
-  Array3Df tmp;
-  ConvolveVertical(in, kernel, &tmp);
-  ConvolveHorizontal(tmp, kernel, out_pointer);
-}
-
-void ImageDerivatives(const Array3Df& in,
-                      double sigma,
-                      Array3Df* gradient_x,
-                      Array3Df* gradient_y) {
-  Vec kernel, derivative;
-  ComputeGaussianKernel(sigma, &kernel, &derivative);
-  Array3Df tmp;
-
-  // Compute first derivative in x.
-  ConvolveVertical(in, kernel, &tmp);
-  ConvolveHorizontal(tmp, derivative, gradient_x);
-
-  // Compute first derivative in y.
-  ConvolveHorizontal(in, kernel, &tmp);
-  ConvolveVertical(tmp, derivative, gradient_y);
-}
-
-void BlurredImageAndDerivatives(const Array3Df& in,
-                                double sigma,
-                                Array3Df* blurred_image,
-                                Array3Df* gradient_x,
-                                Array3Df* gradient_y) {
-  Vec kernel, derivative;
-  ComputeGaussianKernel(sigma, &kernel, &derivative);
-  Array3Df tmp;
-
-  // Compute convolved image.
-  ConvolveVertical(in, kernel, &tmp);
-  ConvolveHorizontal(tmp, kernel, blurred_image);
-
-  // Compute first derivative in x (reusing vertical convolution above).
-  ConvolveHorizontal(tmp, derivative, gradient_x);
-
-  // Compute first derivative in y.
-  ConvolveHorizontal(in, kernel, &tmp);
-  ConvolveVertical(tmp, derivative, gradient_y);
-}
-
-// Compute the gaussian blur of an image and the derivatives of the blurred
-// image, and store the results in three channels. Since the blurred value and
-// gradients are closer in memory, this leads to better performance if all
-// three values are needed at the same time.
-void BlurredImageAndDerivativesChannels(const Array3Df& in,
-                                        double sigma,
-                                        Array3Df* blurred_and_gradxy) {
-  assert(in.Depth() == 1);
-
-  Vec kernel, derivative;
-  ComputeGaussianKernel(sigma, &kernel, &derivative);
-
-  // Compute convolved image.
-  Array3Df tmp;
-  ConvolveVertical(in, kernel, &tmp);
-  blurred_and_gradxy->Resize(in.Height(), in.Width(), 3);
-  ConvolveHorizontal(tmp, kernel, blurred_and_gradxy, 0);
-
-  // Compute first derivative in x.
-  ConvolveHorizontal(tmp, derivative, blurred_and_gradxy, 1);
-
-  // Compute first derivative in y.
-  ConvolveHorizontal(in, kernel, &tmp);
-  ConvolveVertical(tmp, derivative, blurred_and_gradxy, 2);
+template <>
+void Convolve<true>(const Array3Df& in,
+                    const Vec& kernel,
+                    Array3Df* out_pointer,
+                    int plane) {
+  BloodConvolve(in, kernel, out_pointer, plane, true);
 }
 
 void BoxFilterHorizontal(const Array3Df& in,
@@ -186,15 +128,17 @@ void BoxFilterHorizontal(const Array3Df& in,
                          Array3Df* out_pointer) {
   Array3Df& out = *out_pointer;
   out.ResizeLike(in);
-  int half_width = (window_size - 1) / 2;
-
+  if (Overlaps(in.Data(), out.Data(), size_t(in.Size()))) {
+    UpstreamBoxFilterHorizontal(in, window_size, out_pointer);
+    return;
+  }
   bld_libmv_box_filter_horizontal(in.Data(),
-                                   size_t(in.Size()),
-                                   in.Depth(),
-                                   in.Width(),
-                                   half_width,
-                                   out.Data(),
-                                   size_t(out.Size()));
+                                  size_t(in.Size()),
+                                  in.Depth(),
+                                  in.Width(),
+                                  (window_size - 1) / 2,
+                                  out.Data(),
+                                  size_t(out.Size()));
 }
 
 void BoxFilterVertical(const Array3Df& in,
@@ -202,15 +146,17 @@ void BoxFilterVertical(const Array3Df& in,
                        Array3Df* out_pointer) {
   Array3Df& out = *out_pointer;
   out.ResizeLike(in);
-  int half_width = (window_size - 1) / 2;
-
+  if (Overlaps(in.Data(), out.Data(), size_t(in.Size()))) {
+    UpstreamBoxFilterVertical(in, window_size, out_pointer);
+    return;
+  }
   bld_libmv_box_filter_vertical(in.Data(),
-                                   size_t(in.Size()),
-                                   in.Depth(),
-                                   in.Width(),
-                                   half_width,
-                                   out.Data(),
-                                   size_t(out.Size()));
+                                size_t(in.Size()),
+                                in.Depth(),
+                                in.Width(),
+                                (window_size - 1) / 2,
+                                out.Data(),
+                                size_t(out.Size()));
 }
 
 void BoxFilter(const Array3Df& in, int box_width, Array3Df* out) {
@@ -225,6 +171,10 @@ void LaplaceFilter(unsigned char* src,
                    int height,
                    int strength) {
   const size_t size = size_t(width) * size_t(height);
+  if (Overlaps(src, dst, size)) {
+    UpstreamLaplaceFilter(src, dst, width, height, strength);
+    return;
+  }
   bld_libmv_laplace_filter(src, size, dst, size, width, strength);
 }
 
