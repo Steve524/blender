@@ -1,0 +1,340 @@
+// SPDX-FileCopyrightText: 2019 Stefano Quer
+// SPDX-FileCopyrightText: 2022 Blender Authors
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Originally 6846114 from https://github.com/stefanoquer/graphISO/blob/master/v3
+// graphISO: Tools to compute the Maximum Common Subgraph between two graphs.
+
+// port-of: source/blender/editors/uvedit/uvedit_clipboard_graph_iso.cc@334ff45592dfce86160e435986fc855f37d2474e
+// port-uses: source/blender/editors/uvedit/uvedit_clipboard_graph_iso.hh@37d48ded43b194ac8e7541f99c4a19f857368676
+
+// Finds the largest part that two graphs have in common, to paste UVs on an island of the same shape.
+//
+// This splits the vertices of both graphs in groups that can still be matched with each other. Every match
+// splits the groups further: those next to the matched vertices, and the others. See "A Partitioning
+// Algorithm for Maximum Common Subgraph Problems" by McCreesh, Prosser and Trimble.
+
+namespace blender.uvedit.graph_iso
+
+const NONE: u8 = 255
+
+/// Unlikely to find a solution after this, so give up. It can take this long for moderate sized inputs
+/// where the graph has lots of symmetry, e.g. a cube subdivided three times.
+const MAX_ITERATIONS: u32 = 10000000
+
+/// Vertices of both graphs that can still be matched with each other: a range in the list of each.
+@derive(Copy)
+priv struct Domain {
+    left: u8
+    right: u8
+    left_len: u8
+    right_len: u8
+    /// How many vertices were matched when this was made.
+    pos: u8
+    /// The last right vertex that was tried.
+    w: u8
+    initial_right_len: u8
+    /// Makes it 8 bytes, which copies faster.
+    pad: u8
+}
+
+/// How many more vertices can match at most.
+@inline
+priv fn calc_bound(domains: [Domain], pos: u8) -> u32 {
+    let bound: u32 = 0
+    for i in 0..domains.len() {
+        let at = domains.len() - 1 - i
+        if domains[at].pos != pos {
+            break
+        }
+        bound += std.num.min(domains[at].left_len, domains[at].initial_right_len).to_u32()
+    }
+    bound
+}
+
+/// Moves the vertices that are adjacent to the front. Returns how many there are.
+@inline
+priv fn partition(mut vertices: [u8], adjacent: [u8]) -> u8 {
+    let count: u64 = 0
+    for i in 0..vertices.len() {
+        let v = vertices[i]
+        if adjacent[v.to_u64()] != 0 {
+            vertices[i] = vertices[count]
+            vertices[count] = v
+            count += 1
+        }
+    }
+    count.to_u8()
+}
+
+/// Splits the domains after matching a vertex. `adjacent_0` and `adjacent_1` are what's next to it.
+priv fn generate_next_domains(mut domains: Vec<Domain>, pos: u8, mut left: [u8], mut right: [u8], best_len: u32, adjacent_0: [u8], adjacent_1: [u8]) {
+    let backup = domains.len()
+    let bound: u32 = 0
+    let i = backup
+    while i > 0 {
+        i -= 1
+        let d = domains[i]
+        if d.pos.to_u32() + 1 != pos.to_u32() {
+            break
+        }
+        let left_len = partition(mut left[d.left.to_u64()..d.left.to_u64() + d.left_len.to_u64()], adjacent_0)
+        let right_len = partition(mut right[d.right.to_u64()..d.right.to_u64() + d.right_len.to_u64()], adjacent_1)
+        let left_rest = d.left_len - left_len
+        let right_rest = d.right_len - right_len
+        if left_rest != 0 && right_rest != 0 {
+            domains.push(Domain {
+                left: d.left + left_len,
+                right: d.right + right_len,
+                left_len: left_rest,
+                right_len: right_rest,
+                pos: pos,
+                w: NONE,
+                initial_right_len: right_rest,
+                pad: 0,
+            })
+            bound += std.num.min(left_rest, right_rest).to_u32()
+        }
+        if left_len != 0 && right_len != 0 {
+            domains.push(Domain {
+                left: d.left,
+                right: d.right,
+                left_len: left_len,
+                right_len: right_len,
+                pos: pos,
+                w: NONE,
+                initial_right_len: right_len,
+                pad: 0,
+            })
+            bound += std.num.min(left_len, right_len).to_u32()
+        }
+    }
+    if pos.to_u32() + bound <= best_len {
+        domains.truncate(backup)
+    }
+}
+
+@inline
+priv fn min_value(values: [u8]) -> u8 {
+    let result = NONE
+    for value in values {
+        result = std.num.min(result, value)
+    }
+    result
+}
+
+/// Moves the smallest of the last domains to the end.
+priv fn select_domain(mut domains: [Domain], left: [u8], pos: u8) {
+    let last = domains.len() - 1
+    let best = last
+    let min_size: u32 = 0xffffffff
+    let min_tie_breaker = NONE
+    let i = last + 1
+    while i > 0 {
+        i -= 1
+        let d = domains[i]
+        if d.pos != pos {
+            break
+        }
+        let len = std.num.max(d.left_len, d.right_len).to_u32()
+        if len > min_size {
+            continue
+        }
+        let start = d.left.to_u64()
+        let tie_breaker = min_value(left[start..start + d.left_len.to_u64()])
+        if len < min_size || tie_breaker < min_tie_breaker {
+            min_size = len
+            min_tie_breaker = tie_breaker
+            best = i
+        }
+    }
+    if best != last {
+        let d = domains[best]
+        domains[best] = domains[last]
+        domains[last] = d
+    }
+}
+
+/// Takes the smallest left vertex out of the domain, or keeps the one that's already out.
+@inline
+priv fn select_next_v(mut d: Domain, mut left: [u8]) -> u8 {
+    let start = d.left.to_u64()
+    if d.right_len != d.initial_right_len {
+        return left[start + d.left_len.to_u64()]
+    }
+    let min = NONE
+    let index: u64 = 0
+    let part = left[start..start + d.left_len.to_u64()]
+    for i in 0..part.len() {
+        if part[i] < min {
+            min = part[i]
+            index = i
+        }
+    }
+    d.left_len -= 1
+    d.right_len -= 1
+    let end = start + d.left_len.to_u64()
+    left[start + index] = left[end]
+    left[end] = min
+    min
+}
+
+/// The index in the domain of the next right vertex to try, or `NONE`.
+@inline
+priv fn select_next_w(d: Domain, right: [u8]) -> u8 {
+    let start = d.right.to_u64()
+    let min = NONE
+    let index: u64 = 255
+    // All of them when none was tried yet.
+    let lowest = d.w.wrapping_add(1)
+    let part = right[start..start + d.right_len.to_u64() + 1]
+    for i in 0..part.len() {
+        let w = part[i]
+        if w >= lowest && w < min {
+            min = w
+            index = i
+        }
+    }
+    index.to_u8()
+}
+
+/// Returns false when it gave up. `best` has the matching vertices.
+priv fn search(adjacent_0: [u8], num_0: u64, adjacent_1: [u8], num_1: u64, mut best: [[i32; 2]], mut best_len: u32) -> bool {
+    let current: Vec<[u8; 2]> = Vec.filled(best.len(), [0, 0])
+    let left: Vec<u8> = Vec.with_capacity(num_0)
+    for i in 0..num_0 {
+        left.push((i & 255).to_u8())
+    }
+    let right: Vec<u8> = Vec.with_capacity(num_1)
+    for i in 0..num_1 {
+        right.push((i & 255).to_u8())
+    }
+    let domains: Vec<Domain> = Vec.new()
+    // Like upstream, this ignores vertices when there are more than fit in 8 bits.
+    let right_len = (num_1 & 255).to_u8()
+    domains.push(Domain {
+        left: 0,
+        right: 0,
+        left_len: (num_0 & 255).to_u8(),
+        right_len: right_len,
+        pos: 0,
+        w: NONE,
+        initial_right_len: right_len,
+        pad: 0,
+    })
+
+    let iterations: u32 = 0
+    while domains.len() != 0 {
+        if iterations > MAX_ITERATIONS {
+            return false
+        }
+        iterations += 1
+        let last = domains.len() - 1
+        let top = domains[last]
+        let pos = top.pos
+        if (top.left_len == 0 && top.right_len == top.initial_right_len) || calc_bound(domains, pos) + pos.to_u32() <= best_len {
+            domains.truncate(last)
+            continue
+        }
+        select_domain(mut domains, left, pos)
+        let d = domains[last]
+        let v = select_next_v(mut d, mut left)
+        let index = select_next_w(d, right)
+        d.w = index
+        if index == NONE {
+            d.right_len += 1
+            domains[last] = d
+            continue
+        }
+        // Swap the vertex after the end of the current right domain.
+        let at = d.right.to_u64() + index.to_u64()
+        let end = d.right.to_u64() + d.right_len.to_u64()
+        let w = right[at]
+        right[at] = right[end]
+        right[end] = w
+        d.w = w
+        domains[last] = d
+        current[pos.to_u64()] = [v, w]
+        let len = pos + 1
+        if len.to_u32() > best_len {
+            best_len = len.to_u32()
+            for i in 0..len.to_u64() {
+                best[i] = [current[i][0].to_i32(), current[i][1].to_i32()]
+            }
+        }
+        let row_0 = v.to_u64() * num_0
+        let row_1 = w.to_u64() * num_1
+        generate_next_domains(mut domains, len, mut left, mut right, best_len, adjacent_0[row_0..row_0 + num_0], adjacent_1[row_1..row_1 + num_1])
+    }
+    true
+}
+
+priv fn sorted_adjacency(adjacent: [u8], order: [i32]) -> Vec<u8> {
+    let num = order.len()
+    let result: Vec<u8> = Vec.with_capacity(num * num)
+    for v in order {
+        let row = adjacent[v.to_u64() * num..(v.to_u64() + 1) * num]
+        for w in order {
+            result.push(row[w.to_u64()])
+        }
+    }
+    result
+}
+
+// -----------------------------------------------------------------------------
+// C++ interface. A graph is a list with `num` values for every vertex: which of the others are next to it.
+
+/// If the graphs are the same without changing the order.
+@export("bld_uvedit_clipboard_graph_iso_is_same")
+pub fn c_is_same(adjacent_0: [u8], labels_0: [u32], adjacent_1: [u8], labels_1: [u32]) -> i32 {
+    if labels_0.len() == labels_1.len() && labels_0 == labels_1 && adjacent_0 == adjacent_1 { 1 } else { 0 }
+}
+
+/// How many vertices are next to each vertex.
+@export("bld_uvedit_clipboard_graph_iso_degrees")
+pub fn c_degrees(adjacent: [u8], mut degrees: [u32]) {
+    let num = degrees.len()
+    for v in 0..num {
+        let count: u32 = 0
+        for value in adjacent[v * num..(v + 1) * num] {
+            count += if value != 0 { 1 } else { 0 }
+        }
+        degrees[v] = count
+    }
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Result {
+    /// How many pairs of vertices match.
+    num: i32
+    /// It took too long.
+    is_abandoned: i32
+}
+
+/// Matches the vertices of two graphs, trying them in the given order. `solution` gets their labels when the
+/// whole first graph matches. Returns if it does.
+@export("bld_uvedit_clipboard_graph_iso_search")
+pub fn c_search(adjacent_0: [u8], labels_0: [u32], order_0: [i32], adjacent_1: [u8], labels_1: [u32], order_1: [i32], mut solution: [[i32; 2]], mut result: Result) -> i32 {
+    let sorted_0 = sorted_adjacency(adjacent_0, order_0)
+    let sorted_1 = sorted_adjacency(adjacent_1, order_1)
+    let num: u32 = 0
+    if !search(sorted_0, order_0.len(), sorted_1, order_1.len(), mut solution, mut num) {
+        result = Result { num: 0, is_abandoned: 1 }
+        num = 0
+    } else {
+        result = Result { num: num.to_i32(), is_abandoned: 0 }
+    }
+    if num.to_u64() != order_0.len() {
+        return 0
+    }
+    for i in 0..num.to_u64() {
+        let pair = solution[i]
+        solution[i] = [
+            labels_0[order_0[pair[0].to_u64()].to_u64()].to_i32(),
+            labels_1[order_1[pair[1].to_u64()].to_u64()].to_i32()
+        ]
+    }
+    1
+}
