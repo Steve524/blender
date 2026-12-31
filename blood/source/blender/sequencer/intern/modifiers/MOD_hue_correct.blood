@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-of: source/blender/sequencer/intern/modifiers/MOD_hue_correct.cc@62250e3faabfa9699cf4f652f6f2a5cac685f43c
-// port-uses: source/blender/blenlib/intern/math_color.cc@116e869f64a4ea73f64d4f9585b7040ad3ff2da4
 
 namespace blender.seq.hue_correct
 
@@ -22,54 +21,18 @@ pub fn apply(
             let i = y * v.width + x
             // Colors should not be premultiplied here, but float ones are. Kept for compatibility.
             let old = blender.seq.modifier.load_raw(bytes, floats, i)
-            let hsv = rgb_to_hsv(old.r, old.g, old.b)
+            let hsv = blender.imbuf.pixel.rgb_to_hsv(old.r, old.g, old.b)
             let hue = hsv[0] + (m.evaluate_clipped(tables, 0, hsv[0]) - 0.5)
             let saturation = hsv[1] * (m.evaluate_clipped(tables, 1, hue) * 2.0)
             let value = hsv[2] * (m.evaluate_clipped(tables, 2, hue) * 2.0)
             hue = hue - std.f32.floor(hue)
             saturation = if saturation < 0.0 { 0.0 } else if saturation > 1.0 { 1.0 } else { saturation }
-            let c = hsv_to_rgb(hue, saturation, value)
+            let c = blender.imbuf.pixel.hsv_to_rgb(hue, saturation, value)
             let new = blender.seq.F4 { r: c[0], g: c[1], b: c[2], a: old.a }
             let result = v.blend(mask_bytes, mask_floats, x, y, old, new)
             blender.seq.modifier.store_raw(mut bytes, mut floats, i, result)
         }
     }
-}
-
-/// `rgb_to_hsv`.
-@inline
-priv fn rgb_to_hsv(red: f32, green: f32, blue: f32) -> [f32; 3] {
-    let r = red
-    let g = green
-    let b = blue
-    let k: f32 = 0.0
-    if g < b {
-        g = blue
-        b = green
-        k = -1.0
-    }
-    let least = b
-    if r < g {
-        let t = r
-        r = g
-        g = t
-        k = -2.0 / 6.0 - k
-        least = if g < b { g } else { b }
-    }
-    let chroma = r - least
-    [(k + (g - b) / (6.0 * chroma + 1e-20)).abs(), chroma / (r + 1e-20), r]
-}
-
-@inline
-priv fn clamped(x: f32) -> f32 { if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x } }
-
-/// `hsv_to_rgb`.
-@inline
-priv fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
-    let r = clamped((h * 6.0 - 3.0).abs() - 1.0)
-    let g = clamped(2.0 - (h * 6.0 - 2.0).abs())
-    let b = clamped(2.0 - (h * 6.0 - 4.0).abs())
-    [((r - 1.0) * s + 1.0) * v, ((g - 1.0) * s + 1.0) * v, ((b - 1.0) * s + 1.0) * v]
 }
 
 @export("bld_seq_hue_correct_apply")
