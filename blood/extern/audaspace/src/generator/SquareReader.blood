@@ -1,0 +1,23 @@
+// SPDX-FileCopyrightText: 2009-2016 Jörg Müller
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// port-of: extern/audaspace/src/generator/SquareReader.cpp@8f49b097487c009399ed630fec8e1b42f769fad5
+// port-uses: extern/audaspace/include/generator/SquareReader.h@53fc574c7676a3d1470c5885bcea9f63f3b86958
+
+/// A wave that jumps between two values.
+namespace blender.aud_square
+
+/// `phase` is where the wave is, and moves by `step` for each sample.
+@export("bld_aud_square")
+pub fn generate(step: f32, mut phase: f32, mut r: [f32]) {
+    let x = phase
+    for i in 0..r.len() {
+        x += step
+        if x >= 2.0 {
+            x = x % 2.0
+        }
+        r[i] = if x < 1.0 { 1.0 } else { -1.0 }
+    }
+    phase = x
+}

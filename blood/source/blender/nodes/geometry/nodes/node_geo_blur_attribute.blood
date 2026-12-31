@@ -1,0 +1,489 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/nodes/geometry/nodes/node_geo_blur_attribute.cc@cddaea7f112ed4a033d0cba1bb559f01989a1c35
+// port-uses: source/blender/blenkernel/BKE_attribute_math.hh@5f009162507d9972fd880bca0674c10095906c83
+// port-uses: source/blender/blenkernel/BKE_mesh.hh@b3741c8c287bb6b968b4457e8592ca2460a52ecd
+
+/// Each element becomes the average of itself and its neighbors. Elements have some neighbors in
+/// `neighbors`, from `offsets[i]` to `offsets[i + 1]`.
+///
+/// Functions handle a range of elements, so that threads can share the work.
+namespace blender.nodes.geo.blur_attribute
+
+@inline
+priv fn count_of(offsets: [i32], i: u64) -> i32 { offsets[i + 1] - offsets[i] }
+
+// ---------------------------------------------------------------------------------------------
+// Neighbors in a mesh
+
+/// Turns the edges of each vertex into the vertices on their other side.
+pub fn verts_from_edges(
+    edges: [blender.nodes.geo.mesh.Edge],
+    offsets: [i32],
+    first: u64,
+    count: u64,
+    mut neighbors: [i32]
+) {
+    for vert in first..first + count {
+        for i in offsets[vert].to_u64()..offsets[vert + 1].to_u64() {
+            neighbors[i] = edges[neighbors[i].to_u64()].other(vert.to_i32())
+        }
+    }
+}
+
+/// Counts the edges that share a vertex with each edge.
+pub fn count_edge_neighbors(
+    edges: [blender.nodes.geo.mesh.Edge],
+    vert_offsets: [i32],
+    first: u64,
+    mut counts: [i32]
+) {
+    for i in 0..counts.len() {
+        let e = edges[first + i]
+        counts[i] = count_of(vert_offsets, e.a.to_u64()) - 1 + count_of(vert_offsets, e.b.to_u64()) - 1
+    }
+}
+
+pub fn find_edge_neighbors(
+    edges: [blender.nodes.geo.mesh.Edge],
+    vert_offsets: [i32],
+    vert_edges: [i32],
+    offsets: [i32],
+    first: u64,
+    count: u64,
+    mut neighbors: [i32]
+) {
+    for edge in first..first + count {
+        let at = offsets[edge].to_u64()
+        for vert in [edges[edge].a.to_u64(), edges[edge].b.to_u64()] {
+            for other in vert_edges[vert_offsets[vert].to_u64()..vert_offsets[vert + 1].to_u64()] {
+                if other != edge.to_i32() {
+                    neighbors[at] = other
+                    at += 1
+                }
+            }
+        }
+    }
+}
+
+/// Counts the faces that share an edge with each face.
+pub fn count_face_neighbors(
+    face_offsets: [i32],
+    corner_edges: [i32],
+    edge_offsets: [i32],
+    first: u64,
+    mut counts: [i32]
+) {
+    for i in 0..counts.len() {
+        let count: i32 = 0
+        for edge in corner_edges[face_offsets[first + i].to_u64()..face_offsets[first + i + 1].to_u64()] {
+            count += count_of(edge_offsets, edge.to_u64()) - 1
+        }
+        counts[i] = count
+    }
+}
+
+pub fn find_face_neighbors(
+    face_offsets: [i32],
+    corner_edges: [i32],
+    edge_offsets: [i32],
+    edge_faces: [i32],
+    offsets: [i32],
+    first: u64,
+    count: u64,
+    mut neighbors: [i32]
+) {
+    for face in first..first + count {
+        let at = offsets[face].to_u64()
+        for edge in corner_edges[face_offsets[face].to_u64()..face_offsets[face + 1].to_u64()] {
+            for other in edge_faces[edge_offsets[edge.to_u64()].to_u64()..edge_offsets[edge.to_u64() + 1].to_u64()] {
+                if other != face.to_i32() {
+                    neighbors[at] = other
+                    at += 1
+                }
+            }
+        }
+    }
+}
+
+/// Counts the corners at the same vertex as each corner, and the two next to it in the face.
+pub fn count_corner_neighbors(corner_verts: [i32], vert_offsets: [i32], first: u64, mut counts: [i32]) {
+    for i in 0..counts.len() {
+        counts[i] = count_of(vert_offsets, corner_verts[first + i].to_u64()) + 1
+    }
+}
+
+pub fn find_corner_neighbors(
+    face_offsets: [i32],
+    corner_verts: [i32],
+    vert_offsets: [i32],
+    vert_corners: [i32],
+    offsets: [i32],
+    first_face: u64,
+    face_count: u64,
+    mut neighbors: [i32]
+) {
+    for face in first_face..first_face + face_count {
+        let start = face_offsets[face]
+        let end = face_offsets[face + 1]
+        for corner in start..end {
+            let previous = if corner == start { end - 1 } else { corner - 1 }
+            let next = if corner == end - 1 { start } else { corner + 1 }
+            let vert = corner_verts[corner.to_u64()].to_u64()
+            let at = offsets[corner.to_u64()].to_u64()
+            // The previous corner takes the place of the corner itself.
+            for other in vert_corners[vert_offsets[vert].to_u64()..vert_offsets[vert + 1].to_u64()] {
+                neighbors[at] = if other == corner { previous } else { other }
+                at += 1
+            }
+            neighbors[at] = next
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Blur
+
+/// A sum of values with 1 to 4 channels.
+@derive(Copy)
+priv struct Mix {
+    sum: [f32; 4]
+    weight: f32
+}
+
+@inline(always)
+priv fn start_mix(values: [f32], i: u64, channels: u64) -> Mix {
+    let m = Mix { sum: [0.0, 0.0, 0.0, 0.0], weight: 1.0 }
+    for c in 0..channels {
+        m.sum[c] = values[i * channels + c]
+    }
+    m
+}
+
+@inline(always)
+priv fn Mix.add(mut m: Mix, values: [f32], i: u64, channels: u64, weight: f32) {
+    for c in 0..channels {
+        m.sum[c] = m.sum[c] + values[i * channels + c] * weight
+    }
+    m.weight = m.weight + weight
+}
+
+/// Colors without any weight become black, and other values zero.
+@inline(always)
+priv fn Mix.store(m: Mix, mut values: [f32], i: u64, channels: u64) {
+    let factor = 1.0 / m.weight
+    for c in 0..channels {
+        values[i * channels + c] = if m.weight > 0.0 {
+            m.sum[c] * factor
+        } else if c == 3 {
+            1.0
+        } else {
+            0.0
+        }
+    }
+}
+
+@inline(always)
+priv fn blur_channels(
+    values: [f32],
+    channels: u64,
+    weights: [f32],
+    offsets: [i32],
+    neighbors: [i32],
+    first: u64,
+    mut result: [f32]
+) {
+    for i in 0..result.len() / channels {
+        let element = first + i
+        let m = start_mix(values, element, channels)
+        for neighbor in neighbors[offsets[element].to_u64()..offsets[element + 1].to_u64()] {
+            m.add(values, neighbor.to_u64(), channels, weights[element])
+        }
+        m.store(mut result, i, channels)
+    }
+}
+
+pub fn blur(
+    values: [f32],
+    channels: u64,
+    weights: [f32],
+    offsets: [i32],
+    neighbors: [i32],
+    first: u64,
+    mut result: [f32]
+) {
+    if channels == 1 {
+        blur_channels(values, 1, weights, offsets, neighbors, first, mut result)
+    } else if channels == 3 {
+        blur_channels(values, 3, weights, offsets, neighbors, first, mut result)
+    } else {
+        blur_channels(values, 4, weights, offsets, neighbors, first, mut result)
+    }
+}
+
+/// `double_to_int`
+@inline
+priv fn round_int(x: f64) -> i32 {
+    let r = std.f64.round(x)
+    // What the conversion on x86 gives for numbers that are too large.
+    if r > -2147483649.0 && r < 2147483648.0 { r.to_i32() } else { std.i32.MIN }
+}
+
+@derive(Copy)
+priv struct IntMix {
+    sum: f64
+    weight: f32
+}
+
+@inline
+priv fn IntMix.add(mut m: IntMix, value: i32, weight: f32) {
+    m.sum = m.sum + value.to_f64() * weight.to_f64()
+    m.weight = m.weight + weight
+}
+
+@inline
+priv fn IntMix.value(m: IntMix) -> i32 {
+    if m.weight > 0.0 { round_int(m.sum * (1.0 / m.weight).to_f64()) } else { 0 }
+}
+
+pub fn blur_ints(
+    values: [i32],
+    weights: [f32],
+    offsets: [i32],
+    neighbors: [i32],
+    first: u64,
+    mut result: [i32]
+) {
+    for i in 0..result.len() {
+        let element = first + i
+        let m = IntMix { sum: values[element].to_f64(), weight: 1.0 }
+        for neighbor in neighbors[offsets[element].to_u64()..offsets[element + 1].to_u64()] {
+            m.add(values[neighbor.to_u64()], weights[element])
+        }
+        result[i] = m.value()
+    }
+}
+
+/// The neighbors of a point in a curve, in the order to add them. Those that it doesn't have are the point
+/// itself.
+@inline(always)
+priv fn curve_neighbors(point: u64, start: u64, end: u64, is_cyclic: bool) -> [u64; 2] {
+    if point == start {
+        [point + 1, if is_cyclic { end - 1 } else { point }]
+    } else if point == end - 1 {
+        [point - 1, if is_cyclic { start } else { point }]
+    } else {
+        [point - 1, point + 1]
+    }
+}
+
+@inline(always)
+priv fn blur_curve_channels(
+    values: [f32],
+    channels: u64,
+    weights: [f32],
+    curve_offsets: [i32],
+    cyclic: [u8],
+    first_curve: u64,
+    curve_count: u64,
+    mut result: [f32]
+) {
+    for curve in first_curve..first_curve + curve_count {
+        let start = curve_offsets[curve].to_u64()
+        let end = curve_offsets[curve + 1].to_u64()
+        for point in start..end {
+            let m = start_mix(values, point, channels)
+            if end - start > 1 {
+                for neighbor in curve_neighbors(point, start, end, cyclic[curve] != 0) {
+                    if neighbor != point {
+                        m.add(values, neighbor, channels, weights[point])
+                    }
+                }
+            }
+            m.store(mut result, point, channels)
+        }
+    }
+}
+
+/// Blurs the points of some curves. The arrays are for all points.
+pub fn blur_curves(
+    values: [f32],
+    channels: u64,
+    weights: [f32],
+    curve_offsets: [i32],
+    cyclic: [u8],
+    first_curve: u64,
+    curve_count: u64,
+    mut result: [f32]
+) {
+    if channels == 1 {
+        blur_curve_channels(values, 1, weights, curve_offsets, cyclic, first_curve, curve_count, mut result)
+    } else if channels == 3 {
+        blur_curve_channels(values, 3, weights, curve_offsets, cyclic, first_curve, curve_count, mut result)
+    } else {
+        blur_curve_channels(values, 4, weights, curve_offsets, cyclic, first_curve, curve_count, mut result)
+    }
+}
+
+pub fn blur_curves_ints(
+    values: [i32],
+    weights: [f32],
+    curve_offsets: [i32],
+    cyclic: [u8],
+    first_curve: u64,
+    curve_count: u64,
+    mut result: [i32]
+) {
+    for curve in first_curve..first_curve + curve_count {
+        let start = curve_offsets[curve].to_u64()
+        let end = curve_offsets[curve + 1].to_u64()
+        for point in start..end {
+            let m = IntMix { sum: values[point].to_f64(), weight: 1.0 }
+            if end - start > 1 {
+                for neighbor in curve_neighbors(point, start, end, cyclic[curve] != 0) {
+                    if neighbor != point {
+                        m.add(values[neighbor], weights[point])
+                    }
+                }
+            }
+            result[point] = m.value()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Exports
+
+@export("bld_node_blur_attribute_verts_from_edges")
+pub fn export_verts_from_edges(
+    edges: [blender.nodes.geo.mesh.Edge],
+    offsets: [i32],
+    first: u64,
+    count: u64,
+    mut neighbors: [i32]
+) {
+    verts_from_edges(edges, offsets, first, count, mut neighbors)
+}
+
+@export("bld_node_blur_attribute_count_edge_neighbors")
+pub fn export_count_edge_neighbors(
+    edges: [blender.nodes.geo.mesh.Edge],
+    vert_offsets: [i32],
+    first: u64,
+    mut counts: [i32]
+) {
+    count_edge_neighbors(edges, vert_offsets, first, mut counts)
+}
+
+@export("bld_node_blur_attribute_find_edge_neighbors")
+pub fn export_find_edge_neighbors(
+    edges: [blender.nodes.geo.mesh.Edge],
+    vert_offsets: [i32],
+    vert_edges: [i32],
+    offsets: [i32],
+    first: u64,
+    count: u64,
+    mut neighbors: [i32]
+) {
+    find_edge_neighbors(edges, vert_offsets, vert_edges, offsets, first, count, mut neighbors)
+}
+
+@export("bld_node_blur_attribute_count_face_neighbors")
+pub fn export_count_face_neighbors(
+    face_offsets: [i32],
+    corner_edges: [i32],
+    edge_offsets: [i32],
+    first: u64,
+    mut counts: [i32]
+) {
+    count_face_neighbors(face_offsets, corner_edges, edge_offsets, first, mut counts)
+}
+
+@export("bld_node_blur_attribute_find_face_neighbors")
+pub fn export_find_face_neighbors(
+    face_offsets: [i32],
+    corner_edges: [i32],
+    edge_offsets: [i32],
+    edge_faces: [i32],
+    offsets: [i32],
+    first: u64,
+    count: u64,
+    mut neighbors: [i32]
+) {
+    find_face_neighbors(face_offsets, corner_edges, edge_offsets, edge_faces, offsets, first, count, mut neighbors)
+}
+
+@export("bld_node_blur_attribute_count_corner_neighbors")
+pub fn export_count_corner_neighbors(corner_verts: [i32], vert_offsets: [i32], first: u64, mut counts: [i32]) {
+    count_corner_neighbors(corner_verts, vert_offsets, first, mut counts)
+}
+
+@export("bld_node_blur_attribute_find_corner_neighbors")
+pub fn export_find_corner_neighbors(
+    face_offsets: [i32],
+    corner_verts: [i32],
+    vert_offsets: [i32],
+    vert_corners: [i32],
+    offsets: [i32],
+    first_face: u64,
+    face_count: u64,
+    mut neighbors: [i32]
+) {
+    find_corner_neighbors(
+        face_offsets, corner_verts, vert_offsets, vert_corners, offsets, first_face, face_count, mut neighbors
+    )
+}
+
+@export("bld_node_blur_attribute_blur")
+pub fn export_blur(
+    values: [f32],
+    channels: u64,
+    weights: [f32],
+    offsets: [i32],
+    neighbors: [i32],
+    first: u64,
+    mut result: [f32]
+) {
+    blur(values, channels, weights, offsets, neighbors, first, mut result)
+}
+
+@export("bld_node_blur_attribute_blur_ints")
+pub fn export_blur_ints(
+    values: [i32],
+    weights: [f32],
+    offsets: [i32],
+    neighbors: [i32],
+    first: u64,
+    mut result: [i32]
+) {
+    blur_ints(values, weights, offsets, neighbors, first, mut result)
+}
+
+@export("bld_node_blur_attribute_blur_curves")
+pub fn export_blur_curves(
+    values: [f32],
+    channels: u64,
+    weights: [f32],
+    curve_offsets: [i32],
+    cyclic: [u8],
+    first_curve: u64,
+    curve_count: u64,
+    mut result: [f32]
+) {
+    blur_curves(values, channels, weights, curve_offsets, cyclic, first_curve, curve_count, mut result)
+}
+
+@export("bld_node_blur_attribute_blur_curves_ints")
+pub fn export_blur_curves_ints(
+    values: [i32],
+    weights: [f32],
+    curve_offsets: [i32],
+    cyclic: [u8],
+    first_curve: u64,
+    curve_count: u64,
+    mut result: [i32]
+) {
+    blur_curves_ints(values, weights, curve_offsets, cyclic, first_curve, curve_count, mut result)
+}

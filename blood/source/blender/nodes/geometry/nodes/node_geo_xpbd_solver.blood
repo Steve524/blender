@@ -1,0 +1,153 @@
+// SPDX-FileCopyrightText: 2026 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/nodes/geometry/nodes/node_geo_xpbd_solver.cc@8085ae6080aeb051ab7e08f5004d893c16487b97
+
+/// Moves the points between the constraint solves. The constraints are in `xpbd_constraints.blood`.
+namespace blender.nodes.geo.xpbd_solver
+
+/// Applies the forces to the velocities, and those to the positions.
+pub fn integrate_linear(
+    delta_time: f32,
+    old_positions: [blender.vec3.V3],
+    inv_masses: [f32],
+    forces: [blender.vec3.V3],
+    mut velocities: [blender.vec3.V3],
+    mut positions: [blender.vec3.V3]
+) {
+    for i in 0..positions.len() {
+        let velocity = velocities[i].add(forces[i].scale(inv_masses[i]).scale(delta_time))
+        velocities[i] = velocity
+        positions[i] = old_positions[i].add(velocity.scale(delta_time))
+    }
+}
+
+/// The same for rotations.
+pub fn integrate_angular(
+    delta_time: f32,
+    old_rotations: [blender.rotation.Quat],
+    inv_inertias: [blender.vec3.V3],
+    torques: [blender.vec3.V3],
+    mut velocities: [blender.vec3.V3],
+    mut rotations: [blender.rotation.Quat]
+) {
+    for i in 0..rotations.len() {
+        let old = old_rotations[i]
+        let inertia = inv_inertias[i]
+        if inertia.is_zero() {
+            rotations[i] = old
+            continue
+        }
+        let v = velocities[i]
+        let momentum = blender.vec3.V3 {
+            x: blender.math3.safe_divide(v.x, inertia.x),
+            y: blender.math3.safe_divide(v.y, inertia.y),
+            z: blender.math3.safe_divide(v.z, inertia.z),
+        }
+        let change = torques[i].sub(v.cross(momentum)).scale(delta_time)
+        v = v.add(blender.vec3.V3 { x: change.x * inertia.x, y: change.y * inertia.y, z: change.z * inertia.z })
+        velocities[i] = v
+        let direction = old.mul(blender.rotation.Quat { w: 0.0, x: v.x, y: v.y, z: v.z })
+        rotations[i] = blender.math3.quat_normalize(
+            blender.math3.quat_add(old, blender.math3.quat_scale(direction, delta_time * 0.5))
+        )
+    }
+}
+
+/// Finds the velocities that lead to the new positions.
+pub fn linear_velocities(
+    delta_time: f32,
+    old_positions: [blender.vec3.V3],
+    positions: [blender.vec3.V3],
+    mut velocities: [blender.vec3.V3]
+) {
+    let factor = blender.math3.safe_rcp(delta_time)
+    for i in 0..velocities.len() {
+        velocities[i] = positions[i].sub(old_positions[i]).scale(factor)
+    }
+}
+
+@inline
+priv fn without_noise(x: f32) -> f32 { if x.abs() < 1e-5 { 0.0 } else { x } }
+
+/// The same for rotations.
+pub fn angular_velocities(
+    delta_time: f32,
+    old_rotations: [blender.rotation.Quat],
+    rotations: [blender.rotation.Quat],
+    mut velocities: [blender.vec3.V3]
+) {
+    let factor = blender.math3.safe_rcp(delta_time)
+    for i in 0..velocities.len() {
+        let q = blender.math3.conjugate(old_rotations[i]).mul(rotations[i])
+        let v = blender.vec3.V3 { x: without_noise(q.x), y: without_noise(q.y), z: without_noise(q.z) }
+        velocities[i] = v.scale(2.0).scale(factor)
+    }
+}
+
+/// Moves pins to where they are at a time from 0 to 1.
+pub fn move_pins(
+    begin: [blender.vec3.V3],
+    end: [blender.vec3.V3],
+    time: f32,
+    mut current: [blender.vec3.V3]
+) {
+    for i in 0..current.len() {
+        current[i] = begin[i].interp(end[i], time)
+    }
+}
+
+@export("bld_node_xpbd_integrate_linear")
+pub fn export_integrate_linear(
+    delta_time: f32,
+    old_positions: [blender.vec3.V3],
+    inv_masses: [f32],
+    forces: [blender.vec3.V3],
+    mut velocities: [blender.vec3.V3],
+    mut positions: [blender.vec3.V3]
+) {
+    integrate_linear(delta_time, old_positions, inv_masses, forces, mut velocities, mut positions)
+}
+
+@export("bld_node_xpbd_integrate_angular")
+pub fn export_integrate_angular(
+    delta_time: f32,
+    old_rotations: [blender.rotation.Quat],
+    inv_inertias: [blender.vec3.V3],
+    torques: [blender.vec3.V3],
+    mut velocities: [blender.vec3.V3],
+    mut rotations: [blender.rotation.Quat]
+) {
+    integrate_angular(delta_time, old_rotations, inv_inertias, torques, mut velocities, mut rotations)
+}
+
+@export("bld_node_xpbd_linear_velocities")
+pub fn export_linear_velocities(
+    delta_time: f32,
+    old_positions: [blender.vec3.V3],
+    positions: [blender.vec3.V3],
+    mut velocities: [blender.vec3.V3]
+) {
+    linear_velocities(delta_time, old_positions, positions, mut velocities)
+}
+
+@export("bld_node_xpbd_angular_velocities")
+pub fn export_angular_velocities(
+    delta_time: f32,
+    old_rotations: [blender.rotation.Quat],
+    rotations: [blender.rotation.Quat],
+    mut velocities: [blender.vec3.V3]
+) {
+    angular_velocities(delta_time, old_rotations, rotations, mut velocities)
+}
+
+@export("bld_node_xpbd_move_pins")
+pub fn export_move_pins(
+    begin: [blender.vec3.V3],
+    end: [blender.vec3.V3],
+    time: f32,
+    mut current: [blender.vec3.V3]
+) {
+    move_pins(begin, end, time, mut current)
+}

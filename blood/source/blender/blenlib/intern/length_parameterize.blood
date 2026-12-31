@@ -1,0 +1,91 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenlib/intern/length_parameterize.cc@f110560704e9dd14ea73c44866372d05b1b1706f
+// port-uses: source/blender/blenlib/BLI_length_parameterize.hh@b675911f8235af37a955aaaa20ed6badc9e4a5a5
+
+// Finds samples along a line of segments by their length.
+
+namespace blender.length_parameterize
+
+@derive(Copy)
+priv struct Sample {
+    segment: i32
+    factor: f32
+}
+
+/// Remembers the last segment. The next sample is often in the same one.
+@derive(Copy)
+priv struct Sampler {
+    segment: i32
+    start: f32
+    length_inv: f32
+}
+
+const NEW_SAMPLER: Sampler = Sampler { segment: -1, start: 0.0, length_inv: 0.0 }
+
+/// `lengths` are the lengths of the segments added up.
+@inline
+priv fn Sampler.sample(mut s: Sampler, lengths: [f32], length: f32) -> Sample {
+    if s.segment >= 0 {
+        let factor = (length - s.start) * s.length_inv
+        if factor >= 0.0 && factor < 1.0 {
+            return Sample { segment: s.segment, factor }
+        }
+    }
+    if length >= lengths[lengths.len() - 1] {
+        // Return the last position on the last segment.
+        return Sample { segment: lengths.len().to_i32() - 1, factor: 1.0 }
+    }
+
+    // The first segment that ends after the sample.
+    let first: u64 = 0
+    let num = lengths.len()
+    while num > 0 {
+        let half = num / 2
+        if length < lengths[first + half] {
+            num = half
+        } else {
+            first += half + 1
+            num -= half + 1
+        }
+    }
+    let start = if first == 0 { 0.0 } else { lengths[first - 1] }
+    let segment_length = lengths[first] - start
+    let length_inv = if segment_length == 0.0 { 0.0 } else { 1.0 / segment_length }
+    s = Sampler { segment: first.to_i32(), start, length_inv }
+    Sample { segment: s.segment, factor: (length - start) * length_inv }
+}
+
+/// The samples from `first` of evenly spaced ones, or from the end if `reverse`.
+@export("bld_length_parameterize_uniform")
+pub fn c_uniform(lengths: [f32], step_length: f32, reverse: bool, first: i32, mut r_segments: [i32], mut r_factors: [f32]) {
+    let total = lengths[lengths.len() - 1]
+    let sampler = NEW_SAMPLER
+    for i in 0..r_segments.len() {
+        let offset = (first + i.to_i32()).to_f32() * step_length
+        // Avoid issues with floating point accuracy.
+        let length = if reverse {
+            let from_end = total - offset
+            if 0.0 < from_end { from_end } else { 0.0 }
+        } else if offset < total {
+            offset
+        } else {
+            total
+        }
+        let result = sampler.sample(lengths, length)
+        r_segments[i] = result.segment
+        r_factors[i] = result.factor
+    }
+}
+
+@export("bld_length_parameterize_at_lengths")
+pub fn c_at_lengths(lengths: [f32], sample_lengths: [f32], mut r_segments: [i32], mut r_factors: [f32]) {
+    let sampler = NEW_SAMPLER
+    for i in 0..sample_lengths.len() {
+        let result = sampler.sample(lengths, sample_lengths[i])
+        r_segments[i] = result.segment
+        r_factors[i] = result.factor
+    }
+}

@@ -1,0 +1,89 @@
+// SPDX-FileCopyrightText: 2022-2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-uses: source/blender/blenlib/BLI_math_base.hh@22f34fc0206fdc5fb10d9179627d6fd98613fe0e
+// port-uses: source/blender/blenlib/BLI_math_vector.hh@efae354f17f64ace2a1e02b7425aec06a12cfc17
+// port-uses: source/blender/blenlib/BLI_math_quaternion.hh@d778c8dfb3c27a92116e2be8cb5c66adc7dc9be9
+
+/// Functions of the C++ `math` namespace, where they round in another way than the C functions in
+/// `vec3.blood` and `rotation.blood`.
+namespace blender.math3
+
+/// `math::safe_rcp`
+@inline
+pub fn safe_rcp(a: f32) -> f32 { if a != 0.0 { 1.0 / a } else { 0.0 } }
+
+/// `math::safe_divide`
+@inline
+pub fn safe_divide(a: f32, b: f32) -> f32 { if b != 0.0 { a / b } else { 0.0 } }
+
+@inline
+pub fn square(a: f32) -> f32 { a * a }
+
+@inline
+pub fn divide(a: blender.vec3.V3, f: f32) -> blender.vec3.V3 {
+    blender.vec3.V3 { x: a.x / f, y: a.y / f, z: a.z / f }
+}
+
+/// `math::normalize_and_get_length`. The C version multiplies with the reciprocal instead.
+@inline
+pub fn normalize(a: blender.vec3.V3) -> blender.vec3.Unit {
+    let squared = a.dot(a)
+    if squared > 1.0e-35 {
+        let length = squared.sqrt()
+        return blender.vec3.Unit { v: divide(a, length), length: length }
+    }
+    blender.vec3.Unit { v: blender.vec3.ZERO, length: 0.0 }
+}
+
+@inline
+pub fn quat_dot(a: blender.rotation.Quat, b: blender.rotation.Quat) -> f32 {
+    a.w * b.w + a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+@inline
+pub fn quat_add(a: blender.rotation.Quat, b: blender.rotation.Quat) -> blender.rotation.Quat {
+    blender.rotation.Quat { w: a.w + b.w, x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+@inline
+pub fn quat_sub(a: blender.rotation.Quat, b: blender.rotation.Quat) -> blender.rotation.Quat {
+    blender.rotation.Quat { w: a.w - b.w, x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+@inline
+pub fn quat_scale(a: blender.rotation.Quat, f: f32) -> blender.rotation.Quat {
+    blender.rotation.Quat { w: a.w * f, x: a.x * f, y: a.y * f, z: a.z * f }
+}
+
+@inline
+pub fn conjugate(a: blender.rotation.Quat) -> blender.rotation.Quat {
+    blender.rotation.Quat { w: a.w, x: -a.x, y: -a.y, z: -a.z }
+}
+
+/// `math::normalize`
+@inline
+pub fn quat_normalize(a: blender.rotation.Quat) -> blender.rotation.Quat {
+    let length = quat_dot(a, a).sqrt()
+    if length != 0.0 { quat_scale(a, 1.0 / length) } else { blender.rotation.IDENTITY }
+}
+
+/// `angle_normalized_v3v3`, the angle between two directions.
+pub fn angle(a: blender.vec3.V3, b: blender.vec3.V3) -> f32 needs { blender.libm.F32 } {
+    if a.dot(b) >= 0.0 {
+        2.0 * asin(a.distance(b) / 2.0)
+    } else {
+        std.f32.PI - 2.0 * asin(a.distance(b.neg()) / 2.0)
+    }
+}
+
+/// `safe_asinf`
+priv fn asin(f: f32) -> f32 needs { blender.libm.F32 } {
+    blender.libm.F32.asin(if f <= -1.0 { -1.0 } else if f >= 1.0 { 1.0 } else { f })
+}
+
+/// `angle_v3v3v3`, the angle at `b`.
+pub fn angle_at(a: blender.vec3.V3, b: blender.vec3.V3, c: blender.vec3.V3) -> f32 needs { blender.libm.F32 } {
+    angle(b.sub(a).normalized(), b.sub(c).normalized())
+}

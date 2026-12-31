@@ -1,0 +1,85 @@
+// SPDX-FileCopyrightText: 2008 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenkernel/intern/annotations_geom.cc@1dfdb32a828b3187c780fc6370b5b05b1ddcccb7
+
+// Triangles and texture coordinates for the strokes of annotations.
+
+namespace blender.annotations_geom
+
+/// Where a stroke is in its plane, relative to the first point. Returns the direction for the triangulation.
+priv fn flatten(points: [blender.vec3.V3], mut flat: [blender.polyfill_2d.FillPoint]) -> i32 {
+    let num = points.len()
+    let origin = points[0]
+    let third = points[(num.to_f64() * 0.75).to_u64()]
+    let x = points[1].sub(origin)
+    let normal = x.cross((if num == 2 { third.scale(0.001) } else { third }).sub(origin))
+    let y = normal.cross(x).normalized()
+    x = x.normalized()
+    for i in 0..num {
+        let d = points[i].sub(origin)
+        flat[i] = blender.polyfill_2d.FillPoint { x: d.dot(x), y: d.dot(y) }
+    }
+    // Without the last edge.
+    let previous = flat[num - 1]
+    let area: f32 = 0.0
+    for i in 0..num - 1 {
+        area += (flat[i].x - previous.x) * (flat[i].y + previous.y)
+        previous = flat[i]
+    }
+    if area >= 0.0 { 1 } else { -1 }
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Texture {
+    pub rotation: f32
+    pub scale: f32
+    pub offset: blender.geom.V2
+}
+
+/// Texture coordinates for the plane from -1 to 1. They are turned around the center.
+priv fn texture_coords(flat: [blender.polyfill_2d.FillPoint], t: Texture, mut uvs: [blender.geom.V2]) needs { blender.libm.F32 } {
+    let s = blender.libm.F32.sin(t.rotation)
+    let c = blender.libm.F32.cos(t.rotation)
+    for i in 0..flat.len() {
+        let x = (flat[i].x + 1.0) / 2.0 + t.offset.x - 0.5
+        let y = (flat[i].y + 1.0) / 2.0 + t.offset.y - 0.5
+        let uv = blender.geom.v2(x * c - y * s + 0.5, x * s + y * c + 0.5)
+        uvs[i] = if t.scale != 0.0 { uv.scale(1.0 / t.scale) } else { uv }
+    }
+}
+
+/// Triangulates a stroke with at least three points, and gives it texture coordinates. There are two triangles less
+/// than points.
+@export("bld_annotations_geom_fill")
+pub fn export_fill(
+    points: [blender.vec3.V3], texture: Texture, mut tris: [blender.polyfill_2d.FillTri], mut uvs: [blender.geom.V2]
+) {
+    let num = points.len()
+    let flat: Vec<blender.polyfill_2d.FillPoint> = Vec.filled(num, blender.polyfill_2d.FillPoint { x: 0.0, y: 0.0 })
+    let direction = flatten(points, mut flat[0..num])
+    let items: Vec<blender.polyfill_2d.FillIndex> = Vec.filled(
+        num, blender.polyfill_2d.FillIndex { next: 0, prev: 0, index: 0, last_hit: 0, sign: 0, dirty: 0 }
+    )
+    let nodes: Vec<blender.polyfill_2d.FillNode> = Vec.filled(
+        num, blender.polyfill_2d.FillNode { neg: 0, pos: 0, index: 0, parent: 0, lookup: 0, axis: 0, removed: 0 }
+    )
+    blender.polyfill_2d.polyfill(flat, direction, mut tris, mut items[0..num], mut nodes[0..num])
+    provide { std.Unsafe } {
+        provide { blender.libm.F32 } { texture_coords(flat, texture, mut uvs) }
+    }
+}
+
+/// How far each point is along the stroke.
+@export("bld_annotations_geom_lengths")
+pub fn export_lengths(points: [blender.vec3.V3], mut lengths: [f32]) {
+    let total: f32 = 0.0
+    for i in 0..points.len() {
+        if i > 0 {
+            total += points[i - 1].distance(points[i])
+        }
+        lengths[i] = total
+    }
+}

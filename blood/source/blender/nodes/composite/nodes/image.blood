@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-uses: source/blender/compositor/COM_result.hh@48fa41f4bd6b984deffdc38241d1cd3e5a009bb7
-// port-uses: source/blender/blenlib/intern/noise.cc@b3492db505974c2677594ceca2e0b04ac1383b5b
 
 // Images for the compositor nodes in this folder. They follow the load and sample functions of
 // `Result`. An image is a flat slice of floats, and one with a single pixel's worth of floats can be a
@@ -157,38 +156,16 @@ pub fn to_int(x: f32) -> i32 { blender.imbuf.pixel.to_int(x) }
 // ---------------------------------------------------------------------------------------------
 // Random numbers
 
-@inline(always)
-@overflow(wrap)
-priv fn rotate(x: u32, k: u32) -> u32 { (x << k) | (x >> (32 - k)) }
-
-@inline(always)
-@overflow(wrap)
-priv fn finish_hash(x: u32, y: u32, z: u32) -> f32 {
-    let a = x
-    let b = y
-    let c = z
-    c = (c ^ b) - rotate(b, 14)
-    a = (a ^ c) - rotate(c, 11)
-    b = (b ^ a) - rotate(a, 25)
-    c = (c ^ b) - rotate(b, 16)
-    a = (a ^ c) - rotate(c, 4)
-    b = (b ^ a) - rotate(a, 14)
-    c = (c ^ b) - rotate(b, 24)
-    c.to_f32() / 4294967296.0
-}
-
 /// `noise::hash_to_float` for two integers.
 @inline
 @overflow(wrap)
 pub fn hash2(x: i32, y: i32) -> f32 {
-    let start: u32 = 0xdeadbeef + 8 + 13
-    finish_hash(start + x.to_u32(), start + y.to_u32(), start)
+    blender.noise_hash.unit(blender.noise_hash.hash2(x.to_u32(), y.to_u32()))
 }
 
 /// `noise::hash_to_float` for three integers.
 @inline
 @overflow(wrap)
 pub fn hash3(x: i32, y: i32, z: i32) -> f32 {
-    let start: u32 = 0xdeadbeef + 12 + 13
-    finish_hash(start + x.to_u32(), start + y.to_u32(), start + z.to_u32())
+    blender.noise_hash.unit(blender.noise_hash.hash3(x.to_u32(), y.to_u32(), z.to_u32()))
 }

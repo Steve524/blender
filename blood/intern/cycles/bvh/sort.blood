@@ -1,0 +1,341 @@
+// SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// port-of: intern/cycles/bvh/sort.cpp@56b1983dd8f24bf80286aa2240117c2a2fdd2887
+// port-uses: intern/cycles/bvh/params.h@5b7fadfa6008f6ca74e636d274aeaded6d43289e
+
+/// Sorts references along an axis. Two references of the same primitive can be equal here, when one
+/// was split, so their order depends on the steps of the algorithm. `sort` has the same steps as
+/// `std::sort` from Microsoft, to have the same BVH as C++.
+///
+/// Only small keys are moved while sorting, the references follow in `apply`.
+namespace cycles.bvh_sort
+
+/// Up to this many keys, insertion sort is used.
+const FEW: u64 = 32
+
+/// Twice the center of a reference, and where that is.
+@repr(C)
+@derive(Copy)
+pub struct Key {
+    center: f32
+    slot: u32
+}
+
+/// The bounds of a reference. They are in `aligned` when the BVH node is not axis aligned.
+@inline(always)
+pub fn bounds_of(refs: [cycles.boundbox.Reference], aligned: [cycles.boundbox.Stored], i: u64) -> cycles.boundbox.Box {
+    if aligned.is_empty() { refs[i].bounds.load() } else { aligned[i].load() }
+}
+
+@inline(always)
+fn center_of(b: cycles.boundbox.Stored, dim: u64) -> f32 {
+    if dim == 0 { b.min.x + b.max.x } else if dim == 1 { b.min.y + b.max.y } else { b.min.z + b.max.z }
+}
+
+/// The order of references with the same center: by object, primitive and type.
+@inline(never)
+fn less_tie(refs: [cycles.boundbox.Reference], a: u32, b: u32) -> bool {
+    let ra = refs[a.to_u64()]
+    let rb = refs[b.to_u64()]
+    let object_a = ra.bounds.max.w.to_bits().to_i32()
+    let object_b = rb.bounds.max.w.to_bits().to_i32()
+    if object_a != object_b {
+        return object_a < object_b
+    }
+    let prim_a = ra.bounds.min.w.to_bits().to_i32()
+    let prim_b = rb.bounds.min.w.to_bits().to_i32()
+    if prim_a != prim_b {
+        return prim_a < prim_b
+    }
+    ra.kind.to_i32() < rb.kind.to_i32()
+}
+
+@inline(always)
+fn less(refs: [cycles.boundbox.Reference], a: Key, b: Key) -> bool {
+    if a.center < b.center {
+        return true
+    }
+    if a.center > b.center {
+        return false
+    }
+    less_tie(refs, a.slot, b.slot)
+}
+
+@inline(always)
+fn swap(mut keys: [Key], a: u64, b: u64) {
+    let key = keys[a]
+    keys[a] = keys[b]
+    keys[b] = key
+}
+
+/// Makes the keys, or changes them to another axis.
+pub fn fill(refs: [cycles.boundbox.Reference], aligned: [cycles.boundbox.Stored], dim: u64, first: bool, mut keys: [Key]) {
+    for i in 0..keys.len() {
+        let slot = if first { i } else { keys[i].slot.to_u64() }
+        let bounds = if aligned.is_empty() { refs[slot].bounds } else { aligned[slot] }
+        keys[i] = Key { center: center_of(bounds, dim), slot: slot.to_u32() }
+    }
+}
+
+fn insertion_sort(refs: [cycles.boundbox.Reference], mut keys: [Key]) {
+    for i in 1..keys.len() {
+        let key = keys[i]
+        let hole = i
+        while hole != 0 && less(refs, key, keys[hole - 1]) {
+            keys[hole] = keys[hole - 1]
+            hole -= 1
+        }
+        keys[hole] = key
+    }
+}
+
+/// Puts `key` in the heap, from `top` where there is a hole.
+fn heap_insert(refs: [cycles.boundbox.Reference], mut keys: [Key], top: u64, key: Key) {
+    let bottom = keys.len()
+    let hole = top
+    let at = top
+    let inner = (bottom - 1) >> 1
+    while at < inner {
+        at = 2 * at + 2
+        if less(refs, keys[at], keys[at - 1]) {
+            at -= 1
+        }
+        keys[hole] = keys[at]
+        hole = at
+    }
+    if at == inner && bottom % 2 == 0 {
+        keys[hole] = keys[bottom - 1]
+        hole = bottom - 1
+    }
+    while top < hole {
+        let parent = (hole - 1) >> 1
+        if !less(refs, keys[parent], key) {
+            break
+        }
+        keys[hole] = keys[parent]
+        hole = parent
+    }
+    keys[hole] = key
+}
+
+@inline(never)
+fn heap_sort(refs: [cycles.boundbox.Reference], mut keys: [Key]) {
+    let top = keys.len() >> 1
+    while top > 0 {
+        top -= 1
+        let key = keys[top]
+        heap_insert(refs, mut keys, top, key)
+    }
+    let last = keys.len() - 1
+    while last > 0 {
+        let key = keys[last]
+        keys[last] = keys[0]
+        heap_insert(refs, mut keys[0..last], 0, key)
+        last -= 1
+    }
+}
+
+/// Puts the median of three in the middle.
+fn median(refs: [cycles.boundbox.Reference], mut keys: [Key], a: u64, b: u64, c: u64) {
+    if less(refs, keys[b], keys[a]) {
+        swap(mut keys, b, a)
+    }
+    if less(refs, keys[c], keys[b]) {
+        swap(mut keys, c, b)
+        if less(refs, keys[b], keys[a]) {
+            swap(mut keys, b, a)
+        }
+    }
+}
+
+/// Everything before the first result is less than the pivot, everything from the second one on is more.
+fn partition(refs: [cycles.boundbox.Reference], mut keys: [Key]) -> (u64, u64) {
+    let len = keys.len()
+    let mid = len >> 1
+    if len - 1 > 40 {
+        let step = len >> 3
+        median(refs, mut keys, 0, step, 2 * step)
+        median(refs, mut keys, mid - step, mid, mid + step)
+        median(refs, mut keys, len - 1 - 2 * step, len - 1 - step, len - 1)
+        median(refs, mut keys, step, mid, len - 1 - step)
+    } else {
+        median(refs, mut keys, 0, mid, len - 1)
+    }
+
+    // The pivot, and what is equal to it.
+    let first = mid
+    let last = mid + 1
+    let pivot = keys[mid]
+    while first > 0 && !less(refs, keys[first - 1], pivot) && !less(refs, pivot, keys[first - 1]) {
+        first -= 1
+    }
+    while last < len && !less(refs, keys[last], pivot) && !less(refs, pivot, keys[last]) {
+        last += 1
+    }
+
+    // Everything from `last` to `up` is more, everything from `down` to `first` is less.
+    let up = last
+    let down = first
+    while true {
+        while up < len {
+            if less(refs, pivot, keys[up]) {
+                up += 1
+                continue
+            }
+            if less(refs, keys[up], pivot) {
+                break
+            }
+            if last != up {
+                swap(mut keys, last, up)
+            }
+            last += 1
+            up += 1
+        }
+        while down > 0 {
+            if less(refs, keys[down - 1], pivot) {
+                down -= 1
+                continue
+            }
+            if less(refs, pivot, keys[down - 1]) {
+                break
+            }
+            first -= 1
+            if first != down - 1 {
+                swap(mut keys, first, down - 1)
+            }
+            down -= 1
+        }
+        if down == 0 && up == len {
+            break
+        }
+        if down == 0 {
+            // No room at the bottom, rotate the pivot upward.
+            if last != up {
+                swap(mut keys, first, last)
+            }
+            last += 1
+            swap(mut keys, first, up)
+            first += 1
+            up += 1
+        } else if up == len {
+            // No room at the top, rotate the pivot downward.
+            down -= 1
+            first -= 1
+            if down != first {
+                swap(mut keys, down, first)
+            }
+            last -= 1
+            swap(mut keys, first, last)
+        } else {
+            down -= 1
+            swap(mut keys, up, down)
+            up += 1
+        }
+    }
+    (first, last)
+}
+
+fn sort_with(refs: [cycles.boundbox.Reference], mut keys: [Key], divisions: u64) {
+    let begin: u64 = 0
+    let end = keys.len()
+    let ideal = divisions
+    while end - begin > FEW {
+        if ideal == 0 {
+            heap_sort(refs, mut keys[begin..end])
+            return
+        }
+        let (first, last) = partition(refs, mut keys[begin..end])
+        first += begin
+        last += begin
+        ideal = (ideal >> 1) + (ideal >> 2)
+        if first - begin < end - last {
+            sort_with(refs, mut keys[begin..first], ideal)
+            begin = last
+        } else {
+            sort_with(refs, mut keys[last..end], ideal)
+            end = first
+        }
+    }
+    insertion_sort(refs, mut keys[begin..end])
+}
+
+/// `slot` of the keys is an index in `refs`.
+pub fn sort(refs: [cycles.boundbox.Reference], mut keys: [Key]) {
+    sort_with(refs, mut keys, keys.len())
+}
+
+/// Moves the references to where their keys are. The slots are not valid after this.
+pub fn apply(mut refs: [cycles.boundbox.Reference], mut keys: [Key]) {
+    for i in 0..keys.len() {
+        let from = keys[i].slot.to_u64()
+        if from == i {
+            continue
+        }
+        let ref = refs[i]
+        let to = i
+        while from != i {
+            refs[to] = refs[from]
+            keys[to].slot = to.to_u32()
+            to = from
+            from = keys[to].slot.to_u64()
+        }
+        refs[to] = ref
+        keys[to].slot = to.to_u32()
+    }
+}
+
+/// `first` is not zero when the keys have no slots yet.
+@export("bld_bvh_sort_fill")
+pub fn export_fill(refs: [cycles.boundbox.Reference], aligned: [cycles.boundbox.Stored], dim: i32, first: i32, mut keys: [Key]) {
+    fill(refs, aligned, dim.to_u64(), first != 0, mut keys)
+}
+
+@export("bld_bvh_sort_apply")
+pub fn export_apply(mut refs: [cycles.boundbox.Reference], mut keys: [Key]) {
+    apply(mut refs, mut keys)
+}
+
+/// Sorts the keys. `refs` has all references, not only those of `keys`.
+@export("bld_bvh_sort_keys")
+pub fn export_sort(refs: [cycles.boundbox.Reference], mut keys: [Key]) {
+    sort(refs, mut keys)
+}
+
+/// Single step of quicksort, for sorting with multiple threads. Two parts are left to sort: one from
+/// the start up to and including `right`, and one from `left`.
+@export("bld_bvh_sort_step")
+pub fn export_step(refs: [cycles.boundbox.Reference], mut keys: [Key], mut left: i32, mut right: i32) {
+    // Use median-of-three method for the pivot point.
+    let end = keys.len() - 1
+    let center = end >> 1
+    if less(refs, keys[center], keys[0]) {
+        swap(mut keys, 0, center)
+    }
+    if less(refs, keys[end], keys[0]) {
+        swap(mut keys, 0, end)
+    }
+    if less(refs, keys[end], keys[center]) {
+        swap(mut keys, center, end)
+    }
+    swap(mut keys, center, end - 1)
+    let median = keys[end - 1]
+    let l: i64 = 0
+    let r = end.to_i64()
+    while l <= r {
+        while less(refs, keys[l.to_u64()], median) {
+            l += 1
+        }
+        while less(refs, median, keys[r.to_u64()]) {
+            r -= 1
+        }
+        if l <= r {
+            swap(mut keys, l.to_u64(), r.to_u64())
+            l += 1
+            r -= 1
+        }
+    }
+    left = l.to_i32()
+    right = r.to_i32()
+}

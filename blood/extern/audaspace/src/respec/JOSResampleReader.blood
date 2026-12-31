@@ -1,0 +1,537 @@
+// SPDX-FileCopyrightText: 2009-2016 Jörg Müller
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// port-of: extern/audaspace/src/respec/JOSResampleReader.cpp@1fc00f62f7369762e5f46b5045a351c4a2869b6b
+// port-uses: extern/audaspace/include/respec/JOSResampleReader.h@d628ae7f1b29ba893509faf78c76e8030747c2a3
+
+/// Changes the rate of a sound, by J.O. Smith's method: each new sample is a sum of the old ones around it,
+/// with weights from a table.
+namespace blender.aud_jos
+
+/// Where the next sample is: at frame `n` of the buffer, and `rest` from there to the next one.
+@repr(C)
+@derive(Copy)
+pub struct State {
+    n: u32
+    rest: f64
+}
+
+/// Positions in the table have 12 bits after the point.
+const ONE: u32 = 4096
+
+/// Rounds halves to the even number, like SSE does.
+@inline
+priv fn to_fixed(v: f64) -> u32 { std.f64.round_ties_even(v * 4096.0).to_i32().to_u32() }
+
+// ---------------------------------------------------------------------------
+// When the rate goes up, all weights of a sample are one frame apart in the table. `sort_table` puts those
+// next to each other, so many can be used at once.
+
+/// The number of weights in a row of the sorted table.
+@inline
+priv fn row_length(len: u64, per_frame: u64) -> u64 { len / per_frame + 2 }
+
+/// Sorts a table into `per_frame + 2` rows with `len / per_frame + 2` weights each, for a table with one
+/// more than `len`. Row `i` starts with the weights that are the furthest away.
+@export("bld_aud_jos_sort_table")
+pub fn sort_table(table: [f32], per_frame: u64, mut rows: [f32]) {
+    let length = row_length(table.len() - 1, per_frame)
+    for i in 0..per_frame + 2 {
+        for k in 0..length {
+            let from = i + (length - 1 - k) * per_frame
+            rows[i * length + k] = if from < table.len() { table[from] } else { 0.0 }
+        }
+    }
+}
+
+/// The frames on one side of a new sample: `count` ones from `frame` on, towards it. That is backwards when
+/// `is_right`. Their weights start at `low` and `high` in the rows, and are `rest` of the way between.
+@derive(Copy)
+priv struct Row {
+    count: u64
+    frame: u64
+    is_right: bool
+    low: u64
+    high: u64
+    rest: f64
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn frame_of(s: Row, i: u64) -> u64 { if s.is_right { s.frame - i } else { s.frame + i } }
+
+@inline(always)
+@overflow(wrap)
+priv fn row_weight(rows: [f32], s: Row, i: u64) -> f64 {
+    let a = rows[s.low + i]
+    a.to_f64() + s.rest * (rows[s.high + i] - a).to_f64()
+}
+
+/// Weight `i` of both.
+@inline(always)
+@overflow(wrap)
+priv fn row_weights(rows: [f32], a: Row, b: Row, i: u64) -> simd<f64, 2> {
+    let x = std.simd.f32x4.from_array([rows[a.low + i], rows[b.low + i], 0.0, 0.0])
+    let y = std.simd.f32x4.from_array([rows[a.high + i], rows[b.high + i], 0.0, 0.0])
+    add(wide(x, 0, 1), mul(std.simd.f64x2.from_array([a.rest, b.rest]), wide(std.simd.f32x4.sub(y, x), 0, 1)))
+}
+
+/// Turns lanes `i` and `j` into 64 bits.
+@inline(always)
+@overflow(wrap)
+priv fn wide(v: simd<f32, 4>, i: u64, j: u64) -> simd<f64, 2> {
+    std.simd.f64x2.from_array([std.simd.f32x4.lane(v, i).to_f64(), std.simd.f32x4.lane(v, j).to_f64()])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn add(a: simd<f64, 2>, b: simd<f64, 2>) -> simd<f64, 2> { std.simd.f64x2.add(a, b) }
+
+@inline(always)
+@overflow(wrap)
+priv fn mul(a: simd<f64, 2>, b: simd<f64, 2>) -> simd<f64, 2> { std.simd.f64x2.mul(a, b) }
+
+/// Weights `i` to `i + 3`, in two parts.
+@derive(Copy)
+priv struct Four {
+    a: simd<f64, 2>
+    b: simd<f64, 2>
+}
+
+/// Weights that are `rest` of the way from `low` to `high`.
+@inline(always)
+priv fn between(low: simd<f32, 4>, high: simd<f32, 4>, rest: Four) -> Four {
+    let step = std.simd.f32x4.sub(high, low)
+    Four { a: add(wide(low, 0, 1), mul(rest.a, wide(step, 0, 1))), b: add(wide(low, 2, 3), mul(rest.b, wide(step, 2, 3))) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn four_weights(rows: [f32], s: Row, i: u64) -> Four {
+    let rest = std.simd.f64x2.splat(s.rest)
+    between(std.simd.f32x4.load_slice(rows, s.low + i), std.simd.f32x4.load_slice(rows, s.high + i), Four { a: rest, b: rest })
+}
+
+/// Four frames times their weights, for one channel. The first one is `at`.
+@inline(always)
+@overflow(wrap)
+priv fn four_mono(frames: [f32], at: u64, is_right: bool, w: Four) -> Four {
+    if is_right {
+        let x = std.simd.f32x4.load_slice(frames, at - 3)
+        Four { a: mul(wide(x, 3, 2), w.a), b: mul(wide(x, 1, 0), w.b) }
+    } else {
+        let x = std.simd.f32x4.load_slice(frames, at)
+        Four { a: mul(wide(x, 0, 1), w.a), b: mul(wide(x, 2, 3), w.b) }
+    }
+}
+
+/// Adds four frames of two sounds, in order.
+@inline(always)
+priv fn add_four_mono(sum: simd<f64, 2>, x: Four, y: Four) -> simd<f64, 2> {
+    add(add(add(add(sum, lows(x.a, y.a)), highs(x.a, y.a)), lows(x.b, y.b)), highs(x.b, y.b))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn lows(a: simd<f64, 2>, b: simd<f64, 2>) -> simd<f64, 2> { std.simd.f64x2.from_array([std.simd.f64x2.lane(a, 0), std.simd.f64x2.lane(b, 0)]) }
+
+@inline(always)
+@overflow(wrap)
+priv fn highs(a: simd<f64, 2>, b: simd<f64, 2>) -> simd<f64, 2> { std.simd.f64x2.from_array([std.simd.f64x2.lane(a, 1), std.simd.f64x2.lane(b, 1)]) }
+
+@overflow(wrap)
+priv fn add_row_mono(rows: [f32], frames: [f32], s: Row, start: u64, sum: f64) -> f64 {
+    let r = sum
+    for i in start..s.count {
+        r += frames[frame_of(s, i)].to_f64() * row_weight(rows, s, i)
+    }
+    r
+}
+
+/// Adds up both sides `a` and `b`, which are of two samples. The processor can add for both at once, but for
+/// one it has to wait each time, as the order decides how the sum gets rounded.
+@inline(always)
+@overflow(wrap)
+priv fn add_rows_mono(rows: [f32], frames: [f32], a: Row, b: Row, is_right: bool, mut sum: [f64; 2]) {
+    let count = std.num.min(a.count, b.count) / 4 * 4
+    let r = std.simd.f64x2.from_array(sum)
+    let i: u64 = 0
+    while i < count {
+        let x = four_mono(frames, if is_right { a.frame - i } else { a.frame + i }, is_right, four_weights(rows, a, i))
+        let y = four_mono(frames, if is_right { b.frame - i } else { b.frame + i }, is_right, four_weights(rows, b, i))
+        r = add_four_mono(r, x, y)
+        i += 4
+    }
+    let both = std.num.min(a.count, b.count)
+    while i < both {
+        let x = if is_right { a.frame - i } else { a.frame + i }
+        let y = if is_right { b.frame - i } else { b.frame + i }
+        r = add(r, mul(std.simd.f64x2.from_array([frames[x].to_f64(), frames[y].to_f64()]), row_weights(rows, a, b, i)))
+        i += 1
+    }
+    sum[0] = std.simd.f64x2.lane(r, 0)
+    sum[1] = std.simd.f64x2.lane(r, 1)
+    if a.count > both {
+        sum[0] = add_row_mono(rows, frames, a, both, sum[0])
+    }
+    if b.count > both {
+        sum[1] = add_row_mono(rows, frames, b, both, sum[1])
+    }
+}
+
+/// A frame with two channels.
+@inline(always)
+@overflow(wrap)
+priv fn stereo_frame(frames: [f32], at: u64) -> simd<f64, 2> {
+    let x = std.simd.f32x2.load_slice(frames, 2 * at)
+    std.simd.f64x2.from_array([std.simd.f32x2.lane(x, 0).to_f64(), std.simd.f32x2.lane(x, 1).to_f64()])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn add_four_stereo(frames: [f32], at: u64, is_right: bool, w: Four, sum: simd<f64, 2>) -> simd<f64, 2> {
+    if is_right {
+        let x = std.simd.f32x4.load_slice(frames, 2 * at - 6)
+        let y = std.simd.f32x4.load_slice(frames, 2 * at - 2)
+        let r = add(sum, mul(wide(y, 2, 3), lows(w.a, w.a)))
+        r = add(r, mul(wide(y, 0, 1), highs(w.a, w.a)))
+        r = add(r, mul(wide(x, 2, 3), lows(w.b, w.b)))
+        add(r, mul(wide(x, 0, 1), highs(w.b, w.b)))
+    } else {
+        let x = std.simd.f32x4.load_slice(frames, 2 * at)
+        let y = std.simd.f32x4.load_slice(frames, 2 * at + 4)
+        let r = add(sum, mul(wide(x, 0, 1), lows(w.a, w.a)))
+        r = add(r, mul(wide(x, 2, 3), highs(w.a, w.a)))
+        r = add(r, mul(wide(y, 0, 1), lows(w.b, w.b)))
+        add(r, mul(wide(y, 2, 3), highs(w.b, w.b)))
+    }
+}
+
+@overflow(wrap)
+priv fn add_row_stereo(rows: [f32], frames: [f32], s: Row, start: u64, sum: simd<f64, 2>) -> simd<f64, 2> {
+    let r = sum
+    for i in start..s.count {
+        r = add(r, mul(stereo_frame(frames, frame_of(s, i)), std.simd.f64x2.splat(row_weight(rows, s, i))))
+    }
+    r
+}
+
+/// See `add_rows_mono`.
+@inline(always)
+@overflow(wrap)
+priv fn add_rows_stereo(rows: [f32], frames: [f32], a: Row, b: Row, is_right: bool, mut sum_a: simd<f64, 2>, mut sum_b: simd<f64, 2>) {
+    let count = std.num.min(a.count, b.count) / 4 * 4
+    let x = sum_a
+    let y = sum_b
+    let i: u64 = 0
+    while i < count {
+        x = add_four_stereo(frames, if is_right { a.frame - i } else { a.frame + i }, is_right, four_weights(rows, a, i), x)
+        y = add_four_stereo(frames, if is_right { b.frame - i } else { b.frame + i }, is_right, four_weights(rows, b, i), y)
+        i += 4
+    }
+    let both = std.num.min(a.count, b.count)
+    while i < both {
+        let w = row_weights(rows, a, b, i)
+        x = add(x, mul(stereo_frame(frames, if is_right { a.frame - i } else { a.frame + i }), lows(w, w)))
+        y = add(y, mul(stereo_frame(frames, if is_right { b.frame - i } else { b.frame + i }), highs(w, w)))
+        i += 1
+    }
+    sum_a = if a.count > both { add_row_stereo(rows, frames, a, both, x) } else { x }
+    sum_b = if b.count > both { add_row_stereo(rows, frames, b, both, y) } else { y }
+}
+
+@overflow(wrap)
+priv fn add_row(rows: [f32], frames: [f32], s: Row, mut sums: [f64]) {
+    for i in 0..s.count {
+        let v = row_weight(rows, s, i)
+        let at = frame_of(s, i) * sums.len()
+        let frame = frames[at..at + sums.len()]
+        for c in 0..sums.len() {
+            sums[c] += frame[c].to_f64() * v
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// When it goes down, the weights are closer together, at any position.
+
+/// The weight at a position in the table, from the ones before and after it.
+@inline(always)
+@overflow(wrap)
+priv fn weight(table: [f32], p: u32) -> f64 {
+    let v = std.simd.f32x2.load_slice(table, (p >> 12).to_u64())
+    let a = std.simd.f32x2.lane(v, 0)
+    a.to_f64() + (p & (ONE - 1)).to_i32().to_f64() * (1.0 / 4096.0) * (std.simd.f32x2.lane(v, 1) - a).to_f64()
+}
+
+/// Four weights from `p` on, going down.
+@inline(always)
+@overflow(wrap)
+priv fn four_down(table: [f32], p: u32, step: u32) -> Four {
+    let p1 = p - step
+    let p2 = p1 - step
+    let p3 = p2 - step
+    // The higher ones first, as that shows the compiler that the lower ones exist too.
+    let ia = (p >> 12).to_u64()
+    let ib = (p1 >> 12).to_u64()
+    let ic = (p2 >> 12).to_u64()
+    let id = (p3 >> 12).to_u64()
+    let high = std.simd.f32x4.from_array([table[ia + 1], table[ib + 1], table[ic + 1], table[id + 1]])
+    let low = std.simd.f32x4.from_array([table[ia], table[ib], table[ic], table[id]])
+    // These have 12 bits, so 32 bit numbers are exact.
+    let bits = std.simd.i32x4.from_array([(p & (ONE - 1)).to_i32(), (p1 & (ONE - 1)).to_i32(), (p2 & (ONE - 1)).to_i32(), (p3 & (ONE - 1)).to_i32()])
+    let rest = std.simd.f32x4.mul(std.simd.i32x4.to_f32(bits), std.simd.f32x4.splat(1.0 / 4096.0))
+    between(low, high, Four { a: wide(rest, 0, 1), b: wide(rest, 2, 3) })
+}
+
+/// The frames on one side of a new sample: `count` ones from `frame` on, towards it. Their weights start at
+/// `p` in the table, and go down by `step`.
+@derive(Copy)
+priv struct Side {
+    count: u64
+    frame: u64
+    p: u32
+    step: u32
+}
+
+const NO_ROW: Row = Row { count: 0, frame: 0, is_right: false, low: 0, high: 0, rest: 0.0 }
+
+/// Leaves out the last frames when they are after the end of the memory, which C++ would read.
+@inline
+priv fn inside(s: Side, stored: u64) -> Side {
+    let r = s
+    if s.frame + s.count > stored {
+        r.count = if s.frame < stored { stored - s.frame } else { 0 }
+    }
+    r
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn add_mono(table: [f32], frames: [f32], s: Side, is_right: bool, sum: f64) -> f64 {
+    let r = sum
+    let at = s.frame
+    let p = s.p
+    for _ in 0..s.count / 4 {
+        let x = four_mono(frames, at, is_right, four_down(table, p, s.step))
+        r = r + std.simd.f64x2.lane(x.a, 0) + std.simd.f64x2.lane(x.a, 1) + std.simd.f64x2.lane(x.b, 0) + std.simd.f64x2.lane(x.b, 1)
+        at = if is_right { at - 4 } else { at + 4 }
+        p -= s.step * 4
+    }
+    for _ in 0..s.count % 4 {
+        r += frames[at].to_f64() * weight(table, p)
+        at = if is_right { at - 1 } else { at + 1 }
+        p -= s.step
+    }
+    r
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn add_stereo(table: [f32], frames: [f32], s: Side, is_right: bool, sum: simd<f64, 2>) -> simd<f64, 2> {
+    let r = sum
+    let at = s.frame
+    let p = s.p
+    for _ in 0..s.count / 4 {
+        r = add_four_stereo(frames, at, is_right, four_down(table, p, s.step), r)
+        at = if is_right { at - 4 } else { at + 4 }
+        p -= s.step * 4
+    }
+    for _ in 0..s.count % 4 {
+        r = add(r, mul(stereo_frame(frames, at), std.simd.f64x2.splat(weight(table, p))))
+        at = if is_right { at - 1 } else { at + 1 }
+        p -= s.step
+    }
+    r
+}
+
+@overflow(wrap)
+priv fn add_all(table: [f32], frames: [f32], channels: u64, s: Side, is_right: bool, mut sums: [f64]) {
+    let at = s.frame
+    let p = s.p
+    for _ in 0..s.count {
+        let v = weight(table, p)
+        let frame = frames[at * channels..(at + 1) * channels]
+        for c in 0..sums.len() {
+            sums[c] += frame[c].to_f64() * v
+        }
+        at = if is_right { at - 1 } else { at + 1 }
+        p -= s.step
+    }
+}
+
+/// What stays the same for all samples.
+@derive(Copy)
+priv struct Sound {
+    /// One less than the weights in the table.
+    len: i32
+    per_frame: i32
+    /// The number of frames that the weights are for, on the left and right.
+    reach: f64
+    reach_right: f64
+    row: u64
+    valid: i32
+    stored: u64
+}
+
+/// Moves on by one sample.
+@inline(always)
+@overflow(wrap)
+priv fn advance(factor: f64, mut s: State) {
+    let frames = 1.0 / factor
+    let whole = frames.floor()
+    s.rest += frames - whole
+    s.n += whole.to_i32().to_u32()
+    while s.rest >= 1.0 {
+        s.rest -= 1.0
+        s.n += 1
+    }
+}
+
+/// Finds what the next sample is from when the rate goes up: the frames on the left and right.
+@inline(always)
+@overflow(wrap)
+priv fn next_rows(x: Sound, factor: f64, mut s: State) -> (Row, Row) {
+    let p = to_fixed(s.rest * x.per_frame.to_f64())
+    let left = (x.reach - s.rest).floor().to_i32() - 1
+    if s.n < left.to_u32() {
+        left = s.n.to_i32()
+    }
+    let right = std.num.min((x.reach_right + s.rest).floor().to_i32() - 1, x.valid - s.n.to_i32() - 2)
+    let a = make_row(x.row, p, left, (s.n - left.to_u32()).to_u64(), false)
+    let b = make_row(x.row, x.per_frame.to_u32() * ONE - p, right, (s.n + 1 + right.to_u32()).to_u64(), true)
+    if a.frame + a.count > x.stored {
+        // C++ would read after the end of the memory.
+        a.count = if a.frame < x.stored { x.stored - a.frame } else { 0 }
+    }
+    advance(factor, mut s)
+    (a, b)
+}
+
+/// The same for when it goes down.
+@inline(always)
+@overflow(wrap)
+priv fn next_sides(x: Sound, factor: f64, mut s: State) -> (Side, Side) {
+    let increment = factor * x.per_frame.to_f64()
+    let step = to_fixed(increment)
+    let p = to_fixed(s.rest * increment)
+    let left = ((x.len.to_u32() * ONE - p) / step - 1).to_i32()
+    if s.n < left.to_u32() {
+        left = s.n.to_i32()
+    }
+    let right = std.num.min(((x.len.to_u32() * ONE - (step - p)) / step - 1).to_i32(), x.valid - s.n.to_i32() - 2)
+    let a = inside(Side { count: (left + 1).to_u64(), frame: (s.n - left.to_u32()).to_u64(), p: p + step * left.to_u32(), step }, x.stored)
+    let b = Side { count: std.num.max(right + 1, 0).to_u64(), frame: (s.n + 1 + right.to_u32()).to_u64(), p: step - p + step * right.to_u32(), step }
+    advance(factor, mut s)
+    (a, b)
+}
+
+/// The weights from position `p` in the table on, and further away: up to `last` frames.
+@inline(always)
+priv fn make_row(length: u64, p: u32, last: i32, frame: u64, is_right: bool) -> Row {
+    if last < 0 {
+        return NO_ROW
+    }
+    let start = length - 1 - last.to_u64()
+    let row = (p >> 12).to_u64()
+    Row { count: last.to_u64() + 1, frame, is_right, low: row * length + start, high: (row + 1) * length + start, rest: (p & (ONE - 1)).to_i32().to_f64() / 4096.0 }
+}
+
+/// Makes the frames of `out`. `frames` has the ones to use, and `table` the weights: `per_frame` of them for
+/// each frame. `rows` has them sorted by `sort_table`. The rate goes from `from` to `to` times the one of `frames`.
+///
+/// Only the first `valid` frames are from the sound. Like in C++, the last ones of a sound can also use what
+/// is after them, which is left from before.
+@export("bld_aud_jos_resample")
+@overflow(wrap)
+pub fn resample(table: [f32], rows: [f32], per_frame: i32, frames: [f32], channels: u64, valid: i32, from: f64, to: f64, mut state: State, mut out: [f32]) {
+    let len = table.len().to_i32() - 1
+    let l = per_frame.to_f64()
+    let x = Sound {
+        len
+        per_frame
+        reach: len.to_f64() / l
+        reach_right: (len - 1).to_f64() / l
+        row: row_length(len.to_u64(), per_frame.to_u64())
+        valid
+        stored: frames.len() / channels
+    }
+    let length = out.len() / channels
+    let total = length.to_f64()
+    let sums: Vec<f64> = Vec.with_capacity(if channels > 2 { channels } else { 0 })
+    if channels > 2 {
+        for _ in 0..channels {
+            sums.push(0.0)
+        }
+    }
+    let s = state
+    let t: u64 = 0
+    while t < length {
+        let f = (from * (length - t - 1).to_f64() + to * (t + 1).to_f64()) / total
+        let is_up = f >= 1.0
+        // Two at once, when the rate goes up for both.
+        let g = f
+        let has_two = is_up && channels <= 2 && t + 1 < length
+        if has_two {
+            g = (from * (length - t - 2).to_f64() + to * (t + 2).to_f64()) / total
+            has_two = g >= 1.0
+        }
+        if channels > 2 {
+            for c in 0..channels {
+                sums[c] = 0.0
+            }
+            if is_up {
+                let (left, right) = next_rows(x, f, mut s)
+                add_row(rows, frames, left, mut sums[..])
+                add_row(rows, frames, right, mut sums[..])
+            } else {
+                let (left, right) = next_sides(x, f, mut s)
+                add_all(table, frames, channels, left, false, mut sums[..])
+                add_all(table, frames, channels, right, true, mut sums[..])
+            }
+            let gain = if is_up { 1.0 } else { f }
+            for c in 0..channels {
+                out[t * channels + c] = (gain * sums[c]).to_f32()
+            }
+            t += 1
+            continue
+        }
+        if !is_up {
+            let (left, right) = next_sides(x, f, mut s)
+            if channels == 1 {
+                out[t] = (f * add_mono(table, frames, right, true, add_mono(table, frames, left, false, 0.0))).to_f32()
+            } else {
+                let r = add_stereo(table, frames, right, true, add_stereo(table, frames, left, false, std.simd.f64x2.splat(0.0)))
+                out[2 * t] = (f * std.simd.f64x2.lane(r, 0)).to_f32()
+                out[2 * t + 1] = (f * std.simd.f64x2.lane(r, 1)).to_f32()
+            }
+            t += 1
+            continue
+        }
+        let (left, right) = next_rows(x, f, mut s)
+        let (left2, right2) = if has_two { next_rows(x, g, mut s) } else { (NO_ROW, NO_ROW) }
+        if channels == 1 {
+            let r: [f64; 2] = [0.0, 0.0]
+            add_rows_mono(rows, frames, left, left2, false, mut r)
+            add_rows_mono(rows, frames, right, right2, true, mut r)
+            out[t] = r[0].to_f32()
+            if has_two {
+                out[t + 1] = r[1].to_f32()
+            }
+        } else {
+            let a = std.simd.f64x2.splat(0.0)
+            let b = a
+            add_rows_stereo(rows, frames, left, left2, false, mut a, mut b)
+            add_rows_stereo(rows, frames, right, right2, true, mut a, mut b)
+            out[2 * t] = std.simd.f64x2.lane(a, 0).to_f32()
+            out[2 * t + 1] = std.simd.f64x2.lane(a, 1).to_f32()
+            if has_two {
+                out[2 * t + 2] = std.simd.f64x2.lane(b, 0).to_f32()
+                out[2 * t + 3] = std.simd.f64x2.lane(b, 1).to_f32()
+            }
+        }
+        t += if has_two { 2 } else { 1 }
+    }
+    state = s
+}

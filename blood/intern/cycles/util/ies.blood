@@ -1,0 +1,190 @@
+// SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// port-of: intern/cycles/util/ies.cpp@5f7ddee47137d4bc3065f70e3ee68c9deb52339f
+// port-uses: intern/cycles/util/ies.h@0c620f5989dcd340f9de3e27bf5ee1dbda19d451
+
+/// Processing functions to turn the contents of an IES file into the format that Cycles expects. Handles
+/// type conversion (the output format is based on Type C), symmetry and mirroring, value shifting etc.
+///
+/// Note that this code is much more forgiving than the spec. For example, in type A and B, the range of
+/// vertical angles officially must be either exactly 0°-90° or -90°-90°. However, in practice, IES files
+/// are all over the place. Therefore, the handling is as flexible as possible, and tries to turn any
+/// input into something useful.
+namespace cycles.ies
+
+const TYPE_B: i32 = 2
+const TYPE_A: i32 = 3
+
+const TO_RADIANS: f32 = 3.14159265358979323846f32 / 180.0f32
+
+/// Angles in one direction, and which of the angles in the file has the intensity for each.
+struct Axis {
+    angles: Vec<f32>
+    source: Vec<u64>
+}
+
+fn axis(capacity: u64) -> Axis { Axis { angles: Vec.with_capacity<f32>(capacity), source: Vec.with_capacity<u64>(capacity) } }
+
+fn Axis.add(mut a: Axis, angle: f32, source: u64) {
+    a.angles.push(angle)
+    a.source.push(source)
+}
+
+fn is_close(a: f32, b: f32) -> bool { (a - b).abs() < 0.0001 }
+
+/// Shifts -90°-90° to 0°-180° to match Cycles, and mirrors 0°-90° to that range first.
+fn from_middle(file: [f32]) -> Axis {
+    let a = axis(file.len() * 2)
+    if is_close(file[0], 0.0) {
+        for k in 1..file.len() {
+            let i = file.len() - k
+            a.add(90.0 - file[i], i)
+        }
+    }
+    for i in 0..file.len() {
+        a.add(90.0 + file[i], i)
+    }
+    a
+}
+
+fn horizontal_type_a(file: [f32]) -> Axis {
+    // Type A goes from -90° to 90°, which is mapped to 270° to 90° respectively in Type C.
+    let a = axis(file.len() * 2)
+    for k in 1..file.len() + 1 {
+        let i = file.len() - k
+        a.add(180.0 - file[i], i)
+    }
+    // If the file angles start at 0°, we need to mirror around that. Since the negative input range (which
+    // we generate here) maps to 180° to 270°, it comes after the original entries in the output.
+    if is_close(file[0], 0.0) {
+        for i in 1..file.len() {
+            a.add(180.0 + file[i], i)
+        }
+    }
+    a
+}
+
+/// Mirrors the angles around the last one, which is half of `sum`.
+fn Axis.mirror(mut a: Axis, sum: f32) {
+    let i = a.angles.len() - 1
+    while i > 0 {
+        i -= 1
+        let angle = a.angles[i]
+        let source = a.source[i]
+        a.add(sum - angle, source)
+    }
+}
+
+fn horizontal_type_c(file: [f32]) -> Axis {
+    let a = axis(file.len() * 4 + 2)
+    // Some files are stored from 90° to 270°, so rotate them to the regular 0°-180° range.
+    let shift: f32 = if is_close(file[0], 90.0) { 90.0 } else { 0.0 }
+    for i in 0..file.len() {
+        a.add(file[i] - shift, i)
+    }
+
+    if file.len() == 1 {
+        a.angles[0] = 0.0
+        a.add(360.0, 0)
+    }
+
+    if is_close(a.angles[a.angles.len() - 1], 90.0) {
+        // Only one quadrant is defined, so we need to mirror twice (from one to two, then to four). Since
+        // the two->four mirroring step might also be required if we get an input of two quadrants, we only
+        // do the first mirror here and later do the second mirror in either case.
+        a.mirror(180.0)
+    }
+    if is_close(a.angles[a.angles.len() - 1], 180.0) {
+        // Mirror half to the full range.
+        a.mirror(360.0)
+    }
+
+    // Some files skip the 360° entry (contrary to standard) because it's supposed to be identical to the 0°
+    // entry. If the file has a discernible order in its spacing, just fix this.
+    let last = a.angles[a.angles.len() - 1]
+    if is_close(a.angles[0], 0.0) && !is_close(last, 360.0) {
+        let last_step = last - a.angles[a.angles.len() - 2]
+        let first_step = a.angles[1] - a.angles[0]
+        let gap_step = 360.0 - last
+        if is_close(last_step, gap_step) || is_close(first_step, gap_step) {
+            let source = a.source[0]
+            a.add(360.0, source)
+        }
+    }
+    a
+}
+
+fn vertical_type_a(file: [f32]) -> Axis {
+    // Convert vertical angles - just a simple offset.
+    let a = axis(file.len())
+    for i in 0..file.len() {
+        a.add(file[i] + 90.0, i)
+    }
+    a
+}
+
+fn unchanged(file: [f32]) -> Axis {
+    let a = axis(file.len())
+    for i in 0..file.len() {
+        a.add(file[i], i)
+    }
+    a
+}
+
+/// How many angles there are in the output.
+@repr(C)
+@derive(Copy)
+pub struct Size {
+    h: i32
+    v: i32
+}
+
+/// `intensity` has the values for all vertical angles, for each horizontal angle. The output needs space
+/// for `4 * h + 2` horizontal and `4 * v + 2` vertical angles, or the other way around for type B.
+@export("bld_ies_process")
+pub fn export_process(
+    type: i32,
+    h_angles: [f32],
+    v_angles: [f32],
+    intensity: [f32],
+    mut size: Size,
+    mut r_h_angles: [f32],
+    mut r_v_angles: [f32],
+    mut r_intensity: [f32]
+) {
+    // According to the standard, Type B defines a different coordinate system where the polar axis is
+    // horizontal, not vertical. To avoid over complicating the conversion logic, we just transpose the
+    // angles and use the regular Type A/C coordinate system. Users can just rotate the light to get the
+    // "proper" orientation.
+    let is_b = type == TYPE_B
+    let h = if is_b {
+        from_middle(v_angles)
+    } else if type == TYPE_A {
+        horizontal_type_a(h_angles)
+    } else {
+        horizontal_type_c(h_angles)
+    }
+    let v = if is_b {
+        from_middle(h_angles)
+    } else if type == TYPE_A {
+        vertical_type_a(v_angles)
+    } else {
+        unchanged(v_angles)
+    }
+
+    let num_v = v.angles.len()
+    for i in 0..num_v {
+        r_v_angles[i] = v.angles[i] * TO_RADIANS
+    }
+    for i in 0..h.angles.len() {
+        r_h_angles[i] = h.angles[i] * TO_RADIANS
+        for j in 0..num_v {
+            let row = if is_b { v.source[j] } else { h.source[i] }
+            let column = if is_b { h.source[i] } else { v.source[j] }
+            r_intensity[i * num_v + j] = intensity[row * v_angles.len() + column]
+        }
+    }
+    size = Size { h: h.angles.len().to_i32(), v: num_v.to_i32() }
+}

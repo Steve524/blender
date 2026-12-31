@@ -355,3 +355,83 @@ pub fn segment_tri(p1: blender.vec3.V3, p2: blender.vec3.V3, v0: blender.vec3.V3
 pub fn segment_hits_tri(p1: blender.vec3.V3, p2: blender.vec3.V3, v0: blender.vec3.V3, v1: blender.vec3.V3, v2: blender.vec3.V3) -> bool {
     !(segment_tri(p1, p2, v0, v1, v2) < 0.0)
 }
+
+/// `closest_to_line_segment_v3`
+pub fn closest_on_segment(p: blender.vec3.V3, l1: blender.vec3.V3, l2: blender.vec3.V3) -> blender.vec3.V3 {
+    let u = l2.sub(l1)
+    if u.is_zero() {
+        return l1
+    }
+    let factor = u.dot(p.sub(l1)) / u.dot(u)
+    if factor <= 0.0 { l1 } else if factor >= 1.0 { l2 } else { l1.madd(u, factor) }
+}
+
+/// `mean_value_half_tan_v3`
+priv fn half_tan(a: blender.vec3.V3, a_length: f32, b: blender.vec3.V3, b_length: f32) -> f32 {
+    let area = a.cross(b).length()
+    if area != 0.0 {
+        let result = (a_length * b_length - a.dot(b)) / area
+        if result.is_finite() {
+            return result
+        }
+    }
+    0.0
+}
+
+/// `interp_weights_poly_v3`: adds the mean value weights of a point for each vertex of a polygon.
+pub fn poly_weights(verts: [blender.vec3.V3], p: blender.vec3.V3, mut out: Vec<f32>) {
+    let num = verts.len()
+    let first = out.len()
+    let largest: f32 = 0.0
+    for v in verts {
+        out.push(0.0)
+        largest = blender.vec3.max_f(largest, (v.x - p.x).abs())
+        largest = blender.vec3.max_f(largest, (v.y - p.y).abs())
+        largest = blender.vec3.max_f(largest, (v.z - p.z).abs())
+    }
+    if num < 2 {
+        return
+    }
+    let epsilon = 16.0 * EPSILON * largest
+    let total: f32 = 0.0
+    let current = num - 1
+    let d = verts[num - 1].sub(p)
+    let length = d.length()
+    let before = verts[num - 2].sub(p)
+    let previous_tan = half_tan(before, before.length(), d, length)
+    for next in 0..num {
+        // The algorithm doesn't work well near the border, so interpolate between two vertices there.
+        if length < epsilon {
+            for i in 0..num {
+                out[first + i] = 0.0
+            }
+            out[first + current] = 1.0
+            return
+        }
+        let offset = closest_on_segment(p, verts[current], verts[next]).sub(p)
+        if offset.dot(offset) < epsilon * epsilon {
+            for i in 0..num {
+                out[first + i] = 0.0
+            }
+            let factor = clamp(line_factor(p, verts[current], verts[next]), 0.0, 1.0)
+            out[first + current] = 1.0 - factor
+            out[first + next] = factor
+            return
+        }
+        let next_d = verts[next].sub(p)
+        let next_length = next_d.length()
+        let next_tan = half_tan(d, length, next_d, next_length)
+        let weight = (previous_tan + next_tan) / length
+        out[first + current] = weight
+        total += weight
+        current = next
+        d = next_d
+        length = next_length
+        previous_tan = next_tan
+    }
+    if total != 0.0 {
+        for i in 0..num {
+            out[first + i] /= total
+        }
+    }
+}

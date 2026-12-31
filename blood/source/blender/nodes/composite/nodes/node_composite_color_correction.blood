@@ -1,0 +1,134 @@
+// SPDX-FileCopyrightText: 2006 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/nodes/composite/nodes/node_composite_color_correction.cc@601a4d79a974d276b4e1b7b1b02b392cef07ba58
+// port-uses: source/blender/blenlib/BLI_math_base.hh@22f34fc0206fdc5fb10d9179627d6fd98613fe0e
+
+/// Color correction, with separate settings for shadows, midtones and highlights.
+namespace blender.node_color_correction
+
+// The inputs. There are five settings for each range of tones, in the order below.
+const MASK: u64 = 1
+const MASTER: u64 = 2
+const HIGHLIGHTS: u64 = 7
+const MIDTONES: u64 = 12
+const SHADOWS: u64 = 17
+const START_MIDTONES: u64 = 22
+const END_MIDTONES: u64 = 23
+const APPLY: u64 = 24
+const COUNT: u64 = 27
+
+const SATURATION: u64 = 0
+const CONTRAST: u64 = 1
+const GAMMA: u64 = 2
+const GAIN: u64 = 3
+const OFFSET: u64 = 4
+
+/// How much a pixel is part of each range of tones.
+@derive(Copy)
+struct Levels {
+    shadows: f32
+    midtones: f32
+    highlights: f32
+}
+
+/// Mixes a setting of the ranges.
+@inline(always)
+fn Levels.mix(l: Levels, p: [f32], setting: u64) -> f32 {
+    l.shadows * p[SHADOWS + setting] + l.midtones * p[MIDTONES + setting] + l.highlights * p[HIGHLIGHTS + setting]
+}
+
+@inline(always)
+fn levels(level: f32, start: f32, end: f32) -> Levels {
+    let margin: f32 = 0.10
+    let divider = 0.5 / margin
+    let l = Levels { shadows: 0.0, midtones: 0.0, highlights: 0.0 }
+    if level < start - margin {
+        l.shadows = 1.0
+    } else if level < start + margin {
+        l.midtones = (level - start) * divider + 0.5
+        l.shadows = 1.0 - l.midtones
+    } else if level < end - margin {
+        l.midtones = 1.0
+    } else if level < end + margin {
+        l.highlights = (level - end) * divider + 0.5
+        l.midtones = 1.0 - l.highlights
+    } else {
+        l.highlights = 1.0
+    }
+    l
+}
+
+/// `fallback_pow`, where the fallback is the value.
+@inline(always)
+fn fallback_pow(x: f32, power: f32) -> f32 needs { blender.libm.F32 } {
+    if x < 0.0 || (x == 0.0 && power <= 0.0) { x } else { blender.libm.F32.pow(x, power) }
+}
+
+@inline(always)
+fn correct(color: [f32; 4], p: [f32], luminance: [f32; 3]) -> [f32; 4] needs { blender.libm.F32 } {
+    let l = levels((color[0] + color[1] + color[2]) / 3.0, p[START_MIDTONES], p[END_MIDTONES])
+    let contrast = l.mix(p, CONTRAST) * p[MASTER + CONTRAST]
+    let saturation = l.mix(p, SATURATION) * p[MASTER + SATURATION]
+    let gamma = l.mix(p, GAMMA) * p[MASTER + GAMMA]
+    let gain = l.mix(p, GAIN) * p[MASTER + GAIN]
+    let offset = l.mix(p, OFFSET) + p[MASTER + OFFSET]
+
+    let inverse_gamma = 1.0 / gamma
+    let luma = color[0] * luminance[0] + color[1] * luminance[1] + color[2] * luminance[2]
+    let factor = if 1.0 < p[MASK] { 1.0 } else { p[MASK] }
+    let r = color
+    for i in 0u64..3 {
+        if p[APPLY + i] == 0.0 {
+            continue
+        }
+        let c = luma + saturation * (color[i] - luma)
+        c = 0.5 + (c - 0.5) * contrast
+        c = c * gain + offset
+        // Don't allow colors to go negative (or more negative than before) to keep them in gamut.
+        let low = if 0.0 < color[i] { 0.0 } else { color[i] }
+        c = if low < c { c } else { low }
+        c = fallback_pow(c, inverse_gamma)
+        r[i] = color[i] * (1.0 - factor) + c * factor
+    }
+    r
+}
+
+@export("bld_node_color_correction")
+pub fn color_correction(
+    values: [f32],
+    inputs: [blender.nodes.composite.inputs.Input],
+    red: f32,
+    green: f32,
+    blue: f32,
+    mut result: [f32]
+) {
+    let luminance: [f32; 3] = [red, green, blue]
+    let s = blender.nodes.composite.inputs.Inputs { values, inputs }
+    // Only the inputs that vary are read for every pixel.
+    let p: [f32; 27] = [0.0; 27]
+    let varying: [u64; 27] = [0; 27]
+    let num: u64 = 0
+    for k in MASK..COUNT {
+        p[k] = s.at(k, 0)
+        if inputs[k].stride != 0 {
+            varying[num] = k
+            num += 1
+        }
+    }
+    provide { std.Unsafe } {
+        provide { blender.libm.F32 } {
+            for i in 0..result.len() / 4 {
+                for v in 0..num {
+                    p[varying[v]] = s.at(varying[v], i)
+                }
+                let color = [s.channel(0, i, 0), s.channel(0, i, 1), s.channel(0, i, 2), s.channel(0, i, 3)]
+                let r = correct(color, p, luminance)
+                for k in 0u64..4 {
+                    result[i * 4 + k] = r[k]
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,60 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-uses: source/blender/blenlib/intern/BLI_heap_simple.cc@7f50f8ddf5751166ee6612c0d82287b108afa01b
+
+/// A heap of values that can't be changed after adding them. See `heap.blood` for one that can.
+namespace blender.heap_simple
+
+/// An item of a heap that has the lowest value first.
+@derive(Copy)
+pub struct HeapItem {
+    pub value: f32
+    pub node: u32
+}
+
+/// The steps match `BLI_heap_simple.cc`: nodes at the same distance come out in an order that depends on them.
+pub fn heap_insert(mut heap: Vec<HeapItem>, item: HeapItem) {
+    let i = heap.len()
+    heap.push(item)
+    while i > 0 {
+        let p = (i - 1) / 2
+        if item.value >= heap[p].value {
+            break
+        }
+        heap[i] = heap[p]
+        i = p
+    }
+    heap[i] = item
+}
+
+/// Removes the first item.
+pub fn heap_pop(mut heap: Vec<HeapItem>) {
+    let size = heap.len() - 1
+    let item = heap[size]
+    heap.truncate(size)
+    if size == 0 {
+        return
+    }
+    let i: u64 = 0
+    loop {
+        let l = 2 * i + 1
+        let r = l + 1
+        let smallest = i
+        let value = item.value
+        if l < size && heap[l].value < value {
+            smallest = l
+            value = heap[l].value
+        }
+        if r < size && heap[r].value < value {
+            smallest = r
+        }
+        if smallest == i {
+            break
+        }
+        heap[i] = heap[smallest]
+        i = smallest
+    }
+    heap[i] = item
+}

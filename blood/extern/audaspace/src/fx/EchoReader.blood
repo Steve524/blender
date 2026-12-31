@@ -1,0 +1,31 @@
+// SPDX-FileCopyrightText: 2009-2016 Jörg Müller
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// port-of: extern/audaspace/src/fx/EchoReader.cpp@727ccbe5233048bc0a4ea402a772ccfb3b8241c0
+// port-uses: extern/audaspace/include/fx/EchoReader.h@d92343b114d09a3a6a65de2894ce62c76f62242d
+
+/// Repeats a sound later.
+namespace blender.aud_echo
+
+/// Adds the echo to `samples`. `delayed` is a ring with the samples of before, where frame `start` comes
+/// next. Only the first `known` frames have some.
+@export("bld_aud_echo")
+pub fn add_echo(samples: [f32], channels: u64, feedback: f32, mix: f32, start: u64, known: u64, mut delayed: [f32], mut r: [f32]) {
+    let size = delayed.len() / channels
+    let frame = start
+    for i in 0..r.len() / channels {
+        for c in 0..channels {
+            let k = frame * channels + c
+            let x = samples[i * channels + c]
+            let old: f32 = if frame < known { delayed[k] } else { 0.0 }
+            let y = x + old * feedback
+            r[i * channels + c] = x * (1.0 - mix) + y * mix
+            delayed[k] = y
+        }
+        frame += 1
+        if frame == size {
+            frame = 0
+        }
+    }
+}

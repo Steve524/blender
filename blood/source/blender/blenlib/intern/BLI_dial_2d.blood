@@ -1,0 +1,70 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenlib/intern/BLI_dial_2d.cc@428a3406ca21b3a879f8b85c94018adb64cda2e9
+// port-uses: source/blender/blenlib/intern/math_vector_inline.cc@324f696b11cd5a226207164705c9d19b48dc0814
+
+// Measures how far the mouse turned around a center, also for more than one turn.
+
+namespace blender.dial_2d
+
+const PI: f32 = 3.14159265358979323846
+
+@repr(C)
+@derive(Copy)
+pub struct Dial {
+    center: [f32; 2]
+    /// Distance of current position has to be greater than the threshold to be used in any calculations.
+    threshold_squared: f32
+    /// The direction of the first dial position exceeding the threshold. This
+    /// is later used as the basis against which rotation angle is calculated.
+    initial_direction: [f32; 2]
+    /// To detect rotations bigger than -/+ PI.
+    last_angle: f32
+    /// Number of full rotations.
+    rotations: i32
+    /// If `initial_direction` was set.
+    initialized: bool
+}
+
+/// Returns the angle to a position.
+@export("bld_dial_2d_angle")
+pub fn c_angle(mut dial: Dial, x: f32, y: f32) -> f32 {
+    let dir_x = x - dial.center[0]
+    let dir_y = y - dial.center[1]
+    let len_sq = dir_x * dir_x + dir_y * dir_y
+    // Only update when we have enough precision, by having the mouse adequately away from center.
+    if !(len_sq > dial.threshold_squared) {
+        return dial.last_angle
+    }
+    // `normalize_v2`
+    if len_sq > 1.0e-35 {
+        let inv = 1.0 / len_sq.sqrt()
+        dir_x = dir_x * inv
+        dir_y = dir_y * inv
+    } else {
+        dir_x = 0.0
+        dir_y = 0.0
+    }
+    if !dial.initialized {
+        dial.initial_direction = [dir_x, dir_y]
+        dial.initialized = true
+    }
+
+    // Calculate mouse angle between initial and final mouse position.
+    let cos = dir_x * dial.initial_direction[0] + dir_y * dial.initial_direction[1]
+    let sin = dir_x * dial.initial_direction[1] - dir_y * dial.initial_direction[0]
+    let angle: f32 = 0.0
+    provide { blender.libm.F32 } {
+        angle = blender.libm.F32.atan2(sin, cos)
+    }
+
+    // Change of sign, we passed the 180 degree threshold. This means we need to add a turn.
+    // To distinguish between transition from 0 to -1 and -PI to +PI, use comparison with PI/2.
+    if angle * dial.last_angle < 0.0 && dial.last_angle.abs() > PI / 2.0 {
+        dial.rotations += if dial.last_angle < 0.0 { -1 } else { 1 }
+    }
+    dial.last_angle = angle
+    angle + 2.0 * PI * dial.rotations.to_f32()
+}

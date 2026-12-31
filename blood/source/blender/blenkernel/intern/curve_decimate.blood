@@ -1,0 +1,210 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenkernel/intern/curve_decimate.cc@d7e826dcf186e6c57069ad4884c44332cb2eb508
+// port-uses: source/blender/blenlib/intern/math_vector_inline.cc@324f696b11cd5a226207164705c9d19b48dc0814
+// port-uses: source/blender/makesdna/DNA_curve_types.h@fff0d15f3eb61d88e4babcaa25a54b40d267dfae
+
+// Removes the points of a Bezier curve that change its shape the least.
+
+namespace blender.curve_decimate
+
+/// `eBezTriple_Handle`
+const HANDLE_FREE: u8 = 0
+const HANDLE_AUTO: u8 = 1
+const HANDLE_VECT: u8 = 2
+const HANDLE_ALIGN: u8 = 3
+const HANDLE_AUTO_ANIM: u8 = 4
+
+/// `BezTriple`
+@repr(C)
+@derive(Copy)
+pub struct BezTriple {
+    vec: [blender.vec3.V3; 3]
+    tilt: f32
+    weight: f32
+    radius: f32
+    ipo: u8
+    h1: u8
+    h2: u8
+    f1: u8
+    f2: u8
+    f3: u8
+    hide: u8
+    easing: u8
+    back: f32
+    amplitude: f32
+    period: f32
+    auto_handle_type: u8
+    pad: [u8; 3]
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Settings {
+    /// Points on the curve for each segment.
+    resolution: u32
+    is_cyclic: i32
+    /// Points with this flag in `f2` may be removed.
+    flag_test: u8
+    /// Set in `f2` of the points to remove.
+    flag_set: u8
+    error_sq_max: f32
+    error_target_len: u32
+    /// `curve_fit_cubic_to_points_single_fl`
+    fit: u64
+}
+
+/// The lengths of two handles.
+@repr(C)
+@derive(Copy)
+pub struct Fit {
+    a: blender.vec3.V3
+    b: blender.vec3.V3
+    error_sq: f32
+}
+
+extern service DecimateFit {
+    /// Fits a segment to points, with handles in the given directions.
+    @indirect fn fit(fp: u64, points: [blender.vec3.V3], tan_l: blender.vec3.V3, tan_r: blender.vec3.V3, mut r_fit: Fit);
+}
+
+@derive(Copy)
+priv struct Knot {
+    prev: u64
+    next: u64
+    /// Index in the array of points on the curve.
+    point: u64
+    tan: [blender.vec3.V3; 2]
+    handles: [f32; 2]
+    /// New handles for the previous and next knots when this knot is removed.
+    removal_handles: [f32; 2]
+    can_remove: bool
+    is_removed: bool
+}
+
+/// `points` has the curve twice if it's cyclic, `points_num` once.
+priv fn recalculate(s: Settings, points: [blender.vec3.V3], points_num: u64, mut knots: Vec<Knot>, mut heap: blender.heap.Heap, k: u64) needs { DecimateFit } {
+    let prev = knots[knots[k].prev]
+    let next = knots[knots[k].next]
+    let end = if prev.point < next.point { next.point } else { next.point + points_num }
+    let part = points[prev.point..end + 1]
+    let fit = Fit { a: blender.vec3.ZERO, b: blender.vec3.ZERO, error_sq: std.f32.MAX }
+    DecimateFit.fit(s.fit, part, prev.tan[1], next.tan[0], mut fit)
+    if fit.error_sq < s.error_sq_max {
+        knots[k].removal_handles = [
+            prev.tan[1].dot(fit.a.sub(part[0])),
+            next.tan[0].dot(fit.b.sub(part[part.len() - 1]))
+        ]
+        heap.insert_or_update(k, fit.error_sq)
+    } else {
+        heap.remove(k)
+    }
+}
+
+priv fn create_knots(s: Settings, bezt: [BezTriple]) -> Vec<Knot> {
+    let num = bezt.len()
+    let knots: Vec<Knot> = Vec.with_capacity(num)
+    for i in 0..num {
+        let b = bezt[i]
+        let left = b.vec[0].sub(b.vec[1]).normalize()
+        let right = b.vec[1].sub(b.vec[2]).normalize()
+        // Always keep end-points.
+        let is_end = s.is_cyclic == 0 && (i == 0 || i + 1 == num)
+        knots.push(Knot {
+            prev: if i == 0 { num - 1 } else { i - 1 },
+            next: if i + 1 == num { 0 } else { i + 1 },
+            point: i * s.resolution.to_u64(),
+            tan: [left.v, right.v],
+            handles: [left.length, -right.length],
+            removal_handles: [0.0, 0.0],
+            can_remove: b.f2 & s.flag_test != 0 && !is_end,
+            is_removed: false,
+        })
+    }
+    knots
+}
+
+priv fn decimate(s: Settings, points: [blender.vec3.V3], points_num: u64, mut knots: Vec<Knot>) needs { DecimateFit } {
+    let heap = blender.heap.new(knots.len())
+    for k in 0..knots.len() {
+        if knots[k].can_remove {
+            recalculate(s, points, points_num, mut knots, mut heap, k)
+        }
+    }
+    let remaining = knots.len()
+    while remaining > s.error_target_len.to_u64() && !heap.is_empty() {
+        let k = heap.pop()
+        let prev = knots[k].prev
+        let next = knots[k].next
+        knots[prev].handles[1] = knots[k].removal_handles[0]
+        knots[next].handles[0] = knots[k].removal_handles[1]
+        knots[next].prev = prev
+        knots[prev].next = next
+        knots[k].is_removed = true
+        if knots[prev].can_remove {
+            recalculate(s, points, points_num, mut knots, mut heap, prev)
+        }
+        if knots[next].can_remove {
+            recalculate(s, points, points_num, mut knots, mut heap, next)
+        }
+        remaining -= 1
+    }
+}
+
+/// The handle type after its location changed.
+@inline
+priv fn moved_type(handle: u8) -> u8 {
+    if handle == HANDLE_VECT { HANDLE_FREE } else { opposite_type(handle) }
+}
+
+/// The handle type after the other handle changed.
+@inline
+priv fn opposite_type(handle: u8) -> u8 {
+    if handle == HANDLE_AUTO || handle == HANDLE_AUTO_ANIM { HANDLE_ALIGN } else { handle }
+}
+
+// -----------------------------------------------------------------------------
+// C++ interface.
+
+/// Flags the points to remove, and moves the handles of the others. Returns how many are left.
+/// `points` are on the curve, two times after each other if it's cyclic.
+@export("bld_curve_decimate_bezt_array")
+pub fn c_bezt_array(settings: Settings, points: [blender.vec3.V3], mut bezt: [BezTriple]) -> i32 {
+    let s = settings
+    let num = bezt.len()
+    if num == 0 {
+        return 0
+    }
+    let is_cyclic = s.is_cyclic != 0
+    let knots = create_knots(s, bezt)
+    provide { std.Unsafe } {
+        provide { DecimateFit } {
+            decimate(s, points, if is_cyclic { points.len() / 2 } else { points.len() }, mut knots)
+        }
+    }
+
+    let left = num.to_i32()
+    for i in 0..num {
+        if knots[i].is_removed {
+            // Caller must remove.
+            bezt[i].f2 = bezt[i].f2 | s.flag_set
+            left -= 1
+            continue
+        }
+        bezt[i].f2 = bezt[i].f2 & ~s.flag_set
+        let co = bezt[i].vec[1]
+        if (is_cyclic || i != 0) && knots[if i != 0 { i - 1 } else { num - 1 }].is_removed {
+            bezt[i].vec[0] = co.madd(knots[i].tan[0], knots[i].handles[0])
+            bezt[i].h1 = moved_type(bezt[i].h1)
+            bezt[i].h2 = opposite_type(bezt[i].h2)
+        }
+        if (is_cyclic || i + 1 != num) && knots[if i + 1 != num { i + 1 } else { 0 }].is_removed {
+            bezt[i].vec[2] = co.madd(knots[i].tan[1], knots[i].handles[1])
+            bezt[i].h2 = moved_type(bezt[i].h2)
+            bezt[i].h1 = opposite_type(bezt[i].h1)
+        }
+    }
+    left
+}

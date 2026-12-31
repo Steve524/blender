@@ -1,0 +1,171 @@
+// SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenkernel/intern/curve_bevel.cc@7a176f1df3acb241ff632243743a4f746b3216a2
+
+// The shapes that are swept along a curve to give it thickness.
+
+namespace blender.curve_bevel
+
+const PI: f32 = 3.14159265358979323846
+
+/// `CurveBevelFillType`
+const BACK: i32 = 0
+const FRONT: i32 = 1
+const HALF: i32 = 2
+const FULL: i32 = 3
+
+@repr(C)
+@derive(Copy)
+pub struct Vec2 {
+    x: f32
+    y: f32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Settings {
+    resolution: i32
+    fill_type: i32
+    radius: f32
+    extrude: f32
+}
+
+/// The first quarter of the bevel, it is reused for each quarter.
+/// `profile` has samples of a custom shape, or is empty for a circle.
+priv fn quarter(s: Settings, profile: [Vec2]) -> Vec<Vec2> needs { blender.libm.F32 } {
+    let num = (s.resolution + 1).to_u64()
+    let result: Vec<Vec2> = Vec.with_capacity(num)
+    if profile.len() == 0 {
+        let angle: f32 = 0.0
+        let step = PI / 2.0 / (s.resolution + 1).to_f32()
+        for _i in 0..num {
+            result.push(Vec2 { x: blender.libm.F32.cos(angle) * s.radius, y: blender.libm.F32.sin(angle) * s.radius })
+            angle = angle + step
+        }
+        return result
+    }
+    // If there aren't enough samples, the profile won't
+    // sample the start vertex, so set it manually instead.
+    result.push(Vec2 { x: s.radius, y: 0.0 })
+    for i in 1..num {
+        result.push(Vec2 { x: profile[i].x * s.radius, y: profile[i].y * s.radius })
+    }
+    result
+}
+
+priv struct Shape {
+    verts: Vec<blender.vec3.V3>
+}
+
+@inline
+priv fn Shape.add(mut s: Shape, y: f32, z: f32) {
+    s.verts.push(blender.vec3.V3 { x: 0.0, y, z })
+}
+
+/// We flip around the indices of every other quarter to build around the circle in a consistent direction.
+priv fn build(s: Settings, profile: [Vec2]) -> Shape needs { blender.libm.F32 } {
+    let q = quarter(s, profile)
+    let num = q.len()
+    let use_extrude = s.extrude != 0.0
+    let is_single = s.fill_type == FRONT || s.fill_type == BACK
+    let shape = Shape { verts: Vec.with_capacity(num * 4 + 2) }
+
+    // Build the back section.
+    if s.fill_type != FRONT {
+        // Add the bottom vertex.
+        shape.add(0.0, -s.extrude - s.radius)
+        for k in 0..num {
+            let i = num - 1 - k
+            shape.add(q[i].x, -q[i].y - s.extrude)
+        }
+    }
+
+    // Add the extrusion if we're only building either the back or the front.
+    if use_extrude && is_single {
+        shape.add(s.radius, if s.fill_type == FRONT { -s.extrude } else { s.extrude })
+    }
+
+    // Build the front section.
+    if s.fill_type != BACK {
+        // Don't duplicate the last back vertex.
+        let first: u64 = if !use_extrude && !is_single { 1 } else { 0 }
+        for i in first..num {
+            shape.add(q[i].x, q[i].y + s.extrude)
+        }
+        // Add the top vertex.
+        shape.add(0.0, s.extrude + s.radius)
+    }
+
+    // Build the other half only if we're building the full loop.
+    if s.fill_type == FULL {
+        for k in 0..num - 1 {
+            let i = num - 1 - k
+            shape.add(-q[i].x, q[i].y + s.extrude)
+        }
+        if use_extrude {
+            // Add the extrusion.
+            shape.add(-s.radius, s.extrude)
+        }
+        for i in 0..num {
+            shape.add(-q[i].x, -q[i].y - s.extrude)
+        }
+    }
+    shape
+}
+
+// -----------------------------------------------------------------------------
+// C++ interface.
+
+/// How many vertices `c_extrude_and_fill` makes.
+@export("bld_curve_bevel_size")
+pub fn c_size(settings: Settings) -> i32 {
+    let use_extrude = settings.extrude != 0.0
+    if settings.fill_type == FULL {
+        // The full loop.
+        4 * settings.resolution + (if use_extrude { 6 } else { 4 })
+    } else if settings.fill_type == HALF {
+        // Half the loop.
+        2 * (settings.resolution + 1) + (if use_extrude { 2 } else { 1 })
+    } else {
+        // One quarter of the loop (just front or back).
+        settings.resolution + (if use_extrude { 3 } else { 2 })
+    }
+}
+
+@export("bld_curve_bevel_extrude_and_fill")
+pub fn c_extrude_and_fill(settings: Settings, profile: [Vec2], mut r_verts: [blender.vec3.V3]) {
+    provide { blender.libm.F32 } {
+        let shape = build(settings, profile)
+        for i in 0..shape.verts.len() {
+            r_verts[i] = shape.verts[i]
+        }
+    }
+}
+
+@export("bld_curve_bevel_full_circle")
+pub fn c_full_circle(settings: Settings, mut r_verts: [blender.vec3.V3]) {
+    let num = r_verts.len().to_i32()
+    let step = 2.0 * PI / num.to_f32()
+    let angle = (-(num - 1)).to_f32() * step
+    provide { blender.libm.F32 } {
+        for i in 0..r_verts.len() {
+            r_verts[i] = blender.vec3.V3 {
+                x: 0.0,
+                y: blender.libm.F32.cos(angle) * settings.radius,
+                z: blender.libm.F32.sin(angle) * settings.radius - settings.extrude,
+            }
+            angle = angle + step
+        }
+    }
+}
+
+/// Turns the outline of another object to face along the curve.
+@export("bld_curve_bevel_from_outline")
+pub fn c_from_outline(scale_x: f32, scale_y: f32, mut verts: [blender.vec3.V3]) {
+    for i in 0..verts.len() {
+        let v = verts[i]
+        verts[i] = blender.vec3.V3 { x: 0.0, y: -v.x * scale_x, z: v.y * scale_y }
+    }
+}

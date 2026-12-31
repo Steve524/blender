@@ -1605,13 +1605,14 @@ priv fn find_operator(text: [u8], from: u64) -> u64 {
     i
 }
 
-/// Inserts a character. The last byte of the buffer stays as it is.
+/// Inserts a character. What does not fit is cut off, and the text always keeps its end.
 priv fn insert(mut text: [u8], i: u64, c: u8) {
     if i + 2 < text.len() {
         move_bytes(mut text, i + 1, i, text.len() - i - 2)
     }
-    if i < text.len() {
+    if i + 1 < text.len() {
         text[i] = c
+        text[text.len() - 1] = 0
     }
 }
 

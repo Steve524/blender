@@ -80,16 +80,22 @@ pub fn tridiagonal(a: [f32], b: [f32], c: [f32], d: [f32], mut row: [f64]) -> bo
     x.is_finite()
 }
 
-/// `r_x` may be the same memory as an input, so nothing reads those once it is written.
-priv fn solve(a: [f32], b: [f32], c: [f32], d: [f32], r_x: std.ffi.MutPtr<f32>) -> bool needs { std.Unsafe } {
+/// Where the answer is in the rows that were used to calculate it.
+priv struct Answer {
+    row: Vec<f64>
+    first: u64
+    /// Cyclic systems have something to subtract from it, multiplied with `factor`.
+    adjust: u64
+    factor: f32
+    is_adjusted: bool
+    is_finite: bool
+}
+
+priv fn solve(a: [f32], b: [f32], c: [f32], d: [f32]) -> Answer {
     let n = d.len()
     let row = Vec.filled<f64>(n * 2, 0.0)
-    let success = tridiagonal(a, b, c, d, mut row.view_of_mut())
-    let x = row.view_of()[n..]
-    for i in 0..x.len() {
-        r_x.write_at(i, x[i].to_f32())
-    }
-    success
+    let is_finite = tridiagonal(a, b, c, d, mut row.view_of_mut())
+    Answer { row, first: n, adjust: 0, factor: 0.0, is_adjusted: false, is_finite }
 }
 
 /// The largest magnitude that rounds to zero as `f32` (2^-150).
@@ -105,23 +111,23 @@ priv fn narrow(v: f64) -> f32 {
 }
 
 /// Solves a possibly cyclic system with the Sherman-Morrison formula.
-priv fn solve_cyclic(a: [f32], b: [f32], c: [f32], d: [f32], r_x: std.ffi.MutPtr<f32>) -> bool needs { std.Unsafe } {
+priv fn solve_cyclic(a: [f32], b: [f32], c: [f32], d: [f32]) -> Answer {
     let n = d.len()
     // The general formula is wrong for one value.
     if n == 1 {
         let x = d[0] / (a[0] + b[0] + c[0])
-        r_x.write(x)
-        return x.is_finite()
+        let row = Vec.filled<f64>(1, x.to_f64())
+        return Answer { row, first: 0, adjust: 0, factor: 0.0, is_adjusted: false, is_finite: x.is_finite() }
     }
     if n == 2 {
         let a2: [f32; 2] = [0.0, a[1] + c[1]]
         let c2: [f32; 2] = [a[0] + c[0], 0.0]
-        return solve(a2, b, c2, d, r_x)
+        return solve(a2, b, c2, d)
     }
     let a0 = a[0]
     let cn = c[n - 1]
     if a0 == 0.0 && cn == 0.0 {
-        return solve(a, b, c, d, r_x)
+        return solve(a, b, c, d)
     }
 
     // The matching system that is not cyclic.
@@ -136,23 +142,54 @@ priv fn solve_cyclic(a: [f32], b: [f32], c: [f32], d: [f32], r_x: std.ffi.MutPtr
     ends[n - 1] = cn
 
     let row = Vec.filled<f64>(n * 4, 0.0)
+    // The caller's memory doesn't change if this fails.
     if !tridiagonal(a, b2, c, ends, mut row.slice_mut(0, n * 2)) {
+        return Answer { row: Vec.new(), first: 0, adjust: 0, factor: 0.0, is_adjusted: false, is_finite: false }
+    }
+    if !tridiagonal(a, b2, c, d, mut row.slice_mut(n * 2, n * 4)) {
+        return Answer { row, first: n * 3, adjust: 0, factor: 0.0, is_adjusted: false, is_finite: false }
+    }
+    let factor = (row[n * 3].to_f32() + row[n * 4 - 1].to_f32())
+        / (1.0 + narrow(row[n]) + narrow(row[n * 2 - 1]))
+    Answer { row, first: n * 3, adjust: n, factor, is_adjusted: true, is_finite: true }
+}
+
+/// Adds the answer to `out`, one value for each input. False if there is none.
+pub fn solve_tridiagonal(a: [f32], b: [f32], c: [f32], d: [f32], cyclic: bool, mut out: Vec<f32>) -> bool {
+    if d.is_empty() {
         return false
     }
-    let success = tridiagonal(a, b2, c, d, mut row.slice_mut(n * 2, n * 4))
-    let adjust = row.view_of()[n..n * 2]
-    let x = row.view_of()[n * 3..n * 4]
-    if !success {
+    let answer = if cyclic { solve_cyclic(a, b, c, d) } else { solve(a, b, c, d) }
+    for i in 0..d.len() {
+        out.push(
+            if answer.row.len() == 0 {
+                0.0
+            } else if answer.is_adjusted {
+                answer.row[answer.first + i].to_f32() - answer.factor * narrow(answer.row[answer.adjust + i])
+            } else {
+                answer.row[answer.first + i].to_f32()
+            }
+        )
+    }
+    answer.is_finite
+}
+
+/// `r_x` may be the same memory as an input, so nothing reads those once it is written.
+priv fn write(answer: Answer, n: u64, r_x: std.ffi.MutPtr<f32>) needs { std.Unsafe } {
+    if answer.row.len() == 0 {
+        return
+    }
+    let x = answer.row.view_of()[answer.first..answer.first + n]
+    if !answer.is_adjusted {
         for i in 0..x.len() {
             r_x.write_at(i, x[i].to_f32())
         }
-        return false
+        return
     }
-    let coeff = (x[0].to_f32() + x[n - 1].to_f32()) / (1.0 + narrow(adjust[0]) + narrow(adjust[n - 1]))
+    let adjust = answer.row.view_of()[answer.adjust..answer.adjust + n]
     for i in 0..x.len() {
-        r_x.write_at(i, x[i].to_f32() - coeff * narrow(adjust[i]))
+        r_x.write_at(i, x[i].to_f32() - answer.factor * narrow(adjust[i]))
     }
-    true
 }
 
 /// The caller's functions, called by address. `trace` prints, and is 0 when nobody asked for it.
@@ -255,7 +292,9 @@ pub fn export_tridiagonal(a: [f32], b: [f32], c: [f32], d: [f32], r_x: std.ffi.M
         return false
     }
     provide { std.Unsafe } {
-        if cyclic { solve_cyclic(a, b, c, d, r_x) } else { solve(a, b, c, d, r_x) }
+        let answer = if cyclic { solve_cyclic(a, b, c, d) } else { solve(a, b, c, d) }
+        write(answer, d.len(), r_x)
+        answer.is_finite
     }
 }
 
