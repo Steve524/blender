@@ -1,0 +1,367 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/geometry/intern/fillet_curves.cc@ecd702d04ee66587fefe33ab6bdb8b4d6a9666de
+// port-uses: source/blender/blenlib/BLI_math_vector.hh@efae354f17f64ace2a1e02b7425aec06a12cfc17
+// port-uses: source/blender/blenlib/intern/math_vector.cc@e9e556092168708ac542509aa097be61785fc2a5
+// port-uses: source/blender/blenlib/intern/math_vector_inline.cc@324f696b11cd5a226207164705c9d19b48dc0814
+// port-uses: source/blender/blenlib/intern/math_rotation.cc@43ba440b76b16cb41b798a974e729d57a4a8f3f3
+// port-uses: source/blender/blenlib/intern/math_rotation_c.cc@a1d3a91ed0b77bc40fbcc32f6e95ecd7eec4f7d7
+// port-uses: source/blender/blenkernel/BKE_curves.hh@861591824c955d4afe98d53ad6e471fa00e33c6b
+// port-uses: source/blender/makesdna/DNA_curves_types.h@d33bcef14e39eff7f837c6e77282e2d685bafdb1
+
+// A fillet replaces a control point with an arc between its two segments. All functions here work on one curve,
+// and the C++ side calls them for each selected curve.
+//
+// The result points of source point `i` are the ones from `offsets[i]` up to `offsets[i + 1]`, called its "arc".
+// A point that is not filleted has an arc with one point.
+
+namespace blender.fillet_curves
+
+@repr(C)
+@derive(Copy)
+pub struct Float3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+// `HandleType`.
+const HANDLE_FREE: i8 = 0
+const HANDLE_VECTOR: i8 = 2
+const HANDLE_ALIGN: i8 = 3
+
+const PI: f32 = 3.14159265358979323846
+
+@inline
+priv fn add(a: Float3, b: Float3) -> Float3 { Float3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+
+@inline
+priv fn sub(a: Float3, b: Float3) -> Float3 { Float3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+
+@inline
+priv fn scale(a: Float3, f: f32) -> Float3 { Float3 { x: a.x * f, y: a.y * f, z: a.z * f } }
+
+@inline
+priv fn negate(a: Float3) -> Float3 { Float3 { x: -a.x, y: -a.y, z: -a.z } }
+
+@inline
+priv fn dot(a: Float3, b: Float3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+@inline
+priv fn length(a: Float3) -> f32 { dot(a, a).sqrt() }
+
+@inline
+priv fn is_zero(a: Float3) -> bool {
+    // Counts NaN as zero, like C++.
+    !(a.x.abs() > 0.0) && !(a.y.abs() > 0.0) && !(a.z.abs() > 0.0)
+}
+
+const ZERO: Float3 = Float3 { x: 0.0, y: 0.0, z: 0.0 }
+
+/// `math::normalize`.
+priv fn normalize(a: Float3) -> Float3 {
+    let length_squared = dot(a, a)
+    if length_squared > 1.0e-35 {
+        let length = length_squared.sqrt()
+        Float3 { x: a.x / length, y: a.y / length, z: a.z / length }
+    } else {
+        ZERO
+    }
+}
+
+/// `normalize_v3_v3`, which rounds differently.
+priv fn normalize_scale(a: Float3) -> Float3 {
+    let length_squared = dot(a, a)
+    if length_squared > 1.0e-35 { scale(a, 1.0 / length_squared.sqrt()) } else { ZERO }
+}
+
+priv fn cross(a: Float3, b: Float3) -> Float3 {
+    Float3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+
+/// `std::clamp`, which keeps NaN.
+@inline
+priv fn clamp_unit(x: f32) -> f32 {
+    if x < 0.0 { 0.0 } else if 1.0 < x { 1.0 } else { x }
+}
+
+@inline
+priv fn safe_divide(a: f32, b: f32) -> f32 {
+    if b != 0.0 { a / b } else { 0.0 }
+}
+
+priv fn safe_asin(x: f32) -> f32 needs { blender.libm.F32 } {
+    blender.libm.F32.asin(if x < -1.0 { -1.0 } else if x > 1.0 { 1.0 } else { x })
+}
+
+/// `angle_v3v3`.
+priv fn angle_between(a: Float3, b: Float3) -> f32 needs { blender.libm.F32 } {
+    let v1 = normalize_scale(a)
+    let v2 = normalize_scale(b)
+    if dot(v1, v2) >= 0.0 {
+        return 2.0 * safe_asin(length(sub(v2, v1)) / 2.0)
+    }
+    PI - 2.0 * safe_asin(length(sub(negate(v2), v1)) / 2.0)
+}
+
+/// `math::rotate_around_axis`.
+priv fn rotate_around_axis(
+    v: Float3, center: Float3, axis: Float3, angle: f32
+) -> Float3 needs { blender.libm.F32 } {
+    let sin = blender.libm.F32.sin(angle)
+    let cos = blender.libm.F32.cos(angle)
+    let ico = 1.0 - cos
+    let nsi = scale(axis, sin)
+    let n_00 = (axis.x * axis.x) * ico
+    let n_01 = (axis.x * axis.y) * ico
+    let n_11 = (axis.y * axis.y) * ico
+    let n_02 = (axis.x * axis.z) * ico
+    let n_12 = (axis.y * axis.z) * ico
+    let n_22 = (axis.z * axis.z) * ico
+    let p = sub(v, center)
+    let rotated = Float3 {
+        x: (n_00 + cos) * p.x + (n_01 - nsi.z) * p.y + (n_02 + nsi.y) * p.z
+        y: (n_01 + nsi.z) * p.x + (n_11 + cos) * p.y + (n_12 - nsi.x) * p.z
+        z: (n_02 - nsi.y) * p.x + (n_12 + nsi.x) * p.y + (n_22 + cos) * p.z
+    }
+    add(rotated, center)
+}
+
+/// `bezier::calculate_vector_handle`.
+priv fn vector_handle(point: Float3, next: Float3) -> Float3 {
+    let t: f32 = 1.0 / 3.0
+    add(scale(point, 1.0 - t), scale(next, t))
+}
+
+@inline
+priv fn before(i: u64, num: u64) -> u64 {
+    if i == 0 { num - 1 } else { i - 1 }
+}
+
+@inline
+priv fn after(i: u64, num: u64) -> u64 {
+    if i + 1 == num { 0 } else { i + 1 }
+}
+
+// -----------------------------------------------------------------------------
+// Setup.
+
+/// Turns the requested number of cuts for each point into the number of result points.
+@export("bld_fillet_curves_point_counts")
+@overflow(wrap)
+pub fn point_counts(cyclic: bool, radii: [f32], mut counts: [i32]) {
+    let last = counts.len() - 1
+    for i in 0..counts.len() {
+        // The end points of a curve that is not cyclic can't be filleted, and points without a radius aren't.
+        if (!cyclic && (i == 0 || i == last)) || radii[i] == 0.0 {
+            counts[i] = 1
+        } else {
+            counts[i] = (if counts[i] > 0 { counts[i] } else { 0 }) + 1
+        }
+    }
+}
+
+/// A point with what is needed to find out how much of its segments the fillet uses.
+@derive(Copy)
+priv struct Corner {
+    position: Float3
+    angle: f32
+    radius: f32
+}
+
+/// How much of each neighboring segment the fillet of this corner uses.
+@inline
+priv fn Corner.displacement(c: Corner) -> f32 needs { blender.libm.F32 } {
+    c.radius * blender.libm.F32.tan(c.angle / 2.0)
+}
+
+/// If the fillets of two neighbors need more than the segment between them, returns the radius that makes them meet.
+priv fn limit_radius(prev: Corner, c: Corner, next: Corner) -> f32 needs { blender.libm.F32 } {
+    let displacement = c.displacement()
+    let length_prev = length(sub(c.position, prev.position))
+    let factor_prev = clamp_unit(safe_divide(length_prev, prev.displacement() + displacement))
+    let length_next = length(sub(c.position, next.position))
+    let factor_next = clamp_unit(safe_divide(length_next, next.displacement() + displacement))
+    c.radius * (if factor_next < factor_prev { factor_next } else { factor_prev })
+}
+
+/// Fills in the direction of the segment after each point and the angle between its segments, and changes the
+/// radii to ones that work.
+@export("bld_fillet_curves_prepare")
+pub fn prepare(
+    positions: [Float3], cyclic: bool, limit: bool, mut directions: [Float3], mut angles: [f32], mut radii: [f32]
+) {
+    let num = positions.len()
+    for i in 0..num {
+        directions[i] = normalize(sub(positions[after(i, num)], positions[i]))
+    }
+    provide { blender.libm.F32 } {
+        for i in 0..num {
+            let angle = angle_between(negate(directions[before(i, num)]), directions[i])
+            angles[i] = (std.f64.PI - angle.to_f64()).to_f32()
+        }
+        // The arc of a point where the curve turns back would be infinitely far away, and there is no arc next to a
+        // segment without a length. Without a radius, the new points stay at the original position.
+        for i in 0..num {
+            if angles[i] >= PI || is_zero(directions[before(i, num)]) || is_zero(directions[i]) {
+                radii[i] = 0.0
+            }
+        }
+        if !limit {
+            return
+        }
+        if !cyclic {
+            // The end points don't have fillets.
+            radii[0] = 0.0
+            radii[num - 1] = 0.0
+        }
+        // The limits depend on the radii from before, so remember the ones that are overwritten.
+        let first = Corner { position: positions[0], angle: angles[0], radius: radii[0] }
+        let prev = Corner { position: positions[num - 1], angle: angles[num - 1], radius: radii[num - 1] }
+        for i in 0..num {
+            let current = Corner { position: positions[i], angle: angles[i], radius: radii[i] }
+            let j = after(i, num)
+            let next = if j == 0 { first } else { Corner { position: positions[j], angle: angles[j], radius: radii[j] } }
+            if cyclic || (i != 0 && j != 0) {
+                radii[i] = limit_radius(prev, current, next)
+            }
+            prev = current
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Results. These work on the source points from `start` up to `end`, so that long curves can use threads.
+
+@export("bld_fillet_curves_positions")
+pub fn fillet_positions(
+    start: u64, end: u64, positions: [Float3], angles: [f32], radii: [f32], directions: [Float3], offsets: [i32]
+    mut dst: [Float3]
+) {
+    provide { blender.libm.F32 } {
+        for i in start..end {
+            let arc_first = offsets[i].to_u64()
+            let arc_last = offsets[i + 1].to_u64() - 1
+            let src = positions[i]
+            if arc_first == arc_last {
+                dst[arc_first] = src
+                continue
+            }
+            let angle = angles[i]
+            let radius = radii[i]
+            let displacement = radius * blender.libm.F32.tan(angle / 2.0)
+            let prev_dir = negate(directions[before(i, positions.len())])
+            let next_dir = directions[i]
+            let arc_start = add(src, scale(prev_dir, displacement))
+            dst[arc_first] = arc_start
+            dst[arc_last] = add(src, scale(next_dir, displacement))
+
+            let middle_num = arc_last - arc_first - 1
+            if middle_num == 0 {
+                continue
+            }
+            // Rotate each middle point around the center.
+            let axis = negate(normalize(cross(prev_dir, next_dir)))
+            let center_direction = normalize(scale(add(next_dir, prev_dir), 0.5))
+            let distance_to_center = (radius * radius + displacement * displacement).sqrt()
+            let center = add(src, scale(center_direction, distance_to_center))
+            let segment_angle = angle / (middle_num + 1).to_f32()
+            for j in 1..=middle_num {
+                dst[arc_first + j] = rotate_around_axis(arc_start, center, axis, segment_angle * j.to_f32())
+            }
+        }
+    }
+}
+
+/// Keeps a handle aligned if calculating it again from the other handle gives the same position. Otherwise it must
+/// be free, to keep the shape of the arc.
+priv fn arc_handle_type(position: Float3, handle: Float3, other_handle: Float3) -> i8 {
+    let offset = sub(handle, position)
+    let other_direction = normalize(sub(other_handle, position))
+    if is_zero(other_direction) || is_zero(offset) {
+        return HANDLE_ALIGN
+    }
+    if dot(offset, other_direction) >= 0.0 {
+        return HANDLE_FREE
+    }
+    let len = length(offset)
+    let aligned = sub(position, scale(other_direction, len))
+    if is_close(aligned.x, handle.x, position.x, len) && is_close(aligned.y, handle.y, position.y, len)
+        && is_close(aligned.z, handle.z, position.z, len) {
+        HANDLE_ALIGN
+    } else {
+        HANDLE_FREE
+    }
+}
+
+/// `FLT_EPSILON / 2`
+const UNIT_ROUNDOFF: f64 = 5.9604644775390625e-8
+/// The bound for the relative error of the operations that calculate an aligned handle.
+const RELATIVE_ERROR: f64 = 12.0 * UNIT_ROUNDOFF / (1.0 - 12.0 * UNIT_ROUNDOFF)
+
+/// If one component of a handle is the same except for rounding. This uses a bound for the rounding error instead
+/// of a fixed distance, so it works at any scale.
+priv fn is_close(aligned: f32, handle: f32, position: f32, length: f32) -> bool {
+    let bound = RELATIVE_ERROR * length.to_f64()
+        + UNIT_ROUNDOFF * (position.to_f64().abs() + handle.to_f64().abs())
+    !((aligned.to_f64() - handle.to_f64()).abs() > bound)
+}
+
+/// Copies the handles of points without a fillet. For the others there are two modes.
+///
+/// In Bezier mode, each arc has two points, and the handles between them make it round. In poly mode, all handles
+/// are vector handles. In both modes, the outer handles of an arc are vector handles.
+@export("bld_fillet_curves_handles")
+pub fn fillet_handles(
+    bezier_mode: bool, start: u64, end: u64, src_handles_l: [Float3], src_handles_r: [Float3], src_types_l: [i8]
+    src_types_r: [i8], angles: [f32], radii: [f32], directions: [Float3], offsets: [i32], dst_positions: [Float3]
+    mut dst_handles_l: [Float3], mut dst_handles_r: [Float3], mut dst_types_l: [i8], mut dst_types_r: [i8]
+) {
+    provide { blender.libm.F32 } {
+        let dst_num = dst_positions.len()
+        for i in start..end {
+            let a = offsets[i].to_u64()
+            let b = offsets[i + 1].to_u64() - 1
+            if a == b {
+                dst_handles_l[a] = src_handles_l[i]
+                dst_handles_r[a] = src_handles_r[i]
+                dst_types_l[a] = src_types_l[i]
+                dst_types_r[a] = src_types_r[i]
+                continue
+            }
+
+            // The outer handles.
+            dst_handles_l[a] = vector_handle(dst_positions[a], dst_positions[before(a, dst_num)])
+            dst_handles_r[b] = vector_handle(dst_positions[b], dst_positions[after(b, dst_num)])
+            dst_types_l[a] = HANDLE_VECTOR
+            dst_types_r[b] = HANDLE_VECTOR
+
+            if bezier_mode {
+                // Keep the direction of the original segments. The handles can only be aligned if the outer handles
+                // point the other way, or have no length.
+                let prev_dir = negate(directions[before(i, src_handles_l.len())])
+                let next_dir = directions[i]
+                let arc_start = dst_positions[a]
+                let arc_end = dst_positions[b]
+                let handle_length = (4.0 / 3.0) * radii[i] * blender.libm.F32.tan(angles[i] / 4.0)
+                dst_handles_r[a] = sub(arc_start, scale(prev_dir, handle_length))
+                dst_handles_l[b] = sub(arc_end, scale(next_dir, handle_length))
+                dst_types_r[a] = arc_handle_type(arc_start, dst_handles_r[a], dst_handles_l[a])
+                dst_types_l[b] = arc_handle_type(arc_end, dst_handles_l[b], dst_handles_r[b])
+                continue
+            }
+
+            for j in a..=b {
+                dst_types_l[j] = HANDLE_VECTOR
+                dst_types_r[j] = HANDLE_VECTOR
+            }
+            // This leaves out the right handle of the first point and the left one of the last point, like C++.
+            for j in a + 1..b {
+                dst_handles_r[j] = vector_handle(dst_positions[j], dst_positions[j - 1])
+                dst_handles_l[j] = vector_handle(dst_positions[j], dst_positions[j + 1])
+            }
+        }
+    }
+}
