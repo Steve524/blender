@@ -1,0 +1,143 @@
+// SPDX-FileCopyrightText: 2002-2022 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-uses: source/blender/blenlib/intern/BLI_heap.cc@2430ea6d33d1b5b950a92a4a5a1e6f09aebf613c
+
+/// A heap of items by lowest value.
+///
+/// The steps match `BLI_heap.cc`: items of equal value come out in an order that depends on them.
+namespace blender.heap
+
+const UNSET: u32 = 0xffffffff
+
+@derive(Copy)
+priv struct Node {
+    value: f32
+    /// Position in the tree, or `UNSET`.
+    at: u32
+}
+
+/// Items are numbers below the size given to `new`.
+pub struct Heap {
+    nodes: Vec<Node>
+    tree: Vec<u32>
+}
+
+pub fn new(items_num: u64) -> Heap {
+    Heap { nodes: Vec.filled(items_num, Node { value: 0.0, at: UNSET }), tree: Vec.with_capacity(items_num) }
+}
+
+@inline
+pub fn Heap.is_empty(h: Heap) -> bool {
+    h.tree.len() == 0
+}
+
+@inline
+pub fn Heap.has(h: Heap, item: u64) -> bool {
+    h.nodes[item].at != UNSET
+}
+
+/// The lowest value. The heap can't be empty.
+@inline
+pub fn Heap.top_value(h: Heap) -> f32 {
+    h.nodes[h.tree[0].to_u64()].value
+}
+
+@inline
+priv fn Heap.value_at(h: Heap, at: u64) -> f32 {
+    h.nodes[h.tree[at].to_u64()].value
+}
+
+@inline
+priv fn Heap.swap(mut h: Heap, a: u64, b: u64) {
+    let item_a = h.tree[a]
+    let item_b = h.tree[b]
+    h.tree[b] = item_a
+    h.nodes[item_a.to_u64()].at = b.to_u32()
+    h.tree[a] = item_b
+    h.nodes[item_b.to_u64()].at = a.to_u32()
+}
+
+priv fn Heap.down(mut h: Heap, start: u64) {
+    let size = h.tree.len()
+    let i = start
+    loop {
+        let l = i * 2 + 1
+        let r = l + 1
+        let smallest = i
+        if l < size && h.value_at(l) < h.value_at(smallest) {
+            smallest = l
+        }
+        if r < size && h.value_at(r) < h.value_at(smallest) {
+            smallest = r
+        }
+        if smallest == i {
+            break
+        }
+        h.swap(i, smallest)
+        i = smallest
+    }
+}
+
+priv fn Heap.up(mut h: Heap, start: u64) {
+    let i = start
+    while i > 0 {
+        let p = (i - 1) / 2
+        if h.value_at(p) < h.value_at(i) {
+            break
+        }
+        h.swap(p, i)
+        i = p
+    }
+}
+
+/// The item can't be in the heap yet.
+pub fn Heap.insert(mut h: Heap, item: u64, value: f32) {
+    let at = h.tree.len()
+    h.nodes[item] = Node { value, at: at.to_u32() }
+    h.tree.push(item.to_u32())
+    h.up(at)
+}
+
+pub fn Heap.insert_or_update(mut h: Heap, item: u64, value: f32) {
+    let old = h.nodes[item]
+    if old.at == UNSET {
+        h.insert(item, value)
+    } else if value < old.value {
+        h.nodes[item].value = value
+        h.up(old.at.to_u64())
+    } else if value > old.value {
+        h.nodes[item].value = value
+        h.down(old.at.to_u64())
+    }
+}
+
+/// Takes the item with the lowest value. The heap can't be empty.
+pub fn Heap.pop(mut h: Heap) -> u64 {
+    let item = h.tree[0].to_u64()
+    let last = h.tree.len() - 1
+    if last != 0 {
+        h.swap(0, last)
+    }
+    let _ = h.tree.pop() ?? 0
+    if last != 0 {
+        h.down(0)
+    }
+    h.nodes[item].at = UNSET
+    item
+}
+
+/// Does nothing if the item isn't in the heap.
+pub fn Heap.remove(mut h: Heap, item: u64) {
+    if !h.has(item) {
+        return
+    }
+    let i = h.nodes[item].at.to_u64()
+    while i > 0 {
+        let p = (i - 1) / 2
+        h.swap(p, i)
+        i = p
+    }
+    let _ = h.pop()
+}
