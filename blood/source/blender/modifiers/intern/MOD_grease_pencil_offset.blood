@@ -1,0 +1,209 @@
+// SPDX-FileCopyrightText: 2024 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/modifiers/intern/MOD_grease_pencil_offset.cc@26c5e85cfcf5a1fbc57fbd7b196c21e49edfe03b
+// port-uses: source/blender/blenlib/BLI_math_matrix.hh@fd1323318a926538dc9c5910d78ca85fa08827cb
+// port-uses: source/blender/blenlib/intern/rand.cc@d15a607183fd4270ac116f24819d015bdbe61656
+
+namespace blender.mod_grease_pencil_offset
+
+@repr(C)
+@derive(Copy)
+pub struct Transform {
+    pub loc: blender.mod_math.V3
+    pub rot: blender.mod_math.V3
+    pub scale: blender.mod_math.V3
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Settings {
+    /// For all strokes.
+    pub all: Transform
+    /// Multiplied with factors that each stroke has.
+    pub stroke: Transform
+    pub random_offset: f32
+    /// The random scale is the same in all directions.
+    pub uniform_scale: bool
+    pub stroke_step: i32
+    pub start_offset: i32
+}
+
+priv fn is_zero(v: blender.mod_math.V3) -> bool { v.x == 0.0 && v.y == 0.0 && v.z == 0.0 }
+
+priv fn mul(a: blender.mod_math.V3, b: blender.mod_math.V3) -> blender.mod_math.V3 { blender.mod_math.V3 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z } }
+
+priv fn fill(v: f32) -> blender.mod_math.V3 { blender.mod_math.V3 { x: v, y: v, z: v } }
+
+/// `math::from_loc_rot_scale`
+pub fn matrix(loc: blender.mod_math.V3, rot: blender.mod_math.V3, scale: blender.mod_math.V3) -> blender.mod_math.M4 needs { blender.libm.F64 } {
+    let ci = blender.libm.F64.cos(rot.x.to_f64())
+    let cj = blender.libm.F64.cos(rot.y.to_f64())
+    let ck = blender.libm.F64.cos(rot.z.to_f64())
+    let si = blender.libm.F64.sin(rot.x.to_f64())
+    let sj = blender.libm.F64.sin(rot.y.to_f64())
+    let sk = blender.libm.F64.sin(rot.z.to_f64())
+    let x = blender.mod_math.V3 { x: (cj * ck).to_f32(), y: (cj * sk).to_f32(), z: (-sj).to_f32() }
+    let y = blender.mod_math.V3 { x: (sj * (si * ck) - ci * sk).to_f32(), y: (sj * (si * sk) + ci * ck).to_f32(), z: (cj * si).to_f32() }
+    let z = blender.mod_math.V3 { x: (sj * (ci * ck) + si * sk).to_f32(), y: (sj * (ci * sk) - si * ck).to_f32(), z: (cj * ci).to_f32() }
+    blender.mod_math.M4 { x: x.scale(scale.x), y: y.scale(scale.y), z: z.scale(scale.z), loc }
+}
+
+/// `factors` are for the location, rotation and scale of this stroke.
+priv fn move_stroke(
+    s: Settings,
+    factors: Transform,
+    first: i32,
+    end: i32,
+    weights: [f32],
+    mut positions: [blender.mod_math.V3],
+    mut radii: [f32],
+) needs { blender.libm.F64 } {
+    let one = fill(1.0)
+    let has_all = !(is_zero(s.all.loc) && is_zero(s.all.rot) && is_zero(s.all.scale))
+    let has_stroke = !(is_zero(s.stroke.loc) && is_zero(s.stroke.rot) && is_zero(s.stroke.scale))
+    let loc = mul(s.stroke.loc, factors.loc)
+    let rot = mul(s.stroke.rot, factors.rot)
+    let scale = mul(s.stroke.scale, factors.scale)
+    for i in first..end {
+        let w = weights[i.to_u64()]
+        if has_stroke {
+            positions[i.to_u64()] = matrix(loc.scale(w), rot.scale(w), one.add(scale.scale(w))).apply(positions[i.to_u64()])
+        }
+        if has_all {
+            let size = one.add(s.all.scale.scale(w))
+            positions[i.to_u64()] = matrix(s.all.loc.scale(w), s.all.rot.scale(w), size).apply(positions[i.to_u64()])
+            // Also for the thickness.
+            radii[i.to_u64()] *= (size.x.abs() + size.y.abs() + size.z.abs()) / 3.0
+        }
+    }
+}
+
+/// One step of a Halton sequence, see `halton_ex`.
+priv fn halton_step(inv_prime: f64, value: f64) -> f64 {
+    let e = (1.0 - value - 1.0e-10).abs()
+    if inv_prime < e {
+        return value + inv_prime
+    }
+    let last = inv_prime
+    let h = inv_prime * inv_prime
+    while h >= e {
+        last = h
+        h *= inv_prime
+    }
+    value + (last + h - 1.0)
+}
+
+/// A random number for a channel, from the random value of a stroke.
+priv fn random(s: Settings, channel: f32, r: f64) -> f32 needs { blender.libm.F32 } {
+    let v = (r * 2.0 - 1.0 + s.random_offset.to_f64()).to_f32() % 1.0
+    (blender.libm.F32.sin(v * 12.9898 + channel * 78.233) * 43758.5453) % 1.0
+}
+
+/// Random factors for each stroke.
+pub fn move_random(
+    s: Settings,
+    offsets: [i32],
+    strokes: [i32],
+    weights: [f32],
+    mut positions: [blender.mod_math.V3],
+    mut radii: [f32],
+) needs { blender.libm.F32, blender.libm.F64 } {
+    // The Halton sequence, which has a nice distribution, up to stroke `at`.
+    let at = 0i32
+    let (a, b, c) = (0.0f64, 0.0f64, 0.0f64)
+    for stroke in strokes {
+        while at < stroke {
+            a = halton_step(1.0 / 2.0, a)
+            b = halton_step(1.0 / 3.0, b)
+            c = halton_step(1.0 / 7.0, c)
+            at += 1
+        }
+        let factors = Transform {
+            loc: blender.mod_math.V3 { x: random(s, 0.0, a), y: random(s, 0.0, b), z: random(s, 0.0, c) },
+            rot: blender.mod_math.V3 { x: random(s, 1.0, a), y: random(s, 1.0, b), z: random(s, 1.0, c) },
+            scale: if s.uniform_scale {
+                fill(random(s, 2.0, a))
+            } else {
+                blender.mod_math.V3 { x: random(s, 2.0, a), y: random(s, 2.0, b), z: random(s, 2.0, c) }
+            },
+        }
+        move_stroke(s, factors, offsets[stroke.to_u64()], offsets[stroke.to_u64() + 1], weights, mut positions, mut radii)
+    }
+}
+
+/// This is a strange formula, but kept for compatibility.
+@overflow(wrap)
+priv fn index_factor(s: Settings, size: i32, index: i32) -> f32 {
+    let step = std.num.max(s.stroke_step, 1)
+    (size - (index / step + s.start_offset % size) % size * step % size - 1).to_f32() / size.to_f32()
+}
+
+/// Factors by the index of a stroke, or by its entry in `indices` if that is not empty.
+/// `size` is the number of indices.
+pub fn move_by_index(
+    s: Settings,
+    size: i32,
+    indices: [i32],
+    offsets: [i32],
+    strokes: [i32],
+    weights: [f32],
+    mut positions: [blender.mod_math.V3],
+    mut radii: [f32],
+) needs { blender.libm.F64 } {
+    for stroke in strokes {
+        let f = fill(index_factor(s, size, if indices.len() > 0 { indices[stroke.to_u64()] } else { stroke }))
+        move_stroke(s, Transform { loc: f, rot: f, scale: f }, offsets[stroke.to_u64()], offsets[stroke.to_u64() + 1], weights, mut positions, mut radii)
+    }
+}
+
+/// The same factor for all strokes, by the index of the layer.
+pub fn move_layer(
+    s: Settings,
+    layers_num: i32,
+    layer: i32,
+    offsets: [i32],
+    strokes: [i32],
+    weights: [f32],
+    mut positions: [blender.mod_math.V3],
+    mut radii: [f32],
+) needs { blender.libm.F64 } {
+    let f = fill(index_factor(s, layers_num, layer))
+    for stroke in strokes {
+        move_stroke(s, Transform { loc: f, rot: f, scale: f }, offsets[stroke.to_u64()], offsets[stroke.to_u64() + 1], weights, mut positions, mut radii)
+    }
+}
+
+@export("bld_gp_offset_random")
+pub fn export_random(s: Settings, offsets: [i32], strokes: [i32], weights: [f32], mut positions: [blender.mod_math.V3], mut radii: [f32]) {
+    provide { blender.libm.F32, blender.libm.F64 } { move_random(s, offsets, strokes, weights, mut positions, mut radii) }
+}
+
+@export("bld_gp_offset_by_index")
+pub fn export_by_index(
+    s: Settings,
+    size: i32,
+    indices: [i32],
+    offsets: [i32],
+    strokes: [i32],
+    weights: [f32],
+    mut positions: [blender.mod_math.V3],
+    mut radii: [f32],
+) {
+    provide { blender.libm.F64 } { move_by_index(s, size, indices, offsets, strokes, weights, mut positions, mut radii) }
+}
+
+@export("bld_gp_offset_layer")
+pub fn export_layer(
+    s: Settings,
+    layers_num: i32,
+    layer: i32,
+    offsets: [i32],
+    strokes: [i32],
+    weights: [f32],
+    mut positions: [blender.mod_math.V3],
+    mut radii: [f32],
+) {
+    provide { blender.libm.F64 } { move_layer(s, layers_num, layer, offsets, strokes, weights, mut positions, mut radii) }
+}
