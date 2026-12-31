@@ -1,0 +1,1024 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-uses: source/blender/blenkernel/intern/dynamicpaint.cc@5f89e4636569486511864ae816074f7afa57e3f4
+// port-uses: source/blender/makesdna/DNA_dynamicpaint_types.h@7eed0aa9dcd12f2b3a3fd812a153f8ded47b3ceb
+// port-uses: source/blender/blenlib/intern/math_geom.cc@18e763eadcaa9fb8e9cdccab7c145f61647707d0
+// port-uses: source/blender/blenlib/intern/math_geom_inline.cc@25f4363c4923c080ed957f174b2d03ccc9528733
+// port-uses: source/blender/blenlib/BLI_math_vector.hh@efae354f17f64ace2a1e02b7425aec06a12cfc17
+
+// Brushes: meshes, particles and single points that paint on a surface.
+
+namespace blender.dynamicpaint
+
+/// The settings of a `DynamicPaintBrushSettings`. Ramps are addresses for `Scene.ramp`.
+@repr(C)
+@derive(Copy)
+pub struct Brush {
+    flags: i32
+    collision: i32
+    falloff: i32
+    wave_type: i32
+    ray_dir: i32
+    color: blender.geom.V3
+    alpha: f32
+    wetness: f32
+    wave_factor: f32
+    wave_clamp: f32
+    max_velocity: f32
+    paint_ramp: u64
+    vel_ramp: u64
+}
+
+// `eDynamicPaint_BrushFlags`
+const PART_RAD: i32 = 1 << 0
+const ABS_ALPHA: i32 = 1 << 2
+const ERASE: i32 = 1 << 3
+const RAMP_ALPHA: i32 = 1 << 4
+const PROX_PROJECT: i32 = 1 << 5
+const INVERSE_PROX: i32 = 1 << 6
+const NEGATE_VOLUME: i32 = 1 << 7
+const DO_SMUDGE: i32 = 1 << 8
+const VELOCITY_ALPHA: i32 = 1 << 9
+const VELOCITY_COLOR: i32 = 1 << 10
+const VELOCITY_DEPTH: i32 = 1 << 11
+const VELOCITY_RAMP: i32 = VELOCITY_ALPHA | VELOCITY_COLOR | VELOCITY_DEPTH
+const USES_VELOCITY: i32 = DO_SMUDGE | VELOCITY_RAMP
+
+// `eDynamicPaint_CollisionType`
+const COL_VOLUME: i32 = 0
+const COL_DIST: i32 = 1
+const COL_VOLDIST: i32 = 2
+
+// `eDynamicPaint_ProximityFalloff`
+const FALLOFF_CONSTANT: i32 = 0
+const FALLOFF_SMOOTH: i32 = 1
+const FALLOFF_RAMP: i32 = 2
+
+// `eDynamicPaint_WaveBrushType`
+const WAVEB_DEPTH: i32 = 0
+const WAVEB_FORCE: i32 = 1
+const WAVEB_REFLECT: i32 = 2
+const WAVEB_CHANGE: i32 = 3
+
+// `eDynamicPaint_RayDir`
+const RAY_CANVAS: i32 = 0
+const RAY_BRUSH_AVG: i32 = 1
+
+/// Gaussian weights for the samples of a pixel, and their sum.
+const GAUSSIAN: [f32; 5] = [0.996849, 0.596145, 0.596145, 0.596145, 0.524141]
+const GAUSSIAN_TOTAL: f32 = 3.309425
+
+/// A place on the brush. For a ray, `at` is the normal, otherwise the position.
+@repr(C)
+@derive(Copy)
+pub struct Hit {
+    at: blender.geom.V3
+    distance: f32
+    index: i32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Ray {
+    origin: blender.geom.V3
+    direction: blender.geom.V3
+    length: f32
+}
+
+/// `KDTree<float3>::Nearest`
+@repr(C)
+@derive(Copy)
+pub struct Near {
+    index: i32
+    dist_squared: f32
+}
+
+/// The search trees and ramps, which stay in C++.
+extern service Scene {
+    @indirect fn cast(fp: u64, tree: u64, ray: Ray, mut hit: Hit) -> bool
+    @indirect fn closest(fp: u64, tree: u64, co: blender.geom.V3, radius: f32, mut hit: Hit) -> bool
+    /// The closest particle.
+    @indirect fn nearest(fp: u64, tree: u64, co: blender.geom.V3, mut near: Near)
+    /// All particles in the radius. Returns how many, and the address of the first.
+    @indirect fn in_radius(fp: u64, tree: u64, co: blender.geom.V3, radius: f32, mut first: u64) -> u64
+    /// False when the ramp has no colors.
+    @indirect fn ramp(fp: u64, ramp: u64, at: f32, mut color: Rgba) -> bool
+}
+
+/// Addresses for `Scene`. `tree` is the one that is searched.
+@repr(C)
+@derive(Copy)
+pub struct Finders {
+    tree: u64
+    cast: u64
+    closest: u64
+    nearest: u64
+    in_radius: u64
+    ramp: u64
+}
+
+// Mixing into the surface.
+
+@inline(always)
+priv fn paint_point(
+    mut p: PaintPoint,
+    flags: i32,
+    color: blender.geom.V3,
+    alpha: f32,
+    wetness: f32,
+    timescale: f32
+) {
+    let absolute = has(flags, ABS_ALPHA)
+    if has(flags, ERASE) {
+        if absolute {
+            // Lower the highest alpha to the erased value, and keep the ratio.
+            let rest = 1.0 - alpha
+            let highest = max_f(p.color.a, p.e_color.a)
+            if highest > rest {
+                let ratio = rest / highest
+                p.e_color.a *= ratio
+                p.color.a *= ratio
+            }
+        } else {
+            p.e_color.a = at_least(p.e_color.a - alpha * timescale, 0.0)
+            p.color.a = at_least(p.color.a - alpha * timescale, 0.0)
+        }
+        p.wetness = at_most(p.wetness, (1.0 - wetness) * p.e_color.a)
+        return
+    }
+    let mixed = blend(p.e_color, Rgba { rgb: color, a: alpha * (if absolute { 1.0 } else { timescale }) })
+    p.e_color.rgb = mixed.rgb
+    if absolute {
+        p.e_color.a = at_least(p.e_color.a, alpha)
+        p.wetness = at_least(p.wetness, wetness)
+    } else {
+        let w = clamp(wetness, 0.0, 1.0)
+        p.e_color.a = mixed.a
+        p.wetness = p.wetness * (1.0 - w) + w
+    }
+    p.wetness = at_least(p.wetness, MIN_WETNESS)
+    p.state = PAINT_NEW
+}
+
+@inline(always)
+priv fn push_wave(mut p: WavePoint, b: Brush, height: f32) {
+    let change = height - p.brush_isect
+    // Remember the brush even when it does nothing.
+    p.brush_isect = height
+    p.state = WAVE_ISECT_CHANGED
+    let h = height * b.wave_factor
+    if !(b.wave_factor > 0.0 && p.height > h || b.wave_factor < 0.0 && p.height < h) {
+        return
+    }
+    match b.wave_type {
+        WAVEB_DEPTH => {
+            p.height = h
+            p.state = WAVE_OBSTACLE
+            p.velocity = 0.0
+        }
+        WAVEB_FORCE => {
+            p.velocity = h
+        }
+        WAVEB_REFLECT => {
+            p.state = WAVE_REFLECT_ONLY
+        }
+        WAVEB_CHANGE => {
+            if change < 0.0 {
+                p.height += change * b.wave_factor
+            }
+        }
+        _ => {}
+    }
+}
+
+/// What a brush does to one point.
+@derive(Copy)
+priv struct Stroke {
+    color: blender.geom.V3
+    influence: f32
+    depth: f32
+    velocity: f32
+}
+
+/// Adds a stroke to a point. `paint`, `values` and `waves` are for the kinds of surfaces, and only the
+/// right one has items. `flow` is empty when the brush does not smudge.
+@inline(always)
+priv fn update_point(
+    s: Surface,
+    b: Brush,
+    find: Finders,
+    timescale: f32,
+    i: u64,
+    stroke: Stroke,
+    mut paint: [PaintPoint],
+    mut values: [f32],
+    mut waves: [WavePoint],
+    mut flow: [Arrow]
+) needs { Scene } {
+    let influence = stroke.influence * s.influence_scale
+    let depth = stroke.depth * s.influence_scale
+    let color = stroke.color
+    let strength = clamp(influence * b.alpha, 0.0, 1.0)
+    if has(b.flags, VELOCITY_RAMP) {
+        let c = Rgba { rgb: blender.geom.ZERO, a: 0.0 }
+        if Scene.ramp(find.ramp, b.vel_ramp, clamp(stroke.velocity / b.max_velocity, 0.0, 1.0), mut c) {
+            if has(b.flags, VELOCITY_COLOR) {
+                color = c.rgb
+            }
+            if has(b.flags, VELOCITY_ALPHA) {
+                strength *= c.a
+            }
+            if has(b.flags, VELOCITY_DEPTH) {
+                depth *= c.a
+            }
+        }
+    }
+    if s.kind == T_PAINT {
+        paint_point(mut paint[i], b.flags, color, strength, b.wetness * strength, timescale)
+    } else if s.kind == T_WAVE {
+        if b.wave_clamp != 0.0 {
+            depth = clamp(depth, 0.0 - b.wave_clamp, b.wave_clamp)
+        }
+        push_wave(mut waves[i], b, 0.0 - depth)
+    } else if has(b.flags, ERASE) {
+        values[i] = at_least(values[i] * (1.0 - strength), 0.0)
+    } else if s.kind == T_DISPLACE {
+        if has(s.flags, DISP_INCREMENTAL) {
+            depth = values[i] + depth
+        }
+        if s.depth_clamp != 0.0 {
+            depth = clamp(depth, 0.0 - s.depth_clamp, s.depth_clamp)
+        }
+        values[i] = at_least(values[i], depth)
+    } else {
+        values[i] = at_least(values[i], strength)
+    }
+    if !flow.is_empty() {
+        flow[i].strength *= influence
+    }
+}
+
+// Which parts of the surface a brush can reach.
+
+/// Only compares X and Y, like upstream.
+@inline(always)
+priv fn Bounds.near(a: Bounds, b: Bounds, dist: f32) -> bool {
+    a.valid && b.valid && a.min.y <= b.max.y + dist && a.max.y >= b.min.y - dist && a.min.x <= b.max.x + dist && a.max.x >= b.min.x - dist
+}
+
+@inline(always)
+priv fn can_reach(collision: i32, a: Bounds, brush: Bounds, dist: f32) -> bool {
+    match collision {
+        COL_VOLUME => a.near(brush, 0.0),
+        COL_DIST | COL_VOLDIST => a.near(brush, dist),
+        _ => true,
+    }
+}
+
+/// Lists the grid cells with points that a brush can reach, and returns how many. With a `collision`
+/// of a point or particle system, all cells.
+pub fn cells_in_reach(
+    collision: i32,
+    whole: Bounds,
+    bounds: [Bounds],
+    counts: [i32],
+    brush: Bounds,
+    dist: f32,
+    mut cells: [i32]
+) -> i32 {
+    if !can_reach(collision, whole, brush, dist) {
+        return 0
+    }
+    let count: i32 = 0
+    for i in 0..counts.len() {
+        if counts[i] != 0 && can_reach(collision, bounds[i], brush, dist) {
+            cells[count.to_u64()] = i.to_i32()
+            count += 1
+        }
+    }
+    count
+}
+
+// Meshes.
+
+/// Moves a brush to world space. With `normals`, returns the average one, otherwise zero.
+pub fn place_brush(
+    mat: M4,
+    normals: [blender.geom.V3],
+    mut positions: [blender.geom.V3],
+    mut bounds: Bounds
+) -> blender.geom.V3 {
+    let sum = blender.geom.ZERO
+    for i in 0..positions.len() {
+        positions[i] = mat.point(positions[i])
+        bounds.insert(positions[i])
+        if !normals.is_empty() {
+            sum = sum.add(mat.direction(normals[i]).normalized())
+        }
+    }
+    if normals.is_empty() {
+        return sum
+    }
+    let a = arrow(sum.scale(1.0 / positions.len().to_f32()))
+    // Up when there is no direction.
+    if a.strength == 0.0 { blender.geom.v3(a.dir.x, a.dir.y, 1.0) } else { a.dir }
+}
+
+/// How far vertices move per frame.
+pub fn brush_velocity(
+    before_mat: M4,
+    mat: M4,
+    before: [blender.geom.V3],
+    now: [blender.geom.V3],
+    start: u64,
+    timescale: f32,
+    mut velocity: [blender.geom.V3]
+) {
+    let f = 1.0 / timescale
+    for i in 0..velocity.len() {
+        velocity[i] = mat.point(now[start + i]).sub(before_mat.point(before[start + i])).scale(f)
+    }
+}
+
+/// `tri_signed_area`
+@inline(always)
+priv fn signed_area(a: blender.geom.V2, b: blender.geom.V2, c: blender.geom.V2) -> f32 {
+    0.5 * blender.geom.cross_tri_2d(a, b, c)
+}
+
+/// `interp_weights_tri_v3`
+priv fn tri_weights(
+    a: blender.geom.V3,
+    b: blender.geom.V3,
+    c: blender.geom.V3,
+    p: blender.geom.V3
+) -> blender.geom.V3 {
+    // Look along the axis closest to the normal.
+    let n = blender.geom.cross_tri(a, b, c).normalized()
+    let x = n.x.abs()
+    let y = n.y.abs()
+    let z = n.z.abs()
+    let axis: i32 = if z >= x && z >= y {
+        2
+    } else if y >= x && y >= z {
+        1
+    } else {
+        0
+    }
+    let a2 = flatten(a, axis)
+    let b2 = flatten(b, axis)
+    let c2 = flatten(c, axis)
+    let p2 = flatten(p, axis)
+    weights_of(signed_area(b2, c2, p2), signed_area(c2, a2, p2), signed_area(a2, b2, p2))
+}
+
+@inline(always)
+priv fn flatten(p: blender.geom.V3, axis: i32) -> blender.geom.V2 {
+    if axis == 2 {
+        blender.geom.v2(p.x, p.y)
+    } else if axis == 1 {
+        blender.geom.v2(p.x, p.z)
+    } else {
+        blender.geom.v2(p.y, p.z)
+    }
+}
+
+/// `math::normalize`, which divides and so rounds differently.
+@inline(always)
+priv fn divide_by_length(a: blender.geom.V3) -> blender.geom.V3 {
+    let d = a.dot(a)
+    if d > 1.0e-35 {
+        let l = d.sqrt()
+        blender.geom.v3(a.x / l, a.y / l, a.z / l)
+    } else {
+        blender.geom.ZERO
+    }
+}
+
+/// How a brush paints.
+@repr(C)
+@derive(Copy)
+pub struct Painting {
+    timescale: f32
+    radius: f32
+    /// The average normal of a mesh, or the velocity of a single point.
+    direction: blender.geom.V3
+}
+
+/// Where a sample of a surface point touches the brush.
+@derive(Copy)
+priv struct Touch {
+    /// Otherwise by the volume.
+    by_distance: bool
+    strength: f32
+    /// Only for the volume.
+    depth: f32
+    co: blender.geom.V3
+    tri: i32
+    ramp: Rgba
+}
+
+/// Inside of the brush, a ray hits the back of a face, and another one the opposite way hits too.
+@inline(always)
+priv fn volume_depth(
+    find: Finders,
+    origin: blender.geom.V3,
+    direction: blender.geom.V3,
+    mut co: blender.geom.V3,
+    mut tri: i32
+) -> Option<f32> needs { Scene } {
+    let hit = Hit { at: blender.geom.ZERO, distance: 0.0, index: 0 }
+    if !Scene.cast(find.cast, find.tree, Ray { origin, direction, length: std.f32.MAX }, mut hit) {
+        return .None
+    }
+    if !(direction.dot(divide_by_length(hit.at)) >= 0.0) {
+        return .None
+    }
+    let depth = hit.distance
+    let index = hit.index
+    let back = negated(direction)
+    if !Scene.cast(find.cast, find.tree, Ray { origin, direction: back, length: std.f32.MAX }, mut hit) {
+        return .None
+    }
+    co = origin.add(back.scale(hit.distance))
+    tri = index
+    .Some(depth)
+}
+
+/// Tests one sample of a point. `inward` is the inverted normal of the point.
+@inline(always)
+priv fn touch(
+    b: Brush,
+    p: Painting,
+    find: Finders,
+    co: blender.geom.V3,
+    inward: blender.geom.V3
+) -> Option<Touch> needs { Scene } {
+    let t = Touch {
+        by_distance: false,
+        strength: 0.0,
+        depth: 0.0,
+        co: blender.geom.ZERO,
+        tri: -1,
+        ramp: Rgba { rgb: blender.geom.ZERO, a: 0.0 },
+    }
+    // Makes it less likely that a ray goes through exactly between two faces.
+    let origin = blender.geom.v3(co.x + 0.001, co.y + 0.001, co.z + 0.001)
+    let inside = false
+    if b.collision == COL_VOLUME || b.collision == COL_VOLDIST {
+        if volume_depth(find, origin, inward, mut t.co, mut t.tri) is .Some(depth) {
+            inside = true
+            t.depth = depth
+        }
+    }
+    let inner = has(b.flags, INVERSE_PROX) && b.collision == COL_VOLDIST
+    let nearness: f32 = 0.0
+    if (b.collision == COL_DIST || b.collision == COL_VOLDIST) && (!inside || has(b.flags, INVERSE_PROX)) {
+        if inner && !inside {
+            return .None
+        }
+        let hit = Hit { at: blender.geom.ZERO, distance: 0.0, index: 0 }
+        let dist: f32 = -1.0
+        let at = blender.geom.ZERO
+        if !has(b.flags, PROX_PROJECT) {
+            if Scene.closest(find.closest, find.tree, origin, p.radius, mut hit) {
+                dist = hit.at.sub(origin).length()
+                at = hit.at
+            }
+        } else {
+            let direction = match b.ray_dir {
+                RAY_CANVAS => negated(inward),
+                RAY_BRUSH_AVG => p.direction,
+                _ => blender.geom.v3(0.0, 0.0, 1.0),
+            }
+            if Scene.cast(find.cast, find.tree, Ray { origin, direction, length: p.radius }, mut hit) {
+                dist = hit.distance
+                at = origin.add(direction.scale(dist))
+            }
+        }
+        if dist >= 0.0 && dist <= p.radius {
+            nearness = clamp(dist / p.radius, 0.0, 1.0)
+            if !inner {
+                nearness = 1.0 - nearness
+            }
+            t.by_distance = true
+            if t.tri == -1 {
+                t.co = at
+                t.tri = hit.index
+            }
+        }
+    }
+    if !inside && !t.by_distance {
+        return .None
+    }
+    let negate = has(b.flags, NEGATE_VOLUME)
+    let volume: f32 = if inside { 1.0 } else { 0.0 }
+    if b.collision == COL_VOLDIST && negate {
+        volume = 1.0 - volume
+        if inner {
+            nearness = 1.0 - nearness
+        }
+    }
+    if t.by_distance {
+        if b.falloff == FALLOFF_RAMP && Scene.ramp(find.ramp, b.paint_ramp, 1.0 - nearness, mut t.ramp) {
+            nearness = t.ramp.a
+        } else if b.falloff == FALLOFF_CONSTANT {
+            nearness = if !inner || negate { 1.0 } else { 0.0 }
+        }
+        t.strength = nearness
+    } else {
+        t.strength = volume
+    }
+    .Some(t)
+}
+
+/// Paints some points with a mesh. `velocity` has the brush's vertices, or is empty.
+priv fn paint_mesh(
+    ids: [i32],
+    s: Surface,
+    b: Brush,
+    p: Painting,
+    find: Finders,
+    positions: [blender.geom.V3],
+    corner_verts: [i32],
+    corner_tris: [Tri],
+    velocity: [blender.geom.V3],
+    s_pos: [i32],
+    s_num: [i32],
+    coords: [blender.geom.V3],
+    normals: [PointNormal],
+    canvas_velocity: [blender.geom.V3],
+    mut paint: [PaintPoint],
+    mut values: [f32],
+    mut waves: [WavePoint],
+    mut flow: [Arrow]
+) needs { Scene } {
+    for id in ids {
+        let i = id.to_u64()
+        let first = s_pos[i].to_u64()
+        let samples = s_num[i].to_u64()
+        let gaussian = samples > 1 && s.format == F_IMAGESEQ
+        let total = if gaussian { GAUSSIAN_TOTAL } else { samples.to_f32() }
+        let stroke = Stroke { color: blender.geom.ZERO, influence: 0.0, depth: 0.0, velocity: 0.0 }
+        let hits: i32 = 0
+        for k in 0..samples {
+            let factor = if gaussian { GAUSSIAN[k] } else { 1.0 }
+            let .Some(t) = touch(b, p, find, coords[first + k], normals[i].inverted) else { continue }
+            stroke.depth += t.depth * factor
+            if has(b.flags, USES_VELOCITY) && k == 0 && !velocity.is_empty() {
+                let tri = corner_tris[t.tri.to_u64()]
+                let v1 = corner_verts[tri.a.to_u64()].to_u64()
+                let v2 = corner_verts[tri.b.to_u64()].to_u64()
+                let v3 = corner_verts[tri.c.to_u64()].to_u64()
+                let w = tri_weights(positions[v1], positions[v2], positions[v3], t.co)
+                let v = interpolate(velocity[v1], velocity[v2], velocity[v3], w)
+                if !canvas_velocity.is_empty() {
+                    v = v.sub(canvas_velocity[i])
+                }
+                let a = arrow(v)
+                stroke.velocity = a.strength
+                if !flow.is_empty() {
+                    flow[i] = a
+                }
+            }
+            if s.kind == T_PAINT {
+                let from_ramp = t.by_distance && b.falloff == FALLOFF_RAMP && !has(b.flags, RAMP_ALPHA)
+                stroke.color = stroke.color.add(if from_ramp { t.ramp.rgb } else { b.color })
+                hits += 1
+            }
+            stroke.influence += t.strength * factor
+        }
+        if !(stroke.influence > 0.0 || stroke.depth > 0.0) {
+            continue
+        }
+        if samples > 1 {
+            stroke.influence /= total
+        }
+        stroke.influence = clamp(stroke.influence, 0.0, 1.0)
+        if s.kind == T_PAINT {
+            let n = hits.to_f32()
+            stroke.color = blender.geom.v3(stroke.color.x / n, stroke.color.y / n, stroke.color.z / n)
+        } else if s.kind == T_DISPLACE || s.kind == T_WAVE {
+            stroke.depth /= normals[i].scale * total
+        }
+        update_point(s, b, find, p.timescale, i, stroke, mut paint, mut values, mut waves, mut flow)
+    }
+}
+
+// Particles.
+
+@repr(C)
+@derive(Copy)
+pub struct Particle {
+    co: blender.geom.V3
+    velocity: blender.geom.V3
+    size: f32
+    active: bool
+}
+
+/// Lists the active particles close to a surface. Returns how many.
+pub fn gather_particles(
+    particles: [Particle],
+    whole: Bounds,
+    dist: f32,
+    mut indices: [i32],
+    mut bounds: Bounds,
+    mut invalid: i32
+) -> i32 {
+    let count: i32 = 0
+    for i in 0..particles.len() {
+        let p = particles[i]
+        if !p.active {
+            continue
+        }
+        // Particles from a broken cache.
+        if p.co.x != p.co.x || p.co.y != p.co.y || p.co.z != p.co.z {
+            invalid += 1
+            continue
+        }
+        let point = Bounds { min: p.co, max: p.co, valid: true }
+        if !whole.near(point, dist) {
+            continue
+        }
+        indices[count.to_u64()] = i.to_i32()
+        count += 1
+        bounds.insert(p.co)
+    }
+    count
+}
+
+/// How particles paint.
+@repr(C)
+@derive(Copy)
+pub struct Spray {
+    timescale: f32
+    /// Of every particle, or the largest one.
+    radius: f32
+    smooth: f32
+    timestep: f32
+    /// Particles have different sizes.
+    random_size: bool
+}
+
+/// The particle with the most influence on a point.
+@derive(Copy)
+priv struct Closest {
+    index: i32
+    strength: f32
+    radius: f32
+    depth: f32
+}
+
+@inline(always)
+priv fn closest_particle(
+    s: Surface,
+    b: Brush,
+    spray: Spray,
+    find: Finders,
+    particles: [Particle],
+    co: blender.geom.V3
+) -> Option<Closest> needs { std.Unsafe, Scene } {
+    let near = Near { index: 0, dist_squared: 0.0 }
+    Scene.nearest(find.nearest, find.tree, co, mut near)
+    let dist = near.dist_squared.sqrt()
+    if dist > spray.radius + spray.smooth {
+        return .None
+    }
+    let own_size = has(b.flags, PART_RAD)
+    let solid = if own_size { particles[near.index.to_u64()].size } else { spray.radius }
+    let c = Closest { index: -1, strength: 0.0, radius: solid + spray.smooth, depth: 0.0 }
+    if dist < c.radius {
+        // All of the solid part has full strength.
+        let outside = max_f(0.0, dist - solid)
+        if spray.smooth != 0.0 {
+            outside /= spray.smooth
+        }
+        c.strength = 1.0 - outside
+        c.depth = c.radius - dist
+        c.index = near.index
+    }
+    if !(own_size && c.strength < 1.0 && spray.random_size) {
+        return .Some(c)
+    }
+
+    // A larger particle further away can have more influence.
+    let outside = spray.smooth * (1.0 - c.strength)
+    let reach = spray.smooth - c.strength * spray.smooth + spray.radius
+    let best = reach
+    let address: u64 = 0
+    let count = Scene.in_radius(find.in_radius, find.tree, co, reach, mut address)
+    let list = std.ffi.Ptr.from_raw<Near>(address)
+    for k in 0..count {
+        let item = list.read_at(k)
+        let size = particles[item.index.to_u64()].size
+        let d = item.dist_squared.sqrt()
+        if d > size + spray.smooth {
+            continue
+        }
+        let o = d - size
+        if outside < o {
+            continue
+        }
+        outside = o
+        best = d
+        c.index = item.index
+        if o < 0.0 && s.kind != T_DISPLACE && s.kind != T_WAVE {
+            break
+        }
+    }
+    let rad = c.radius + spray.smooth
+    if rad - best > c.depth {
+        c.depth = c.radius - best
+        c.radius = rad
+    }
+    outside = at_least(outside, 0.0)
+    if spray.smooth != 0.0 {
+        outside /= spray.smooth
+    }
+    c.strength = std_max(1.0 - outside, c.strength)
+    .Some(c)
+}
+
+priv fn paint_particles(
+    ids: [i32],
+    s: Surface,
+    b: Brush,
+    spray: Spray,
+    find: Finders,
+    particles: [Particle],
+    s_pos: [i32],
+    coords: [blender.geom.V3],
+    normals: [PointNormal],
+    canvas_velocity: [blender.geom.V3],
+    mut paint: [PaintPoint],
+    mut values: [f32],
+    mut waves: [WavePoint],
+    mut flow: [Arrow]
+) needs { std.Unsafe, Scene } {
+    for id in ids {
+        let i = id.to_u64()
+        let co = coords[s_pos[i].to_u64()]
+        let .Some(c) = closest_particle(s, b, spray, find, particles, co) else { continue }
+        if !(c.strength > 0.001) {
+            continue
+        }
+        let stroke = Stroke { color: blender.geom.ZERO, influence: c.strength, depth: 0.0, velocity: 0.0 }
+        if has(b.flags, USES_VELOCITY) && c.index != -1 {
+            let v = particles[c.index.to_u64()].velocity.scale(spray.timestep)
+            if !canvas_velocity.is_empty() {
+                v = v.sub(canvas_velocity[i])
+            }
+            let a = arrow(v)
+            stroke.velocity = a.strength
+            if !flow.is_empty() {
+                flow[i] = a
+            }
+        }
+        if s.kind == T_PAINT {
+            stroke.color = b.color
+        } else if s.kind == T_DISPLACE || s.kind == T_WAVE {
+            let depth = (1.0 - (c.depth / c.radius).sqrt()) * c.radius
+            stroke.depth = max_f(0.0, (c.radius - depth) / normals[i].scale)
+        }
+        update_point(s, b, find, spray.timescale, i, stroke, mut paint, mut values, mut waves, mut flow)
+    }
+}
+
+// A single point.
+
+priv fn paint_near(
+    start: u64,
+    stop: u64,
+    s: Surface,
+    b: Brush,
+    p: Painting,
+    center: blender.geom.V3,
+    find: Finders,
+    s_pos: [i32],
+    coords: [blender.geom.V3],
+    normals: [PointNormal],
+    canvas_velocity: [blender.geom.V3],
+    mut paint: [PaintPoint],
+    mut values: [f32],
+    mut waves: [WavePoint],
+    mut flow: [Arrow]
+) needs { Scene } {
+    let positions = s_pos[start..stop]
+    for k in 0..positions.len() {
+        let dist = coords[positions[k].to_u64()].sub(center).length()
+        if dist > p.radius {
+            continue
+        }
+        let i = start + k
+        let strength: f32 = 1.0
+        if b.falloff == FALLOFF_SMOOTH || b.falloff == FALLOFF_RAMP {
+            strength = clamp(1.0 - dist / p.radius, 0.0, 1.0)
+        }
+        if !(strength >= 0.001) {
+            continue
+        }
+        let color = Rgba { rgb: blender.geom.ZERO, a: 0.0 }
+        if b.falloff == FALLOFF_RAMP && Scene.ramp(find.ramp, b.paint_ramp, 1.0 - strength, mut color) {
+            strength = color.a
+        }
+        let stroke = Stroke { color: blender.geom.ZERO, influence: strength, depth: 0.0, velocity: 0.0 }
+        if has(b.flags, USES_VELOCITY) {
+            let v = p.direction
+            if !canvas_velocity.is_empty() {
+                v = v.sub(canvas_velocity[i])
+            }
+            let speed = v.length()
+            stroke.velocity = speed
+            if !flow.is_empty() {
+                flow[i] = Arrow { dir: v.scale(1.0 / speed), strength: speed }
+            }
+        }
+        if s.kind == T_PAINT {
+            stroke.color = if b.falloff == FALLOFF_RAMP && !has(b.flags, RAMP_ALPHA) { color.rgb } else { b.color }
+        } else if s.kind == T_DISPLACE || s.kind == T_WAVE {
+            let depth = (1.0 - ((p.radius - dist) / p.radius).sqrt()) * p.radius
+            stroke.depth = max_f(0.0, (p.radius - depth) / normals[i].scale)
+        }
+        update_point(s, b, find, p.timescale, i, stroke, mut paint, mut values, mut waves, mut flow)
+    }
+}
+
+// Exports.
+
+@export("bld_dynamicpaint_cells_in_reach")
+pub fn export_cells_in_reach(
+    collision: i32,
+    whole: Bounds,
+    bounds: [Bounds],
+    counts: [i32],
+    brush: Bounds,
+    dist: f32,
+    mut cells: [i32]
+) -> i32 {
+    cells_in_reach(collision, whole, bounds, counts, brush, dist, mut cells)
+}
+
+@export("bld_dynamicpaint_place_brush")
+pub fn export_place_brush(
+    mat: M4,
+    normals: [blender.geom.V3],
+    mut positions: [blender.geom.V3],
+    mut bounds: Bounds,
+    mut average: blender.geom.V3
+) {
+    average = place_brush(mat, normals, mut positions, mut bounds)
+}
+
+@export("bld_dynamicpaint_brush_velocity")
+pub fn export_brush_velocity(
+    before_mat: M4,
+    mat: M4,
+    before: [blender.geom.V3],
+    now: [blender.geom.V3],
+    start: u64,
+    timescale: f32,
+    mut velocity: [blender.geom.V3]
+) {
+    brush_velocity(before_mat, mat, before, now, start, timescale, mut velocity)
+}
+
+@export("bld_dynamicpaint_paint_mesh")
+pub fn export_paint_mesh(
+    ids: [i32],
+    s: Surface,
+    b: Brush,
+    p: Painting,
+    find: Finders,
+    positions: [blender.geom.V3],
+    corner_verts: [i32],
+    corner_tris: [Tri],
+    velocity: [blender.geom.V3],
+    s_pos: [i32],
+    s_num: [i32],
+    coords: [blender.geom.V3],
+    normals: [PointNormal],
+    canvas_velocity: [blender.geom.V3],
+    mut paint: [PaintPoint],
+    mut values: [f32],
+    mut waves: [WavePoint],
+    mut flow: [Arrow]
+) {
+    provide { std.Unsafe } {
+        provide { Scene } {
+            paint_mesh(
+                ids,
+                s,
+                b,
+                p,
+                find,
+                positions,
+                corner_verts,
+                corner_tris,
+                velocity,
+                s_pos,
+                s_num,
+                coords,
+                normals,
+                canvas_velocity,
+                mut paint,
+                mut values,
+                mut waves,
+                mut flow
+            )
+        }
+    }
+}
+
+@export("bld_dynamicpaint_gather_particles")
+pub fn export_gather_particles(
+    particles: [Particle],
+    whole: Bounds,
+    dist: f32,
+    mut indices: [i32],
+    mut bounds: Bounds,
+    mut invalid: i32
+) -> i32 {
+    gather_particles(particles, whole, dist, mut indices, mut bounds, mut invalid)
+}
+
+@export("bld_dynamicpaint_paint_particles")
+pub fn export_paint_particles(
+    ids: [i32],
+    s: Surface,
+    b: Brush,
+    spray: Spray,
+    find: Finders,
+    particles: [Particle],
+    s_pos: [i32],
+    coords: [blender.geom.V3],
+    normals: [PointNormal],
+    canvas_velocity: [blender.geom.V3],
+    mut paint: [PaintPoint],
+    mut values: [f32],
+    mut waves: [WavePoint],
+    mut flow: [Arrow]
+) {
+    provide { std.Unsafe } {
+        provide { Scene } {
+            paint_particles(
+                ids,
+                s,
+                b,
+                spray,
+                find,
+                particles,
+                s_pos,
+                coords,
+                normals,
+                canvas_velocity,
+                mut paint,
+                mut values,
+                mut waves,
+                mut flow
+            )
+        }
+    }
+}
+
+@export("bld_dynamicpaint_paint_near")
+pub fn export_paint_near(
+    start: u64,
+    stop: u64,
+    s: Surface,
+    b: Brush,
+    p: Painting,
+    center: blender.geom.V3,
+    find: Finders,
+    s_pos: [i32],
+    coords: [blender.geom.V3],
+    normals: [PointNormal],
+    canvas_velocity: [blender.geom.V3],
+    mut paint: [PaintPoint],
+    mut values: [f32],
+    mut waves: [WavePoint],
+    mut flow: [Arrow]
+) {
+    provide { std.Unsafe } {
+        provide { Scene } {
+            paint_near(
+                start,
+                stop,
+                s,
+                b,
+                p,
+                center,
+                find,
+                s_pos,
+                coords,
+                normals,
+                canvas_velocity,
+                mut paint,
+                mut values,
+                mut waves,
+                mut flow
+            )
+        }
+    }
+}

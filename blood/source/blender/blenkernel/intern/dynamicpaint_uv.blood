@@ -1,0 +1,805 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-uses: source/blender/blenkernel/intern/dynamicpaint.cc@5f89e4636569486511864ae816074f7afa57e3f4
+// port-uses: source/blender/blenlib/intern/math_geom.cc@18e763eadcaa9fb8e9cdccab7c145f61647707d0
+// port-uses: source/blender/blenlib/intern/math_geom_inline.cc@25f4363c4923c080ed957f174b2d03ccc9528733
+
+// Surfaces for image sequences: which point of the mesh each pixel shows, and which pixels are
+// neighbors on the mesh.
+
+namespace blender.dynamicpaint
+
+/// `PaintUVPoint`. `NONE` stands for no triangle or no neighbor.
+@repr(C)
+@derive(Copy)
+pub struct UvPoint {
+    tri: u32
+    pixel: u32
+    v1: u32
+    v2: u32
+    v3: u32
+    /// For a pixel that is not on a triangle itself, the one next to it that is.
+    neighbor: u32
+}
+
+const NONE: u32 = 0xffffffff
+
+/// `Bounds2D`
+@repr(C)
+@derive(Copy)
+pub struct Box2 {
+    min: blender.geom.V2
+    max: blender.geom.V2
+}
+
+/// The triangles of the canvas on the image.
+@derive(Copy)
+priv struct UvMesh {
+    corner_tris: view [Tri]
+    corner_verts: view [i32]
+    uv_map: view [blender.geom.V2]
+}
+
+/// The UVs of a triangle, or something else of its corners.
+@derive(Copy)
+priv struct UvTri {
+    a: blender.geom.V2
+    b: blender.geom.V2
+    c: blender.geom.V2
+}
+
+@inline(always)
+priv fn uv_tri(m: UvMesh, tri: u64) -> UvTri {
+    let t = m.corner_tris[tri]
+    UvTri { a: m.uv_map[t.a.to_u64()], b: m.uv_map[t.b.to_u64()], c: m.uv_map[t.c.to_u64()] }
+}
+
+/// `isect_point_tri_v2`
+@inline(always)
+priv fn UvTri.contains(t: UvTri, p: blender.geom.V2) -> bool {
+    let ab = blender.geom.line_side(t.a, t.b, p)
+    let bc = blender.geom.line_side(t.b, t.c, p)
+    let ca = blender.geom.line_side(t.c, t.a, p)
+    ab >= 0.0 && bc >= 0.0 && ca >= 0.0 || ab <= 0.0 && bc <= 0.0 && ca <= 0.0
+}
+
+/// Makes barycentric weights add up to one. Triangles without area get a third for each corner.
+@inline(always)
+priv fn weights_of(a: f32, b: f32, c: f32) -> blender.geom.V3 {
+    let w = blender.geom.v3(a, b, c).scale(1.0 / (a + b + c))
+    if w.is_finite() {
+        return w
+    }
+    let third: f32 = 1.0 / 3.0
+    blender.geom.v3(third, third, third)
+}
+
+/// `barycentric_weights_v2`
+@inline(always)
+priv fn UvTri.weights(t: UvTri, p: blender.geom.V2) -> blender.geom.V3 {
+    weights_of(
+        blender.geom.cross_tri_2d(t.b, t.c, p),
+        blender.geom.cross_tri_2d(t.c, t.a, p),
+        blender.geom.cross_tri_2d(t.a, t.b, p)
+    )
+}
+
+/// `closest_to_line_v2`: how far along the line the closest point is.
+@inline(always)
+priv fn line_factor(p: blender.geom.V2, a: blender.geom.V2, b: blender.geom.V2) -> f32 {
+    let u = b.sub(a)
+    let d = u.dot(u)
+    if d == 0.0 { 0.0 } else { u.dot(p.sub(a)) / d }
+}
+
+/// `dist_squared_to_line_segment_v2`
+@inline(always)
+priv fn segment_dist_squared(p: blender.geom.V2, a: blender.geom.V2, b: blender.geom.V2) -> f32 {
+    let f = line_factor(p, a, b)
+    let close = if f <= 0.0 {
+        a
+    } else if f >= 1.0 {
+        b
+    } else {
+        a.add(b.sub(a).scale(f))
+    }
+    let d = p.sub(close)
+    d.dot(d)
+}
+
+/// The five samples of a pixel for anti-aliasing. The first is the center.
+const JITTER: [f32; 10] = [0.0, 0.0, -0.2, -0.4, 0.2, 0.4, 0.4, -0.2, -0.4, 0.3]
+
+/// Points a pixel at a triangle. `weights` has the samples of this pixel.
+@inline(always)
+priv fn place_pixel(t: UvTri, center: blender.geom.V2, w: f32, mut weights: [blender.geom.V3]) {
+    for j in 0..weights.len() {
+        let p = blender.geom.v2(center.x + JITTER[j * 2] / w, center.y + JITTER[j * 2 + 1] / w)
+        weights[j] = t.weights(p)
+    }
+}
+
+pub fn uv_bounds(corner_tris: [Tri], uv_map: [blender.geom.V2], mut boxes: [Box2]) {
+    for i in 0..corner_tris.len() {
+        let t = corner_tris[i]
+        let low = uv_map[t.a.to_u64()]
+        let high = low
+        let others: [i32; 2] = [t.b, t.c]
+        for c in others {
+            let p = uv_map[c.to_u64()]
+            low = blender.geom.v2(std_min(low.x, p.x), std_min(low.y, p.y))
+            high = blender.geom.v2(std_max(high.x, p.x), std_max(high.y, p.y))
+        }
+        boxes[i] = Box2 { min: low, max: high }
+    }
+}
+
+/// Finds the triangle under each pixel of the rows from `row`. The image is `w` wide and high.
+/// `points` and `weights` only have the pixels of these rows.
+priv fn find_pixels(
+    row: u64,
+    w: u64,
+    m: UvMesh,
+    boxes: [Box2],
+    samples: u64,
+    mut points: [UvPoint],
+    mut weights: [blender.geom.V3]
+) {
+    let size = w.to_f32()
+    for i in 0..points.len() {
+        let index = row * w + i
+        let x = (index % w).to_f32()
+        let y = (index / w).to_f32()
+        let center = blender.geom.v2((x + 0.5) / size, (y + 0.5) / size)
+        points[i] = UvPoint { tri: NONE, pixel: index.to_u32(), v1: 0, v2: 0, v3: 0, neighbor: NONE }
+        // The center can miss narrow triangles, so try the corners too.
+        let tries: [blender.geom.V2; 5] = [
+            center,
+            blender.geom.v2(x / size, y / size),
+            blender.geom.v2((x + 1.0) / size, y / size),
+            blender.geom.v2(x / size, (y + 1.0) / size),
+            blender.geom.v2((x + 1.0) / size, (y + 1.0) / size),
+        ]
+        for p in tries {
+            let tri = triangle_at(m, boxes, p)
+            if tri == NONE {
+                continue
+            }
+            let at = i * samples
+            place_pixel(uv_tri(m, tri.to_u64()), center, size, mut weights[at..at + samples])
+            let t = m.corner_tris[tri.to_u64()]
+            points[i].tri = tri
+            points[i].v1 = m.corner_verts[t.a.to_u64()].to_u32()
+            points[i].v2 = m.corner_verts[t.b.to_u64()].to_u32()
+            points[i].v3 = m.corner_verts[t.c.to_u64()].to_u32()
+            break
+        }
+    }
+}
+
+/// The first triangle that contains `p`.
+@inline(always)
+priv fn triangle_at(m: UvMesh, boxes: [Box2], p: blender.geom.V2) -> u32 {
+    for i in 0..boxes.len() {
+        let b = boxes[i]
+        if b.min.x > p.x || b.min.y > p.y || b.max.x < p.x || b.max.y < p.y {
+            continue
+        }
+        if uv_tri(m, i).contains(p) {
+            return i.to_u32()
+        }
+    }
+    NONE
+}
+
+/// Grid directions first, then diagonals.
+const STRAIGHT_X: [i64; 8] = [1, 0, -1, 0, 1, -1, -1, 1]
+const STRAIGHT_Y: [i64; 8] = [0, 1, 0, -1, 1, 1, -1, -1]
+
+/// Finds a pixel on a triangle next to each empty one in the rows from `row`, or -1. `near` only has
+/// the pixels of these rows.
+pub fn find_near_pixels(row: u64, w: u64, points: [UvPoint], mut near: [i32]) {
+    let width = w.to_i64()
+    for i in 0..near.len() {
+        let index = row * w + i
+        near[i] = -1
+        if points[index].tri != NONE {
+            continue
+        }
+        for k in 0..8 {
+            let x = (index % w).to_i64() + STRAIGHT_X[k]
+            let y = (index / w).to_i64() + STRAIGHT_Y[k]
+            if x < 0 || x >= width || y < 0 || y >= width {
+                continue
+            }
+            let other = x + y * width
+            if points[other.to_u64()].tri != NONE {
+                near[i] = other.to_i32()
+                break
+            }
+        }
+    }
+}
+
+/// Gives empty pixels the triangle of the pixel in `near`, to avoid seams. Returns how many of these
+/// pixels have a triangle now. `points` has all pixels, `near` and `weights` only the ones from `row`.
+priv fn extend_pixels(
+    row: u64,
+    w: u64,
+    m: UvMesh,
+    near: [i32],
+    samples: u64,
+    mut points: [UvPoint],
+    mut weights: [blender.geom.V3]
+) -> u32 {
+    let size = w.to_f32()
+    let count: u32 = 0
+    for i in 0..near.len() {
+        let index = row * w + i
+        if near[i] != -1 {
+            let tri = points[near[i].to_u64()].tri
+            let x = (index % w).to_f32()
+            let y = (index / w).to_f32()
+            let center = blender.geom.v2((x + 0.5) / size, (y + 0.5) / size)
+            let at = i * samples
+            place_pixel(uv_tri(m, tri.to_u64()), center, size, mut weights[at..at + samples])
+            let t = m.corner_tris[tri.to_u64()]
+            points[index].tri = tri
+            points[index].v1 = m.corner_verts[t.a.to_u64()].to_u32()
+            points[index].v2 = m.corner_verts[t.b.to_u64()].to_u32()
+            points[index].v3 = m.corner_verts[t.c.to_u64()].to_u32()
+            points[index].neighbor = near[i].to_u32()
+        }
+        if points[index].tri != NONE {
+            count += 1
+        }
+    }
+    count
+}
+
+// Neighbors on the mesh.
+
+/// All eight directions, in a circle.
+const AROUND_X: [i64; 8] = [1, 1, 0, -1, -1, -1, 0, 1]
+const AROUND_Y: [i64; 8] = [0, 1, 1, 1, 0, -1, -1, -1]
+
+// What `find_neighbor` returns instead of a pixel.
+const NOT_FOUND: i64 = -1
+const AT_MESH_EDGE: i64 = -2
+const OUT_OF_TEXTURE: i64 = -3
+
+/// Triangles of vertex `v` go from `first[v]` in `tris`, for `count[v]` items.
+@derive(Copy)
+priv struct VertTris {
+    first: view [i32]
+    count: view [i32]
+    tris: view [i32]
+}
+
+/// A search for the pixel at the other side of an island's edge.
+@derive(Copy)
+priv struct Search {
+    /// Where it started.
+    from: i64
+    best: i64
+    best_dist: f32
+}
+
+@inline(always)
+priv fn corner(t: Tri, i: u64) -> u64 {
+    if i == 0 {
+        t.a.to_u64()
+    } else if i == 1 {
+        t.b.to_u64()
+    } else {
+        t.c.to_u64()
+    }
+}
+
+@inline(always)
+priv fn next_corner(i: u64) -> u64 {
+    if i == 2 { 0 } else { i + 1 }
+}
+
+/// The pixel next to one, in a direction on the image. When that is not on the mesh, this follows
+/// the closest edge to another part of the UV map. Only edges connect parts, so this can miss the
+/// best pixel, but it is simple and good enough.
+priv fn find_neighbor(points: [UvPoint], w: i64, m: UvMesh, map: VertTris, from: u64, dir: u64) -> i64 {
+    let x = from.to_i64() % w + AROUND_X[dir]
+    let y = from.to_i64() / w + AROUND_Y[dir]
+    if x < 0 || x >= w || y < 0 || y >= w {
+        return OUT_OF_TEXTURE
+    }
+    // This assumes that another triangle there is connected, which is right when islands are more
+    // than a pixel apart.
+    let to = points[(x + w * y).to_u64()]
+    if to.tri != NONE && to.neighbor == NONE {
+        return x + w * y
+    }
+    let search = Search { from: from.to_i64(), best: NOT_FOUND, best_dist: 1.0 }
+    let pixel = blender.geom.v2((x.to_f32() + 0.5) / w.to_f32(), (y.to_f32() + 0.5) / w.to_f32())
+    cross_island(points, w, m, map, points[from].tri.to_u64(), pixel, 3, 5, mut search)
+    search.best
+}
+
+/// `in_edge` is the edge of `tri` that the search came through, or 3 at the start.
+priv fn cross_island(
+    points: [UvPoint],
+    w: i64,
+    m: UvMesh,
+    map: VertTris,
+    tri: u64,
+    pixel: blender.geom.V2,
+    in_edge: u64,
+    depth: u32,
+    mut search: Search
+) {
+    let t = m.corner_tris[tri]
+    for edge in 0..3 {
+        if edge == in_edge {
+            continue
+        }
+        let c0 = corner(t, edge)
+        let c1 = corner(t, next_corner(edge))
+        let uv0 = m.uv_map[c0]
+        let uv1 = m.uv_map[c1]
+        // Only go through edges that have the pixel on the other side, to always get closer.
+        let side_pixel = blender.geom.line_side(uv0, uv1, pixel)
+        let side_tri = blender.geom.line_side(uv0, uv1, m.uv_map[corner(t, next_corner(next_corner(edge)))])
+        if side_tri == 0.0 {
+            continue
+        }
+        // The first triangle may use all of its edges.
+        let closer = in_edge == 3 || side_pixel < 0.0 && side_tri > 0.0 || side_pixel > 0.0 && side_tri < 0.0
+        if !closer && side_pixel != 0.0 {
+            continue
+        }
+
+        // Find another triangle with this edge.
+        let v0 = m.corner_verts[c0]
+        let v1 = m.corner_verts[c1]
+        let other_tri: u64 = 0
+        let other_edge: u64 = 3
+        let other0 = uv0
+        let other1 = uv1
+        let first = map.first[v0.to_u64()].to_u64()
+        for k in first..first + map.count[v0.to_u64()].to_u64() {
+            let o = map.tris[k].to_u64()
+            if o == tri {
+                continue
+            }
+            let ot = m.corner_tris[o]
+            for j in 0..3 {
+                let oc0 = corner(ot, j)
+                let oc1 = corner(ot, next_corner(j))
+                let ov0 = m.corner_verts[oc0]
+                let ov1 = m.corner_verts[oc1]
+                if ov0 == v0 && ov1 == v1 {
+                    other0 = m.uv_map[oc0]
+                    other1 = m.uv_map[oc1]
+                } else if ov0 == v1 && ov1 == v0 {
+                    other0 = m.uv_map[oc1]
+                    other1 = m.uv_map[oc0]
+                } else {
+                    continue
+                }
+                other_tri = o
+                other_edge = j
+                break
+            }
+            if other_edge != 3 {
+                break
+            }
+        }
+        if other_edge == 3 {
+            if search.best < 0 {
+                search.best = AT_MESH_EDGE
+            }
+            continue
+        }
+
+        // The same island.
+        if uv0.equals(other0) && uv1.equals(other1) {
+            if depth > 0 && closer {
+                cross_island(points, w, m, map, other_tri, pixel, other_edge, depth - 1, mut search)
+            }
+            continue
+        }
+
+        let dist = segment_dist_squared(pixel, uv0, uv1)
+        if search.best >= 0 && dist >= search.best_dist {
+            continue
+        }
+        // The same place along the edge, at the other triangle.
+        let f = clamp(line_factor(pixel, uv0, uv1), 0.0, 1.0)
+        let target = other0.add(other1.sub(other0).scale(f))
+        let x = pixel_at(target.x * w.to_f32(), w)
+        let y = pixel_at(target.y * w.to_f32(), w)
+        if x < 0 || y < 0 {
+            if search.best == NOT_FOUND {
+                search.best = OUT_OF_TEXTURE
+            }
+            continue
+        }
+        // Triangles can be smaller than a pixel, then this is where it started.
+        let found = x + w * y
+        if found == search.from {
+            continue
+        }
+        let real = points[found.to_u64()].neighbor
+        if real != NONE {
+            found = real.to_i64()
+            if found == search.from {
+                continue
+            }
+        }
+        // Allow another triangle when the pixel is close to it, because every triangle is thinner than
+        // a pixel at its corners.
+        let found_tri = points[found.to_u64()].tri
+        if found_tri != NONE && found_tri.to_u64() != other_tri {
+            let size = w.to_f32()
+            let center = blender.geom.v2(((found % w).to_f32() + 0.5) / size, ((found / w).to_f32() + 0.5) / size)
+            let near: f32 = 0.7
+            if edge_dist_squared(uv_tri(m, found_tri.to_u64()), center) > near * near / (w * w).to_f32() {
+                continue
+            }
+        }
+        search.best = found
+        search.best_dist = dist
+    }
+}
+
+/// The pixel at a coordinate, or -1 outside of the image.
+@inline(always)
+priv fn pixel_at(v: f32, w: i64) -> i64 {
+    let down = v.floor()
+    if down >= 0.0 && down < w.to_f32() { down.to_i64() } else { -1 }
+}
+
+/// `dist_squared_to_corner_tris_uv_edges`
+priv fn edge_dist_squared(t: UvTri, p: blender.geom.V2) -> f32 {
+    let d = std_min(segment_dist_squared(p, t.a, t.b), std.f32.MAX)
+    d = std_min(segment_dist_squared(p, t.b, t.c), d)
+    std_min(segment_dist_squared(p, t.c, t.a), d)
+}
+
+@inline(always)
+priv fn has_neighbor(index: [i32], num: [i32], target: [i32], from: u64, to: i32) -> bool {
+    let first = index[from].to_u64()
+    for t in target[first..first + num[from].to_u64()] {
+        if t == to {
+            return true
+        }
+    }
+    false
+}
+
+/// Finds the neighbors of all pixels with a triangle. `ids` numbers those pixels. Returns the number of
+/// border pixels, the ones that only got a triangle from their neighbor.
+priv fn pixel_adjacency(
+    points: [UvPoint],
+    w: u64,
+    m: UvMesh,
+    map: VertTris,
+    ids: [i32],
+    mut index: [i32],
+    mut num: [i32],
+    mut target: [i32],
+    mut flags: [i32]
+) -> i32 {
+    let borders: i32 = 0
+    let next: i32 = 0
+    for i in 0..points.len() {
+        if points[i].tri == NONE {
+            continue
+        }
+        let id = ids[i].to_u64()
+        index[id] = next
+        num[id] = 0
+        if points[i].neighbor != NONE {
+            flags[id] |= BORDER_PIXEL
+            borders += 1
+        }
+        for dir in 0..8 {
+            let n = find_neighbor(points, w.to_i64(), m, map, i, dir)
+            if n >= 0 {
+                if n == i.to_i64() {
+                    continue
+                }
+                let other = ids[n.to_u64()]
+                if !has_neighbor(index, num, target, id, other) {
+                    target[next.to_u64()] = other
+                    num[id] += 1
+                    next += 1
+                }
+            } else if n != NOT_FOUND {
+                flags[id] |= ON_MESH_EDGE
+            }
+        }
+    }
+    borders
+}
+
+/// Counts neighbors when all of them know each other, except for border pixels. Returns the total.
+pub fn symmetric_count(index: [i32], num: [i32], target: [i32], flags: [i32], mut new_num: [i32]) -> i32 {
+    let total: i32 = 0
+    for i in 0..new_num.len() {
+        total += num[i]
+        new_num[i] = num[i]
+    }
+    for i in 0..new_num.len() {
+        if has(flags[i], BORDER_PIXEL) {
+            continue
+        }
+        let first = index[i].to_u64()
+        for t in target[first..first + num[i].to_u64()] {
+            if !has_neighbor(index, num, target, t.to_u64(), i.to_i32()) {
+                new_num[t.to_u64()] += 1
+                total += 1
+            }
+        }
+    }
+    total
+}
+
+/// Adds the missing neighbors. `new_num` comes from `symmetric_count`.
+pub fn symmetric_fill(
+    index: [i32],
+    num: [i32],
+    target: [i32],
+    flags: [i32],
+    mut new_index: [i32],
+    mut new_num: [i32],
+    mut new_target: [i32]
+) {
+    let next: i32 = 0
+    for i in 0..new_num.len() {
+        new_index[i] = next
+        let first = index[i].to_u64()
+        for k in 0..num[i].to_u64() {
+            new_target[next.to_u64() + k] = target[first + k]
+        }
+        // Leave a gap for the new ones.
+        next += new_num[i]
+        new_num[i] = num[i]
+    }
+    for i in 0..new_num.len() {
+        if has(flags[i], BORDER_PIXEL) {
+            continue
+        }
+        let first = index[i].to_u64()
+        for t in target[first..first + num[i].to_u64()] {
+            let to = t.to_u64()
+            if !has_neighbor(index, num, target, to, i.to_i32()) {
+                new_target[(new_index[to] + new_num[to]).to_u64()] = i.to_i32()
+                new_num[to] += 1
+            }
+        }
+    }
+}
+
+// Texture lookups.
+
+extern service Textures {
+    /// Gets the color of the texture at `uv`, which goes from -1 to 1. The alpha is the intensity.
+    @indirect fn sample(fp: u64, userdata: u64, uv: blender.geom.V2, mut color: Rgba)
+}
+
+@inline(always)
+priv fn texture_at(fp: u64, userdata: u64, uv: blender.geom.V2) -> Rgba needs { Textures } {
+    let color = Rgba { rgb: blender.geom.ZERO, a: 0.0 }
+    Textures.sample(fp, userdata, blender.geom.v2(uv.x * 2.0 - 1.0, uv.y * 2.0 - 1.0), mut color)
+    color
+}
+
+// Exports.
+
+@export("bld_dynamicpaint_uv_bounds")
+pub fn export_uv_bounds(corner_tris: [Tri], uv_map: [blender.geom.V2], mut boxes: [Box2]) {
+    uv_bounds(corner_tris, uv_map, mut boxes)
+}
+
+@export("bld_dynamicpaint_find_pixels")
+pub fn export_find_pixels(
+    row: u64,
+    w: u64,
+    corner_tris: [Tri],
+    corner_verts: [i32],
+    uv_map: [blender.geom.V2],
+    boxes: [Box2],
+    samples: u64,
+    mut points: [UvPoint],
+    mut weights: [blender.geom.V3]
+) {
+    find_pixels(row, w, UvMesh { corner_tris, corner_verts, uv_map }, boxes, samples, mut points, mut weights)
+}
+
+@export("bld_dynamicpaint_find_near_pixels")
+pub fn export_find_near_pixels(row: u64, w: u64, points: [UvPoint], mut near: [i32]) {
+    find_near_pixels(row, w, points, mut near)
+}
+
+@export("bld_dynamicpaint_extend_pixels")
+pub fn export_extend_pixels(
+    row: u64,
+    w: u64,
+    corner_tris: [Tri],
+    corner_verts: [i32],
+    uv_map: [blender.geom.V2],
+    near: [i32],
+    samples: u64,
+    mut points: [UvPoint],
+    mut weights: [blender.geom.V3]
+) -> u32 {
+    let m = UvMesh { corner_tris, corner_verts, uv_map }
+    extend_pixels(row, w, m, near, samples, mut points, mut weights)
+}
+
+/// Numbers the pixels that have a triangle.
+@export("bld_dynamicpaint_number_pixels")
+pub fn export_number_pixels(points: [UvPoint], mut ids: [i32]) {
+    let next: i32 = 0
+    for i in 0..points.len() {
+        if points[i].tri != NONE {
+            ids[i] = next
+            next += 1
+        }
+    }
+}
+
+@export("bld_dynamicpaint_pixel_adjacency")
+pub fn export_pixel_adjacency(
+    points: [UvPoint],
+    w: u64,
+    corner_tris: [Tri],
+    corner_verts: [i32],
+    uv_map: [blender.geom.V2],
+    vert_first: [i32],
+    vert_count: [i32],
+    vert_tris: [i32],
+    ids: [i32],
+    mut index: [i32],
+    mut num: [i32],
+    mut target: [i32],
+    mut flags: [i32]
+) -> i32 {
+    pixel_adjacency(
+        points,
+        w,
+        UvMesh { corner_tris, corner_verts, uv_map },
+        VertTris { first: vert_first, count: vert_count, tris: vert_tris },
+        ids,
+        mut index,
+        mut num,
+        mut target,
+        mut flags
+    )
+}
+
+@export("bld_dynamicpaint_symmetric_count")
+pub fn export_symmetric_count(
+    index: [i32],
+    num: [i32],
+    target: [i32],
+    flags: [i32],
+    mut new_num: [i32]
+) -> i32 {
+    symmetric_count(index, num, target, flags, mut new_num)
+}
+
+@export("bld_dynamicpaint_symmetric_fill")
+pub fn export_symmetric_fill(
+    index: [i32],
+    num: [i32],
+    target: [i32],
+    flags: [i32],
+    mut new_index: [i32],
+    mut new_num: [i32],
+    mut new_target: [i32]
+) {
+    symmetric_fill(index, num, target, flags, mut new_index, mut new_num, mut new_target)
+}
+
+@export("bld_dynamicpaint_border_pixels")
+pub fn export_border_pixels(flags: [i32], mut border: [i32]) {
+    let next: u64 = 0
+    for i in 0..flags.len() {
+        if has(flags[i], BORDER_PIXEL) {
+            border[next] = i.to_i32()
+            next += 1
+        }
+    }
+}
+
+/// Keeps the pixels that have a triangle.
+@export("bld_dynamicpaint_pack_pixels")
+pub fn export_pack_pixels(
+    points: [UvPoint],
+    weights: [blender.geom.V3],
+    samples: u64,
+    mut out_points: [UvPoint],
+    mut out_weights: [blender.geom.V3]
+) {
+    let next: u64 = 0
+    for i in 0..points.len() {
+        if points[i].tri == NONE {
+            continue
+        }
+        out_points[next] = points[i]
+        for k in 0..samples {
+            out_weights[next * samples + k] = weights[i * samples + k]
+        }
+        next += 1
+    }
+}
+
+/// Samples a texture at the corners of the triangles from `start`, three for each one.
+@export("bld_dynamicpaint_sample_corners")
+pub fn export_sample_corners(
+    start: u64,
+    corner_tris: [Tri],
+    uv_map: [blender.geom.V2],
+    fp: u64,
+    userdata: u64,
+    mut samples: [Rgba]
+) {
+    provide { std.Unsafe } {
+        provide { Textures } {
+            for i in 0..samples.len() {
+                let uv = uv_map[corner(corner_tris[start + i / 3], i % 3)]
+                samples[i] = texture_at(fp, userdata, uv)
+            }
+        }
+    }
+}
+
+/// Samples a texture at the centers of the pixels from `start`.
+@export("bld_dynamicpaint_sample_pixels")
+pub fn export_sample_pixels(
+    start: u64,
+    corner_tris: [Tri],
+    uv_map: [blender.geom.V2],
+    uv_points: [UvPoint],
+    weights: [blender.geom.V3],
+    samples: u64,
+    fp: u64,
+    userdata: u64,
+    mut points: [PaintPoint]
+) {
+    provide { std.Unsafe } {
+        provide { Textures } {
+            for i in 0..points.len() {
+                let t = corner_tris[uv_points[start + i].tri.to_u64()]
+                let a = uv_map[t.a.to_u64()]
+                let b = uv_map[t.b.to_u64()]
+                let c = uv_map[t.c.to_u64()]
+                let w = weights[(start + i) * samples]
+                let uv = blender.geom.v2(a.x * w.x + b.x * w.y + c.x * w.z, a.y * w.x + b.y * w.y + c.y * w.z)
+                points[i].color = texture_at(fp, userdata, uv)
+            }
+        }
+    }
+}
+
+/// Colors the pixels from `start` with the colors of the triangles' corners.
+@export("bld_dynamicpaint_color_pixels")
+pub fn export_color_pixels(
+    start: u64,
+    corner_tris: [Tri],
+    colors: [Rgba8],
+    uv_points: [UvPoint],
+    weights: [blender.geom.V3],
+    samples: u64,
+    mut points: [PaintPoint]
+) {
+    for i in 0..points.len() {
+        let t = corner_tris[uv_points[start + i].tri.to_u64()]
+        let a = colors[t.a.to_u64()].to_float()
+        let b = colors[t.b.to_u64()].to_float()
+        let c = colors[t.c.to_u64()].to_float()
+        let w = weights[(start + i) * samples]
+        points[i].color = Rgba { rgb: interpolate(a.rgb, b.rgb, c.rgb, w), a: a.a * w.x + b.a * w.y + c.a * w.z }
+    }
+}
