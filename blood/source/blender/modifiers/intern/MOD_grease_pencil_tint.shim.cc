@@ -179,8 +179,7 @@ static void modify_stroke_color(Object &ob,
 {
   const VArray<int> stroke_materials = *curves.attributes().lookup_or_default<int>(
       "material_index", bke::AttrDomain::Curve, 0);
-  const VArray<float> weights = modifier::greasepencil::get_influence_vertex_weights(
-      curves, tmd.influence);
+  const BloodWeights weights(curves, tmd.influence);
   const Span<int> offsets = curves.offsets();
   const blender_mod_grease_pencil_tint_Settings settings = blood_settings(tmd);
 
@@ -264,8 +263,7 @@ static void modify_fill_color(Object &ob,
   MutableSpan<ColorGeometry4f> fill_colors = drawing.fill_colors_for_write();
   const VArray<int> stroke_materials = *attributes.lookup_or_default<int>(
       "material_index", bke::AttrDomain::Curve, 0);
-  const VArray<float> weights = modifier::greasepencil::get_influence_vertex_weights(
-      curves, tmd.influence);
+  const BloodWeights weights(curves, tmd.influence);
   const Span<int> offsets = curves.offsets();
   const blender_mod_grease_pencil_tint_Settings settings = blood_settings(tmd);
 

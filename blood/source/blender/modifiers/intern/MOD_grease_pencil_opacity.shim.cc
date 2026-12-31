@@ -80,8 +80,7 @@ static void modify_stroke_color(const GreasePencilOpacityModifierData &omd,
   bke::MutableAttributeAccessor attributes = curves.attributes_for_write();
   bke::SpanAttributeWriter<float> opacities = attributes.ensure_for_write_span<float>(
       "opacity", bke::AttrDomain::Point);
-  const VArray<float> weights = modifier::greasepencil::get_influence_vertex_weights(
-      curves, omd.influence);
+  const BloodWeights weights(curves, omd.influence);
   const blender_mod_grease_pencil_opacity_Settings settings = blood_settings(omd);
 
   const BloodCurve curve(omd.influence);
@@ -112,8 +111,7 @@ static void modify_fill_color(const GreasePencilOpacityModifierData &omd,
   /* Fill color opacity per stroke. */
   bke::SpanAttributeWriter<float> fill_opacities = attributes.ensure_for_write_span<float>(
       "fill_opacity", bke::AttrDomain::Curve, bke::AttributeInitValue(1.0f));
-  const VArray<float> weights = modifier::greasepencil::get_influence_vertex_weights(
-      curves, omd.influence);
+  const BloodWeights weights(curves, omd.influence);
   const blender_mod_grease_pencil_opacity_Settings settings = blood_settings(omd);
 
   const Span<int> offsets = curves.offsets();

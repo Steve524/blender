@@ -98,8 +98,7 @@ static void deform_drawing(const ModifierData &md,
   }
 
   MutableSpan<float> radii = drawing.radii_for_write();
-  const VArray<float> weights = modifier::greasepencil::get_influence_vertex_weights(
-      curves, mmd.influence);
+  const BloodWeights weights(curves, mmd.influence);
   const BloodCurve curve(mmd.influence);
 
   blender_mod_grease_pencil_thickness_Settings settings = {};
