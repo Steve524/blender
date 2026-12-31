@@ -914,7 +914,9 @@ static void sample_curve_uniform(const Span<float> segment_lengths,
                                  MutableSpan<int> r_segment_indices,
                                  MutableSpan<float> r_factors)
 {
-  threading::parallel_for(r_segment_indices.index_range(), 4096, [&](const IndexRange range) {
+  /* Samples can differ in the last bit depending on where sampling starts, so split the curve
+   * exactly like #length_parameterize::sample_uniform. */
+  threading::parallel_for(r_segment_indices.index_range(), 512, [&](const IndexRange range) {
     bld_interpolate_curves_sample_uniform(BLD_SPAN(segment_lengths),
                                           cyclic,
                                           reverse,

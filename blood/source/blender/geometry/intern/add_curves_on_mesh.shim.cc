@@ -105,13 +105,49 @@ static blender_add_curves_Matrix to_blood(const float4x4 &matrix)
   return result;
 }
 
-static blender_add_curves_Part make_part(const IndexRange range, const int old_curves_num)
+/**
+ * Calls the function with parts of the new curves and the points that belong to them.
+ *
+ * Samples can differ in the last bit depending on where sampling starts, so curves with many
+ * points are split exactly like in #length_parameterize::sample_at_lengths.
+ */
+static void foreach_part(
+    const OffsetIndices<int> points_by_curve,
+    const int old_curves_num,
+    const IndexRange new_curves,
+    const FunctionRef<void(const blender_add_curves_Part &part, IndexRange points)> fn)
 {
-  blender_add_curves_Part part = {};
-  part.start = range.start();
-  part.end = range.one_after_last();
-  part.old_curves = old_curves_num;
-  return part;
+  constexpr int64_t sample_grain_size = 512;
+  threading::parallel_for(new_curves, 256, [&](const IndexRange range) {
+    const auto call = [&](const IndexRange curves, const IndexRange points, const int64_t first) {
+      blender_add_curves_Part part = {};
+      part.start = curves.start();
+      part.end = curves.one_after_last();
+      part.old_curves = old_curves_num;
+      part.first_point = first;
+      fn(part, points);
+    };
+    int64_t start = range.start();
+    const auto call_until = [&](const int64_t end) {
+      if (start < end) {
+        const IndexRange curves = IndexRange::from_begin_end(start, end);
+        call(curves, points_by_curve[curves.shift(old_curves_num)], 0);
+      }
+    };
+    for (const int64_t i : range) {
+      const IndexRange points = points_by_curve[old_curves_num + i];
+      if (points.size() <= sample_grain_size) {
+        continue;
+      }
+      call_until(i);
+      threading::parallel_for(
+          points.index_range(), sample_grain_size, [&](const IndexRange sub_range) {
+            call(IndexRange(i, 1), points.slice(sub_range), sub_range.start());
+          });
+      start = i + 1;
+    }
+    call_until(range.one_after_last());
+  });
 }
 
 /** The surface normal below each neighbor, or NaN where the surface isn't found. */
@@ -154,22 +190,24 @@ static void calc_positions(CurvesGeometry &curves,
   MutableSpan<float3> positions_cu = curves.positions_for_write();
   const Span<float3> old_positions_cu = positions_cu.take_front(old_points_num);
   const blender_add_curves_Matrix normals_to_curves = to_blood(surface_to_curves_normal_mat);
-  threading::parallel_for(root_positions_cu.index_range(), 256, [&](const IndexRange range) {
-    const blender_add_curves_Part part = make_part(range, old_curves_num);
-    const IndexRange points = points_by_curve[range.shift(old_curves_num)];
-    bld_add_curves_positions(&part,
-                             BLD_SPAN(points_by_curve.data()),
-                             BLD_FLOAT3(root_positions_cu),
-                             BLD_SPAN(new_lengths_cu),
-                             BLD_FLOAT3(new_normals_su),
-                             &normals_to_curves,
-                             BLD_SPAN(neighbor_offsets),
-                             BLD_SPAN(neighbor_indices),
-                             BLD_SPAN(neighbor_weights),
-                             BLD_FLOAT3(neighbor_normals_su),
-                             BLD_FLOAT3(old_positions_cu),
-                             BLD_FLOAT3_MUT(positions_cu.slice(points)));
-  });
+  foreach_part(
+      points_by_curve,
+      old_curves_num,
+      root_positions_cu.index_range(),
+      [&](const blender_add_curves_Part &part, const IndexRange points) {
+        bld_add_curves_positions(&part,
+                                 BLD_SPAN(points_by_curve.data()),
+                                 BLD_FLOAT3(root_positions_cu),
+                                 BLD_SPAN(new_lengths_cu),
+                                 BLD_FLOAT3(new_normals_su),
+                                 &normals_to_curves,
+                                 BLD_SPAN(neighbor_offsets),
+                                 BLD_SPAN(neighbor_indices),
+                                 BLD_SPAN(neighbor_weights),
+                                 BLD_FLOAT3(neighbor_normals_su),
+                                 BLD_FLOAT3(old_positions_cu),
+                                 BLD_FLOAT3_MUT(positions_cu.slice(points)));
+      });
 }
 
 static void calc_radius_without_interpolation(CurvesGeometry &curves,
@@ -194,7 +232,6 @@ static void calc_radius_with_interpolation(CurvesGeometry &curves,
                                            const Span<int> neighbor_indices,
                                            const Span<float> neighbor_weights)
 {
-  const int added_curves_num = new_lengths_cu.size();
   const OffsetIndices points_by_curve = curves.points_by_curve();
   bke::MutableAttributeAccessor attributes = curves.attributes_for_write();
   bke::SpanAttributeWriter radius_attr = attributes.lookup_for_write_span<float>("radius");
@@ -207,20 +244,22 @@ static void calc_radius_with_interpolation(CurvesGeometry &curves,
   MutableSpan<float> radii_cu = radius_attr.span;
   const Span<float> old_radii_cu = radii_cu.take_front(old_points_num);
 
-  threading::parallel_for(IndexRange(added_curves_num), 256, [&](const IndexRange range) {
-    const blender_add_curves_Part part = make_part(range, old_curves_num);
-    const IndexRange points = points_by_curve[range.shift(old_curves_num)];
-    bld_add_curves_radii(&part,
-                         BLD_SPAN(points_by_curve.data()),
-                         BLD_SPAN(new_lengths_cu),
-                         radius,
-                         BLD_SPAN(neighbor_offsets.data()),
-                         BLD_SPAN(neighbor_indices),
-                         BLD_SPAN(neighbor_weights),
-                         BLD_FLOAT3(old_positions_cu),
-                         BLD_SPAN(old_radii_cu),
-                         BLD_SPAN(radii_cu.slice(points)));
-  });
+  foreach_part(
+      points_by_curve,
+      old_curves_num,
+      new_lengths_cu.index_range(),
+      [&](const blender_add_curves_Part &part, const IndexRange points) {
+        bld_add_curves_radii(&part,
+                             BLD_SPAN(points_by_curve.data()),
+                             BLD_SPAN(new_lengths_cu),
+                             radius,
+                             BLD_SPAN(neighbor_offsets.data()),
+                             BLD_SPAN(neighbor_indices),
+                             BLD_SPAN(neighbor_weights),
+                             BLD_FLOAT3(old_positions_cu),
+                             BLD_SPAN(old_radii_cu),
+                             BLD_SPAN(radii_cu.slice(points)));
+      });
   radius_attr.finish();
 }
 
@@ -253,16 +292,19 @@ AddCurvesOnMeshOutputs add_curves_on_mesh(CurvesGeometry &curves,
     used_uvs.append(uv);
   }
   Array<float3> root_positions_cu(used_uvs.size());
-  const blender_add_curves_Matrix surface_to_curves = to_blood(
-      inputs.transforms->surface_to_curves);
-  bld_add_curves_roots(reinterpret_cast<const int (*)[3]>(inputs.surface_corner_tris.data()),
-                       inputs.surface_corner_tris.size(),
-                       BLD_SPAN(tri_indices),
-                       BLD_FLOAT3(bary_coords),
-                       BLD_SPAN(surface_corner_verts),
-                       BLD_FLOAT3(surface_positions),
-                       &surface_to_curves,
-                       BLD_FLOAT3_MUT(root_positions_cu));
+  /* Without roots, the transforms may be null. */
+  if (!used_uvs.is_empty()) {
+    const blender_add_curves_Matrix surface_to_curves = to_blood(
+        inputs.transforms->surface_to_curves);
+    bld_add_curves_roots(reinterpret_cast<const int (*)[3]>(inputs.surface_corner_tris.data()),
+                         inputs.surface_corner_tris.size(),
+                         BLD_SPAN(tri_indices),
+                         BLD_FLOAT3(bary_coords),
+                         BLD_SPAN(surface_corner_verts),
+                         BLD_FLOAT3(surface_positions),
+                         &surface_to_curves,
+                         BLD_FLOAT3_MUT(root_positions_cu));
+  }
 
   Vector<int> curve_neighbor_offset_data;
   Vector<int> curve_neighbor_index_data;
