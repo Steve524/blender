@@ -236,8 +236,8 @@ pub struct SpringForces {
 pub struct SpringLayout {
     /// False until it is needed for the first time.
     pub is_ready: bool
-    /// Hair springs have more blocks, and can't be calculated on threads.
-    pub has_hair: bool
+    /// False if threads can't calculate these springs, or would need too much memory. All lists are empty then.
+    pub use_threads: bool
     /// Pointers to the springs.
     pub springs: Vec<u64>
     /// The ends of each spring.
@@ -365,7 +365,7 @@ pub fn Solver.create(verts: u64, springs: u64) -> Solver {
         layout: Layout { blocks: [], starts: [], entries: [] },
         springs: SpringLayout {
             is_ready: false,
-            has_hair: false,
+            use_threads: false,
             springs: [],
             ends: [],
             forces: [],

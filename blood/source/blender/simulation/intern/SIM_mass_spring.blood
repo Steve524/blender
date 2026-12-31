@@ -327,6 +327,12 @@ const PART_EDGE: u32 = 2
 const PART_LINEAR_FIRST: u32 = 3
 const PART_LINEAR_SECOND: u32 = 4
 
+/// Most springs that fit in the other bits.
+const MAX_SPRINGS: u64 = 1 << 29
+/// Most parts per spring on average. A mesh of quads has less than 12. But a face with N sides has N springs with
+/// more than N parts each, so many large faces would need far too much memory.
+const MAX_AVERAGE_PARTS: u64 = 32
+
 /// Addresses for `SpringCallbacks`, and a pointer that is passed on to `calculate`.
 @repr(C)
 @derive(Copy)
@@ -362,6 +368,14 @@ pub extern service SpringCallbacks {
     );
 }
 
+/// How often `for_each_part` calls its function.
+priv fn count_parts(s: Spring) -> u64 {
+    if s.kind & SPRING_BENDING == 0 {
+        return 2
+    }
+    if s.pa != 0 && s.pb != 0 { s.la.to_u64() + s.lb.to_u64() + 4 } else { 4 }
+}
+
 /// Calls `f` with each vertex that a spring adds something to, in the same order as `spring_force`.
 priv fn for_each_part(s: Spring, f: |u64, u32|) needs { std.Unsafe } {
     if s.kind & SPRING_BENDING != 0 {
@@ -386,7 +400,7 @@ priv fn for_each_part(s: Spring, f: |u64, u32|) needs { std.Unsafe } {
 priv fn make_layout(springs: u64, verts: u64) -> blender.implicit.SpringLayout needs { std.Unsafe } {
     let l = blender.implicit.SpringLayout {
         is_ready: true,
-        has_hair: false,
+        use_threads: false,
         springs: [],
         ends: [],
         forces: [],
@@ -395,19 +409,34 @@ priv fn make_layout(springs: u64, verts: u64) -> blender.implicit.SpringLayout n
         starts: [],
         parts: [],
     }
+    let parts_num: u64 = 0
+    let springs_num: u64 = 0
     let link = springs
     while link != 0 {
         let item = link_at(link)
         let s = spring_at(item.spring)
+        // Hair springs have more blocks.
         if s.kind & SPRING_BENDING_HAIR != 0 {
-            l.has_hair = true
             return l
         }
+        parts_num += count_parts(s)
+        springs_num += 1
+        link = item.next
+    }
+    if springs_num > MAX_SPRINGS || parts_num > std.u32.MAX.to_u64() || parts_num > springs_num * MAX_AVERAGE_PARTS {
+        return l
+    }
+
+    l.use_threads = true
+    link = springs
+    while link != 0 {
+        let item = link_at(link)
+        let s = spring_at(item.spring)
         l.springs.push(item.spring)
         l.ends.push(blender.implicit.Block { row: s.ij.to_u32(), column: s.kl.to_u32() })
         link = item.next
     }
-    let num = l.springs.len()
+    let num = springs_num
     let chunks = (num + CHUNK - 1) / CHUNK
     let none = blender.implicit.AngularForce { a: blender.implicit.ZERO3, b: blender.implicit.ZERO3, edge: blender.implicit.ZERO3 }
     l.forces = Vec.filled(num, blender.implicit.SpringForces { angular: none, linear: blender.implicit.ZERO3, block: 0, has_angular: false, has_linear: false })
@@ -948,7 +977,7 @@ pub fn c_solve_velocities(solver: u64, p: Settings, springs: u64, dt: f32, fns: 
             if use_threads && !d.springs.is_ready {
                 d.springs = make_layout(springs, d.x.len())
             }
-            if use_threads && !d.springs.has_hair {
+            if use_threads && d.springs.use_threads {
                 provide { SpringCallbacks } {
                     parallel_spring_forces(mut d, spring_fns)
                 }
