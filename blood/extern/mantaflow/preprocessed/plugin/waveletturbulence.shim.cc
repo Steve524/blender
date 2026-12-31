@@ -33,8 +33,13 @@ static void resize_grid(Grid<Real> &target,
     check_order(orderSpace);
     const blender_manta_Size size = blood_size(source);
     const blender_manta_Vec3 factor = blood_vec(sourceFactor), offset = blood_vec(off);
-    bld_waveletturbulence_resize_real(
-        &r, GRID(target), GRID(source), &size, &factor, &offset, orderSpace == 2);
+    bld_waveletturbulence_resize_real(&r,
+                                      GRID(target),
+                                      GRID_UNLESS_SAME(source, target),
+                                      &size,
+                                      &factor,
+                                      &offset,
+                                      orderSpace == 2);
   });
 }
 
@@ -48,8 +53,13 @@ static void resize_grid(Grid<Vec3> &target,
     check_order(orderSpace);
     const blender_manta_Size size = blood_size(source);
     const blender_manta_Vec3 factor = blood_vec(sourceFactor), offset = blood_vec(off);
-    bld_waveletturbulence_resize_vec3(
-        &r, GRID(target), GRID(source), &size, &factor, &offset, orderSpace == 2);
+    bld_waveletturbulence_resize_vec3(&r,
+                                      GRID(target),
+                                      GRID_UNLESS_SAME(source, target),
+                                      &size,
+                                      &factor,
+                                      &offset,
+                                      orderSpace == 2);
   });
 }
 
@@ -209,8 +219,13 @@ static void KnInterpolateMACGrid(MACGrid &target,
     check_order(orderSpace);
     const blender_manta_Size size = blood_size(source);
     const blender_manta_Vec3 factor = blood_vec(sourceFactor), offset = blood_vec(off);
-    bld_waveletturbulence_resize_mac(
-        &r, GRID(target), GRID(source), &size, &factor, &offset, orderSpace == 2);
+    bld_waveletturbulence_resize_mac(&r,
+                                     GRID(target),
+                                     GRID_UNLESS_SAME(source, target),
+                                     &size,
+                                     &factor,
+                                     &offset,
+                                     orderSpace == 2);
   });
 }
 
@@ -331,10 +346,11 @@ static void knApplySimpleNoiseReal(const FlagGrid &flags,
                                    Real scale,
                                    const Grid<Real> *weight)
 {
+  const SeparateGrid<Real> weights(weight, &target);
   CellKernel("knApplySimpleNoiseReal", flags, 0, [&](const blender_manta_Range &r) {
     const blender_manta_waveletturbulence_Field field = NoiseAccess::field(noise);
     bld_waveletturbulence_add_simple_real(
-        &r, GRID(flags), GRID(target), TILES(noise), &field, scale, GRID_OR_NONE(weight));
+        &r, GRID(flags), GRID(target), TILES(noise), &field, scale, GRID_OR_NONE(weights.get()));
   });
 }
 
@@ -395,6 +411,8 @@ static void knApplyNoiseVec3(const FlagGrid &flags,
                              bool uvInterpol,
                              const Vec3 &sourceFactor)
 {
+  /* The same grid has the same size, so this only looks at the same cell. */
+  const SeparateGrid<Vec3> positions(uv, &target);
   CellKernel("knApplyNoiseVec3", flags, 0, [&](const blender_manta_Range &r) {
     const blender_manta_waveletturbulence_Field field = NoiseAccess::field(noise);
     const blender_manta_Vec3 factor = blood_vec(sourceFactor);
@@ -409,7 +427,7 @@ static void knApplyNoiseVec3(const FlagGrid &flags,
                               scale,
                               scaleSpatial,
                               GRID_OR_NONE(weight),
-                              GRID_OR_NONE(uv),
+                              GRID_OR_NONE(positions.get()),
                               &uv_size,
                               uvInterpol,
                               &factor);
@@ -662,7 +680,9 @@ static void extrapolSimpleFlagsHelper(
 {
   Grid<int> tmp(flags.getParent());
   const blender_manta_Size size = blood_size(flags);
-  if (!spread(&size, GRID(flags), GRID(val), GRID(tmp), distance, flagFrom, flagTo)) {
+  /* The flags can be the values too. The ones that this looks at are not changed before. */
+  const SeparateGrid<int> kinds(&flags, &val);
+  if (!spread(&size, GRID(*kinds), GRID(val), GRID(tmp), distance, flagFrom, flagTo)) {
     // optimization, skip extrapolation if we dont have any cells to extrapolate to
     debMsg("No target cells found, skipping extrapolation", 1);
   }

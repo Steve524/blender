@@ -54,6 +54,9 @@ static void knFlipComputeSecondaryParticlePotentials(Grid<Real> &potTA,
                                                                        FlagGrid::TypeOutflow |
                                                                        FlagGrid::TypeInflow)
 {
+  /* C++ writes these in this order. If grids are the same, the last value stays. */
+  const SeparateGrid<Real> ratio(&neighborRatio, &potTA, &potWC, &potKE);
+  const SeparateGrid<Real> air(&potTA, &potWC, &potKE), crest(&potWC, &potKE);
   CellKernel("knFlipComputeSecondaryParticlePotentials",
              potTA,
              radius,
@@ -61,10 +64,10 @@ static void knFlipComputeSecondaryParticlePotentials(Grid<Real> &potTA,
                const blender_manta_secondaryparticles_Limits limits = {
                    {tauMinTA, tauMaxTA}, {tauMinWC, tauMaxWC}, {tauMinKE, tauMaxKE}};
                bld_secondaryparticles_potentials(&r,
-                                                 GRID(potTA),
-                                                 GRID(potWC),
+                                                 GRID(*air),
+                                                 GRID(*crest),
                                                  GRID(potKE),
-                                                 GRID(neighborRatio),
+                                                 GRID(*ratio),
                                                  GRID(flags),
                                                  GRID(v),
                                                  GRID(normal),

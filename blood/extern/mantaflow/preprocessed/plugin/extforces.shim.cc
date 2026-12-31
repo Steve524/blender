@@ -27,8 +27,13 @@ static void KnApplyForceField(const FlagGrid &flags,
                               bool isMAC)
 {
   CellKernel("KnApplyForceField", flags, 1, [&](const blender_manta_Range &r) {
-    bld_extforces_apply_field(
-        &r, GRID(flags), GRID(vel), GRID(force), GRID_OR_NONE(include), additive, isMAC);
+    bld_extforces_apply_field(&r,
+                              GRID(flags),
+                              GRID(vel),
+                              GRID_UNLESS_SAME(force, vel),
+                              GRID_OR_NONE(include),
+                              additive,
+                              isMAC);
   });
 }
 
@@ -305,7 +310,9 @@ void resetOutflow(FlagGrid &flags,
       }
     }
   }
-  bld_extforces_reset_outflow(GRID(flags), GRID_OR_NONE(phi), GRID_OR_NONE(real));
+  // if both are the same grid, the second value stays
+  Grid<Real> *other_phi = is_same_grid(phi, real) ? nullptr : phi;
+  bld_extforces_reset_outflow(GRID(flags), GRID_OR_NONE(other_phi), GRID_OR_NONE(real));
   if (parts)
     parts->doCompress();
 }
@@ -410,8 +417,9 @@ void PbRegister_setInflowBcs()
 //! set no-stick wall boundary condition between ob/fl and ob/ob cells
 static void KnSetWallBcs(const FlagGrid &flags, MACGrid &vel, const MACGrid *obvel)
 {
+  const SeparateGrid<Vec3> walls(obvel, &vel);
   CellKernel("KnSetWallBcs", flags, 0, [&](const blender_manta_Range &r) {
-    bld_extforces_set_walls(&r, GRID(flags), GRID(vel), GRID_OR_NONE(obvel));
+    bld_extforces_set_walls(&r, GRID(flags), GRID(vel), GRID_OR_NONE(walls.get()));
   });
 }
 
@@ -486,7 +494,7 @@ void PbRegister_setWallBcs()
 static void KnAddForceIfLower(const FlagGrid &flags, MACGrid &vel, const Grid<Vec3> &force)
 {
   CellKernel("KnAddForceIfLower", flags, 1, [&](const blender_manta_Range &r) {
-    bld_extforces_add_if_lower(&r, GRID(flags), GRID(vel), GRID(force));
+    bld_extforces_add_if_lower(&r, GRID(flags), GRID(vel), GRID_UNLESS_SAME(force, vel));
   });
 }
 
@@ -675,6 +683,54 @@ void PbRegister_setForceField()
 }
 }
 
+/** The kernel for grids that are used for more than one thing. The order of the steps matters
+ * then. */
+static void dissolve_shared(const FlagGrid &flags,
+                            Grid<Real> &density,
+                            Grid<Real> *heat,
+                            Grid<Real> *red,
+                            Grid<Real> *green,
+                            Grid<Real> *blue,
+                            bool logFalloff,
+                            float dydx,
+                            float fac,
+                            const size_t begin,
+                            const size_t num)
+{
+  for (size_t i = begin; i < begin + num; i++) {
+    if (!flags.isFluid(IndexInt(i)))
+      continue;
+    if (logFalloff) {
+      density[i] *= fac;
+      if (heat)
+        (*heat)[i] *= fac;
+      if (red) {
+        (*red)[i] *= fac;
+        (*green)[i] *= fac;
+        (*blue)[i] *= fac;
+      }
+      continue;
+    }
+    const float d = density[i];
+    density[i] -= dydx;
+    if (density[i] < 0.0f)
+      density[i] = 0.0f;
+    if (heat) {
+      if (fabs((*heat)[i]) < dydx)
+        (*heat)[i] = 0.0f;
+      else if ((*heat)[i] > 0.0f)
+        (*heat)[i] -= dydx;
+      else if ((*heat)[i] < 0.0f)
+        (*heat)[i] += dydx;
+    }
+    if (red && notZero(d)) {
+      (*red)[i] *= (density[i] / d);
+      (*green)[i] *= (density[i] / d);
+      (*blue)[i] *= (density[i] / d);
+    }
+  }
+}
+
 static void KnDissolveSmoke(const FlagGrid &flags,
                             Grid<Real> &density,
                             Grid<Real> *heat,
@@ -685,7 +741,12 @@ static void KnDissolveSmoke(const FlagGrid &flags,
                             float dydx,
                             float fac)
 {
+  const bool is_shared = has_same_grid({&density, heat, red, green, blue});
   IndexKernel("KnDissolveSmoke", flags, [&](const size_t begin, const size_t num) {
+    if (is_shared) {
+      dissolve_shared(flags, density, heat, red, green, blue, logFalloff, dydx, fac, begin, num);
+      return;
+    }
     bld_extforces_dissolve(PART(flags),
                            PART(density),
                            PART_OR_NONE(heat),

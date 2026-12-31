@@ -23,7 +23,13 @@ fn changed(old: f32, force: f32, additive: bool) -> f32 { if additive { old + fo
 @inline(always)
 fn face_force(before: f32, here: f32, is_mac: bool) -> f32 { if is_mac { here } else { 0.5 * (before + here) } }
 
+@inline(always)
+fn other_force(vel: [blender.manta.Vec3], force: [blender.manta.Vec3], at: u64) -> blender.manta.Vec3 {
+    if force.len() == 0 { vel[at] } else { force[at] }
+}
+
 /// Adds or sets the forces of a grid. `skip` can be empty, the force is only used where it is not above 0.
+/// If `force` has no cells, the velocity is the force too. Then this reads cells that it already changed, like C++.
 @export("bld_extforces_apply_field")
 pub fn apply_field(
     r: blender.manta.Range, flags: [i32], mut vel: [blender.manta.Vec3], force: [blender.manta.Vec3], skip: [f32]
@@ -41,16 +47,16 @@ pub fn apply_field(
                     continue
                 }
                 let is_fluid = flag & blender.manta.FLUID != 0
-                let f = force[at]
+                let f = other_force(vel, force, at)
                 let v = vel[at]
                 if is_pushed(is_fluid, flags[at - 1]) {
-                    v.x = changed(v.x, face_force(force[at - 1].x, f.x, is_mac), additive)
+                    v.x = changed(v.x, face_force(other_force(vel, force, at - 1).x, f.x, is_mac), additive)
                 }
                 if is_pushed(is_fluid, flags[at - row]) {
-                    v.y = changed(v.y, face_force(force[at - row].y, f.y, is_mac), additive)
+                    v.y = changed(v.y, face_force(other_force(vel, force, at - row).y, f.y, is_mac), additive)
                 }
                 if s.is_3d() && is_pushed(is_fluid, flags[at - slab]) {
-                    v.z = changed(v.z, face_force(force[at - slab].z, f.z, is_mac), additive)
+                    v.z = changed(v.z, face_force(other_force(vel, force, at - slab).z, f.z, is_mac), additive)
                 }
                 vel[at] = v
             }
@@ -361,6 +367,7 @@ fn pushed_up_to(v: f32, before: f32, here: f32) -> f32 {
     }
 }
 
+/// If `force` has no cells, the velocity is the force too.
 @export("bld_extforces_add_if_lower")
 pub fn add_if_lower(r: blender.manta.Range, flags: [i32], mut vel: [blender.manta.Vec3], force: [blender.manta.Vec3]) {
     let s = r.size
@@ -375,16 +382,16 @@ pub fn add_if_lower(r: blender.manta.Range, flags: [i32], mut vel: [blender.mant
                     continue
                 }
                 let is_fluid = flag & blender.manta.FLUID != 0
-                let f = force[at]
+                let f = other_force(vel, force, at)
                 let v = vel[at]
                 if is_pushed(is_fluid, flags[at - 1]) {
-                    v.x = pushed_up_to(v.x, force[at - 1].x, f.x)
+                    v.x = pushed_up_to(v.x, other_force(vel, force, at - 1).x, f.x)
                 }
                 if is_pushed(is_fluid, flags[at - row]) {
-                    v.y = pushed_up_to(v.y, force[at - row].y, f.y)
+                    v.y = pushed_up_to(v.y, other_force(vel, force, at - row).y, f.y)
                 }
                 if s.is_3d() && is_pushed(is_fluid, flags[at - slab]) {
-                    v.z = pushed_up_to(v.z, force[at - slab].z, f.z)
+                    v.z = pushed_up_to(v.z, other_force(vel, force, at - slab).z, f.z)
                 }
                 vel[at] = v
             }
