@@ -5,6 +5,8 @@
 // port-of: source/blender/modifiers/intern/MOD_screw.cc@27fa0611514a7ef1aeed7369842f04ed9827d5d8
 // port-uses: source/blender/blenlib/intern/math_matrix_c.cc@3fc9daf0844fdfb52e5f853a1768f5558259bb02
 // port-uses: source/blender/blenlib/intern/math_rotation_c.cc@a1d3a91ed0b77bc40fbcc32f6e95ecd7eec4f7d7
+// port-uses: source/blender/blenlib/intern/math_geom.cc@18e763eadcaa9fb8e9cdccab7c145f61647707d0
+// port-uses: source/blender/blenlib/intern/math_geom_inline.cc@25f4363c4923c080ed957f174b2d03ccc9528733
 
 // The C++ side owns the meshes and copies custom data.
 //

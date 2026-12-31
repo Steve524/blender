@@ -5,6 +5,7 @@
 // port-of: source/blender/modifiers/intern/MOD_surfacedeform.cc@3b7a2ad7055c9e7380e6df8824e5aec09220d107
 // port-uses: source/blender/blenlib/intern/math_geom.cc@18e763eadcaa9fb8e9cdccab7c145f61647707d0
 // port-uses: source/blender/makesdna/DNA_modifier_types.h@d97b2a2b7bd5a0ab84f6529bd580ce2687602295
+// port-uses: source/blender/blenlib/intern/math_vector.cc@e9e556092168708ac542509aa097be61785fc2a5
 
 // Binding finds the target faces around each vertex, and how much each one counts. Deforming puts
 // the vertex back at the same place relative to those faces.
