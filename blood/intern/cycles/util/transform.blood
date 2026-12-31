@@ -2,7 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// port-of: intern/cycles/util/transform.h@881c2c3837ae4ef3b6182b82a8b61bed4d4728e6
+// port-of: intern/cycles/util/transform.cpp@fb1903945d06f3907bf41c13e5f7c71d806e03b2
+// port-uses: intern/cycles/util/transform.h@881c2c3837ae4ef3b6182b82a8b61bed4d4728e6
+// port-uses: intern/cycles/util/math_float3.h@2bd25a95cbd83377b9f7b64a437cba41433369c0
 
 /// Cycles' affine transforms.
 namespace cycles.transform
@@ -56,4 +58,149 @@ pub fn Columns.point(t: Columns, p: simd<f32, 4>) -> simd<f32, 4> {
     let r = std.simd.f32x4.add(std.simd.f32x4.mul(z, t.z), t.w)
     r = std.simd.f32x4.add(std.simd.f32x4.mul(y, t.y), r)
     std.simd.f32x4.add(std.simd.f32x4.mul(x, t.x), r)
+}
+
+/// Rotation as a quaternion, translation and scale with shear. Used for motion blur.
+@repr(C)
+@derive(Copy)
+pub struct Decomposed {
+    x: cycles.boundbox.V4
+    y: cycles.boundbox.V4
+    z: cycles.boundbox.V4
+    w: cycles.boundbox.V4
+}
+
+/// The same as `dpps` for three lanes, which adds zero instead of the last one.
+@inline(always)
+fn dot(a: simd<f32, 4>, b: simd<f32, 4>) -> f32 {
+    let p = std.simd.f32x4.to_array(std.simd.f32x4.mul(a, b))
+    (p[0] + p[1]) + (p[2] + 0.0)
+}
+
+@inline(always)
+fn length(a: simd<f32, 4>) -> f32 { dot(a, a).sqrt() }
+
+@inline(always)
+fn scaled(a: simd<f32, 4>, f: f32) -> simd<f32, 4> { std.simd.f32x4.mul(std.simd.f32x4.splat(f), a) }
+
+@inline(always)
+fn safe_divide(a: simd<f32, 4>, f: f32) -> simd<f32, 4> {
+    if f != 0.0 { std.simd.f32x4.div(a, std.simd.f32x4.splat(f)) } else { std.simd.f32x4.splat(0.0) }
+}
+
+/// `m` has the rows of the rotation.
+fn to_quaternion(m: [[f32; 3]; 3]) -> cycles.boundbox.V4 {
+    let trace = (m[0][0] + m[1][1] + m[2][2]).to_f64()
+    if trace > 0.0 {
+        let s = (trace + 1.0).sqrt()
+        let w = (s * 0.5).to_f32()
+        s = 0.5 / s
+        return cycles.boundbox.V4 {
+            x: ((m[2][1] - m[1][2]).to_f64() * s).to_f32()
+            y: ((m[0][2] - m[2][0]).to_f64() * s).to_f32()
+            z: ((m[1][0] - m[0][1]).to_f64() * s).to_f32()
+            w
+        }
+    }
+    let i: u64 = 0
+    if m[1][1] > m[i][i] {
+        i = 1
+    }
+    if m[2][2] > m[i][i] {
+        i = 2
+    }
+    let j = (i + 1) % 3
+    let k = (j + 1) % 3
+    let s = ((m[i][i] - (m[j][j] + m[k][k])).to_f64() + 1.0).sqrt()
+    let q: [f32; 3] = [0.0, 0.0, 0.0]
+    q[i] = (s * 0.5).to_f32()
+    if s != 0.0 {
+        s = 0.5 / s
+    }
+    q[j] = ((m[j][i] + m[i][j]).to_f64() * s).to_f32()
+    q[k] = ((m[k][i] + m[i][k]).to_f64() * s).to_f32()
+    cycles.boundbox.V4 { x: q[0], y: q[1], z: q[2], w: ((m[k][j] - m[j][k]).to_f64() * s).to_f32() }
+}
+
+fn decompose(t: Transform) -> Decomposed {
+    let columns = t.columns()
+    let x = columns.x
+    let y = columns.y
+    let z = columns.z
+
+    // Extract scale and shear first.
+    let scale_x = length(x)
+    x = safe_divide(x, scale_x)
+    let shear_z = dot(x, y)
+    y = std.simd.f32x4.sub(y, scaled(x, shear_z))
+    let scale_y = length(y)
+    y = safe_divide(y, scale_y)
+    let shear_y = dot(x, z)
+    z = std.simd.f32x4.sub(z, scaled(x, shear_y))
+    let shear_x = dot(y, z)
+    z = std.simd.f32x4.sub(z, scaled(y, shear_x))
+    let scale_z = length(z)
+    z = safe_divide(z, scale_z)
+
+    let a = std.simd.f32x4.to_array(x)
+    let b = std.simd.f32x4.to_array(y)
+    let c = std.simd.f32x4.to_array(z)
+    let m: [[f32; 3]; 3] = [[a[0], b[0], c[0]], [a[1], b[1], c[1]], [a[2], b[2], c[2]]]
+    let volume = (a[1] * b[2] - a[2] * b[1]) * c[0] + (a[2] * b[0] - a[0] * b[2]) * c[1] + (a[0] * b[1] - a[1] * b[0]) * c[2]
+    if volume < 0.0 {
+        // Negative scale.
+        scale_x = -scale_x
+        scale_y = -scale_y
+        scale_z = -scale_z
+        for i in 0..3 {
+            for j in 0..3 {
+                m[i][j] = 0.0 - m[i][j]
+            }
+        }
+    }
+    Decomposed {
+        x: to_quaternion(m)
+        y: cycles.boundbox.V4 { x: t.x.w, y: t.y.w, z: t.z.w, w: scale_x }
+        z: cycles.boundbox.V4 { x: shear_z, y: shear_y, z: 0.0, w: scale_y }
+        w: cycles.boundbox.V4 { x: shear_x, y: 0.0, z: 0.0, w: scale_z }
+    }
+}
+
+@export("bld_transform_to_quat")
+pub fn export_to_quat(t: Transform, mut quaternion: cycles.boundbox.V4) {
+    quaternion = to_quaternion([[t.x.x, t.x.y, t.x.z], [t.y.x, t.y.y, t.y.z], [t.z.x, t.z.y, t.z.z]])
+}
+
+@export("bld_transform_motion_decompose")
+pub fn export_motion_decompose(motion: [Transform], mut decomposed: [Decomposed]) {
+    // Decompose and correct rotation.
+    for i in 0..motion.len() {
+        let d = decompose(motion[i])
+        if i > 0 {
+            // Ensure rotation around shortest angle, negated quaternions are the same but this means we
+            // don't have to do the check in `quat_interpolate`.
+            let a = decomposed[i - 1].x
+            if (a.x * d.x.x + a.y * d.x.y) + (a.z * d.x.z + a.w * d.x.w) < 0.0 {
+                d.x = cycles.boundbox.V4 { x: -d.x.x, y: -d.x.y, z: -d.x.z, w: -d.x.w }
+            }
+        }
+        decomposed[i] = d
+    }
+
+    // Copy rotation to decomposed transform where scale is degenerate. This avoids weird object rotation
+    // interpolation when the scale goes to 0 for a time step.
+    //
+    // Note that this is very simple and naive implementation, which only deals with degenerated scale
+    // happening only on one frame. It is possible to improve it further by interpolating rotation into s
+    // degenerated range using rotation from time-steps from adjacent non-degenerated time steps.
+    for i in 0..motion.len() {
+        let d = decomposed[i]
+        if d.y.w == 0.0 && d.z.w == 0.0 && d.w.w == 0.0 {
+            if i > 0 {
+                decomposed[i].x = decomposed[i - 1].x
+            } else if i + 1 < motion.len() {
+                decomposed[i].x = decomposed[i + 1].x
+            }
+        }
+    }
 }
