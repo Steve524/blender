@@ -5,6 +5,7 @@
 // port-of: source/blender/blenkernel/intern/collision.cc@05afdf4c5c3b6faa64bbf37e49d0486bb0e724ef
 // port-uses: source/blender/blenkernel/BKE_collision.h@c32f78370e03418eadb9bdc1c4436b786e614e89
 // port-uses: source/blender/blenkernel/BKE_cloth.hh@f20263c225ecf104565d403a6973f795fbf547de
+// port-uses: source/blender/blenlib/BLI_kdopbvh.hh@1159f94389813213c27c5b2a7f35c4ed537e2d90
 
 // Collisions of cloth and hair, with other objects and with itself.
 //
