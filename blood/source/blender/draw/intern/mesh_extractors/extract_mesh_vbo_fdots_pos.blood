@@ -1,0 +1,37 @@
+// SPDX-FileCopyrightText: 2021 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/draw/intern/mesh_extractors/extract_mesh_vbo_fdots_pos.cc@a1e5c99d6d557a57838a4e73cd547f49e57e6ba8
+// port-uses: source/blender/blenkernel/intern/mesh_evaluate.cc@fda264fbdefa030e9e524f980e269b6cdab9f431
+// port-uses: source/blender/blenlib/intern/math_vector.cc@e9e556092168708ac542509aa097be61785fc2a5
+
+/// The centers of faces.
+namespace blender.extract_fdots_pos
+
+@inline(always)
+fn center(positions: [blender.geom.V3], face: [i32]) -> blender.geom.V3 {
+    let len = face.len()
+    if len == 3 || len == 4 {
+        // Upstream divides here, but multiplies below.
+        let sum = positions[face[0].to_u64()].add(positions[face[1].to_u64()]).add(positions[face[2].to_u64()])
+        if len == 4 {
+            sum = sum.add(positions[face[3].to_u64()])
+        }
+        let n = len.to_f32()
+        return blender.geom.v3(sum.x / n, sum.y / n, sum.z / n)
+    }
+    let weight = 1.0 / len.to_f32()
+    let sum = blender.geom.ZERO
+    for v in face {
+        sum = sum.add(positions[v.to_u64()].scale(weight))
+    }
+    sum
+}
+
+@export("bld_extract_mesh_vbo_fdots_pos_centers")
+pub fn export_centers(positions: [blender.geom.V3], face_offsets: [i32], corner_verts: [i32], mut out: [blender.geom.V3]) {
+    for i in 0..out.len() {
+        out[i] = center(positions, blender.mesh_evaluate.face_at(face_offsets, corner_verts, i))
+    }
+}

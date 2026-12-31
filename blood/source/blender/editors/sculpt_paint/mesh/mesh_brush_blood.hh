@@ -15,6 +15,7 @@
 #include "DNA_scene_types.h"
 
 #include "BKE_brush.hh"
+#include "BKE_kelvinlet.h"
 #include "BKE_mesh.hh"
 #include "BKE_object_types.hh"
 #include "BKE_paint.hh"
@@ -99,6 +100,17 @@ inline blender_sculpt_Limits limits_get(const Sculpt &sd, const StrokeCache &cac
     }
   }
   return result;
+}
+
+inline blender_kelvinlet_Params to_blood(const KelvinletParams &params)
+{
+  return {params.a,
+          params.b,
+          params.c,
+          params.f,
+          params.radius_scaled[0],
+          params.radius_scaled[1],
+          params.radius_scaled[2]};
 }
 
 struct LocalData {
@@ -361,33 +373,15 @@ inline void deform_nodes(const Depsgraph &depsgraph,
 }
 
 /**
- * For brushes where the falloff is relative to where the stroke started. The translations come
- * from `fn(positions, orig_positions, orig_normals, tls)`, with the current positions for limits.
+ * For brushes that use where the vertices were at the start of the stroke. Runs
+ * `fn(node, positions, orig_positions, orig_normals, tls)`, with the positions for limits.
  */
 template<typename Fn>
-inline void deform_nodes_from_original(const Depsgraph &depsgraph,
-                                       const Brush &brush,
-                                       const blender_sculpt_Falloff &falloff,
+inline void foreach_node_with_original(const Depsgraph &depsgraph,
                                        Object &object,
                                        const IndexMask &node_mask,
                                        const Fn &fn)
 {
-  const auto calc_node = [&](auto &node,
-                             const Span<float3> positions,
-                             const Span<float3> orig_positions,
-                             const Span<float3> orig_normals,
-                             LocalData &tls) {
-    calc_factors(depsgraph,
-                 object,
-                 brush,
-                 falloff,
-                 orig_positions,
-                 orig_positions,
-                 {orig_normals, {}},
-                 node,
-                 tls);
-    fn(positions, orig_positions, orig_normals, tls);
-  };
   foreach_node(
       depsgraph,
       object,
@@ -397,12 +391,12 @@ inline void deform_nodes_from_original(const Depsgraph &depsgraph,
           const MeshAttributeData & /*attribute_data*/,
           LocalData &tls) {
         const OrigPositionData orig_data = orig_position_data_get_mesh(object, node);
-        calc_node(node, tls.positions, orig_data.positions, orig_data.normals, tls);
+        fn(node, tls.positions.as_span(), orig_data.positions, orig_data.normals, tls);
       },
       /* Only meshes use the current positions for limits. */
       [&](bke::pbvh::GridsNode &node, const NodeNormals & /*normals*/, LocalData &tls) {
         const OrigPositionData orig_data = orig_position_data_get_grids(object, node);
-        calc_node(node, orig_data.positions, orig_data.positions, orig_data.normals, tls);
+        fn(node, orig_data.positions, orig_data.positions, orig_data.normals, tls);
       },
       [&](bke::pbvh::BMeshNode &node, const NodeNormals & /*normals*/, LocalData &tls) {
         const Set<BMVert *, 0> &verts = BKE_pbvh_bmesh_node_unique_verts(&node);
@@ -410,8 +404,65 @@ inline void deform_nodes_from_original(const Depsgraph &depsgraph,
         tls.orig_normals.resize(verts.size());
         orig_position_data_gather_bmesh(
             *object.runtime->sculpt_session->bm_log, verts, tls.orig_positions, tls.orig_normals);
-        calc_node(node, tls.orig_positions, tls.orig_positions, tls.orig_normals, tls);
+        fn(node,
+           tls.orig_positions.as_span(),
+           tls.orig_positions.as_span(),
+           tls.orig_normals.as_span(),
+           tls);
       });
+}
+
+/**
+ * For brushes where the falloff is relative to where the stroke started. The translations come
+ * from `fn(positions, orig_positions, orig_normals, tls)`, with the positions for limits.
+ */
+template<typename Fn>
+inline void deform_nodes_from_original(const Depsgraph &depsgraph,
+                                       const Brush &brush,
+                                       const blender_sculpt_Falloff &falloff,
+                                       Object &object,
+                                       const IndexMask &node_mask,
+                                       const Fn &fn)
+{
+  foreach_node_with_original(depsgraph,
+                             object,
+                             node_mask,
+                             [&](auto &node,
+                                 const Span<float3> positions,
+                                 const Span<float3> orig_positions,
+                                 const Span<float3> orig_normals,
+                                 LocalData &tls) {
+                               calc_factors(depsgraph,
+                                            object,
+                                            brush,
+                                            falloff,
+                                            orig_positions,
+                                            orig_positions,
+                                            {orig_normals, {}},
+                                            node,
+                                            tls);
+                               fn(positions, orig_positions, orig_normals, tls);
+                             });
+}
+
+/** Like the above, for brushes that only use the current positions. Runs `fn(node, normals, tls)`.
+ */
+template<typename Fn>
+inline void foreach_node_current(const Depsgraph &depsgraph,
+                                 Object &object,
+                                 const IndexMask &node_mask,
+                                 const Fn &fn)
+{
+  foreach_node(
+      depsgraph,
+      object,
+      node_mask,
+      [&](bke::pbvh::MeshNode &node,
+          const NodeNormals &normals,
+          const MeshAttributeData & /*attribute_data*/,
+          LocalData &tls) { fn(node, normals, tls); },
+      fn,
+      fn);
 }
 
 }  // namespace blender::ed::sculpt_paint::blood

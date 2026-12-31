@@ -1,0 +1,52 @@
+// SPDX-FileCopyrightText: 2024 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/editors/sculpt_paint/mesh/brushes/topology_slide.cc@7fa15761b1d2f8ded10bf5f68470dfbd9e3c1f9f
+// port-uses: source/blender/editors/sculpt_paint/mesh/sculpt.cc@09097240a2bfeed3c45fbc1997541c9067569cf2
+// port-uses: source/blender/makesdna/DNA_brush_enums.h@fb7b8f76b720b3e7f507ad5a6ef966734ef236c7
+
+/// Slides vertices along the surface.
+namespace blender.sculpt_topology_slide
+
+// `eBrushSlideDeformType`
+const DRAG: i32 = 0
+const PINCH: i32 = 1
+
+/// Moves along the edges that go in the direction of the brush. The neighbors of vertex `i` start at
+/// `offsets[i]`, and are indices of `src`. `limit_positions` are only for the limits.
+@export("bld_topology_slide_translations")
+pub fn export_translations(
+    kind: i32,
+    location: blender.geom.V3,
+    last_location: blender.geom.V3,
+    strength: f32,
+    limits: blender.sculpt.Limits,
+    limit_positions: [blender.geom.V3],
+    positions: [blender.geom.V3],
+    src: [blender.geom.V3],
+    offsets: [u32],
+    neighbors: [u32],
+    factors: [f32],
+    mut translations: [blender.geom.V3]
+) {
+    let drag = blender.sculpt.direction(location.sub(last_location))
+    for i in 0..translations.len() {
+        let p = positions[i]
+        let dir = match kind {
+            DRAG => drag,
+            PINCH => blender.sculpt.direction(location.sub(p)),
+            _ => blender.sculpt.direction(p.sub(location)),
+        }
+        let sum = blender.geom.ZERO
+        for n in neighbors[offsets[i].to_u64()..offsets[i + 1].to_u64()] {
+            let to_neighbor = src[n.to_u64()].sub(p)
+            let neighbor_dir = blender.sculpt.direction(to_neighbor)
+            if dir.dot(neighbor_dir) > 0.0 {
+                sum = sum.add(neighbor_dir.scale(dir.dot(to_neighbor)))
+            }
+        }
+        translations[i] = sum.scale(factors[i] * strength)
+    }
+    blender.sculpt.limit(limits, limit_positions, mut translations)
+}

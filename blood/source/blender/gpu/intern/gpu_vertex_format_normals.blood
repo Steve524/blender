@@ -1,0 +1,42 @@
+// SPDX-FileCopyrightText: 2025 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/gpu/intern/gpu_vertex_format_normals.cc@0e713768f016e4b28678ab421fdd3b12fbec27cc
+// port-uses: source/blender/gpu/GPU_attribute_convert.hh@6c549639808429a0a5697a4e1b9464d4d6c943d5
+// port-uses: source/blender/blenlib/BLI_normalized_int_types.hh@c5bd961d276d6f44d15b7117022b427c821c011d
+
+/// Packs normals for the GPU.
+namespace blender.gpu_normals
+
+@inline(always)
+fn component_10(f: f32) -> u32 {
+    let v = f * 511.0
+    let clamped = if v < -511.0 { -511.0 } else if 511.0 < v { 511.0 } else { v }
+    clamped.to_i32().to_u32() & 0x3ff
+}
+
+/// `int1010102_norm`: 10 bits for each component, and two bits that are zero.
+@inline(always)
+pub fn pack_10(n: blender.geom.V3) -> u32 { component_10(n.x) | component_10(n.y) << 10 | component_10(n.z) << 20 }
+
+@inline(always)
+fn component_16(f: f32) -> u64 { (f * 32767.0).to_i32().to_u64() & 0xffff }
+
+/// `short4`: 16 bits for each component, and 16 bits that are zero.
+@inline(always)
+pub fn pack_16(n: blender.geom.V3) -> u64 { component_16(n.x) | component_16(n.y) << 16 | component_16(n.z) << 32 }
+
+@export("bld_gpu_vertex_format_normals_10")
+pub fn export_10(src: [blender.geom.V3], mut dst: [u32]) {
+    for i in 0..dst.len() {
+        dst[i] = pack_10(src[i])
+    }
+}
+
+@export("bld_gpu_vertex_format_normals_16")
+pub fn export_16(src: [blender.geom.V3], mut dst: [u64]) {
+    for i in 0..dst.len() {
+        dst[i] = pack_16(src[i])
+    }
+}

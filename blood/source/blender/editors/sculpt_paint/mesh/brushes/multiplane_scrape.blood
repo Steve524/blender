@@ -1,0 +1,106 @@
+// SPDX-FileCopyrightText: 2024 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/editors/sculpt_paint/mesh/brushes/multiplane_scrape.cc@5d843c854a5c17c52dd8aa2267ca1fd8e59c212e
+// port-uses: source/blender/editors/sculpt_paint/mesh/sculpt.cc@09097240a2bfeed3c45fbc1997541c9067569cf2
+
+/// Scrapes with two planes at once, one at each side of the stroke.
+namespace blender.sculpt_multiplane_scrape
+
+/// The points where `dot(normal, p) + w` is zero.
+@repr(C)
+@derive(Copy)
+pub struct Plane {
+    normal: blender.geom.V3
+    w: f32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Settings {
+    /// To the space of the brush, where the planes meet at the Y axis.
+    mat: blender.sculpt.M4
+    right: Plane
+    left: Plane
+    radius: f32
+    /// Whether to only move what is above the planes.
+    only_above: bool
+}
+
+@inline(always)
+fn plane_at(s: Settings, local_x: f32) -> Plane { if local_x <= 0.0 { s.left } else { s.right } }
+
+/// Scales the factors by the falloff, which is not round.
+@export("bld_multiplane_scrape_factors")
+pub fn export_factors(s: Settings, falloff: blender.sculpt.Falloff, positions: [blender.geom.V3], mut factors: [f32], mut distances: [f32]) {
+    // The round distances only decide what is outside.
+    blender.sculpt.round_distances(falloff, positions, mut distances)
+    for i in 0..factors.len() {
+        let p = positions[i]
+        let local = s.mat.transform(p)
+        let plane = plane_at(s, local.x)
+        if distances[i] >= s.radius || (s.only_above && p.dot(plane.normal) + plane.w <= 0.0) {
+            factors[i] = 0.0
+        }
+        // Longer along the stroke, to avoid artifacts when it is curved.
+        distances[i] = blender.geom.v3(local.x, local.y * 2.0, local.z).length()
+    }
+    blender.sculpt.falloff(falloff, s.radius, mut distances, mut factors)
+}
+
+/// Vertices that would move further than `trim_sq`, squared, don't move at all.
+@export("bld_multiplane_scrape_translations")
+pub fn export_translations(
+    s: Settings,
+    strength: f32,
+    use_trim: bool,
+    trim_sq: f32,
+    limits: blender.sculpt.Limits,
+    positions: [blender.geom.V3],
+    factors: [f32],
+    mut translations: [blender.geom.V3]
+) {
+    for i in 0..translations.len() {
+        let p = positions[i]
+        let plane = plane_at(s, s.mat.transform(p).x)
+        let t = blender.sculpt.project(p, plane.normal, plane.w).sub(p)
+        let factor = if use_trim && t.dot(t) > trim_sq { 0.0 } else { factors[i] }
+        translations[i] = t.scale(factor * strength)
+    }
+    blender.sculpt.limit(limits, positions, mut translations)
+}
+
+/// `ScrapeSampleData`: sums for the right side and the left one.
+@repr(C)
+@derive(Copy)
+pub struct Sample {
+    right_position: blender.geom.V3
+    left_position: blender.geom.V3
+    right_normal: blender.geom.V3
+    left_normal: blender.geom.V3
+    right_count: i32
+    left_count: i32
+}
+
+/// `normal_verts` are for the normals, when there are more of them.
+@export("bld_multiplane_scrape_sample")
+pub fn export_sample(mat: blender.sculpt.M4, positions: [blender.geom.V3], normals: [blender.geom.V3], normal_verts: [u32], factors: [f32], mut sample: Sample) {
+    let sum = sample
+    for i in 0..factors.len() {
+        if factors[i] <= 0.0 {
+            continue
+        }
+        let normal = normals[if normal_verts.is_empty() { i } else { normal_verts[i].to_u64() }].scale(factors[i])
+        if mat.transform(positions[i]).x <= 0.0 {
+            sum.left_position = sum.left_position.add(positions[i])
+            sum.left_normal = sum.left_normal.add(normal)
+            sum.left_count += 1
+        } else {
+            sum.right_position = sum.right_position.add(positions[i])
+            sum.right_normal = sum.right_normal.add(normal)
+            sum.right_count += 1
+        }
+    }
+    sample = sum
+}
