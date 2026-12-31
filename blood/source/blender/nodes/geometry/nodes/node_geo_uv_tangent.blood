@@ -1,0 +1,95 @@
+// SPDX-FileCopyrightText: 2025 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/nodes/geometry/nodes/node_geo_uv_tangent.cc@8513f12203a2316d7b9c5e76ff5b18716fb4a5f5
+
+// Tangents that follow the U direction of a UV map, mixed between the triangles around each vertex.
+
+namespace blender.nodes.uv_tangent
+
+priv fn triangle_tangent(points: [blender.vec3.V3; 3], uvs: [blender.vec3.V3; 3]) -> blender.vec3.V3 {
+    let a = points[1].sub(points[0])
+    let b = points[2].sub(points[0])
+    let s1 = uvs[1].x - uvs[0].x
+    let s2 = uvs[2].x - uvs[0].x
+    let t1 = uvs[1].y - uvs[0].y
+    let t2 = uvs[2].y - uvs[0].y
+    let area = s1 * t2 - s2 * t1
+    let r = if area == 0.0 { 0.0 } else { 1.0 / area }
+    a.scale(t2).sub(b.scale(t1)).scale(r)
+}
+
+/// `math::normalize`, which rounds differently than `normalize_v3`.
+@inline
+priv fn normalize(v: blender.vec3.V3) -> blender.vec3.V3 {
+    let d = v.dot(v)
+    if d > 1.0e-35 {
+        let length = d.sqrt()
+        return blender.vec3.V3 { x: v.x / length, y: v.y / length, z: v.z / length }
+    }
+    blender.vec3.ZERO
+}
+
+/// Corners of a vertex with the same UV.
+@derive(Copy)
+priv struct Shared {
+    u: f32
+    v: f32
+    sum: blender.vec3.V3
+}
+
+
+// -----------------------------------------------------------------------------
+// C++ interface.
+
+/// Sets the corners of each triangle to its tangent.
+@export("bld_uv_tangent_triangles")
+pub fn c_triangles(points: [blender.vec3.V3], corner_verts: [i32], tris: [[i32; 3]], uvs: [blender.vec3.V3], mut tangents: [blender.vec3.V3]) {
+    for tri in tris {
+        let a = tri[0].to_u64()
+        let b = tri[1].to_u64()
+        let c = tri[2].to_u64()
+        let tangent = triangle_tangent(
+            [points[corner_verts[a].to_u64()], points[corner_verts[b].to_u64()], points[corner_verts[c].to_u64()]],
+            [uvs[a], uvs[b], uvs[c]]
+        )
+        tangents[a] = tangent
+        tangents[b] = tangent
+        tangents[c] = tangent
+    }
+}
+
+/// Mixes the tangents of the corners around each vertex that share a UV. `offsets` has where the corners of each vertex
+/// start in `vert_corners`, and where the last ones end.
+@export("bld_uv_tangent_mix")
+pub fn c_mix(offsets: [i32], vert_corners: [i32], uvs: [blender.vec3.V3], mut tangents: [blender.vec3.V3]) {
+    let shared: Vec<Shared> = Vec.with_capacity(16)
+    // Which of them every corner is in.
+    let indices: Vec<u64> = Vec.with_capacity(16)
+    for vert in 0..offsets.len() - 1 {
+        let corners = vert_corners[offsets[vert].to_u64()..offsets[vert + 1].to_u64()]
+        shared.clear()
+        indices.clear()
+        for corner in corners {
+            let uv = uvs[corner.to_u64()]
+            let tangent = tangents[corner.to_u64()]
+            let at: u64 = 0
+            while at < shared.len() && !((uv.x - shared[at].u).abs() + (uv.y - shared[at].v).abs() < 0.00001) {
+                at += 1
+            }
+            if at == shared.len() {
+                shared.push(Shared { u: uv.x, v: uv.y, sum: tangent })
+            } else {
+                shared[at].sum = shared[at].sum.add(tangent)
+            }
+            indices.push(at)
+        }
+        for i in 0..shared.len() {
+            shared[i].sum = normalize(shared[i].sum)
+        }
+        for i in 0..corners.len() {
+            tangents[corners[i].to_u64()] = shared[indices[i]].sum
+        }
+    }
+}

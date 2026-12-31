@@ -1,0 +1,175 @@
+// SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenkernel/intern/curve_deform.cc@accf13de3be1040d7805c61324e2185cf2e3102a
+// port-uses: source/blender/blenlib/intern/math_rotation_c.cc@a1d3a91ed0b77bc40fbcc32f6e95ecd7eec4f7d7
+
+// Deforms points along a curve.
+
+namespace blender.curve_deform
+
+@repr(C)
+@derive(Copy)
+pub struct Deform {
+    /// From the deformed object to the curve, and back.
+    curve_space: blender.vec3.M4
+    object_space: blender.vec3.M4
+    min: blender.vec3.V3
+    max: blender.vec3.V3
+    /// Length of the curve. Not used with `use_stretch`.
+    path_length: f32
+    /// 0 to 2 are the positive axes, 3 to 5 the negative ones.
+    axis: i32
+    /// Fit the bounds to the whole curve.
+    use_stretch: i32
+    use_radius: i32
+    vertex_group: i32
+    invert_vertex_group: i32
+}
+
+/// A point on the curve.
+@repr(C)
+@derive(Copy)
+pub struct PathPoint {
+    location: blender.vec3.V3
+    radius: f32
+    rotation: blender.rotation.Quat
+}
+
+/// `quat_apply_track`, with the same up axis as upstream passes to it.
+@inline
+priv fn apply_track(q: blender.rotation.Quat, axis: i32) -> blender.rotation.Quat {
+    let s: f32 = 0.70710678118654752440
+    let quat = blender.rotation.Quat { w: 0.0, x: s, y: s, z: 0.0 }
+    match axis {
+        0 => { quat = blender.rotation.Quat { w: s, x: 0.0, y: -s, z: 0.0 } }
+        1 => { quat = blender.rotation.Quat { w: 0.5, x: 0.5, y: 0.5, z: 0.5 } }
+        2 => { quat = blender.rotation.Quat { w: s, x: 0.0, y: 0.0, z: s } }
+        3 => { quat = blender.rotation.Quat { w: s, x: 0.0, y: s, z: 0.0 } }
+        4 => { quat = blender.rotation.Quat { w: 0.5, x: -0.5, y: -0.5, z: 0.5 } }
+        _ => {}
+    }
+    let result = q.mul(quat)
+    match axis {
+        2 => result.mul(blender.rotation.Quat { w: s, x: 0.0, y: 0.0, z: -s }),
+        3 => result.mul(blender.rotation.Quat { w: s, x: -s, y: 0.0, z: 0.0 }),
+        _ => result,
+    }
+}
+
+/// The offset from the curve: `vec_apply_track`, without what's along the axis.
+@inline
+priv fn offset_from_curve(co: blender.vec3.V3, axis: i32) -> blender.vec3.V3 {
+    match axis {
+        0 => blender.vec3.V3 { x: 0.0, y: co.z, z: -co.y },
+        1 => blender.vec3.V3 { x: co.x, y: 0.0, z: co.z },
+        2 => blender.vec3.V3 { x: co.x, y: co.y, z: 0.0 },
+        3 => blender.vec3.V3 { x: 0.0, y: co.z, z: -co.y },
+        4 => blender.vec3.V3 { x: -co.z, y: 0.0, z: co.x },
+        _ => blender.vec3.V3 { x: -co.x, y: -co.y, z: 0.0 },
+    }
+}
+
+/// `normalize_qt`
+@inline
+priv fn normalize(q: blender.rotation.Quat) -> blender.rotation.Quat {
+    let length = (q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z).sqrt()
+    if length == 0.0 {
+        return blender.rotation.Quat { w: 0.0, x: 1.0, y: 0.0, z: 0.0 }
+    }
+    let f = 1.0 / length
+    blender.rotation.Quat { w: q.w * f, x: q.x * f, y: q.y * f, z: q.z * f }
+}
+
+@inline(always)
+priv fn component(v: blender.vec3.V3, axis: i32) -> f32 {
+    match axis % 3 {
+        0 => v.x,
+        1 => v.y,
+        _ => v.z,
+    }
+}
+
+// -----------------------------------------------------------------------------
+// C++ interface. Points with a weight of 0 are not deformed. `weights` is empty when all points are.
+
+@export("bld_curve_deform_weights")
+pub fn c_weights(deform: Deform, verts: [blender.deform_weights.Vert], mut weights: [f32]) {
+    let group = deform.vertex_group
+    let invert = deform.invert_vertex_group != 0
+    provide { std.Unsafe } {
+        for i in 0..verts.len() {
+            let weight = verts[i].find(group)
+            weights[i] = if invert { 1.0 - weight } else { weight }
+        }
+    }
+}
+
+/// Moves the points to the space of the curve, and grows the bounds if `use_bounds` is set.
+@export("bld_curve_deform_to_curve_space")
+pub fn c_to_curve_space(mut deform: Deform, use_bounds: i32, weights: [f32], mut points: [blender.vec3.V3]) {
+    let m = deform.curve_space
+    let min = deform.min
+    let max = deform.max
+    let all = weights.len() == 0
+    for i in 0..points.len() {
+        if all || weights[i] > 0.0 {
+            let p = m.point(points[i])
+            points[i] = p
+            min = min.min(p)
+            max = max.max(p)
+        }
+    }
+    if use_bounds != 0 {
+        deform.min = min
+        deform.max = max
+    }
+}
+
+/// Where each point is along the curve, from 0 to 1.
+@export("bld_curve_deform_factors")
+pub fn c_factors(deform: Deform, points: [blender.vec3.V3], mut factors: [f32]) {
+    let axis = deform.axis
+    let min = component(deform.min, axis)
+    let max = component(deform.max, axis)
+    let length = if deform.use_stretch != 0 { max - min } else { deform.path_length }
+    if !(length > std.f32.EPSILON) {
+        for factor in mut factors {
+            factor = 0.0
+        }
+        return
+    }
+    for i in 0..points.len() {
+        let x = component(points[i], axis)
+        factors[i] = if axis > 2 { -(x - max) / length } else { (x - min) / length }
+    }
+}
+
+/// Moves the points to the curve, and back to the space of the object. Those that are not `valid` are only
+/// moved back.
+@export("bld_curve_deform_apply")
+pub fn c_apply(deform: Deform, path: [PathPoint], valid: [u8], weights: [f32], mut points: [blender.vec3.V3]) {
+    let m = deform.object_space
+    let axis = deform.axis
+    let use_radius = deform.use_radius != 0
+    let all = weights.len() == 0
+    for i in 0..points.len() {
+        if !all && !(weights[i] > 0.0) {
+            continue
+        }
+        let co = points[i]
+        let moved = co
+        if valid[i] != 0 {
+            let offset = offset_from_curve(co, axis)
+            if use_radius {
+                offset = offset.scale(path[i].radius)
+            }
+            moved = normalize(apply_track(path[i].rotation, axis)).rotate(offset).add(path[i].location)
+        }
+        if !all {
+            moved = co.interp(moved, weights[i])
+        }
+        points[i] = m.point(moved)
+    }
+}
