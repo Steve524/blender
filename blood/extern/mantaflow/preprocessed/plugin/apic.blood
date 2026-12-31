@@ -41,12 +41,17 @@ fn is_inside(s: blender.manta.Size, p: blender.manta.Vec3, border: f32) -> bool 
         && (if s.is_3d() { p.z >= border && p.z < s.z.to_f32() - border } else { p.z >= 0.0 && p.z < 1.0 })
 }
 
+/// Returns false if the first cell is not in the grid. That needs a border below 0. Like C++, the caller then leaves
+/// out the other axes.
 @inline(always)
 fn add_axis<A: blender.manta.Axis>(
     s: blender.manta.Size, mut weights: [blender.manta.Vec3], mut vel: [blender.manta.Vec3], x: Pair, y: Pair, z: Pair
     p: blender.manta.Vec3, v: blender.manta.Vec3, change: blender.manta.Vec3
-) {
+) -> bool {
     let first = s.index(x.i, y.i, z.i)
+    if first >= vel.len() {
+        return false
+    }
     let row = s.x.to_u64()
     let slab = s.stride_z.to_u64()
     for i in 0..2 {
@@ -63,6 +68,7 @@ fn add_axis<A: blender.manta.Axis>(
             }
         }
     }
+    true
 }
 
 /// Adds the velocity of all particles to a MAC grid. Returns how many are not in the grid.
@@ -86,10 +92,10 @@ pub fn particles_to_mac(
         let x = Pair.centers(p.x)
         let y = Pair.centers(p.y)
         let z = Pair.centers(p.z)
-        add_axis<blender.manta.X>(s, mut weights, mut vel, Pair.faces(p.x), y, z, p, v, change_x[n])
-        add_axis<blender.manta.Y>(s, mut weights, mut vel, x, Pair.faces(p.y), z, p, v, change_y[n])
-        if s.is_3d() {
-            add_axis<blender.manta.Z>(s, mut weights, mut vel, x, y, Pair.faces(p.z), p, v, change_z[n])
+        if add_axis<blender.manta.X>(s, mut weights, mut vel, Pair.faces(p.x), y, z, p, v, change_x[n])
+            && add_axis<blender.manta.Y>(s, mut weights, mut vel, x, Pair.faces(p.y), z, p, v, change_y[n])
+            && s.is_3d() {
+            let _ = add_axis<blender.manta.Z>(s, mut weights, mut vel, x, y, Pair.faces(p.z), p, v, change_z[n])
         }
     }
     outside
@@ -100,13 +106,21 @@ pub fn particles_to_mac(
 struct Sample {
     value: f32
     change: blender.manta.Vec3
+    /// Whether the first cell is in the grid. If not, C++ leaves out the other axes.
+    is_valid: bool
 }
+
+@inline(always)
+fn no_sample() -> Sample { Sample { value: 0.0, change: blender.manta.vec3(0.0, 0.0, 0.0), is_valid: false } }
 
 @inline(always)
 fn sample<A: blender.manta.Axis>(
     s: blender.manta.Size, vel: [blender.manta.Vec3], x: Pair, y: Pair, z: Pair
 ) -> Sample {
     let first = s.index(x.i, y.i, z.i)
+    if first >= vel.len() {
+        return no_sample()
+    }
     let row = s.x.to_u64()
     let slab = s.stride_z.to_u64()
     let sign: [f32; 2] = [-1.0, 1.0]
@@ -127,7 +141,7 @@ fn sample<A: blender.manta.Axis>(
             }
         }
     }
-    Sample { value, change: c }
+    Sample { value, change: c, is_valid: true }
 }
 
 /// Reads the velocity for particles from a MAC grid. Returns how many are not in the grid.
@@ -139,7 +153,6 @@ pub fn mac_to_particles(
     exclude: i32, border: i32
 ) -> i32 {
     let outside: i32 = 0
-    let none = blender.manta.vec3(0.0, 0.0, 0.0)
     for n in begin..begin + count {
         if !blender.manta.is_used(particles, kinds, exclude, n) {
             continue
@@ -153,11 +166,11 @@ pub fn mac_to_particles(
         let y = Pair.centers(p.y)
         let z = Pair.centers(p.z)
         let u = sample<blender.manta.X>(s, vel, Pair.faces(p.x), y, z)
-        let v = sample<blender.manta.Y>(s, vel, x, Pair.faces(p.y), z)
-        let w = if s.is_3d() {
+        let v = if u.is_valid { sample<blender.manta.Y>(s, vel, x, Pair.faces(p.y), z) } else { no_sample() }
+        let w = if v.is_valid && s.is_3d() {
             sample<blender.manta.Z>(s, vel, x, y, Pair.faces(p.z))
         } else {
-            Sample { value: 0.0, change: none }
+            no_sample()
         }
         values[n] = blender.manta.vec3(u.value, v.value, w.value)
         change_x[n] = u.change

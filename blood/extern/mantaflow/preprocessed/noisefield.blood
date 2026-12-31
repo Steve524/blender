@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // port-of: extern/mantaflow/preprocessed/noisefield.cpp@bf4a5952d028442b8cacb9fd7b8eb9a0ee1c5c86
+// port-uses: extern/mantaflow/preprocessed/noisefield.h@6ed8ac0012d6ff4c1331ce8f733e8ebef435caaf
 
 // Wavelet noise, for the Mantaflow solver.
 //

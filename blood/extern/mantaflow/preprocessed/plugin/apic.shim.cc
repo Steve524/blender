@@ -157,6 +157,9 @@ static void mac_to_particle_shared(Vec3 &v,
     const Real wz[2] = {Real(1) - weight.z, weight.z};
     const IndexInt first = cell.x * vg.getStrideX() + cell.y * vg.getStrideY() +
                            cell.z * vg.getStrideZ();
+    if (!vg.isInBounds(first)) {
+      return;
+    }
     for (int i = 0; i < 2; i++) {
       for (int j = 0; j < 2; j++) {
         for (int k = 0; k < 2; k++) {

@@ -22,6 +22,8 @@
 
 namespace Manta {
 
+static_assert(sizeof(Real) == sizeof(float), "The Blood kernels only support single precision");
+
 /* Every slice is a pointer and a size. */
 
 inline size_t cells_num(const GridBase &grid)

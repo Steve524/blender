@@ -571,8 +571,11 @@ static void sort_particles_shared(const BasicParticleSystem &parts,
     first += num;
   }
   for (IndexInt i = 0; i < IndexInt(parts.size()); i++) {
+    if (!parts.isActive(i)) {
+      continue;
+    }
     const Vec3i p = toVec3iFloor(parts.getPos(i));
-    if (!parts.isActive(i) || !index.isInBounds(p)) {
+    if (!index.isInBounds(p)) {
       continue;
     }
     const IndexInt place = index(p) + index(p);
