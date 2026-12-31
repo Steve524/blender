@@ -1,0 +1,299 @@
+// Copyright (c) 2014 libmv authors.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to
+// deal in the Software without restriction, including without limitation the
+// rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+// sell copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+// FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+// IN THE SOFTWARE.
+
+// port-of: intern/libmv/intern/camera_intrinsics.cc@4740c3e5def7d1a28ae9e80e7d4451b6f83d88ad
+// port-uses: intern/libmv/libmv/simple_pipeline/camera_intrinsics_impl.h@fb97896e8440a8f5286b03060f0ed9d5d92efaac
+// port-uses: intern/libmv/libmv/simple_pipeline/camera_intrinsics.h@336a7c80dff6abaa9d4327ebe448d8a97ed21f9d
+// port-uses: intern/libmv/libmv/simple_pipeline/camera_intrinsics.cc@f8312af1936d0a03efe63ff20dcd47296e6663fb
+// port-uses: intern/libmv/libmv/simple_pipeline/distortion_models.h@7f9017feee722d93da6ec93c9cd9aac1b7c6786d
+
+// Adds and removes lens distortion. First this finds where each pixel comes from, and stores that in a grid. Then it
+// uses the grid to warp images. The C++ side has the threads, and the solver for directions without a formula.
+//
+// Upstream has these loops as templates in `camera_intrinsics_impl.h`, and only `camera_intrinsics.cc` uses them. The
+// rest of that file stays in C++.
+
+namespace blender.libmv_warp
+
+/// `LookupWarpGrid::Offset`: where a pixel comes from, relative to itself. `fx` and `fy` are in steps of 1/256.
+@repr(C)
+@derive(Copy)
+pub struct WarpOffset {
+    pub ix: i16
+    pub iy: i16
+    pub fx: u8
+    pub fy: u8
+}
+
+@repr(C)
+@derive(Copy)
+pub struct WarpImage {
+    pub width: i32
+    pub height: i32
+    /// What the camera was set up with.
+    pub camera_width: i32
+    pub camera_height: i32
+    pub overscan: f64
+}
+
+/// The models that have a formula, from `DistortionModelType`.
+const POLYNOMIAL: i32 = 0
+const DIVISION: i32 = 1
+const BROWN: i32 = 3
+
+@repr(C)
+@derive(Copy)
+pub struct WarpCamera {
+    pub model: i32
+    pub focal_x: f64
+    pub focal_y: f64
+    pub center_x: f64
+    pub center_y: f64
+    pub k1: f64
+    pub k2: f64
+    pub k3: f64
+    pub k4: f64
+    pub p1: f64
+    pub p2: f64
+}
+
+/// `int(x)` on x86, where numbers that are too high become the lowest one. A `nan` becomes zero, which ends up at the
+/// same pixel.
+@inline(always)
+priv fn to_int(x: f64) -> i32 {
+    let i = x.to_i32()
+    if i == std.i32.MAX { std.i32.MIN } else { i }
+}
+
+/// How image pixels map to camera pixels on one axis.
+@derive(Copy)
+priv struct Scale {
+    border: f64
+    aspect: f64
+}
+
+@inline(always)
+priv fn Scale.of(size: i32, camera_size: i32, overscan: f64) -> Scale {
+    let inner = size.to_f64() / (1.0 + overscan)
+    Scale { border: 0.5 * overscan * inner, aspect: inner / camera_size.to_f64() }
+}
+
+@inline(always)
+priv fn Scale.to_camera(s: Scale, x: i32) -> f64 { (x.to_f64() - s.border) / s.aspect }
+
+/// A place on one axis: a pixel, and how far it is to the next one.
+@derive(Copy)
+priv struct Place {
+    pixel: i32
+    rest: i32
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Scale.from_camera(s: Scale, warped: f64, size: i32) -> Place {
+    let x = warped * s.aspect + s.border
+    let i = to_int(x)
+    let f = ((x - i.to_f64()) * 256.0).round().to_i32()
+    if f == 256 {
+        f = 0
+        i += 1
+    }
+    // Use the nearest pixel at the border.
+    if i < 0 {
+        i = 0
+        f = 0
+    }
+    if i >= size - 2 {
+        i = size - 2
+    }
+    Place { pixel: i, rest: f }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn offset_of(x: i32, y: i32, h: Place, v: Place) -> WarpOffset {
+    WarpOffset { ix: (h.pixel - x).to_i16(), iy: (v.pixel - y).to_i16(), fx: h.rest.to_u8(), fy: v.rest.to_u8() }
+}
+
+/// Where the camera sees something: `Apply...DistortionModel` for a point in image space.
+@inline(always)
+priv fn WarpCamera.distort(c: WarpCamera, image_x: f64, image_y: f64) -> [f64; 2] {
+    let x = (image_x - c.center_x) / c.focal_x
+    let y = (image_y - c.center_y) / c.focal_y
+    let xd = x
+    let yd = y
+    if c.model == POLYNOMIAL {
+        let r2 = x * x + y * y
+        let r4 = r2 * r2
+        let r6 = r4 * r2
+        let radial = 1.0 + c.k1 * r2 + c.k2 * r4 + c.k3 * r6
+        xd = x * radial + 2.0 * c.p1 * x * y + c.p2 * (r2 + 2.0 * x * x)
+        yd = y * radial + 2.0 * c.p2 * x * y + c.p1 * (r2 + 2.0 * y * y)
+    } else if c.model == DIVISION {
+        let r2 = x * x + y * y
+        let r4 = r2 * r2
+        let radial = 1.0 + c.k1 * r2 + c.k2 * r4
+        xd = x / radial
+        yd = y / radial
+    } else {
+        let x2 = x * x
+        let y2 = y * y
+        let xy2 = 2.0 * x * y
+        let r2 = x2 + y2
+        let radial = 1.0 + (((c.k4 * r2 + c.k3) * r2 + c.k2) * r2 + c.k1) * r2
+        let tx = c.p1 * (r2 + 2.0 * x2) + c.p2 * xy2
+        let ty = c.p2 * (r2 + 2.0 * y2) + c.p1 * xy2
+        xd = x * radial + tx
+        yd = y * radial + ty
+    }
+    [c.focal_x * xd + c.center_x, c.focal_y * yd + c.center_y]
+}
+
+/// Makes row `y` of the grid for removing distortion.
+@export("bld_libmv_warp_undistort_row")
+pub fn undistort_row(image: WarpImage, camera: WarpCamera, y: i32, mut out: [WarpOffset]) {
+    let sx = Scale.of(image.width, image.camera_width, image.overscan)
+    let sy = Scale.of(image.height, image.camera_height, image.overscan)
+    let from_y = sy.to_camera(y)
+    for i in 0..out.len() {
+        let x = i.to_i32()
+        let to = camera.distort(sx.to_camera(x), from_y)
+        out[i] = offset_of(x, y, sx.from_camera(to[0], image.width), sy.from_camera(to[1], image.height))
+    }
+}
+
+/// Fills in where the pixels of row `y` are for the camera, for the solver.
+@export("bld_libmv_warp_camera_row")
+pub fn camera_row(image: WarpImage, y: i32, mut out: [[f64; 2]]) {
+    let sx = Scale.of(image.width, image.camera_width, image.overscan)
+    let sy = Scale.of(image.height, image.camera_height, image.overscan)
+    let from_y = sy.to_camera(y)
+    for i in 0..out.len() {
+        out[i] = [sx.to_camera(i.to_i32()), from_y]
+    }
+}
+
+/// Makes row `y` of the grid from what the solver found for `camera_row`.
+@export("bld_libmv_warp_solved_row")
+pub fn solved_row(image: WarpImage, y: i32, solved: [[f64; 2]], mut out: [WarpOffset]) {
+    let sx = Scale.of(image.width, image.camera_width, image.overscan)
+    let sy = Scale.of(image.height, image.camera_height, image.overscan)
+    for i in 0..out.len() {
+        let h = sx.from_camera(solved[i][0], image.width)
+        out[i] = offset_of(i.to_i32(), y, h, sy.from_camera(solved[i][1], image.height))
+    }
+}
+
+/// Where the first of the four pixels for `offset` starts in the image.
+@inline(always)
+@overflow(wrap)
+priv fn source_of(offset: WarpOffset, x: u64, y: i32, width: i32, channels: u64) -> u64 {
+    ((y + offset.iy.to_i32()) * width + x.to_i32() + offset.ix.to_i32()).to_u64() * channels
+}
+
+/// Warps row `y` of an image with bytes. `offsets` and `out` only have that row.
+@export("bld_libmv_warp_bytes")
+@overflow(wrap)
+pub fn warp_bytes(src: [u8], width: i32, channels: i32, y: i32, offsets: [WarpOffset], mut out: [u8]) {
+    let c = channels.to_u64()
+    let row = width.to_u64() * c
+    if c == 4 {
+        for x in 0..offsets.len() {
+            let o = offsets[x]
+            let at = source_of(o, x, y, width, 4)
+            let top: [u8] = src[at..at + 8]
+            let bottom: [u8] = src[at + row..at + row + 8]
+            let to = x * 4
+            let fx = o.fx.to_u32()
+            let fy = o.fy.to_u32()
+            // The same as below, with a fixed number of channels, so that all four go at once.
+            let sums: [u32; 4] = [0, 0, 0, 0]
+            for i in 0u64..4 {
+                let a = top[i].to_u32() * (256 - fx) + top[4 + i].to_u32() * fx
+                let b = bottom[i].to_u32() * (256 - fx) + bottom[4 + i].to_u32() * fx
+                sums[i] = (a * (256 - fy) + b * fy) >> 16
+            }
+            for i in 0u64..4 {
+                out[to + i] = sums[i].to_u8()
+            }
+        }
+        return
+    }
+    for x in 0..offsets.len() {
+        let o = offsets[x]
+        let at = source_of(o, x, y, width, c)
+        let top: [u8] = src[at..at + 2 * c]
+        let bottom: [u8] = src[at + row..at + row + 2 * c]
+        let to = x * c
+        let fx = o.fx.to_u32()
+        let fy = o.fy.to_u32()
+        for i in 0..c {
+            let a = top[i].to_u32() * (256 - fx) + top[c + i].to_u32() * fx
+            let b = bottom[i].to_u32() * (256 - fx) + bottom[c + i].to_u32() * fx
+            out[to + i] = ((a * (256 - fy) + b * fy) >> 16).to_u8()
+        }
+    }
+}
+
+/// The same for an image with floats.
+@export("bld_libmv_warp_floats")
+@overflow(wrap)
+pub fn warp_floats(src: [f32], width: i32, channels: i32, y: i32, offsets: [WarpOffset], mut out: [f32]) {
+    let c = channels.to_u64()
+    let row = width.to_u64() * c
+    if c == 4 {
+        for x in 0..offsets.len() {
+            let o = offsets[x]
+            let at = source_of(o, x, y, width, 4)
+            let top: [f32] = src[at..at + 8]
+            let bottom: [f32] = src[at + row..at + row + 8]
+            let right = std.simd.f32x4.splat(o.fx.to_f32())
+            let left = std.simd.f32x4.splat(256.0 - o.fx.to_f32())
+            let a = std.simd.f32x4.add(
+                std.simd.f32x4.mul(std.simd.f32x4.load_slice(top, 0), left),
+                std.simd.f32x4.mul(std.simd.f32x4.load_slice(top, 4), right)
+            )
+            let b = std.simd.f32x4.add(
+                std.simd.f32x4.mul(std.simd.f32x4.load_slice(bottom, 0), left),
+                std.simd.f32x4.mul(std.simd.f32x4.load_slice(bottom, 4), right)
+            )
+            let sum = std.simd.f32x4.add(
+                std.simd.f32x4.mul(a, std.simd.f32x4.splat(256.0 - o.fy.to_f32())),
+                std.simd.f32x4.mul(b, std.simd.f32x4.splat(o.fy.to_f32()))
+            )
+            std.simd.f32x4.store_slice(std.simd.f32x4.div(sum, std.simd.f32x4.splat(65536.0)), mut out, x * 4)
+        }
+        return
+    }
+    for x in 0..offsets.len() {
+        let o = offsets[x]
+        let at = source_of(o, x, y, width, c)
+        let top: [f32] = src[at..at + 2 * c]
+        let bottom: [f32] = src[at + row..at + row + 2 * c]
+        let to = x * c
+        let fx = o.fx.to_f32()
+        let fy = o.fy.to_f32()
+        for i in 0..c {
+            let a = top[i] * (256.0 - fx) + top[c + i] * fx
+            let b = bottom[i] * (256.0 - fx) + bottom[c + i] * fx
+            out[to + i] = (a * (256.0 - fy) + b * fy) / 65536.0
+        }
+    }
+}

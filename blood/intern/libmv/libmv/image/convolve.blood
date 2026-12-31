@@ -1,0 +1,215 @@
+// Copyright (c) 2007, 2008 libmv authors.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to
+// deal in the Software without restriction, including without limitation the
+// rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+// sell copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+// FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+// IN THE SOFTWARE.
+
+// port-of: intern/libmv/libmv/image/convolve.cc@d5e414205fb4e6f222fcf44dff81ab5475b862b5
+
+// Blurs and gradients of images. The C++ side allocates the images and makes the Gaussian kernels.
+
+namespace blender.libmv_convolve
+
+/// The sum for one pixel at `at`. The neighbors are `step` apart, and only `first..stop` of the kernel is used.
+@inline
+@overflow(wrap)
+priv fn sum_at(src: [f32], at: u64, step: u64, kernel: [f64], first: u64, stop: u64) -> f32 {
+    let half = kernel.len() / 2
+    let sum: f64 = 0.0
+    for k in first..stop {
+        sum += src[at + k * step - half * step].to_f64() * kernel[kernel.len() - 1 - k]
+    }
+    sum.to_f32()
+}
+
+/// The sums for eight pixels next to each other, in an image with one channel. Each of them adds its neighbors in the
+/// same order as `sum_at`.
+@inline(always)
+@overflow(wrap)
+priv fn sum_8_at(src: [f32], at: u64, step: u64, kernel: [f64], first: u64, stop: u64) -> [f32; 8] {
+    let half = kernel.len() / 2
+    let sums: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for k in first..stop {
+        let from = at + k * step - half * step
+        let near: [f32] = src[from..from + 8]
+        let factor = kernel[kernel.len() - 1 - k]
+        for i in 0u64..8 {
+            sums[i] += near[i].to_f64() * factor
+        }
+    }
+    let out: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0u64..8 {
+        out[i] = sums[i].to_f32()
+    }
+    out
+}
+
+/// Convolves the first channel of `src` with `kernel`, along rows or columns. Pixels outside of the image do not count.
+@export("bld_libmv_convolve")
+@overflow(wrap)
+pub fn convolve(
+    src: [f32],
+    src_channels: i32,
+    width: i32,
+    kernel: [f64],
+    is_vertical: bool,
+    mut dst: [f32],
+    dst_channels: i32,
+    dst_channel: i32
+) {
+    let w = width.to_u64()
+    let channels = src_channels.to_u64()
+    if w == 0 || src.is_empty() {
+        return
+    }
+    let h = src.len() / channels / w
+    let out_channels = dst_channels.to_u64()
+    let size = kernel.len()
+    let half = size / 2
+    let step = if is_vertical { w * channels } else { channels }
+    for y in 0..h {
+        let row = y * w
+        // Where all pixels use the same part of the kernel, eight of them can go at once.
+        let first = if is_vertical && y < half { half - y } else { 0 }
+        let stop = if is_vertical && y + half >= h { h + half - y } else { size }
+        let x: u64 = 0
+        while x < w {
+            let to = (row + x) * out_channels + dst_channel.to_u64()
+            if is_vertical {
+                if channels == 1 && x + 8 <= w {
+                    let sums = sum_8_at(src, row + x, step, kernel, first, stop)
+                    for i in 0u64..8 {
+                        dst[to + i * out_channels] = sums[i]
+                    }
+                    x += 8
+                } else {
+                    dst[to] = sum_at(src, (row + x) * channels, step, kernel, first, stop)
+                    x += 1
+                }
+            } else if channels == 1 && x >= half && x + 8 + half <= w {
+                let sums = sum_8_at(src, row + x, step, kernel, 0, size)
+                for i in 0u64..8 {
+                    dst[to + i * out_channels] = sums[i]
+                }
+                x += 8
+            } else {
+                let from = if x < half { half - x } else { 0 }
+                let until = if x + half >= w { w + half - x } else { size }
+                dst[to] = sum_at(src, (row + x) * channels, step, kernel, from, until)
+                x += 1
+            }
+        }
+    }
+}
+
+/// For each pixel, the sum of the pixels of its row that are at most `half` away. The image is at least as wide as
+/// that window.
+@export("bld_libmv_box_filter_horizontal")
+pub fn box_filter_horizontal(src: [f32], channels: i32, width: i32, half: i32, mut dst: [f32]) {
+    let c = channels.to_u64()
+    let w = width.to_u64()
+    let r = half.to_u64()
+    if w == 0 || src.is_empty() {
+        return
+    }
+    for row in 0..src.len() / (w * c) {
+        for k in 0..c {
+            let at = row * w * c + k
+            let sum: f32 = 0.0
+            for j in 0..r {
+                sum += src[at + j * c]
+            }
+            for j in 0..w {
+                if j > r {
+                    sum -= src[at + (j - r - 1) * c]
+                }
+                if j + r < w {
+                    sum += src[at + (j + r) * c]
+                }
+                dst[at + j * c] = sum
+            }
+        }
+    }
+}
+
+/// The same for columns. This keeps a sum for each column, so that it can go over the image row by row.
+@export("bld_libmv_box_filter_vertical")
+pub fn box_filter_vertical(src: [f32], channels: i32, width: i32, half: i32, mut dst: [f32]) {
+    let n = width.to_u64() * channels.to_u64()
+    let r = half.to_u64()
+    if n == 0 || src.is_empty() {
+        return
+    }
+    let h = src.len() / n
+    let sums: Vec<f32> = Vec.filled(n, 0.0)
+    for i in 0..r {
+        let row: [f32] = src[i * n..(i + 1) * n]
+        for x in 0..n {
+            sums[x] += row[x]
+        }
+    }
+    for i in 0..h {
+        if i > r {
+            let row: [f32] = src[(i - r - 1) * n..(i - r) * n]
+            for x in 0..n {
+                sums[x] -= row[x]
+            }
+        }
+        if i + r < h {
+            let row: [f32] = src[(i + r) * n..(i + r + 1) * n]
+            for x in 0..n {
+                sums[x] += row[x]
+            }
+        }
+        for x in 0..n {
+            dst[i * n + x] = sums[x]
+        }
+    }
+}
+
+/// Sharpens an image. `strength` goes from 0 to 256. Leaves the border as it is.
+@export("bld_libmv_laplace_filter")
+pub fn laplace_filter(src: [u8], mut dst: [u8], width: i32, strength: i32) {
+    let w = width.to_u64()
+    if w < 3 {
+        return
+    }
+    let h = src.len() / w
+    for y in 1..h {
+        if y + 1 == h {
+            break
+        }
+        let above: [u8] = src[(y - 1) * w..y * w]
+        let row: [u8] = src[y * w..(y + 1) * w]
+        let below: [u8] = src[(y + 1) * w..(y + 2) * w]
+        for x in 1..w - 1 {
+            let s = row[x].to_i32()
+            let up = above[x - 1].to_i32() + above[x].to_i32() + above[x + 1].to_i32()
+            let down = below[x - 1].to_i32() + below[x].to_i32() + below[x + 1].to_i32()
+            // Upstream counts the right neighbor twice, and never the left one.
+            let l = 128 + up + 2 * row[x + 1].to_i32() - 8 * s + down
+            let d = ((256 - strength) * s + strength * l) / 256
+            dst[y * w + x] = (if d < 0 {
+                0
+            } else if d > 255 {
+                255
+            } else {
+                d
+            }).to_u8()
+        }
+    }
+}

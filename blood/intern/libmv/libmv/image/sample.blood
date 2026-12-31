@@ -1,0 +1,119 @@
+// Copyright (c) 2007, 2008 libmv authors.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to
+// deal in the Software without restriction, including without limitation the
+// rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+// sell copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+// FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+// IN THE SOFTWARE.
+
+// port-uses: intern/libmv/libmv/image/sample.h@2b57baf27b9a84bdba93bd5dfedf114ee7b81133
+
+/// Reading images at places between pixels, for the trackers.
+namespace blender.libmv_sample
+
+/// The size of an image. Its pixels are `f32`, row by row, with all channels of a pixel next to each other.
+@repr(C)
+@derive(Copy)
+pub struct MvImage {
+    pub width: i32
+    pub height: i32
+    pub channels: i32
+}
+
+/// The two pixels around a place on one axis, and how much the first one counts.
+@derive(Copy)
+priv struct Axis {
+    first: u64
+    second: u64
+    weight: f32
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn axis(x: f32, size: i32) -> Axis {
+    let i = x.to_i32()
+    if i < 0 {
+        return Axis { first: 0, second: 0, weight: 1.0 }
+    }
+    if i > size - 2 {
+        let last = (size - 1).to_u64()
+        return Axis { first: last, second: last, weight: 1.0 }
+    }
+    Axis { first: i.to_u64(), second: i.to_u64() + 1, weight: (i + 1).to_f32() - x }
+}
+
+/// Where to read, and with which weights. Good for all channels.
+@derive(Copy)
+pub struct MvPlace {
+    top_left: u64
+    top_right: u64
+    bottom_left: u64
+    bottom_right: u64
+    dx: f32
+    dy: f32
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn MvImage.place(image: MvImage, y: f32, x: f32) -> MvPlace {
+    let v = axis(y, image.height)
+    let h = axis(x, image.width)
+    let c = image.channels.to_u64()
+    let row = image.width.to_u64() * c
+    MvPlace {
+        top_left: v.first * row + h.first * c,
+        top_right: v.first * row + h.second * c,
+        bottom_left: v.second * row + h.first * c,
+        bottom_right: v.second * row + h.second * c,
+        dx: h.weight,
+        dy: v.weight,
+    }
+}
+
+/// `SampleLinear`. Some parts are `f32` and others `f64`, like in C++.
+@inline(always)
+@overflow(wrap)
+pub fn MvPlace.read(p: MvPlace, pixels: [f32], channel: u64) -> f32 {
+    let rest = 1.0 - p.dx.to_f64()
+    let top = (p.dx * pixels[p.top_left + channel]).to_f64() + rest * pixels[p.top_right + channel].to_f64()
+    let bottom = (p.dx * pixels[p.bottom_left + channel]).to_f64() + rest * pixels[p.bottom_right + channel].to_f64()
+    (p.dy.to_f64() * top + (1.0 - p.dy).to_f64() * bottom).to_f32()
+}
+
+/// The same for all channels, which go to `out`. Multiplies them by `factor` after that.
+@inline(always)
+@overflow(wrap)
+pub fn MvPlace.read_all(p: MvPlace, pixels: [f32], factor: f32, mut out: [f32]) {
+    let n = out.len()
+    let a: [f32] = pixels[p.top_left..p.top_left + n]
+    let b: [f32] = pixels[p.top_right..p.top_right + n]
+    let c: [f32] = pixels[p.bottom_left..p.bottom_left + n]
+    let d: [f32] = pixels[p.bottom_right..p.bottom_right + n]
+    let rest = 1.0 - p.dx.to_f64()
+    let up = p.dy.to_f64()
+    let down = (1.0 - p.dy).to_f64()
+    for i in 0..n {
+        let top = (p.dx * a[i]).to_f64() + rest * b[i].to_f64()
+        let bottom = (p.dx * c[i]).to_f64() + rest * d[i].to_f64()
+        out[i] = (up * top + down * bottom).to_f32() * factor
+    }
+}
+
+/// Is a window of this size around a place inside of the image, with a border of one pixel?
+pub fn MvImage.has_window(image: MvImage, x: f64, y: f64, half_size: i32) -> bool {
+    let border = half_size.to_f64() + 1.0
+    x.floor() - border >= 0.0 && y.floor() - border >= 0.0 && x.ceil() + border <= image.width.to_f64()
+        && y.ceil() + border <= image.height.to_f64()
+}
