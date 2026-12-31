@@ -152,7 +152,8 @@ def hair_coords(obj, which, steps):
 
 case("hair", hair_dynamics, False)
 case("hair_collision", hair_dynamics, True)
-case("hair_grid", hair_dynamics, False, internal_friction=0.3, voxel_cell_size=0.1, density_strength=0.2)
+case("hair_grid", hair_dynamics, False, density_target=5, internal_friction=0.3, voxel_cell_size=0.1,
+     density_strength=0.2)
 
 
 def children(kind, guide=None, **settings):
@@ -345,6 +346,14 @@ def paint_image(kind, flat=False, **settings):
 SPREAD = dict(use_spread=True, spread_speed=3)
 case("paint", paint_vertices, 'PAINT')
 case("paint_spread", paint_vertices, 'PAINT', **SPREAD)
+case("paint_drip", paint_vertices, 'PAINT', dict(paint_wetness=1), use_drip=True, drip_velocity=1,
+     drip_acceleration=0.5)
+case("paint_shrink", paint_vertices, 'PAINT', use_shrink=True, shrink_speed=2)
+case("paint_dissolve", paint_vertices, 'PAINT', use_dissolve=True, dissolve_speed=6)
+case("paint_smudge", paint_vertices, 'PAINT', dict(use_smudge=True, smudge_strength=0.8), init_color_type='COLOR',
+     init_color=(0.2, 0.7, 0.4, 1))
+case("paint_velocity", paint_vertices, 'PAINT', dict(use_velocity_alpha=True, use_velocity_color=True,
+                                                     velocity_max=0.2))
 case("paint_near", paint_vertices, 'PAINT', dict(paint_source='VOLUME_DISTANCE', paint_distance=0.4))
 for kind in ('DISPLACE', 'WAVE', 'WEIGHT'):
     case(f"paint_{kind}", paint_vertices, kind)

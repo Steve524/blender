@@ -172,6 +172,18 @@ case("armature_other", armature_other)
 case("armature_constraint", armature_constraint)
 
 
+def automatic_weights():
+    obj, rig = primitive("monkey"), armature()
+    obj.select_set(True)
+    bpy.ops.object.parent_set(type='ARMATURE_AUTO')
+    weights_of = [[(group.group, group.weight) for group in vert.groups] for vert in obj.data.vertices]
+    require(len({group for groups in weights_of for group, _ in groups}) == 3, "no weights")
+    return weights_of, coords(obj)
+
+
+case("automatic_weights", automatic_weights)
+
+
 # --- Curves ---
 
 def random_spline(curve, kind, count):
@@ -333,7 +345,7 @@ case("bevel_profiles", profiles)
 
 # --- Inverse kinematics ---
 
-def inverse_kinematics(kind, **settings):
+def inverse_kinematics(kind, constraint={}, limits=False, pole=False, **settings):
     rig = add(bpy.data.armatures.new("armature"))
     bpy.ops.object.mode_set(mode='EDIT')
     parent = None
@@ -350,7 +362,14 @@ def inverse_kinematics(kind, **settings):
     rig.pose.ik_solver = kind
     if settings:
         set_all(rig.pose.ik_param, settings)
-    rig.pose.bones["bone4"].constraints.new('IK').target = target
+    goal = rig.pose.bones["bone4"].constraints.new('IK')
+    set_all(goal, dict(target=target) | constraint)
+    if pole:
+        goal.pole_target, goal.pole_angle = add(None, "pole", (3, 1, 2)), 0.4
+    if limits:
+        set_all(rig.pose.bones["bone1"], dict(use_ik_limit_x=True, ik_min_x=-0.2, ik_max_x=0.3, lock_ik_z=True))
+        set_all(rig.pose.bones["bone2"], dict(use_ik_limit_y=True, use_ik_limit_z=True, ik_stiffness_x=0.5,
+                                              ik_stretch=0.3))
     result = []
     for frame in range(1, 41):
         bpy.context.scene.frame_set(frame)
@@ -360,6 +379,9 @@ def inverse_kinematics(kind, **settings):
 
 
 case("ik", inverse_kinematics, 'LEGACY')
+case("ik_pole", inverse_kinematics, 'LEGACY', pole=True)
+case("ik_limits", inverse_kinematics, 'LEGACY', limits=True, constraint=dict(use_stretch=True))
+case("ik_rotation", inverse_kinematics, 'LEGACY', constraint=dict(use_rotation=True, chain_count=3))
 for solver in ('SDLS', 'DLS'):
     for mode in ('ANIMATION', 'SIMULATION'):
         case(f"itasc_{solver}_{mode}", inverse_kinematics, 'ITASC', solver=solver, mode=mode)

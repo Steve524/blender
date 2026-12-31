@@ -110,6 +110,14 @@ NODES = {
         "Samples": [3, 5], "Translation Amount": [0.0, 0.3], "Rotation": [0.0, 0.7], "Scale": [0.5, 1.8]}),
     "bilateral_blur": ('Bilateralblur', {"Image": "noise", "Determinator": "smooth"},
                        {"Size": [1, 4], "Threshold": [0.1, 0.5]}),
+    "color_balance": ('ColorBalance', {"Image": "smooth"}, {
+        "Type": ['Lift/Gamma/Gain', 'Offset/Power/Slope (ASC-CDL)', 'White Point'], "Color Lift": (0.8, 1.1, 0.9, 1),
+        "Color Gamma": (1.2, 0.9, 1, 1), "Color Gain": (1.1, 1, 0.7, 1), "Base Offset": 0.05,
+        "Color Power": (1.2, 0.8, 1, 1),
+        "Color Slope": (0.9, 1.2, 1, 1), "Input Temperature": 4000}),
+    "color_correction": ('ColorCorrection', {"Image": "smooth", "Mask": "mask"}, {
+        "Master Saturation": [1.4, 0.3], "Highlights Gain": 1.3, "Midtones Gamma": 0.8, "Shadows Offset": 0.1,
+        "Shadows Contrast": 1.2, "Apply On Green": [True, False]}),
     "anti_aliasing": ('AntiAliasing', {"Image": "mask"}, {"Threshold": [0.1, 0.02], "Corner Rounding": [0.0, 0.4]}),
     "tonemap": ('Tonemap', {"Image": "bright"}, {"Type": ['Rh Simple', 'R/D Photoreceptor']}),
     "normalize": ('Normalize', {"Value": "bright"}, {}),

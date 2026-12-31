@@ -7,18 +7,20 @@
 import math
 import random
 import sys
+import time
 from collections import namedtuple
 from pathlib import Path
 
 import bmesh
 import bpy
-from mathutils import Matrix, Vector
+import numpy as np
+from mathutils import Euler, Matrix, Vector
 
 sys.path.append(str(Path(__file__).parent))
 from common import (
     activate, add, add_camera, attempt, attributes, case, changed, coords, edit_mode, editor, evaluated,
-    evaluated_mesh, jitter, mesh_data, modifier, moved, noise_image, object_mode, pixels, play, primitive, read,
-    render, require, require_distinct, uniform, use_cycles, weights)
+    evaluated_mesh, jitter, mesh_data, modifier, moved, noise_image, object_mode, pixels, play, positions,
+    primitive, read, render, require, require_distinct, set_all, TMP, uniform, use_cycles, weights)
 
 choice = random.choice
 Place = namedtuple("Place", "location rotation scale", defaults=((0, 0, 0), (1, 1, 1)))
@@ -292,11 +294,12 @@ def data_transfer():
     return result
 
 
-def lineart():
+def lineart(**settings):
     primitive("monkey")
     primitive("cube", location=(1, 1, -1))
     add_camera()
     bpy.ops.object.grease_pencil_add(type='LINEART_SCENE')
+    set_all(bpy.context.object.modifiers[0], settings)
     drawing = evaluated(bpy.context.object).data.layers[0].current_frame().drawing
     require(len(drawing.strokes) > 5, "no lines")
     return attributes(drawing), [len(stroke.points) for stroke in drawing.strokes]
@@ -304,6 +307,27 @@ def lineart():
 
 case("explode", explode)
 case("surface_deform", surface_deform, False)
+
+
+def baked_ocean():
+    """Bakes the waves to images. Blender only uses them after a script has ended."""
+    obj = primitive("plane")
+    folder = TMP / "ocean"
+    folder.mkdir()
+    ocean = modifier(obj, 'OCEAN', viewport_resolution=5, resolution=5, use_foam=True, use_normals=True, time=1.5,
+                     foam_layer_name="foam", foam_coverage=0.4, frame_start=1, frame_end=2, filepath=str(folder))
+    bpy.ops.object.ocean_bake(modifier=ocean.name)
+    start, size, files = time.monotonic(), -1, []
+    while len(files) < 6 or size != (size := sum(file.stat().st_size for file in files)):
+        require(time.monotonic() - start < 60, "the bake didn't finish")
+        time.sleep(0.5)
+        files = sorted(folder.rglob("*.exr"))
+    result = [pixels(bpy.data.images.load(str(file))) for file in files]
+    require(min(np.ptp(values) for values in result) > 0.01, "flat")
+    return result
+
+
+case("ocean_baked", baked_ocean)
 case("surface_deform_group", surface_deform, True)
 case("shrinkwrap", shrinkwrap)
 case("array_caps", array_caps)
@@ -315,6 +339,8 @@ for iterations in (1, 3):
          iterations=iterations, **GROUP)
 case("data_transfer", data_transfer)
 case("lineart", lineart)
+case("lineart_smooth", lineart, smooth_tolerance=0.4, split_angle=0.6, use_offset_towards_custom_camera=True,
+     stroke_depth_offset=0.1, use_image_boundary_trimming=True, use_detail_preserve=True)
 
 
 # --- Normals ---
@@ -637,6 +663,32 @@ for index, (name, settings) in enumerate((
     case(f"uv_{name}_{index}", uv_operator, name, **settings)
 
 
+def uv_pinned(method):
+    """Unwraps around some pinned corners."""
+    obj = primitive("monkey")
+    uvs = obj.data.uv_layers[0]
+    for index in range(0, len(uvs.pin), 5):
+        uvs.pin[index].value = True
+    return uv_unwrapped(obj, "unwrap", method=method, margin=0)
+
+
+def uv_unwrapped(obj, name, **settings):
+    before = read(obj.data.uv_layers[0].uv, "vector", 2)
+    edit_mode(obj)
+    with editor('IMAGE_EDITOR', 'UV'):
+        bpy.ops.uv.select_all(action='SELECT')
+        getattr(bpy.ops.uv, name)(**settings)
+    object_mode()
+    after = read(obj.data.uv_layers[0].uv, "vector", 2)
+    require(moved(before, after))
+    return after
+
+
+for method in ('ANGLE_BASED', 'CONFORMAL', 'MINIMUM_STRETCH'):
+    case(f"uv_pinned_{method}", uv_pinned, method)
+case("uv_minimize_stretch", lambda: uv_unwrapped(primitive("monkey"), "minimize_stretch", iterations=20))
+
+
 def uv_paste():
     """Copies UVs to a mesh of the same shape, with its elements in another order."""
     width, height = choice(((3, 2), (4, 3), (5, 2)))
@@ -687,6 +739,10 @@ def bake(kind, **settings):
     texture.image = image
     material.node_tree.nodes.active = texture
     obj.data.materials.append(material)
+    if "use_selected_to_active" in settings:
+        primitive("uv_sphere", radius=1.1).select_set(True)
+        obj.select_set(True)
+        bpy.context.view_layer.objects.active = obj
     bpy.ops.object.bake(type=kind, margin=6, **settings)
     require(moved(before, pixels(image)))
     return pixels(image)
@@ -694,10 +750,13 @@ def bake(kind, **settings):
 
 case("bake_normal", bake, 'NORMAL', margin_type='EXTEND')
 case("bake_tangent", bake, 'NORMAL', normal_space='TANGENT', margin_type='ADJACENT_FACES')
+case("bake_selected", bake, 'NORMAL', use_selected_to_active=True, cage_extrusion=0.3, margin_type='EXTEND')
+case("bake_selected_object", bake, 'NORMAL', normal_space='OBJECT', use_selected_to_active=True, cage_extrusion=0.3,
+     margin_type='EXTEND')
 case("bake_position", bake, 'POSITION', margin_type='ADJACENT_FACES')
 
 
-def freestyle():
+def freestyle(bezier=False):
     primitive("torus")
     add_camera()
     use_cycles()
@@ -705,6 +764,8 @@ def freestyle():
     lines = bpy.context.view_layer.freestyle_settings.linesets.new("lines")
     lines.linestyle = bpy.data.linestyles.new("white")
     lines.linestyle.color = (1, 1, 1)
+    if bezier:
+        lines.linestyle.geometry_modifiers.new("bezier", 'BEZIER_CURVE')
     before = render()
     after = render(use_freestyle=True)
     require(moved(before, after))
@@ -712,3 +773,65 @@ def freestyle():
 
 
 case("freestyle", freestyle)
+case("freestyle_bezier", freestyle, True)
+
+
+def mesh_centers():
+    """Moves the origin to a center of the mesh, and hides a part of it."""
+    result = {}
+    for kind in ('ORIGIN_GEOMETRY', 'ORIGIN_CENTER_OF_MASS', 'ORIGIN_CENTER_OF_VOLUME'):
+        obj = primitive("monkey", location=(1, 2, 3))
+        bpy.ops.object.origin_set(type=kind, center='MEDIAN')
+        result[kind] = tuple(obj.location)
+    require_distinct(result)
+    edit_mode(obj)
+    bpy.ops.mesh.select_all(action='DESELECT')
+    bpy.ops.mesh.select_random(ratio=0.3, seed=2)
+    bpy.ops.mesh.hide()
+    object_mode()
+    mesh = obj.data
+    result["hidden"] = [read(items, "hide", 1, "?") for items in (mesh.vertices, mesh.edges, mesh.polygons)]
+    require(all(0 < hidden.sum() < len(hidden) for hidden in result["hidden"]), "nothing hidden")
+    return result
+
+
+case("mesh_centers", mesh_centers)
+
+
+def warp(**settings):
+    """Bends the vertices around the 3D cursor."""
+    obj = primitive("grid", x_subdivisions=12, y_subdivisions=5, size=3)
+    obj.rotation_euler, obj.scale = (0.2, 0.3, 0.4), (1, 1.5, 0.8)
+    bpy.context.scene.cursor.location = (0.3, -1.2, 0.4)
+    before = positions(obj.data)
+    edit_mode(obj)
+    bpy.ops.transform.vertex_warp(**settings)
+    object_mode()
+    require(moved(before, positions(obj.data)))
+    return mesh_data(obj.data)
+
+
+VIEW = tuple(tuple(row) for row in Euler((0.5, 0.2, 0.9)).to_matrix().to_4x4())
+for index, settings in enumerate((
+        dict(warp_angle=2.0), dict(warp_angle=-6.2, offset_angle=0.7), dict(warp_angle=1.0, min=-0.5, max=0.8),
+        dict(warp_angle=3.0, viewmat=VIEW, center=(0.1, 2, -0.3)))):
+    case(f"warp_tool_{index}", warp, **settings)
+
+
+def transfer_tool(**settings):
+    """Copies UVs to another mesh, and first finds how the two fit together."""
+    source = primitive("monkey")
+    target = primitive("monkey", location=(0.6, 0.2, 0.1), rotation=(0.3, 0.2, 0.1))
+    uvs = target.data.uv_layers[0].uv
+    uvs.foreach_set("vector", [0.0] * len(uvs) * 2)
+    target.select_set(True)
+    source.select_set(True)
+    bpy.context.view_layer.objects.active = source
+    bpy.ops.object.data_transfer(data_type='UV', layers_select_src='ACTIVE', layers_select_dst='ACTIVE', **settings)
+    result = read(target.data.uv_layers[0].uv, "vector", 2)
+    require(result.max() > 0.1, "no UVs")
+    return result
+
+
+case("transfer_fitted", transfer_tool, use_auto_transform=True, loop_mapping='NEAREST_POLYNOR')
+case("transfer_islands", transfer_tool, islands_precision=0.7, loop_mapping='POLYINTERP_NEAREST')

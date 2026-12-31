@@ -108,14 +108,19 @@ add `--log-traps` to list the refused calls. It rebuilds all shims.
 ### Good to know
 
 - Each check is a Blender script in `tools/blood/checks/`. A port only counts as checked if one of them uses it.
-- `CHECKS` in `port.py` says which checks belong to a port. It goes by folder and file name. Nobody has measured
-  yet that each check really reaches its ports, so don't skip the full run.
+- `CHECKS` in `port.py` says which checks belong to a port. In slice 10 we measured which functions the checks
+  reach: about 1,310 of 1,575. The rest is only compared by reading it, or by hand.
 - No check uses these ports. Try them by hand:
-  - Drawing meshes in the viewport (`mesh_extractors`, `gpu_vertex_format_normals`) and annotations (`annotations_geom`).
+  - Drawing in the viewport: meshes (`mesh_extractors`, `gpu_vertex_format_normals`), annotations
+    (`annotations_geom`), text in the interface (`bitmap_draw_2d`) and DDS images (`format_dds`).
   - Painting on textures (`pbvh_pixels_copy`, `pbvh_uv_islands`), and sculpting with dynamic topology, where C++ itself
     is random.
-  - Adding hair curves with a brush (`add_curves_on_mesh`), and automatic bone weights (half of `meshlaplacian`).
-  - The scopes of the video editor (`sequencer_scopes`), and `md4c`.
+  - Hair curves brushes (`add_curves_on_mesh`, `curve_constraints`), and the fill tool of Grease Pencil (`fill`).
+  - Colors in the text editor (`text_format`), and the scopes of the video editor (`sequencer_scopes`).
+  - `md4c`, `fnmatch`, `trklt_region_tracker`, and `matrix_util` in Freestyle.
+  - `deriche_gaussian_blur` and `van_vliet_gaussian_blur`. Nothing in Blender calls them any more.
+- Big parts that no check uses: painting with particles (`dynamicpaint_brush`), smoothing animation curves
+  (`curve_smooth_fcurve`), blending masks (`mask_rasterize`), and reading stereo images (`stereoimbuf`).
 - Compositor shims also start GPU shaders. The `compositor` check runs each node on the GPU too, but says `SKIPPED`
   on a computer without one. Then someone has to try the changed node with the GPU compositor.
 - `tools/blood/compare_test.py` tests that a crashed or empty program can't pass. Run it after changing `compare.py`.
@@ -149,6 +154,8 @@ Rules that bite:
 - For `sin`, `pow`, `exp` and similar, use `blender.libm`. It calls the C library, like C++ does. The
   versions in `std` are slower and round differently. If the base of `pow` is a constant power of two, hide it
   with `black_box()`: LLVM calls `exp2` instead, which rounds differently. The library must not import `exp2`.
+- Keep the side effects of the C++ function: a cache that it fills, a tag, a flag. Later code can depend on them.
+  Baking gave other last digits because its shim no longer cached the face normals.
 - Blood has no mutable globals. State stays with the C++ caller, or in `std.hot`.
 
 ## Needs
