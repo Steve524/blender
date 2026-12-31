@@ -1,0 +1,23 @@
+// SPDX-FileCopyrightText: 2009-2016 Jörg Müller
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// port-of: extern/audaspace/src/fx/ReverseReader.cpp@19a1e25ce4f5c09820f46d2592537cbf69ef27df
+// port-uses: extern/audaspace/include/fx/ReverseReader.h@a02608e13786fd65c8e2b477a56ffbed738a530c
+
+/// Plays a sound backwards.
+namespace blender.aud_reverse
+
+/// Swaps frames from both ends of the first `length` ones, `swaps` times.
+@export("bld_aud_reverse")
+pub fn reverse(channels: u64, length: u64, swaps: u64, mut samples: [f32]) {
+    for i in 0..std.num.min(swaps, length) {
+        let a = i * channels
+        let b = (length - 1 - i) * channels
+        for c in 0..channels {
+            let x = samples[a + c]
+            samples[a + c] = samples[b + c]
+            samples[b + c] = x
+        }
+    }
+}

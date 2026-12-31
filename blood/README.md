@@ -26,7 +26,8 @@ python tools/blood/port.py stale
 ```
 
 Ports never edit upstream files, so they can't cause merge conflicts. Only the small hooks in
-`CMakeLists.txt`, `build_files/cmake/macros.cmake` and `intern/cycles/cmake/macros.cmake` can.
+`CMakeLists.txt`, `build_files/cmake/macros.cmake`, `intern/cycles/cmake/macros.cmake` and
+`extern/audaspace/CMakeLists.txt` can.
 
 `stale` lists each port whose upstream file changed. For each one:
 

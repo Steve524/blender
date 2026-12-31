@@ -1,0 +1,35 @@
+// SPDX-FileCopyrightText: 2009-2016 Jörg Müller
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// port-of: extern/audaspace/src/fx/FaderReader.cpp@10783f9f00c8192eea9761a3ed1a2de8c3b30f69
+// port-uses: extern/audaspace/include/fx/FaderReader.h@9e5fc6d265f6aa5b43665e4381fd9884849f0095
+
+/// Fades a sound in or out.
+namespace blender.aud_fader
+
+/// Changes the volume of samples. The first one is at `position`. The volume goes from zero to one, starting
+/// at `start` seconds, or the other way for `is_out`.
+///
+/// Like in C++, the time goes on with each sample instead of each frame.
+@export("bld_aud_fade")
+pub fn fade(channels: u64, position: i32, rate: f64, start: f64, length: f64, is_out: bool, mut samples: [f32]) {
+    let i: u64 = 0
+    while i < samples.len() {
+        let time = position.wrapping_add(i.to_i32()).to_f64() / rate - start
+        let volume = (time / length).to_f32()
+        if volume > 1.0 {
+            volume = 1.0
+        } else if volume < 0.0 {
+            volume = 0.0
+        }
+        if is_out {
+            volume = 1.0 - volume
+        }
+        let end = std.num.min(i + channels, samples.len())
+        while i < end {
+            samples[i] = samples[i] * volume
+            i += 1
+        }
+    }
+}

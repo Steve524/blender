@@ -1,0 +1,111 @@
+// SPDX-FileCopyrightText: 2009-2016 Jörg Müller
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// port-of: extern/audaspace/src/respec/ChannelMapperReader.cpp@f7ddf3dbc73c958a918351ab8be0e27a216ddefe
+// port-uses: extern/audaspace/include/respec/ChannelMapperReader.h@00739ee995f816b11b82d883e749eb2c2f0adda6
+
+/// Turns the channels of a sound into those of other speakers.
+namespace blender.aud_channels
+
+const PI: f64 = 3.14159265358979323846
+
+/// How far it is from one angle to another one.
+priv fn distance(from: f32, to: f32) -> f32 {
+    let a = to - from
+    if a.to_f64() > PI {
+        a = (a.to_f64() - 2.0 * PI).to_f32()
+    }
+    if a.to_f64() < -PI {
+        a = (a.to_f64() + 2.0 * PI).to_f32()
+    }
+    a
+}
+
+/// How much of each source channel goes to each target channel. `angles` says where the speakers of both are,
+/// and `source_lfe` and `target_lfe` which one is for low sounds only, or -1. `r` has `source_channels`
+/// numbers for each target. That can be more than there are angles for, and the rest gets nothing.
+@export("bld_aud_channels_mapping")
+pub fn find_mapping(source_angles: [f32], source_lfe: i32, target_angles: [f32], target_lfe: i32, source_channels: u64, mut r: [f32]) {
+    for i in 0..r.len() {
+        r[i] = 0.0
+    }
+    provide { std.Unsafe } {
+        provide { blender.libm.F64 } {
+            for i in 0..source_angles.len() {
+                if i.to_i32() == source_lfe {
+                    if target_lfe != -1 {
+                        r[target_lfe.to_u64() * source_channels + i] = 1.0
+                    }
+                    continue
+                }
+                // The nearest speaker at both sides.
+                let left: i32 = -1
+                let right: i32 = -1
+                let angle_left = (-2.0 * PI).to_f32()
+                let angle_right = (2.0 * PI).to_f32()
+                for j in 0..target_angles.len() {
+                    if j.to_i32() == target_lfe {
+                        continue
+                    }
+                    let angle = distance(source_angles[i], target_angles[j])
+                    if angle < 0.0 {
+                        if angle > angle_left {
+                            angle_left = angle
+                            left = j.to_i32()
+                        }
+                    } else if angle < angle_right {
+                        angle_right = angle
+                        right = j.to_i32()
+                    }
+                }
+                let angle = angle_right - angle_left
+                if right == -1 || angle == 0.0 {
+                    r[left.to_u64() * source_channels + i] = 1.0
+                } else if left == -1 {
+                    r[right.to_u64() * source_channels + i] = 1.0
+                } else {
+                    r[left.to_u64() * source_channels + i] = blender.libm.F64.cos(PI / 2.0 * angle_left.to_f64() / angle.to_f64()).to_f32()
+                    r[right.to_u64() * source_channels + i] = blender.libm.F64.cos(PI / 2.0 * angle_right.to_f64() / angle.to_f64()).to_f32()
+                }
+            }
+        }
+    }
+}
+
+/// Mixes the channels of each frame. See `find_mapping`.
+@export("bld_aud_channels_map")
+pub fn map(frames: [f32], source_channels: u64, mapping: [f32], mut out: [f32]) {
+    let target_channels = mapping.len() / source_channels
+    let length = frames.len() / source_channels
+    if source_channels == 1 && target_channels == 2 {
+        let a = mapping[0]
+        let b = mapping[1]
+        for i in 0..length {
+            out[2 * i] = 0.0 + a * frames[i]
+            out[2 * i + 1] = 0.0 + b * frames[i]
+        }
+        return
+    }
+    if source_channels == 2 {
+        for j in 0..target_channels {
+            let a = mapping[2 * j]
+            let b = mapping[2 * j + 1]
+            for i in 0..length {
+                out[i * target_channels + j] = 0.0 + a * frames[2 * i] + b * frames[2 * i + 1]
+            }
+        }
+        return
+    }
+    for i in 0..length {
+        let frame = frames[i * source_channels..(i + 1) * source_channels]
+        for j in 0..target_channels {
+            let row = mapping[j * source_channels..(j + 1) * source_channels]
+            let sum: f32 = 0.0
+            for k in 0..source_channels {
+                sum += row[k] * frame[k]
+            }
+            out[i * target_channels + j] = sum
+        }
+    }
+}

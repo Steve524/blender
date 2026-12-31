@@ -1,0 +1,25 @@
+// SPDX-FileCopyrightText: 2009-2016 Jörg Müller
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// port-of: extern/audaspace/src/generator/SineReader.cpp@49b7cc3114bf183a8ec749fe4fbbae10a2ae3226
+// port-uses: extern/audaspace/include/generator/SineReader.h@49cd571bc6500b9651a8664131133d86af6b2932
+
+/// A smooth wave.
+namespace blender.aud_sine
+
+const PI: f64 = 3.14159265358979323846
+
+/// `position` is the number of samples before.
+@export("bld_aud_sine")
+@overflow(wrap)
+pub fn generate(position: i32, frequency: f32, rate: f64, mut r: [f32]) {
+    provide { std.Unsafe } {
+        provide { blender.libm.F64 } {
+            for i in 0..r.len() {
+                let turns = (position + i.to_i32()) * 2
+                r[i] = blender.libm.F64.sin(turns.to_f64() * PI * frequency.to_f64() / rate).to_f32()
+            }
+        }
+    }
+}
