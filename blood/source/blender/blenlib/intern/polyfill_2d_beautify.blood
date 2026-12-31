@@ -504,13 +504,3 @@ pub fn c_beautify(
 ) {
     beautify(coords, mut tris, mut edges, mut order, mut heap)
 }
-
-@export("bld_polyfill_2d_beautify_quad_rotate_cost")
-pub fn c_quad_rotate_cost(v1: TidyPoint, v2: TidyPoint, v3: TidyPoint, v4: TidyPoint, lock_degenerate: bool) -> TidyCost {
-    quad_rotate_cost(v1, v2, v3, v4, lock_degenerate)
-}
-
-@export("bld_polyfill_2d_beautify_edge_rotate_cost")
-pub fn c_edge_rotate_cost(v1: TidyVec3, v2: TidyVec3, v3: TidyVec3, v4: TidyVec3, lock_degenerate: bool) -> f32 {
-    edge_rotate_cost(v1, v2, v3, v4, lock_degenerate)
-}
