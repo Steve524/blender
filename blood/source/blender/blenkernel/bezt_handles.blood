@@ -1,0 +1,799 @@
+// SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-uses: source/blender/blenkernel/intern/curve.cc@7a4a04c0fcf2f680101634e389157b65d1f1bb3b
+// port-uses: source/blender/makesdna/DNA_curve_enums.h@7707ae37efbaba1e09034ce7247d8600dd963a5a
+// port-uses: source/blender/makesdna/DNA_anim_enums.h@8541e21aca1a38c24149bf4a9e72489b50009883
+// port-uses: source/blender/blenlib/intern/math_base_inline.cc@ccc897c0bd5d3b4497a7b39fe5fea3f17304ac8e
+// port-uses: source/blender/blenlib/intern/math_solvers.cc@edca7ec86f81b67b7e12005c9be972784396ce95
+
+/// Automatic handles of F-Curves. `curve.cc` has the same functions, and uses them for curve objects too.
+namespace blender.bezt_handles
+
+// `eBezTriple_Handle`
+const FREE: u8 = 0
+const AUTO: u8 = 1
+const VECT: u8 = 2
+const ALIGN: u8 = 3
+const AUTO_ANIM: u8 = 4
+const ALIGN_DOUBLESIDE: u8 = 5
+
+// `eBezTriple_Auto_Type`
+const NORMAL: i8 = 0
+const LOCKED: i8 = 1
+
+@inline(always)
+priv fn is_auto(h: u8) -> bool { h == AUTO || h == AUTO_ANIM }
+
+@inline(always)
+priv fn is_aligned(h: u8) -> bool { h == ALIGN || h == ALIGN_DOUBLESIDE }
+
+/// `BEZT_IS_AUTOH`
+@inline(always)
+pub fn both_auto(k: blender.bezt.Bezt) -> bool { is_auto(k.h1) && is_auto(k.h2) }
+
+/// `madd_v3_v3v3fl`
+@inline(always)
+priv fn along(from: blender.geom.V3, dir: blender.geom.V3, f: f32) -> blender.geom.V3 { from.add(dir.scale(f)) }
+
+@inline(always)
+priv fn not_zero(v: f32) -> f32 {
+    if v == 0.0 { 1.0 } else { v }
+}
+
+/// `std::min`
+@inline(always)
+priv fn std_min(a: f32, b: f32) -> f32 {
+    if b < a { b } else { a }
+}
+
+/// The next larger number, `increment_ulp`.
+@inline(always)
+priv fn next_up(v: f32) -> f32 {
+    if !v.is_finite() {
+        v
+    } else if v > 0.0 {
+        std.f32.from_bits(v.to_bits() + 1)
+    } else if v < 0.0 {
+        std.f32.from_bits(v.to_bits() - 1)
+    } else {
+        std.f32.from_bits(1)
+    }
+}
+
+/// The value of an automatic handle, kept between the keys. It is flat at the highest and lowest keys.
+@inline(always)
+priv fn keep_between(
+    mut y: f32,
+    key: f32,
+    prev: f32,
+    next: f32,
+    limit: f32,
+    toward_prev: bool,
+    mut auto_type: i8
+) -> bool {
+    let to_prev = prev - key
+    let to_next = next - key
+    if to_prev <= 0.0 && to_next <= 0.0 || to_prev >= 0.0 && to_next >= 0.0 {
+        y = key
+        auto_type = LOCKED
+        return false
+    }
+    // The left handle may not pass the previous key, and the right one not the next key.
+    let too_low = (to_prev <= 0.0) == toward_prev
+    if if too_low { limit > y } else { limit < y } {
+        y = limit
+        return true
+    }
+    false
+}
+
+/// `calchandleNurb_intern` for F-Curves. At the ends there is no `prev` or no `next`.
+@inline(always)
+priv fn calc_handles(
+    mut k: blender.bezt.Bezt,
+    prev: Option<blender.geom.V3>,
+    next: Option<blender.geom.V3>,
+    selected: u8,
+    smooth: bool
+) {
+    k.auto_handle_type = NORMAL
+    if k.h1 == FREE && k.h2 == FREE {
+        return
+    }
+    let p2 = k.center
+    let has_both = true
+    let p1 = p2
+    let p3 = p2
+    if prev is .Some(p) {
+        p1 = p
+    }
+    if next is .Some(p) {
+        p3 = p
+    }
+    if prev is .None {
+        p1 = mirror(p2, p3)
+        has_both = false
+    }
+    if next is .None {
+        p3 = mirror(p2, p1)
+        has_both = false
+    }
+    let from_prev = p2.sub(p1)
+    let to_next = p3.sub(p2)
+    let len_a = not_zero(from_prev.x)
+    let len_b = not_zero(to_next.x)
+
+    if is_auto(k.h1) || is_auto(k.h2) {
+        let dir = blender.geom.v3(
+            to_next.x / len_b + from_prev.x / len_a,
+            to_next.y / len_b + from_prev.y / len_a,
+            to_next.z / len_b + from_prev.z / len_a
+        )
+        // When smooth, the handles are a third of the time to the next key, so that time is linear.
+        let magic: f32 = 2.5614
+        let sixth: f32 = 6.0
+        let len = (if smooth { sixth / magic } else { dir.x }) * magic
+        if len != 0.0 {
+            if !smooth {
+                len_a = std_min(len_a, 5.0 * len_b)
+                len_b = std_min(len_b, 5.0 * len_a)
+            }
+            let left_moved = false
+            let right_moved = false
+            if is_auto(k.h1) {
+                k.left = along(p2, dir, -(len_a / len))
+                if k.h1 == AUTO_ANIM && has_both {
+                    left_moved = keep_between(
+                        mut k.left.y,
+                        p2.y,
+                        p1.y,
+                        p3.y,
+                        p1.y,
+                        true,
+                        mut k.auto_handle_type
+                    )
+                }
+            }
+            if is_auto(k.h2) {
+                k.right = along(p2, dir, len_b / len)
+                if k.h2 == AUTO_ANIM && has_both {
+                    right_moved = keep_between(
+                        mut k.right.y,
+                        p2.y,
+                        p1.y,
+                        p3.y,
+                        p3.y,
+                        false,
+                        mut k.auto_handle_type
+                    )
+                }
+            }
+            // Keep both handles on one line.
+            if left_moved || right_moved {
+                let left_x = k.left.x - p2.x
+                let right_x = p2.x - k.right.x
+                if left_moved {
+                    k.right.y = p2.y + (p2.y - k.left.y) / left_x * right_x
+                } else {
+                    k.left.y = p2.y + (p2.y - k.right.y) / right_x * left_x
+                }
+            }
+        }
+    }
+
+    if k.h1 == VECT {
+        k.left = along(p2, from_prev, -1.0 / 3.0)
+    }
+    if k.h2 == VECT {
+        k.right = along(p2, to_next, 1.0 / 3.0)
+    }
+
+    if k.h1 == FREE || k.h2 == FREE || !is_aligned(k.h1) && !is_aligned(k.h2) {
+        return
+    }
+    align(mut k, selected)
+}
+
+/// The point on the other side of `center`.
+@inline(always)
+priv fn mirror(center: blender.geom.V3, p: blender.geom.V3) -> blender.geom.V3 {
+    blender.geom.v3(2.0 * center.x - p.x, 2.0 * center.y - p.y, 2.0 * center.z - p.z)
+}
+
+/// Puts aligned handles on one line, without changing their length. The selected one goes first.
+priv fn align(mut k: blender.bezt.Bezt, selected: u8) {
+    let p2 = k.center
+    let len_a = not_zero(k.left.sub(p2).length())
+    let len_b = not_zero(k.right.sub(p2).length())
+    let ratio = len_a / len_b
+    let left_first = k.f1 & selected == 0
+    for turn in 0..2 {
+        if (turn == 0) == left_first {
+            if is_aligned(k.h1) && len_b > 0.00001 {
+                k.left = p2.add(p2.sub(k.right).scale(ratio))
+            }
+        } else if is_aligned(k.h2) && len_a > 0.00001 {
+            k.right = p2.add(p2.sub(k.left).scale(1.0 / ratio))
+        }
+    }
+}
+
+/// `center` moved one cycle, from the end `from` to the end `to`.
+@inline(always)
+priv fn cycled(center: blender.geom.V3, from: blender.geom.V3, to: blender.geom.V3) -> blender.geom.V3 {
+    center.add(to.sub(from))
+}
+
+/// First pass, for the keys from `start` to `stop`. `flat_ends` is for constant extrapolation.
+pub fn calc_range(
+    mut keys: [blender.bezt.Bezt],
+    start: u64,
+    stop: u64,
+    cycle: bool,
+    selected: u8,
+    smooth: bool,
+    flat_ends: bool
+) {
+    let n = keys.len()
+    let first = keys[0].center
+    let last = keys[n - 1].center
+    let threshold: f32 = 0.001
+    for i in start..stop {
+        let prev: Option<blender.geom.V3> = .None
+        let next: Option<blender.geom.V3> = .None
+        if i > 0 {
+            prev = .Some(keys[i - 1].center)
+        } else if cycle {
+            prev = .Some(cycled(keys[n - 2].center, last, first))
+        }
+        if i + 1 < n {
+            next = .Some(keys[i + 1].center)
+        } else if cycle {
+            next = .Some(cycled(keys[1].center, first, last))
+        }
+        // Handles need some length, otherwise they lose their direction.
+        let x = keys[i].center.x
+        let low = -next_up(-(x - threshold))
+        let high = next_up(x + threshold)
+        if keys[i].left.x > low {
+            keys[i].left.x = low
+        }
+        if keys[i].right.x < high {
+            keys[i].right.x = high
+        }
+        calc_handles(mut keys[i], prev, next, selected, smooth)
+        if (i == 0 || i == n - 1) && flat_ends && !cycle && both_auto(keys[i]) {
+            let y = keys[i].center.y
+            keys[i].left.y = y
+            keys[i].right.y = y
+            keys[i].auto_handle_type = LOCKED
+        }
+        // Two keys can be at the same time while they are moved.
+        if prev is .Some(p) && p.x >= x {
+            keys[i].auto_handle_type = LOCKED
+            if i > 0 {
+                keys[i - 1].auto_handle_type = LOCKED
+            }
+        }
+    }
+}
+
+/// Second pass, for all keys.
+priv fn finish(mut keys: [blender.bezt.Bezt], cycle: bool, smooth: bool) {
+    let end = keys.len() - 1
+    if cycle && (keys[0].auto_handle_type != NORMAL || keys[end].auto_handle_type != NORMAL) {
+        // Both ends have to be the same.
+        flatten(mut keys[0])
+        flatten(mut keys[end])
+    }
+    if smooth {
+        smooth_all(mut keys, cycle)
+    }
+}
+
+@inline(always)
+priv fn flatten(mut k: blender.bezt.Bezt) {
+    k.left.y = k.center.y
+    k.right.y = k.center.y
+    k.auto_handle_type = LOCKED
+}
+
+// Smooth handles, without steps in the acceleration. `curve.cc` explains the math above
+// `bezier_eq_continuous`. In short: `h` is the height of every right handle above its key, and the handles
+// depend on their neighbors. That gives a tridiagonal system of equations, `a`, `b`, `c` and `d`.
+
+// Columns of the memory for this, each with a value per key.
+const DX: u64 = 0
+const DY: u64 = 1
+/// Time to the next key, divided by the time from the previous one.
+const L: u64 = 2
+const A: u64 = 3
+const B: u64 = 4
+const C: u64 = 5
+const D: u64 = 6
+const H: u64 = 7
+const H_MAX: u64 = 8
+const H_MIN: u64 = 9
+/// Copies of `A` to `D`.
+const ORIGINAL: u64 = 10
+const IS_LOCKED: u64 = 14
+const UNLOCKS: u64 = 15
+const COLUMNS: u64 = 16
+
+priv struct Work {
+    data: Vec<f32>
+    n: u64
+}
+
+@inline(always)
+priv fn Work.at(w: Work, column: u64, i: u64) -> f32 { w.data[column * w.n + i] }
+
+@inline(always)
+priv fn Work.set(mut w: Work, column: u64, i: u64, v: f32) { w.data[column * w.n + i] = v }
+
+/// Sets an equation: `a * h[i - 1] + b * h[i] + c * h[i + 1] = d`.
+@inline(always)
+priv fn Work.equation(mut w: Work, i: u64, a: f32, b: f32, c: f32, d: f32) {
+    w.set(A, i, a)
+    w.set(B, i, b)
+    w.set(C, i, c)
+    w.set(D, i, d)
+}
+
+@inline(always)
+priv fn Work.continuous(mut w: Work, i: u64) {
+    let l = w.at(L, i)
+    w.equation(i, l * l, 2.0 * (l + 1.0), 1.0 / w.at(L, i + 1), w.at(DY, i) * l * l + w.at(DY, i + 1))
+}
+
+/// Keeps a handle from going the wrong way, and from passing the next key.
+@inline(always)
+priv fn Work.limit(mut w: Work, i: u64, dy: f32) {
+    if dy > 0.0 {
+        if !(w.at(H_MAX, i) < dy) {
+            w.set(H_MAX, i, dy)
+        }
+        w.set(H_MIN, i, 0.0)
+    } else if dy < 0.0 {
+        w.set(H_MAX, i, 0.0)
+        if !(w.at(H_MIN, i) > dy) {
+            w.set(H_MIN, i, dy)
+        }
+    } else {
+        w.set(H_MAX, i, 0.0)
+        w.set(H_MIN, i, 0.0)
+    }
+}
+
+/// `BLI_tridiagonal_solve_cyclic`: writes `H`. The first `a` and the last `c` are for a cycle.
+priv fn Work.solve_once(mut w: Work, count: u64) -> bool {
+    let n = w.n
+    let a = w.data[A * n..A * n + count]
+    let b = w.data[B * n..B * n + count]
+    let c = w.data[C * n..C * n + count]
+    let d = w.data[D * n..D * n + count]
+    let a0 = a[0]
+    let cn = c[count - 1]
+    let row = Vec.filled<f64>(count * 2, 0.0)
+    if a0 == 0.0 && cn == 0.0 {
+        let done = blender.math_solvers.tridiagonal(a, b, c, d, mut row.view_of_mut())
+        for i in 0..count {
+            w.set(H, i, row[count + i].to_f32())
+        }
+        return done
+    }
+    if count == 1 {
+        let x = d[0] / (a0 + b[0] + cn)
+        w.set(H, 0, x)
+        return x.is_finite()
+    }
+    if count == 2 {
+        let a2: [f32; 2] = [0.0, a[1] + cn]
+        let c2: [f32; 2] = [a0 + c[0], 0.0]
+        let done = blender.math_solvers.tridiagonal(a2, b, c2, d, mut row.view_of_mut())
+        w.set(H, 0, row[2].to_f32())
+        w.set(H, 1, row[3].to_f32())
+        return done
+    }
+    // Sherman-Morrison: solve a system without the cycle, and one for the difference.
+    let b2 = b.to_vec()
+    b2[0] = b2[0] - a0
+    b2[count - 1] = b2[count - 1] - cn
+    let ends = Vec.filled<f32>(count, 0.0)
+    ends[0] = a0
+    ends[count - 1] = cn
+    let adjust = Vec.filled<f64>(count * 2, 0.0)
+    if !blender.math_solvers.tridiagonal(a, b2, c, ends, mut adjust.view_of_mut()) {
+        return false
+    }
+    if !blender.math_solvers.tridiagonal(a, b2, c, d, mut row.view_of_mut()) {
+        return false
+    }
+    let sum = row[count].to_f32() + row[count * 2 - 1].to_f32()
+    let f = sum / (1.0 + adjust[count].to_f32() + adjust[count * 2 - 1].to_f32())
+    for i in 0..count {
+        w.set(H, i, row[count + i].to_f32() - f * adjust[count + i].to_f32())
+    }
+    true
+}
+
+/// `tridiagonal_solve_with_limits`: handles past their limit get locked there, and the rest is solved again.
+priv fn Work.solve(mut w: Work, count: u64) -> bool {
+    for column in 0..4 {
+        for i in 0..count {
+            w.set(ORIGINAL + column, i, w.at(A + column, i))
+        }
+    }
+    for i in 0..count {
+        w.set(IS_LOCKED, i, 0.0)
+        w.set(UNLOCKS, i, 0.0)
+    }
+    loop {
+        if !w.solve_once(count) {
+            return false
+        }
+        let past_limit = false
+        let locked = false
+        let unlocked = false
+        // First only lock handles that go in the right direction, when there are any.
+        let all = false
+        loop {
+            for i in 0..count {
+                let h = w.at(H, i)
+                let high = w.at(H_MAX, i)
+                let low = w.at(H_MIN, i)
+                if h >= low && h <= high {
+                    continue
+                }
+                past_limit = true
+                let target = if h > high { high } else { low }
+                if target != 0.0 || all {
+                    w.set(IS_LOCKED, i, 1.0)
+                    w.equation(i, 0.0, 1.0, 0.0, target)
+                    locked = true
+                }
+            }
+            if !past_limit || locked || all {
+                break
+            }
+            all = true
+        }
+        if !locked {
+            for i in 0..count {
+                // At most two times, to avoid endless loops.
+                if w.at(IS_LOCKED, i) == 0.0 || w.at(UNLOCKS, i) >= 2.0 {
+                    continue
+                }
+                let before = w.at(H, (i + count - 1) % count)
+                let h = w.at(H, i)
+                let after = w.at(H, (i + 1) % count)
+                let a = w.at(ORIGINAL, i)
+                let b = w.at(ORIGINAL + 1, i)
+                let c = w.at(ORIGINAL + 2, i)
+                let d = w.at(ORIGINAL + 3, i)
+                // Where the handle wants to go. Only the sign matters.
+                let relax = -(a * before + b * h + c * after - d) * b
+                if relax > 0.0 && h < w.at(H_MAX, i) || relax < 0.0 && h > w.at(H_MIN, i) {
+                    w.equation(i, a, b, c, d)
+                    w.set(IS_LOCKED, i, 0.0)
+                    w.set(UNLOCKS, i, w.at(UNLOCKS, i) + 1.0)
+                    unlocked = true
+                }
+            }
+        }
+        if !past_limit && !unlocked {
+            return true
+        }
+    }
+}
+
+/// Can this handle at the end of a sequence be moved?
+@inline(always)
+priv fn can_solve_end(k: blender.bezt.Bezt, handle: u8, at_end: bool) -> bool {
+    handle == VECT || at_end && is_auto(handle) && k.auto_handle_type == NORMAL
+}
+
+/// A handle that stays: its height, and how to correct the next equation for its length.
+@derive(Copy)
+priv struct Fixed {
+    height: f32
+    correction: f32
+}
+
+@inline(always)
+priv fn fixed_handle(x: f32, y: f32, dx: f32) -> Fixed {
+    let f = Fixed { height: y, correction: x }
+    // Handles that pass each other get scaled to fit.
+    let scale = dx / (x + dx / 3.0)
+    if scale < 1.0 {
+        f.correction = x * scale
+        f.height = y * scale
+    }
+    f.correction = 1.0 - 3.0 * f.correction / dx
+    f
+}
+
+/// `bezier_output_handle`: moves one handle to `dy` above the key. An aligned handle on the other side
+/// follows, and at the ends of the curve an automatic one too.
+priv fn output_handle(mut k: blender.bezt.Bezt, right: bool, dy: f32, at_end: bool) {
+    let handle = if right { k.h2 } else { k.h1 }
+    let other = if right { k.h1 } else { k.h2 }
+    if !is_auto(handle) && handle != VECT {
+        return
+    }
+    let p = if right { k.right } else { k.left }
+    p.y = k.center.y + dy
+    let q = if right { k.left } else { k.right }
+    let back = k.center.sub(p)
+    if is_aligned(other) {
+        q = along(k.center, back, q.sub(k.center).length() / p.sub(k.center).length())
+    } else if at_end && (is_auto(other) || other == VECT) {
+        q = k.center.add(back)
+    }
+    if right {
+        k.right = p
+        k.left = q
+    } else {
+        k.left = p
+        k.right = q
+    }
+}
+
+/// Smooths `count` keys from `start`. With a cycle, the last key is the same as the first one.
+priv fn smooth_part(
+    mut keys: [blender.bezt.Bezt],
+    start: u64,
+    count: u64,
+    cycle: bool,
+    mut w: Work
+) {
+    if count < 2 {
+        return
+    }
+    let total = keys.len()
+    let full_cycle = start == 0 && count == total && cycle
+    let last = if start + count > total { start + count - total } else { start + count - 1 }
+    let solve_first = can_solve_end(keys[start], keys[start].h2, start == 0)
+    let solve_last = can_solve_end(keys[last], keys[last].h1, start + count == total)
+    if count == 2 && !full_cycle && solve_first == solve_last {
+        return
+    }
+    if w.data.is_empty() {
+        w.data = Vec.filled<f32>(COLUMNS * w.n, 0.0)
+    }
+
+    let j = start + 1
+    for i in 1..count {
+        w.set(DX, i, keys[j].center.x - keys[j - 1].center.x)
+        w.set(DY, i, keys[j].center.y - keys[j - 1].center.y)
+        if cycle && j == total - 1 {
+            j = 0
+        }
+        j += 1
+    }
+    if full_cycle {
+        w.set(DX, 0, w.at(DX, count - 1))
+        w.set(DY, 0, w.at(DY, count - 1))
+        let l = w.at(DX, 1) / w.at(DX, 0)
+        w.set(L, 0, l)
+        w.set(L, count - 1, l)
+    } else {
+        w.set(DX, 0, std.f32.NAN)
+        w.set(DY, 0, std.f32.NAN)
+        w.set(L, 0, 1.0)
+        w.set(L, count - 1, 1.0)
+    }
+    for i in 1..count - 1 {
+        w.set(L, i, w.at(DX, i + 1) / w.at(DX, i))
+    }
+
+    for i in 0..count {
+        w.set(H_MAX, i, std.f32.MAX)
+        w.set(H_MIN, i, -std.f32.MAX)
+    }
+    let limited = is_limited(keys[start])
+    j = start + 1
+    for i in 1..count {
+        let before = limited
+        limited = is_limited(keys[j])
+        if cycle && j == total - 1 {
+            j = 0
+            limited = limited || is_limited(keys[0])
+        }
+        j += 1
+        if before {
+            w.limit(i - 1, w.at(DY, i))
+        }
+        if limited {
+            w.limit(i, w.at(DY, i) * w.at(L, i))
+        }
+    }
+
+    let unknowns = count
+    let first_correction: f32 = 0.0
+    let last_correction: f32 = 0.0
+    let move_first = solve_first
+    let move_last = solve_last
+    if full_cycle {
+        // The first and the last key are the same one.
+        unknowns = count - 1
+        if !(w.at(H_MIN, 0) > w.at(H_MIN, unknowns)) {
+            w.set(H_MIN, 0, w.at(H_MIN, unknowns))
+        }
+        if !(w.at(H_MAX, 0) < w.at(H_MAX, unknowns)) {
+            w.set(H_MAX, 0, w.at(H_MAX, unknowns))
+        }
+        move_first = true
+        move_last = true
+        w.continuous(0)
+    } else {
+        if solve_first {
+            w.equation(0, 0.0, 2.0, 1.0 / w.at(L, 1), w.at(DY, 1))
+        } else {
+            let k = keys[start]
+            let f = fixed_handle(k.right.x - k.center.x, k.right.y - k.center.y, w.at(DX, 1))
+            first_correction = f.correction
+            w.equation(0, 0.0, 1.0, 0.0, f.height)
+        }
+        if solve_last {
+            let l = w.at(L, count - 1)
+            w.equation(count - 1, l * l, 2.0 * l, 0.0, w.at(DY, count - 1) * l * l)
+        } else {
+            let k = keys[last]
+            let f = fixed_handle(k.center.x - k.left.x, k.center.y - k.left.y, w.at(DX, count - 1))
+            last_correction = f.correction
+            w.equation(count - 1, 0.0, 1.0, 0.0, f.height)
+        }
+    }
+    for i in 1..count - 1 {
+        w.continuous(i)
+    }
+    if !full_cycle {
+        if count > 2 || solve_last {
+            w.set(B, 1, w.at(B, 1) + w.at(L, 1) * first_correction)
+        }
+        if count > 2 || solve_first {
+            w.set(B, count - 2, w.at(B, count - 2) + last_correction)
+        }
+    }
+
+    if !w.solve(unknowns) {
+        return
+    }
+    if full_cycle {
+        w.set(H, count - 1, w.at(H, 0))
+    }
+    j = start + 1
+    for i in 1..count - 1 {
+        let end = j == total - 1
+        output_handle(mut keys[j], false, -w.at(H, i) / w.at(L, i), end)
+        if end {
+            j = 0
+        }
+        output_handle(mut keys[j], true, w.at(H, i), end)
+        j += 1
+    }
+    if move_first {
+        output_handle(mut keys[start], true, w.at(H, 0), start == 0)
+    }
+    if move_last {
+        output_handle(mut keys[last], false, -w.at(H, count - 1) / w.at(L, count - 1), start + count == total)
+    }
+}
+
+@inline(always)
+priv fn is_limited(k: blender.bezt.Bezt) -> bool { k.h1 == AUTO_ANIM || k.h2 == AUTO_ANIM }
+
+@inline(always)
+priv fn is_free_auto(k: blender.bezt.Bezt) -> bool { both_auto(k) && k.auto_handle_type == NORMAL }
+
+/// `BKE_nurb_handle_smooth_fcurve`: smooths each sequence of automatic handles.
+priv fn smooth_all(mut keys: [blender.bezt.Bezt], cyclic: bool) {
+    let total = keys.len()
+    let cycle = cyclic && is_free_auto(keys[0]) && is_free_auto(keys[total - 1])
+    let w = Work { data: [], n: total + 1 }
+    // In a cycle, start at a handle that is not automatic. A sequence can go past the end.
+    let base: u64 = 0
+    if cycle {
+        for i in 1..total - 1 {
+            if !is_free_auto(keys[i]) {
+                base = i
+                break
+            }
+        }
+        if base == 0 {
+            smooth_part(mut keys, 0, total, true, mut w)
+            return
+        }
+    }
+    let start = base
+    let count: u64 = 1
+    let j = start + 1
+    for _ in 1..total {
+        if j == total - 1 && cycle {
+            j = 0
+        }
+        if is_free_auto(keys[j]) {
+            count += 1
+        } else {
+            smooth_part(mut keys, start, count + 1, cycle, mut w)
+            start = j
+            count = 1
+        }
+        j += 1
+    }
+    if count > 1 {
+        smooth_part(mut keys, start, count, cycle, mut w)
+    }
+}
+
+/// `BKE_nurb_bezt_handle_test`: when only a part of a key is selected, its handles can't stay automatic.
+pub fn test_handles(mut keys: [blender.bezt.Bezt], selected: u8) {
+    for k in mut keys {
+        let left = k.f1 & selected != 0
+        let center = k.f2 & selected != 0
+        let right = k.f3 & selected != 0
+        if left == center && right == center {
+            continue
+        }
+        if is_auto(k.h1) {
+            k.h1 = ALIGN
+        }
+        if is_auto(k.h2) {
+            k.h2 = ALIGN
+        }
+        if k.h1 == VECT && left != center {
+            k.h1 = FREE
+        }
+        if k.h2 == VECT && right != center {
+            k.h2 = FREE
+        }
+    }
+}
+
+/// How to calculate the handles of an F-Curve.
+@repr(C)
+@derive(Copy)
+pub struct Options {
+    cyclic: bool
+    smooth: bool
+    flat_ends: bool
+    /// Also do `test_handles` first.
+    test_first: bool
+    selected: u8
+}
+
+@inline(always)
+priv fn has_cycle(keys: [blender.bezt.Bezt], o: Options) -> bool {
+    o.cyclic && both_auto(keys[0]) && both_auto(keys[keys.len() - 1])
+}
+
+/// `BKE_fcurve_handles_recalc_ex` for all keys.
+@export("bld_fcurve_handles_recalc")
+pub fn export_handles_recalc(mut keys: [blender.bezt.Bezt], o: Options) {
+    if o.test_first {
+        test_handles(mut keys, o.selected)
+    }
+    if keys.len() < 2 {
+        return
+    }
+    let cycle = has_cycle(keys, o)
+    calc_range(mut keys, 0, keys.len(), cycle, o.selected, o.smooth, o.flat_ends)
+    finish(mut keys, cycle, o.smooth)
+}
+
+/// The two halves of it, so that threads can do the first one.
+@export("bld_fcurve_handles_calc_range")
+pub fn export_handles_calc_range(mut keys: [blender.bezt.Bezt], start: u64, stop: u64, o: Options) {
+    calc_range(mut keys, start, stop, has_cycle(keys, o), o.selected, o.smooth, o.flat_ends)
+}
+
+@export("bld_fcurve_handles_finish")
+pub fn export_handles_finish(mut keys: [blender.bezt.Bezt], o: Options) {
+    finish(mut keys, has_cycle(keys, o), o.smooth)
+}
+
+@export("bld_fcurve_test_handles")
+pub fn export_test_handles(mut keys: [blender.bezt.Bezt], selected: u8) { test_handles(mut keys, selected) }

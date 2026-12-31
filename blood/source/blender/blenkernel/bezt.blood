@@ -1,0 +1,62 @@
+// SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-uses: source/blender/makesdna/DNA_curve_types.h@fff0d15f3eb61d88e4babcaa25a54b40d267dfae
+// port-uses: source/blender/makesdna/DNA_curve_enums.h@7707ae37efbaba1e09034ce7247d8600dd963a5a
+// port-uses: source/blender/blenkernel/intern/fcurve.cc@075e477673e68fdb5f2a005b1cf44b6545128c3b
+
+/// The keys of curves and F-Curves, shared by ports.
+namespace blender.bezt
+
+/// `BezTriple`. The flags and types are plain numbers, because Blood checks the values of an `enum`.
+@repr(C)
+@derive(Copy)
+pub struct Bezt {
+    left: blender.geom.V3
+    center: blender.geom.V3
+    right: blender.geom.V3
+    tilt: f32
+    weight: f32
+    radius: f32
+    ipo: i8
+    /// Types of the left and the right handle.
+    h1: u8
+    h2: u8
+    /// Flags of the left handle, the center and the right handle.
+    f1: u8
+    f2: u8
+    f3: u8
+    hide: i8
+    easing: i8
+    back: f32
+    amplitude: f32
+    period: f32
+    auto_handle_type: i8
+    pad: [i8; 3]
+}
+
+// `eBezTriple_Flag`
+pub const SELECT: u8 = 1 << 0
+pub const TEMP_TAG: u8 = 1 << 1
+pub const IGNORE_TAG: u8 = 1 << 2
+
+// `eBezTriple_Handle`
+pub const FREE: u8 = 0
+
+// `eBezTriple_Interpolation`
+pub const IPO_LIN: i8 = 1
+pub const IPO_BEZ: i8 = 2
+
+/// `BKE_fcurve_keyframe_move_value_with_handles`
+@inline(always)
+pub fn Bezt.move_value(mut k: Bezt, value: f32) {
+    let delta = value - k.center.y
+    k.left.y += delta
+    k.center.y = value
+    k.right.y += delta
+}
+
+/// `BEZT_ISSEL_ANY`
+@inline(always)
+pub fn Bezt.any_selected(k: Bezt) -> bool { (k.f1 | k.f2 | k.f3) & SELECT != 0 }

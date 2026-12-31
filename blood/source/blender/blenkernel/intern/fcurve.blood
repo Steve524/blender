@@ -1,0 +1,279 @@
+// SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenkernel/intern/fcurve.cc@075e477673e68fdb5f2a005b1cf44b6545128c3b
+// port-uses: source/blender/blenkernel/BKE_fcurve.hh@cf0359c66f5db91e64d00637b839fdde5adaa52f
+// port-uses: source/blender/makesdna/DNA_anim_types.h@96384bebe62f41d9fe2098dfe8c0bbb816f6676f
+// port-uses: source/blender/makesdna/DNA_curve_enums.h@7707ae37efbaba1e09034ce7247d8600dd963a5a
+
+// What works on all keys of an F-Curve. `bezt_handles.blood` has the handles.
+//
+// The C++ side evaluates single frames, and does what only looks at every key once, because a call into
+// Blood takes longer than that. It also has drivers, modifiers, properties, files and memory.
+
+namespace blender.fcurve
+
+/// `BEZT_BINARYSEARCH_THRESH`
+const SAME_FRAME: f32 = 0.01
+
+const HANDLE_AUTO_ANIM: u8 = 4
+
+/// `IS_EQT`
+@inline(always)
+priv fn is_near(a: f32, b: f32) -> bool {
+    if a > b { a - b <= SAME_FRAME } else { b - a <= SAME_FRAME }
+}
+
+/// `FPoint`
+@repr(C)
+@derive(Copy)
+pub struct Sample {
+    frame: f32
+    value: f32
+    flag: i32
+    pad: i32
+}
+
+/// Sorts the keys by time, and keeps the order of keys at the same time. `active` is the index of the active
+/// key, which can move.
+pub fn sort(mut keys: [blender.bezt.Bezt], mut active: i32) {
+    for i in 1..keys.len() {
+        let x = keys[i].center.x
+        if !(keys[i - 1].center.x > x) {
+            continue
+        }
+        let moved = keys[i]
+        let at = i
+        while at > 0 && keys[at - 1].center.x > x {
+            keys[at] = keys[at - 1]
+            at -= 1
+        }
+        keys[at] = moved
+        let from = i.to_i32()
+        if active == from {
+            active = at.to_i32()
+        } else if active >= at.to_i32() && active < from {
+            active += 1
+        }
+    }
+}
+
+/// A frame with selected keys.
+@derive(Copy)
+priv struct Retained {
+    frame: f32
+    value: f32
+    count: i32
+    deleted: i32
+}
+
+/// Leaves one key per frame that has selected ones: the last of those, with their average value when
+/// `average` is set. Returns the new number of keys, or 0 when nothing is selected.
+pub fn merge_duplicates(mut keys: [blender.bezt.Bezt], average: bool) -> u64 {
+    let retained: Vec<Retained> = []
+    let sorted = true
+    for k in keys {
+        if !k.any_selected() {
+            continue
+        }
+        let x = k.center.x
+        let i = retained.len()
+        let found = false
+        while i > 0 {
+            i -= 1
+            if is_near(retained[i].frame, x) {
+                retained[i].value += k.center.y
+                retained[i].count += 1
+                found = true
+                break
+            }
+            if retained[i].frame < x {
+                break
+            }
+        }
+        if !found {
+            if !retained.is_empty() && !(retained[retained.len() - 1].frame <= x) {
+                sorted = false
+            }
+            retained.push(Retained { frame: x, value: k.center.y, count: 1, deleted: 0 })
+        }
+    }
+    if retained.is_empty() {
+        return 0
+    }
+    for r in mut retained {
+        r.value = r.value / r.count.to_f32()
+    }
+
+    // From the end, so that the last key of a frame stays. The kept keys move to the end.
+    let next = keys.len()
+    let i = keys.len()
+    // The frames from here on are later than this key and all keys before it.
+    let end = retained.len()
+    let last_x = std.f32.INFINITY
+    while i > 0 {
+        i -= 1
+        let k = keys[i]
+        let x = k.center.x
+        if sorted {
+            if !(x <= last_x) {
+                end = retained.len()
+            }
+            while end > 0 && retained[end - 1].frame > x && !is_near(x, retained[end - 1].frame) {
+                end -= 1
+            }
+            last_x = x
+        }
+        let keep = true
+        let j = end
+        while j > 0 {
+            j -= 1
+            let r = retained[j]
+            if is_near(x, r.frame) {
+                keep = false
+                if k.any_selected() {
+                    if r.deleted == r.count - 1 {
+                        keep = true
+                        if average {
+                            k.center.y = r.value
+                        }
+                    }
+                    retained[j].deleted += 1
+                }
+                break
+            }
+            // All other frames are even earlier.
+            if sorted && r.frame < x {
+                break
+            }
+        }
+        if keep {
+            next -= 1
+            keys[next] = k
+        }
+    }
+    let count = keys.len() - next
+    if next > 0 {
+        for m in 0..count {
+            keys[m] = keys[next + m]
+        }
+    }
+    count
+}
+
+/// Merges two sorted lists, and returns the number of keys. A key of `a` wins when both have one at the same
+/// time.
+pub fn merge(a: [blender.bezt.Bezt], b: [blender.bezt.Bezt], mut out: [blender.bezt.Bezt]) -> u64 {
+    let i: u64 = 0
+    let j: u64 = 0
+    let next: u64 = 0
+    while i < a.len() || j < b.len() {
+        let take_a = if i == a.len() {
+            false
+        } else if j == b.len() {
+            true
+        } else if is_same_time(a[i].center.x, b[j].center.x) {
+            j += 1
+            true
+        } else {
+            a[i].center.x < b[j].center.x
+        }
+        if take_a {
+            out[next] = a[i]
+            i += 1
+        } else {
+            out[next] = b[j]
+            j += 1
+        }
+        next += 1
+    }
+    next
+}
+
+/// `compare_ff_relative` with 32 steps between the numbers.
+@inline(always)
+priv fn is_same_time(a: f32, b: f32) -> bool {
+    if (a - b).abs() <= SAME_FRAME {
+        return true
+    }
+    let i = a.to_bits().to_i32()
+    let j = b.to_bits().to_i32()
+    if (i < 0) != (j < 0) {
+        return false
+    }
+    (i.to_i64() - j.to_i64()).abs() <= 32
+}
+
+/// Removes selected keys. Returns the new number of keys, and moves on `active` like C++: it is -1 when the
+/// active key was removed.
+pub fn delete_selected(mut keys: [blender.bezt.Bezt], mut active: i32) -> u64 {
+    let next: u64 = 0
+    for i in 0..keys.len() {
+        if keys[i].f2 & blender.bezt.SELECT != 0 {
+            // The index does not move with the key, so this compares with where the key is by now.
+            if next.to_i32() == active {
+                active = -1
+            }
+            continue
+        }
+        if next != i {
+            keys[next] = keys[i]
+        }
+        next += 1
+    }
+    next
+}
+
+/// Makes a key per frame. When the samples begin after `start`, all keys get the first value.
+pub fn keys_from_samples(samples: [Sample], start: i32, mut keys: [blender.bezt.Bezt]) {
+    let from: u64 = 0
+    while from < samples.len() && samples[from].frame < start.to_f32() {
+        from += 1
+    }
+    let too_late = from < samples.len() && samples[from].frame > start.to_f32()
+    let frame = start
+    for k in mut keys {
+        k.f1 = blender.bezt.SELECT
+        k.f2 = blender.bezt.SELECT
+        k.f3 = blender.bezt.SELECT
+        k.ipo = blender.bezt.IPO_LIN
+        k.h1 = HANDLE_AUTO_ANIM
+        k.h2 = HANDLE_AUTO_ANIM
+        if from < samples.len() && !too_late {
+            k.center.x = samples[from].frame
+            k.center.y = samples[from].value
+            from += 1
+        } else {
+            let closest = if too_late { from } else { samples.len() - 1 }
+            k.center.x = frame.to_f32()
+            k.center.y = samples[closest].value
+        }
+        frame += 1
+    }
+}
+
+// Exports.
+
+@export("bld_fcurve_sort")
+pub fn export_sort(mut keys: [blender.bezt.Bezt], mut active: i32) { sort(mut keys, mut active) }
+
+@export("bld_fcurve_merge_duplicates")
+pub fn export_merge_duplicates(mut keys: [blender.bezt.Bezt], average: bool) -> u64 {
+    merge_duplicates(mut keys, average)
+}
+
+@export("bld_fcurve_merge")
+pub fn export_merge(a: [blender.bezt.Bezt], b: [blender.bezt.Bezt], mut out: [blender.bezt.Bezt]) -> u64 {
+    merge(a, b, mut out)
+}
+
+@export("bld_fcurve_delete_selected")
+pub fn export_delete_selected(mut keys: [blender.bezt.Bezt], mut active: i32) -> u64 {
+    delete_selected(mut keys, mut active)
+}
+
+@export("bld_fcurve_keys_from_samples")
+pub fn export_keys_from_samples(samples: [Sample], start: i32, mut keys: [blender.bezt.Bezt]) {
+    keys_from_samples(samples, start, mut keys)
+}
