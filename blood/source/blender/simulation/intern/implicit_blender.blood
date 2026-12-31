@@ -843,18 +843,27 @@ pub fn Solver.force_spring_bending(mut d: Solver, i: u64, j: u64, rest_len: f32,
     true
 }
 
-priv fn average(values: Vec<Vec3>, indices: [i32]) -> Vec3 {
-    let factor = 1.0 / indices.len().to_f32()
+/// The vertices of a polygon beside an angular spring. This is memory of C++, since a copy for every spring
+/// takes longer than the calculation.
+@derive(Copy)
+pub struct Polygon {
+    pub verts: std.ffi.Ptr<i32>
+    pub num: u64
+}
+
+@inline
+priv fn average(values: Vec<Vec3>, p: Polygon) -> Vec3 needs { std.Unsafe } {
+    let factor = 1.0 / p.num.to_f32()
     let avg = ZERO3
-    for i in indices {
-        avg = madd(avg, values[i.to_u64()], factor)
+    for i in 0..p.num {
+        avg = madd(avg, values[p.verts.read_at(i).to_u64()], factor)
     }
     avg
 }
 
 /// The normal of the triangle between an edge and the center of a polygon.
-priv fn polygon_normal(x: Vec<Vec3>, i: u64, j: u64, indices: [i32]) -> Vec3 {
-    let mid = average(x, indices)
+priv fn polygon_normal(x: Vec<Vec3>, i: u64, j: u64, p: Polygon) -> Vec3 needs { std.Unsafe } {
+    let mid = average(x, p)
     normalize(cross(sub(x[i], x[j]), sub(x[j], mid))).dir
 }
 
@@ -863,13 +872,13 @@ pub fn Solver.force_spring_angular(
     mut d: Solver,
     i: u64,
     j: u64,
-    poly_a: [i32],
-    poly_b: [i32],
+    poly_a: Polygon,
+    poly_b: Polygon,
     rest_angle: f32,
     stiffness: f32,
     damping: f32,
     atan2_fn: u64
-) needs { SolverCallbacks } {
+) needs { SolverCallbacks, std.Unsafe } {
     let dir_a = polygon_normal(d.x, j, i, poly_a)
     let dir_b = polygon_normal(d.x, i, j, poly_b)
     let dir_e = normalize(sub(d.x[i], d.x[j])).dir
@@ -882,13 +891,13 @@ pub fn Solver.force_spring_angular(
     let force = stiffness * (angle - rest_angle)
     force += -damping * (dot(vel_a, dir_a) + dot(vel_b, dir_b))
 
-    let f_a = mul(dir_a, force / poly_a.len().to_f32())
-    let f_b = mul(dir_b, force / poly_b.len().to_f32())
-    for v in poly_a {
-        d.add_force(v.to_u64(), f_a)
+    let f_a = mul(dir_a, force / poly_a.num.to_f32())
+    let f_b = mul(dir_b, force / poly_b.num.to_f32())
+    for v in 0..poly_a.num {
+        d.add_force(poly_a.verts.read_at(v).to_u64(), f_a)
     }
-    for v in poly_b {
-        d.add_force(v.to_u64(), f_b)
+    for v in 0..poly_b.num {
+        d.add_force(poly_b.verts.read_at(v).to_u64(), f_b)
     }
 
     let f_e = add(mul(dir_a, force * 0.5), mul(dir_b, force * 0.5))
@@ -1215,8 +1224,10 @@ pub fn c_force_spring_angular(
     data: u64,
     i: i32,
     j: i32,
-    poly_a: [i32],
-    poly_b: [i32],
+    poly_a: u64,
+    num_a: i32,
+    poly_b: u64,
+    num_b: i32,
     rest_angle: f32,
     stiffness: f32,
     damping: f32,
@@ -1225,7 +1236,9 @@ pub fn c_force_spring_angular(
     let d = std.hot.box_take<Solver>(data)
     provide { std.Unsafe } {
         provide { SolverCallbacks } {
-            d.force_spring_angular(i.to_u64(), j.to_u64(), poly_a, poly_b, rest_angle, stiffness, damping, atan2_fn)
+            let a = Polygon { verts: std.ffi.Ptr.from_raw<i32>(poly_a), num: num_a.to_u64() }
+            let b = Polygon { verts: std.ffi.Ptr.from_raw<i32>(poly_b), num: num_b.to_u64() }
+            d.force_spring_angular(i.to_u64(), j.to_u64(), a, b, rest_angle, stiffness, damping, atan2_fn)
         }
     }
     std.hot.box_put(data, move d)

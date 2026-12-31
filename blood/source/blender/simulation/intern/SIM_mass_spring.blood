@@ -179,13 +179,9 @@ priv fn scaled(value: f32, max: f32, factor: f32) -> f32 {
     value + factor * (max - value).abs()
 }
 
-priv fn indices(pointer: u64, num: i32) -> Vec<i32> needs { std.Unsafe } {
-    let p = std.ffi.Ptr.from_raw<i32>(pointer)
-    let v: Vec<i32> = Vec.with_capacity(num.to_u64())
-    for i in 0..num.to_u64() {
-        v.push(p.read_at(i))
-    }
-    v
+@inline
+priv fn polygon(verts: u64, num: i32) -> blender.implicit.Polygon needs { std.Unsafe } {
+    blender.implicit.Polygon { verts: std.ffi.Ptr.from_raw<i32>(verts), num: num.to_u64() }
 }
 
 /// Returns true if the type of the spring is known.
@@ -201,8 +197,8 @@ priv fn spring_force(mut d: blender.implicit.Solver, p: Settings, s: Spring, ata
         needed = true
         // Multiplying by 0.1, just to scale the forces to more reasonable values.
         let k = scaled(p.bending, p.max_bend, s.ang_stiffness) * s.rest_len * 0.1
-        let a = indices(s.pa, s.la)
-        let b = indices(s.pb, s.lb)
+        let a = polygon(s.pa, s.la)
+        let b = polygon(s.pb, s.lb)
         d.force_spring_angular(i, j, a, b, s.rest_angle, k, p.bending_damping, atan2_fn)
     }
 
