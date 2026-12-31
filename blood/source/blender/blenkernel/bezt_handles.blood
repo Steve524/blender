@@ -7,6 +7,7 @@
 // port-uses: source/blender/makesdna/DNA_anim_enums.h@8541e21aca1a38c24149bf4a9e72489b50009883
 // port-uses: source/blender/blenlib/intern/math_base_inline.cc@ccc897c0bd5d3b4497a7b39fe5fea3f17304ac8e
 // port-uses: source/blender/blenlib/intern/math_solvers.cc@edca7ec86f81b67b7e12005c9be972784396ce95
+// port-uses: source/blender/blenlib/intern/math_vector_inline.cc@324f696b11cd5a226207164705c9d19b48dc0814
 
 /// Automatic handles of F-Curves. `curve.cc` has the same functions, and uses them for curve objects too.
 namespace blender.bezt_handles

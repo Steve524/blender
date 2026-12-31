@@ -1293,7 +1293,8 @@ void sort_time_fcurve(FCurve &fcu)
     return;
   }
 
-  if (test_time_fcurve(fcu)) {
+  /* #test_time_fcurve can't handle an array without keys. */
+  if (fcu.totvert > 1 && test_time_fcurve(fcu)) {
     bld_fcurve_sort(blood_keys(fcu.bezt), fcu.totvert, &fcu.active_keyframe_index);
   }
 

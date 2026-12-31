@@ -5,6 +5,7 @@
 // port-of: source/blender/editors/animation/keyframes_general.cc@93a86a367c833dd1947f6b881126935cabc794dc
 // port-uses: source/blender/blenlib/BLI_math_base.hh@22f34fc0206fdc5fb10d9179627d6fd98613fe0e
 // port-uses: source/blender/blenlib/intern/math_base_inline.cc@ccc897c0bd5d3b4497a7b39fe5fea3f17304ac8e
+// port-uses: source/blender/blenlib/BLI_utildefines.hh@f1f7ee15dbe7d07a438277c6004d6faed72689ed
 
 // Tools that change many keys of an F-Curve at once. Most work on a segment: selected keys that follow
 // each other. The keys next to it stay where they are, and give the values to move to.

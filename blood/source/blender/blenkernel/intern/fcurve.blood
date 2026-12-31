@@ -6,6 +6,8 @@
 // port-uses: source/blender/blenkernel/BKE_fcurve.hh@cf0359c66f5db91e64d00637b839fdde5adaa52f
 // port-uses: source/blender/makesdna/DNA_anim_types.h@96384bebe62f41d9fe2098dfe8c0bbb816f6676f
 // port-uses: source/blender/makesdna/DNA_curve_enums.h@7707ae37efbaba1e09034ce7247d8600dd963a5a
+// port-uses: source/blender/blenlib/BLI_utildefines.hh@f1f7ee15dbe7d07a438277c6004d6faed72689ed
+// port-uses: source/blender/blenlib/intern/math_base_inline.cc@ccc897c0bd5d3b4497a7b39fe5fea3f17304ac8e
 
 // What works on all keys of an F-Curve. `bezt_handles.blood` has the handles.
 //
@@ -196,6 +198,10 @@ pub fn merge(a: [blender.bezt.Bezt], b: [blender.bezt.Bezt], mut out: [blender.b
 priv fn is_same_time(a: f32, b: f32) -> bool {
     if (a - b).abs() <= SAME_FRAME {
         return true
+    }
+    // NaN is never the same time, not even with the same bits.
+    if a.is_nan() || b.is_nan() {
+        return false
     }
     let i = a.to_bits().to_i32()
     let j = b.to_bits().to_i32()
