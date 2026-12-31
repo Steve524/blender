@@ -18,23 +18,19 @@ namespace blender.interpolate_curves
 /// Where each point is among the samples. There is one more value, for the end of the last segment.
 ///
 /// `reverse` reads the points from the end.
-priv fn samples_by_point(
-    positions: [[f32; 3]],
-    cyclic: bool,
-    reverse: bool,
-    samples: i32
-) -> Vec<f32> {
+priv fn samples_by_point(positions: [[f32; 3]], cyclic: bool, reverse: bool, samples: i32, mut result: [f32]) {
     let n = positions.len()
-    let result = Vec.filled<f32>(n + 1, 0.0)
     let along: f32 = 0.0
+    result[0] = 0.0
+    let last = point_at(positions, reverse, 0)
     for i in 1..n {
-        let a = point_at(positions, reverse, i - 1)
-        let b = point_at(positions, reverse, i)
-        along += blender.curve_math.distance(a, b)
+        let point = point_at(positions, reverse, i)
+        along += blender.curve_math.distance(last, point)
         result[i] = along
+        last = point
     }
     if cyclic {
-        along += blender.curve_math.distance(point_at(positions, reverse, n - 1), point_at(positions, reverse, 0))
+        along += blender.curve_math.distance(last, point_at(positions, reverse, 0))
     }
     result[n] = along
 
@@ -48,7 +44,6 @@ priv fn samples_by_point(
     for i in 0..n + 1 {
         result[i] = result[i] * factor
     }
-    result
 }
 
 @inline
@@ -57,20 +52,32 @@ priv fn point_at(positions: [[f32; 3]], reverse: bool, i: u64) -> [f32; 3] {
 }
 
 /// Every point gets a sample. The other samples are distributed equally over all segments.
+///
+/// `by_point` is temporary, with one more value than there are points.
 priv fn sample_with_points(
     positions: [[f32; 3]],
     cyclic: bool,
     reverse: bool,
+    mut by_point: [f32],
     mut indices: [i32],
     mut factors: [f32]
 ) {
     let n = positions.len()
     let count = indices.len()
-    let by_point = samples_by_point(positions, cyclic, reverse, (count - n).to_i32())
+    if count == n {
+        for i in 0..n {
+            indices[i] = i.to_i32()
+            factors[i] = 0.0
+        }
+        return
+    }
+    samples_by_point(positions, cyclic, reverse, (count - n).to_i32(), mut by_point)
     let start = 0i64
+    let last_rounded = 0i64
     for point in 0..n {
-        let extra = blender.curve_math.to_int(by_point[point + 1].round()).to_i64() -
-            blender.curve_math.to_int(by_point[point].round()).to_i64()
+        let rounded = blender.curve_math.to_int(by_point[point + 1].round()).to_i64()
+        let extra = rounded - last_rounded
+        last_rounded = rounded
         // The last segment also gets the samples that are left because of rounding.
         let end = if point + 1 == n { count.to_i64() } else { start + 1 + extra }
         let size = (end - start).to_f32()
@@ -85,17 +92,20 @@ priv fn sample_with_points(
 }
 
 /// There are fewer samples than points, so space them evenly.
+///
+/// `by_point` is temporary, with one more value than there are points.
 priv fn sample_evenly(
     positions: [[f32; 3]],
     cyclic: bool,
     reverse: bool,
+    mut by_point: [f32],
     mut indices: [i32],
     mut factors: [f32]
 ) {
     let n = positions.len()
     let count = indices.len()
     let segments = if cyclic { count } else { count - 1 }
-    let by_point = samples_by_point(positions, cyclic, reverse, segments.to_i32())
+    samples_by_point(positions, cyclic, reverse, segments.to_i32(), mut by_point)
     for point in 0..n {
         let start = by_point[point]
         let end = by_point[point + 1]
@@ -144,6 +154,21 @@ priv fn reverse_samples(points: i32, mut indices: [i32], mut factors: [f32]) {
     }
 }
 
+priv fn sample_points(
+    positions: [[f32; 3]],
+    cyclic: bool,
+    reverse: bool,
+    mut by_point: [f32],
+    mut indices: [i32],
+    mut factors: [f32]
+) {
+    if indices.len() >= positions.len() {
+        sample_with_points(positions, cyclic, reverse, mut by_point, mut indices, mut factors)
+    } else {
+        sample_evenly(positions, cyclic, reverse, mut by_point, mut indices, mut factors)
+    }
+}
+
 /// Finds samples so that as many as possible are at the points of the curve.
 @export("bld_interpolate_curves_sample_padded")
 pub fn export_sample_padded(
@@ -163,10 +188,13 @@ pub fn export_sample_padded(
             indices[i] = 0
             factors[i] = 0.0
         }
-    } else if count >= n {
-        sample_with_points(positions, cyclic, reverse, mut indices, mut factors)
+    } else if n < 64 {
+        // Most curves are short, and don't need an allocation.
+        let by_point: [f32; 64] = [0.0; 64]
+        sample_points(positions, cyclic, reverse, mut by_point[0..n + 1], mut indices, mut factors)
     } else {
-        sample_evenly(positions, cyclic, reverse, mut indices, mut factors)
+        let by_point = Vec.filled<f32>(n + 1, 0.0)
+        sample_points(positions, cyclic, reverse, mut by_point[0..n + 1], mut indices, mut factors)
     }
     if reverse {
         reverse_samples(n.to_i32(), mut indices, mut factors)
@@ -201,63 +229,152 @@ pub fn export_sample_uniform(
 // ---------------------------------------------------------------------------------------------
 // Samples on evaluated points
 
-/// `last` is the last evaluated point. Upstream can go past it in the last segment of cyclic Bezier
-/// curves, where it reads memory that has no values.
-@inline
-priv fn put_parameter(parameter: f32, last: i32, at: u64, mut indices: [i32], mut factors: [f32]) {
-    let index = blender.curve_math.to_int(parameter.floor())
-    indices[at] = if index < 0 { 0 } else if index > last { last } else { index }
-    factors[at] = parameter % 1.0
+/// How the evaluated points of a curve belong to its segments.
+@repr(C)
+@derive(Copy)
+pub struct Evaluated {
+    pub kind: i32
+    pub resolution: i32
+    /// Number of points, before and after evaluating.
+    pub points: i32
+    pub evaluated_points: i32
 }
 
-/// Moves samples from the segments of a curve to the segments between its evaluated points.
+/// Moves a sample from the segments of a curve to the segments between its evaluated points.
 ///
-/// `offsets` is only used for Bezier curves: the first evaluated point of each segment.
+/// `offsets` is only used for Bezier curves: the first evaluated point of each segment. Upstream
+/// can go past the last evaluated point in the last segment of cyclic Bezier curves, where it reads
+/// memory that has no values.
+@inline(always)
+priv fn Evaluated.sample(e: Evaluated, offsets: [i32], index: i32, factor: f32) -> blender.curve_math.Sample {
+    let parameter = if e.kind == blender.curve_math.BEZIER.to_i32() {
+        let segment = limit(index.to_u64(), e.points.to_u64() - 1)
+        let start = offsets[segment]
+        let size = offsets[segment + 1] - start + 1
+        start.to_f32() + factor * size.to_f32()
+    } else if e.kind == blender.curve_math.NURBS.to_i32() {
+        (index.to_f32() + factor) * e.evaluated_points.to_f32() / e.points.to_f32()
+    } else {
+        (index.to_f32() + factor) * e.resolution.to_f32()
+    }
+    let last = e.evaluated_points - 1
+    let whole = blender.curve_math.to_int(parameter.floor())
+    let point = if whole < 0 { 0 } else if whole > last { last } else { whole }
+    blender.curve_math.Sample { index: point.to_u64(), factor: parameter % 1.0 }
+}
+
+/// The new samples, for attributes that aren't made of floats.
 @export("bld_interpolate_curves_samples_on_evaluated")
 pub fn export_samples_on_evaluated(
-    kind: i8,
-    resolution: i32,
-    points: i32,
-    evaluated_points: i32,
+    e: Evaluated,
     offsets: [i32],
     indices: [i32],
     factors: [f32],
     mut new_indices: [i32],
     mut new_factors: [f32]
 ) {
-    let last = evaluated_points - 1
-    if kind == blender.curve_math.BEZIER {
-        for i in 0..indices.len() {
-            let segment = limit(indices[i].to_u64(), points.to_u64() - 1)
-            let start = offsets[segment]
-            let size = offsets[segment + 1] - start + 1
-            put_parameter(start.to_f32() + factors[i] * size.to_f32(), last, i, mut new_indices, mut new_factors)
-        }
-    } else if kind == blender.curve_math.NURBS {
-        for i in 0..indices.len() {
-            let parameter = (indices[i].to_f32() + factors[i]) * evaluated_points.to_f32() / points.to_f32()
-            put_parameter(parameter, last, i, mut new_indices, mut new_factors)
-        }
-    } else {
-        for i in 0..indices.len() {
-            let parameter = (indices[i].to_f32() + factors[i]) * resolution.to_f32()
-            put_parameter(parameter, last, i, mut new_indices, mut new_factors)
+    for i in 0..indices.len() {
+        let sample = e.sample(offsets, indices[i], factors[i])
+        new_indices[i] = sample.index.to_i32()
+        new_factors[i] = sample.factor
+    }
+}
+
+@inline(always)
+priv fn interpolate_evaluated(
+    e: Evaluated,
+    offsets: [i32],
+    src: [f32],
+    size: u64,
+    indices: [i32],
+    factors: [f32],
+    mut dst: [f32]
+) {
+    let last = src.len() - size
+    for i in 0..indices.len() {
+        let sample = e.sample(offsets, indices[i], factors[i])
+        let from = sample.index * size
+        let to = if from == last { 0u64 } else { from + size }
+        let t = sample.factor
+        let rest = 1.0 - t
+        for k in 0..size {
+            dst[i * size + k] = src[from + k] * rest + src[to + k] * t
         }
     }
 }
 
-/// Interpolates values that are 1 to 4 floats each.
-@export("bld_interpolate_curves_interpolate")
-pub fn export_interpolate(src: [f32], size: u64, indices: [i32], factors: [f32], mut dst: [f32]) {
+/// Interpolates evaluated values that are 1 to 4 floats each.
+@export("bld_interpolate_curves_interpolate_evaluated")
+pub fn export_interpolate_evaluated(
+    e: Evaluated,
+    offsets: [i32],
+    src: [f32],
+    size: u64,
+    indices: [i32],
+    factors: [f32],
+    mut dst: [f32]
+) {
     // Constant sizes, so that the loops over them get unrolled.
     if size == 1 {
-        blender.curve_math.interpolate_floats(src, 1, indices, factors, mut dst)
+        interpolate_evaluated(e, offsets, src, 1, indices, factors, mut dst)
     } else if size == 2 {
-        blender.curve_math.interpolate_floats(src, 2, indices, factors, mut dst)
+        interpolate_evaluated(e, offsets, src, 2, indices, factors, mut dst)
     } else if size == 3 {
-        blender.curve_math.interpolate_floats(src, 3, indices, factors, mut dst)
+        interpolate_evaluated(e, offsets, src, 3, indices, factors, mut dst)
     } else {
-        blender.curve_math.interpolate_floats(src, 4, indices, factors, mut dst)
+        interpolate_evaluated(e, offsets, src, 4, indices, factors, mut dst)
+    }
+}
+
+@inline(always)
+priv fn interpolate_curves(
+    curves: [i16],
+    base: u64,
+    sources: [i32],
+    src_offsets: [i32],
+    dst_offsets: [i32],
+    src: [f32],
+    size: u64,
+    indices: [i32],
+    factors: [f32],
+    mut dst: [f32]
+) {
+    for at in 0..curves.len() {
+        let from = blender.curve_math.range_of(src_offsets, sources[at].to_u64())
+        let to = blender.curve_math.range_of(dst_offsets, base + curves[at].to_u64())
+        blender.curve_math.interpolate_floats(
+            src[from.start * size..from.end * size],
+            size,
+            indices[to.start..to.end],
+            factors[to.start..to.end],
+            mut dst[to.start * size..to.end * size]
+        )
+    }
+}
+
+/// Interpolates values that are 1 to 4 floats each, for many curves. `sources` has the source curve
+/// of each.
+@export("bld_interpolate_curves_interpolate_curves")
+pub fn export_interpolate_curves(
+    curves: [i16],
+    base: u64,
+    sources: [i32],
+    src_offsets: [i32],
+    dst_offsets: [i32],
+    src: [f32],
+    size: u64,
+    indices: [i32],
+    factors: [f32],
+    mut dst: [f32]
+) {
+    if size == 1 {
+        interpolate_curves(curves, base, sources, src_offsets, dst_offsets, src, 1, indices, factors, mut dst)
+    } else if size == 2 {
+        interpolate_curves(curves, base, sources, src_offsets, dst_offsets, src, 2, indices, factors, mut dst)
+    } else if size == 3 {
+        interpolate_curves(curves, base, sources, src_offsets, dst_offsets, src, 3, indices, factors, mut dst)
+    } else {
+        interpolate_curves(curves, base, sources, src_offsets, dst_offsets, src, 4, indices, factors, mut dst)
     }
 }
 

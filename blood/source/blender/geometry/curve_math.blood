@@ -135,6 +135,13 @@ pub fn lengths_range(points: Range, curve: u64, cyclic: bool) -> Range {
     Range { start: start, end: start + points.len() - if cyclic { 0u64 } else { 1u64 } }
 }
 
+/// A position on a curve. At a factor of zero it is the point with the index, and at one the next.
+@derive(Copy)
+pub struct Sample {
+    pub index: u64
+    pub factor: f32
+}
+
 /// Segment and factor of samples that are evenly spaced along the accumulated lengths.
 ///
 /// Fills the samples from `start`, for as many as there are in `indices`. `count` is the number of

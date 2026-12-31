@@ -211,22 +211,43 @@ static AttributesForInterpolation gather_curve_attributes_to_interpolate(
       names, from_curves, to_curves, bke::AttrDomain::Curve, dst_curves);
 }
 
-template<typename T>
-static void interpolate_to_samples(const Span<T> src,
-                                   const Span<int> indices,
-                                   const Span<float> factors,
-                                   MutableSpan<T> dst)
-{
-  if (const int size = blood::floats_per_value(CPPType::get<T>())) {
-    bld_interpolate_curves_interpolate(BLD_SPAN(blood::as_floats(GSpan(src))),
-                                       size,
-                                       BLD_SPAN(indices),
-                                       BLD_SPAN(factors),
-                                       BLD_SPAN(blood::as_floats(GMutableSpan(dst))));
-    return;
+/** Curves whose points are already evaluated, to interpolate many short ones in a single call. */
+struct EvaluatedCurves {
+  Vector<int16_t, 256> curves;
+  Vector<int, 256> sources;
+
+  void append(const int16_t curve, const int source)
+  {
+    curves.append(curve);
+    sources.append(source);
   }
-  length_parameterize::interpolate(src, indices, factors, dst);
-}
+
+  /** For the curves of one segment, with values that are `size` floats each. */
+  void interpolate(const int64_t segment_offset,
+                   const OffsetIndices<int> src_points_by_curve,
+                   const OffsetIndices<int> dst_points_by_curve,
+                   const int size,
+                   const Span<float> src,
+                   const Span<int> indices,
+                   const Span<float> factors,
+                   MutableSpan<float> dst)
+  {
+    if (!curves.is_empty()) {
+      bld_interpolate_curves_interpolate_curves(BLD_SPAN(curves),
+                                                segment_offset,
+                                                BLD_SPAN(sources),
+                                                BLD_SPAN(src_points_by_curve.data()),
+                                                BLD_SPAN(dst_points_by_curve.data()),
+                                                BLD_SPAN(src),
+                                                size,
+                                                BLD_SPAN(indices),
+                                                BLD_SPAN(factors),
+                                                BLD_SPAN(dst));
+    }
+    curves.clear();
+    sources.clear();
+  }
+};
 
 /* Resample a span of attribute values from source curves to a destination buffer. */
 static void sample_curve_attribute(const bke::CurvesGeometry &src_curves,
@@ -264,20 +285,17 @@ static void sample_curve_attribute(const bke::CurvesGeometry &src_curves,
       MutableSpan<T> dst = dst_data.typed<T>();
 
       Vector<T> evaluated_data;
-      dst_curve_mask.foreach_index([&](const int i_dst_curve, const int pos) {
-        const int i_src_curve = src_curve_indices[pos];
-        if (i_src_curve < 0) {
-          return;
-        }
-
+      const int floats_num = blood::floats_per_value(type);
+      EvaluatedCurves evaluated_curves;
+      auto sample_curve = [&](const int i_dst_curve, const int i_src_curve) {
         const IndexRange src_points = src_points_by_curve[i_src_curve];
         const IndexRange dst_points = dst_points_by_curve[i_dst_curve];
 
         if (curve_types[i_src_curve] == CURVE_TYPE_POLY) {
-          interpolate_to_samples(src.slice(src_points),
-                                 dst_sample_indices.slice(dst_points),
-                                 dst_sample_factors.slice(dst_points),
-                                 dst.slice(dst_points));
+          length_parameterize::interpolate(src.slice(src_points),
+                                           dst_sample_indices.slice(dst_points),
+                                           dst_sample_factors.slice(dst_points),
+                                           dst.slice(dst_points));
         }
         else {
           const IndexRange src_evaluated_points = src_evaluated_points_by_curve[i_src_curve];
@@ -294,30 +312,64 @@ static void sample_curve_attribute(const bke::CurvesGeometry &src_curves,
                                                 src.slice(src_points),
                                                 evaluated_data.as_mutable_span());
 
-          Array<int> dst_sample_indices_eval(dst_points.size());
-          Array<float> dst_sample_factors_eval(dst_points.size());
-
           const int8_t curve_type = curve_types[i_src_curve];
           const Span<int> offsets = curve_type == CURVE_TYPE_BEZIER ?
                                         bke::curves::bezier::evaluated_offsets_for_curve(
                                             src_bezier_offsets, src_points_by_curve, i_src_curve) :
                                         Span<int>();
-          bld_interpolate_curves_samples_on_evaluated(
-              curve_type,
-              resolutions[i_src_curve],
-              src_points.size(),
-              src_evaluated_points.size(),
-              BLD_SPAN(offsets),
-              BLD_SPAN(dst_sample_indices.slice(dst_points)),
-              BLD_SPAN(dst_sample_factors.slice(dst_points)),
-              BLD_SPAN(dst_sample_indices_eval),
-              BLD_SPAN(dst_sample_factors_eval));
+          blender_interpolate_curves_Evaluated info = {};
+          info.kind = curve_type;
+          info.resolution = resolutions[i_src_curve];
+          info.points = src_points.size();
+          info.evaluated_points = src_evaluated_points.size();
+          const Span<int> indices = dst_sample_indices.slice(dst_points);
+          const Span<float> factors = dst_sample_factors.slice(dst_points);
 
-          interpolate_to_samples(evaluated_data.as_span(),
-                                 dst_sample_indices_eval.as_span(),
-                                 dst_sample_factors_eval.as_span(),
-                                 dst.slice(dst_points));
+          if (floats_num != 0) {
+            bld_interpolate_curves_interpolate_evaluated(
+                &info,
+                BLD_SPAN(offsets),
+                BLD_SPAN(blood::as_floats(GSpan(evaluated_data.as_span()))),
+                floats_num,
+                BLD_SPAN(indices),
+                BLD_SPAN(factors),
+                BLD_SPAN(blood::as_floats(GMutableSpan(dst.slice(dst_points)))));
+            return;
+          }
+          Array<int> indices_eval(dst_points.size());
+          Array<float> factors_eval(dst_points.size());
+          bld_interpolate_curves_samples_on_evaluated(&info,
+                                                      BLD_SPAN(offsets),
+                                                      BLD_SPAN(indices),
+                                                      BLD_SPAN(factors),
+                                                      BLD_SPAN(indices_eval),
+                                                      BLD_SPAN(factors_eval));
+          length_parameterize::interpolate(evaluated_data.as_span(),
+                                           indices_eval.as_span(),
+                                           factors_eval.as_span(),
+                                           dst.slice(dst_points));
         }
+      };
+      dst_curve_mask.foreach_segment([&](const IndexMaskSegment segment, const int64_t start) {
+        for (const int64_t i : segment.index_range()) {
+          const int i_src_curve = src_curve_indices[start + i];
+          if (i_src_curve < 0) {
+            continue;
+          }
+          if (floats_num != 0 && curve_types[i_src_curve] == CURVE_TYPE_POLY) {
+            evaluated_curves.append(segment.base_span()[i], i_src_curve);
+            continue;
+          }
+          sample_curve(int(segment[i]), i_src_curve);
+        }
+        evaluated_curves.interpolate(segment.offset(),
+                                     src_points_by_curve,
+                                     dst_points_by_curve,
+                                     floats_num,
+                                     blood::as_floats(src_data),
+                                     dst_sample_indices,
+                                     dst_sample_factors,
+                                     blood::as_floats(dst_data));
       });
     }
   });
@@ -354,12 +406,7 @@ static void sample_curve_positions_and_handles(const bke::CurvesGeometry &src_cu
   BLI_assert(dst_sample_factors.size() == dst_points_num);
 #endif
 
-  dst_curve_mask.foreach_index([&](const int i_dst_curve, const int pos) {
-    const int i_src_curve = src_curve_indices[pos];
-    if (i_src_curve < 0) {
-      return;
-    }
-
+  auto sample_curve = [&](const int i_dst_curve, const int i_src_curve) {
     const bool cyclic = src_cyclic[i_src_curve];
 
     const IndexRange src_points = src_points_by_curve[i_src_curve];
@@ -378,15 +425,11 @@ static void sample_curve_positions_and_handles(const bke::CurvesGeometry &src_cu
     MutableSpan<int8_t> dst_types_right = dst_handle_types_right.slice(dst_points);
 
     switch (CurveType(src_types[i_src_curve])) {
+      case CURVE_TYPE_NURBS:
+        /* These don't have handles. */
+        BLI_assert_unreachable();
+        break;
       case CURVE_TYPE_POLY:
-      case CURVE_TYPE_NURBS: {
-        const bool is_poly = src_types[i_src_curve] == CURVE_TYPE_POLY;
-        /* NURBS take priority over Bezier, so we should never be trying to be Bezier. */
-        BLI_assert(is_poly || dst_types[i_dst_curve] != CURVE_TYPE_BEZIER);
-        if (!is_poly || dst_types[i_dst_curve] != CURVE_TYPE_BEZIER) {
-          interpolate_to_samples(src_pos, dst_indices, dst_factors, dst_pos);
-          break;
-        }
         bld_interpolate_curves_sample_poly(cyclic,
                                            BLD_FLOAT3(src_pos),
                                            BLD_SPAN(dst_indices),
@@ -397,7 +440,6 @@ static void sample_curve_positions_and_handles(const bke::CurvesGeometry &src_cu
                                            BLD_SPAN(dst_types_left),
                                            BLD_SPAN(dst_types_right));
         break;
-      }
       case CURVE_TYPE_CATMULL_ROM:
         bld_interpolate_curves_sample_catmull_rom(
             cyclic,
@@ -430,6 +472,33 @@ static void sample_curve_positions_and_handles(const bke::CurvesGeometry &src_cu
                                              BLD_SPAN(dst_types_right));
         break;
     }
+  };
+
+  EvaluatedCurves evaluated_curves;
+  dst_curve_mask.foreach_segment([&](const IndexMaskSegment segment, const int64_t start) {
+    for (const int64_t i : segment.index_range()) {
+      const int i_src_curve = src_curve_indices[start + i];
+      if (i_src_curve < 0) {
+        continue;
+      }
+      const int8_t src_type = src_types[i_src_curve];
+      const bool to_bezier = dst_types[segment[i]] == CURVE_TYPE_BEZIER;
+      /* NURBS take priority over Bezier, so we should never be trying to be Bezier. */
+      BLI_assert(src_type != CURVE_TYPE_NURBS || !to_bezier);
+      if (src_type == CURVE_TYPE_NURBS || (src_type == CURVE_TYPE_POLY && !to_bezier)) {
+        evaluated_curves.append(segment.base_span()[i], i_src_curve);
+        continue;
+      }
+      sample_curve(int(segment[i]), i_src_curve);
+    }
+    evaluated_curves.interpolate(segment.offset(),
+                                 src_points_by_curve,
+                                 dst_points_by_curve,
+                                 3,
+                                 blood::as_floats(GSpan(src_positions)),
+                                 dst_sample_indices,
+                                 dst_sample_factors,
+                                 blood::as_floats(GMutableSpan(dst_positions)));
   });
 }
 
