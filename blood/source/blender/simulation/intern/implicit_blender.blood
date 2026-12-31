@@ -205,19 +205,21 @@ pub struct Block {
 @repr(C)
 @derive(Copy)
 pub struct Entry {
-    block: u32
-    vert: u32
+    pub block: u32
+    pub vert: u32
 }
 
 /// Where the blocks are for each vertex, so that threads can each multiply their own vertices.
-priv struct Layout {
+pub struct Layout {
     /// The blocks this was made for. They are mostly the same in every step.
     blocks: Vec<Block>
     /// Two items per vertex: the start of the entries below the diagonal, and of those above it.
     /// The last item is the end.
-    starts: Vec<u32>
+    pub starts: Vec<u32>
+    /// The ends of the same entries. Springs without a force leave a gap before the next start.
+    pub ends: Vec<u32>
     /// In the order of the blocks for each vertex, because the order changes how sums are rounded.
-    entries: Vec<Entry>
+    pub entries: Vec<Entry>
 }
 
 /// The forces of one spring, before they are added to its vertices.
@@ -226,8 +228,6 @@ priv struct Layout {
 pub struct SpringForces {
     pub angular: AngularForce
     pub linear: Vec3
-    /// Where the matrices of the linear force are, counted from the first ones of its chunk.
-    pub block: u32
     pub has_angular: bool
     pub has_linear: bool
 }
@@ -238,16 +238,11 @@ pub struct SpringLayout {
     pub is_ready: bool
     /// False if threads can't calculate these springs, or would need too much memory. All lists are empty then.
     pub use_threads: bool
-    /// True if the blocks of the solver are exactly `ends`, which is so while all springs have a linear force.
-    pub ends_are_blocks: bool
     /// Pointers to the springs.
     pub springs: Vec<u64>
     /// The ends of each spring.
     pub ends: Vec<Block>
     pub forces: Vec<SpringForces>
-    /// Number of linear forces in each chunk of springs, and the block that the chunk starts with.
-    pub chunk_sizes: Vec<u32>
-    pub chunk_starts: Vec<u32>
     /// Start of the parts of each vertex, and the end of the last one.
     pub starts: Vec<u32>
     /// A spring and what it adds to the vertex, see `SpringPart`. In the order of the springs for each vertex,
@@ -267,8 +262,6 @@ pub struct Solver {
     pub blocks: Vec<Block>
     /// Number of blocks used by springs in this step.
     pub num_blocks: u64
-    /// True if `blocks` may be different from the last time that `layout` was checked.
-    pub has_new_blocks: bool
 
     // Motion state.
     pub x: Vec<Vec3>
@@ -291,7 +284,7 @@ pub struct Solver {
     q: Vec<Vec3>
     dots: Vec<f32>
     lower: Vec<Vec3>
-    layout: Layout
+    pub layout: Layout
     pub springs: SpringLayout
 }
 
@@ -310,6 +303,7 @@ pub extern service SolverCallbacks {
         mut out: [Vec3],
         mut dots: [f32],
         starts: [u32],
+        ends: [u32],
         entries: [Entry],
         matrix: [Mat3],
         v: [Vec3],
@@ -352,7 +346,6 @@ pub fn Solver.create(verts: u64, springs: u64) -> Solver {
         dfdv: Vec.filled(total, ZERO33),
         blocks: Vec.filled(springs, Block { row: 0, column: 0 }),
         num_blocks: 0,
-        has_new_blocks: true,
         x: Vec.filled(verts, ZERO3),
         x_new: Vec.filled(verts, ZERO3),
         v: Vec.filled(verts, ZERO3),
@@ -367,16 +360,13 @@ pub fn Solver.create(verts: u64, springs: u64) -> Solver {
         q: Vec.filled(verts, ZERO3),
         dots: Vec.filled(verts, 0.0),
         lower: Vec.filled(verts, ZERO3),
-        layout: Layout { blocks: [], starts: [], entries: [] },
+        layout: Layout { blocks: [], starts: [], ends: [], entries: [] },
         springs: SpringLayout {
             is_ready: false,
             use_threads: false,
-            ends_are_blocks: false,
             springs: [],
             ends: [],
             forces: [],
-            chunk_sizes: [],
-            chunk_starts: [],
             starts: [],
             parts: [],
         },
@@ -419,7 +409,7 @@ priv fn Layout.matches(l: Layout, blocks: [Block]) -> bool {
     true
 }
 
-priv fn Layout.new(blocks: [Block], verts: u64) -> Layout {
+pub fn Layout.new(blocks: [Block], verts: u64) -> Layout {
     // Count the entries, then use the counts to find where each one goes.
     let starts: Vec<u32> = Vec.filled(verts * 2 + 1, 0)
     for b in blocks {
@@ -442,7 +432,9 @@ priv fn Layout.new(blocks: [Block], verts: u64) -> Layout {
         entries[next[above].to_u64()] = Entry { block: i.to_u32(), vert: column }
         next[above] += 1
     }
-    Layout { blocks: blocks.to_vec(), starts, entries }
+    // Now `next` has the ends.
+    next.truncate(verts * 2)
+    Layout { blocks: blocks.to_vec(), starts, ends: next, entries }
 }
 
 /// `out = matrix * v`, for the vertices from `first`. If there is a filter, it is applied to the result, and
@@ -452,6 +444,7 @@ priv fn multiply(
     mut out: [Vec3],
     mut dots: [f32],
     starts: [u32],
+    ends: [u32],
     entries: [Entry],
     matrix: [Mat3],
     v: [Vec3],
@@ -460,13 +453,12 @@ priv fn multiply(
     let springs = matrix[v.len()..matrix.len()]
     for i in 0..out.len() {
         let vert = first + i
-        let above = starts[vert * 2 + 1].to_u64()
         let lower = ZERO3
-        for e in entries[starts[vert * 2].to_u64()..above] {
+        for e in entries[starts[vert * 2].to_u64()..ends[vert * 2].to_u64()] {
             lower = add(lower, m_columns(springs[e.block.to_u64()], v[e.vert.to_u64()]))
         }
         let upper = add(ZERO3, m_rows(matrix[vert], v[vert]))
-        for e in entries[above..starts[vert * 2 + 2].to_u64()] {
+        for e in entries[starts[vert * 2 + 1].to_u64()..ends[vert * 2 + 1].to_u64()] {
             upper = add(upper, m_rows(springs[e.block.to_u64()], v[e.vert.to_u64()]))
         }
         let sum = add(lower, upper)
@@ -568,7 +560,7 @@ priv fn solve_filtered(fns: ParallelFns, mut d: Solver) -> SolverResult needs { 
 
     // `r = filter(B - A * dV)`, `c = filter(P^-1 * r)` and `delta = r^T * c`
     if parallel {
-        SolverCallbacks.multiply(fns.multiply, mut slice(mut d.q), mut d.dots.items.view_of_mut(), d.layout.starts, d.layout.entries, d.a, d.dv, [])
+        SolverCallbacks.multiply(fns.multiply, mut slice(mut d.q), mut d.dots.items.view_of_mut(), d.layout.starts, d.layout.ends, d.layout.entries, d.a, d.dv, [])
     } else {
         let _ = multiply_all(mut slice(mut d.q), mut slice(mut d.lower), d.a, d.blocks, d.dv, [])
     }
@@ -585,7 +577,7 @@ priv fn solve_filtered(fns: ParallelFns, mut d: Solver) -> SolverResult needs { 
     while delta_new > delta_target && iterations < limit {
         let cq: f32 = 0.0
         if parallel {
-            SolverCallbacks.multiply(fns.multiply, mut slice(mut d.q), mut d.dots.items.view_of_mut(), d.layout.starts, d.layout.entries, d.a, d.c, d.s)
+            SolverCallbacks.multiply(fns.multiply, mut slice(mut d.q), mut d.dots.items.view_of_mut(), d.layout.starts, d.layout.ends, d.layout.entries, d.a, d.c, d.s)
             cq = sum(d.dots)
         } else {
             cq = multiply_all(mut slice(mut d.q), mut slice(mut d.lower), d.a, d.blocks, d.c, d.s)
@@ -628,18 +620,16 @@ priv fn slice(mut v: Vec<Vec3>) -> [Vec3] {
     v.items.view_of_mut()
 }
 
-pub fn Solver.solve_velocities(mut d: Solver, fns: ParallelFns, dt: f32) -> SolverResult needs { SolverCallbacks } {
+/// `has_layout` is true if `d.layout` is already right for this step.
+pub fn Solver.solve_velocities(mut d: Solver, fns: ParallelFns, dt: f32, has_layout: bool) -> SolverResult needs { SolverCallbacks } {
     let num = d.x.len()
     let dt2 = dt * dt
     if fns.use_for(num) {
-        if d.has_new_blocks {
-            if !d.layout.matches(d.blocks) {
-                d.layout = Layout.new(d.blocks, num)
-            }
-            d.has_new_blocks = false
+        if !has_layout && !d.layout.matches(d.blocks) {
+            d.layout = Layout.new(d.blocks, num)
         }
         SolverCallbacks.fill_matrix(fns.fill_matrix, mut d.a.items.view_of_mut(), d.dfdx, d.dfdv, d.mass, dt)
-        SolverCallbacks.multiply(fns.multiply, mut slice(mut d.q), mut d.dots.items.view_of_mut(), d.layout.starts, d.layout.entries, d.dfdx, d.v, [])
+        SolverCallbacks.multiply(fns.multiply, mut slice(mut d.q), mut d.dots.items.view_of_mut(), d.layout.starts, d.layout.ends, d.layout.entries, d.dfdx, d.v, [])
     } else {
         fill_matrix(mut d.a.items.view_of_mut(), d.dfdx, d.dfdv, d.mass, dt)
         let _ = multiply_all(mut slice(mut d.q), mut slice(mut d.lower), d.dfdx, d.blocks, d.v, [])
@@ -711,9 +701,8 @@ pub fn Solver.clear_vertex_forces(mut d: Solver) {
     d.num_blocks = 0
 }
 
-/// Clears the blocks of springs, starting with `first`.
-pub fn Solver.clear_blocks(mut d: Solver, first: u64) {
-    for i in d.x.len() + first..d.dfdx.len() {
+pub fn Solver.clear_blocks(mut d: Solver) {
+    for i in d.x.len()..d.dfdx.len() {
         d.dfdx[i] = ZERO33
         d.dfdv[i] = ZERO33
     }
@@ -721,7 +710,7 @@ pub fn Solver.clear_blocks(mut d: Solver, first: u64) {
 
 pub fn Solver.clear_forces(mut d: Solver) {
     d.clear_vertex_forces()
-    d.clear_blocks(0)
+    d.clear_blocks()
 }
 
 @inline
@@ -914,8 +903,6 @@ priv fn Solver.add_block(mut d: Solver, row: u64, column: u64) -> u64 {
     let i = d.num_blocks
     d.num_blocks += 1
     d.blocks[i] = Block { row: row.to_u32(), column: column.to_u32() }
-    d.has_new_blocks = true
-    d.springs.ends_are_blocks = false
     d.x.len() + i
 }
 
@@ -1291,12 +1278,13 @@ pub fn c_multiply(
     mut out: [Vec3],
     mut dots: [f32],
     starts: [u32],
+    ends: [u32],
     entries: [Entry],
     matrix: [Mat3],
     v: [Vec3],
     filter: [Mat3]
 ) {
-    multiply(first, mut out, mut dots, starts, entries, matrix, v, filter)
+    multiply(first, mut out, mut dots, starts, ends, entries, matrix, v, filter)
 }
 
 @export("bld_implicit_advance")
@@ -1320,7 +1308,7 @@ pub fn c_solve_velocities(data: u64, fns: ParallelFns, dt: f32) -> SolverResult 
     let result = SolverResult { status: 0, iterations: 0, error: 0.0 }
     provide { std.Unsafe } {
         provide { SolverCallbacks } {
-            result = d.solve_velocities(fns, dt)
+            result = d.solve_velocities(fns, dt, false)
         }
     }
     std.hot.box_put(data, move d)
