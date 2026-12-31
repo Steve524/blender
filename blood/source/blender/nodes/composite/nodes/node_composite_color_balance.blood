@@ -1,0 +1,133 @@
+// SPDX-FileCopyrightText: 2006 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/nodes/composite/nodes/node_composite_color_balance.cc@a5e2a6ee2c7d732a349a3a675c1e452f7ef863fc
+// port-uses: source/blender/blenlib/BLI_math_matrix_types.hh@4cb0c24d0df31331e7e6c9c2d368d6fdc40ffaa4
+
+/// Color balance with lift, gamma and gain, with offset, power and slope, or with white points.
+namespace blender.node_color_balance
+
+const LIFT_GAMMA_GAIN: f32 = 0.0
+const OFFSET_POWER_SLOPE: f32 = 1.0
+const WHITE_POINT: f32 = 2.0
+
+/// `std::max`.
+@inline(always)
+fn max(a: f32, b: f32) -> f32 { if a < b { b } else { a } }
+
+/// A value for all channels, and one for each.
+@derive(Copy)
+struct Setting {
+    base: f32
+    color: [f32; 3]
+}
+
+@derive(Copy)
+struct Settings {
+    kind: f32
+    lift: Setting
+    gamma: Setting
+    gain: Setting
+    offset: Setting
+    power: Setting
+    slope: Setting
+    /// The columns of the matrix for white points.
+    matrix: [f32; 9]
+}
+
+@inline(always)
+fn setting(s: blender.nodes.composite.inputs.Inputs, first: u64, pixel: u64) -> Setting {
+    Setting {
+        base: s.at(first, pixel)
+        color: [s.channel(first + 1, pixel, 0), s.channel(first + 1, pixel, 1), s.channel(first + 1, pixel, 2)]
+    }
+}
+
+@inline(always)
+fn settings(s: blender.nodes.composite.inputs.Inputs, pixel: u64) -> Settings {
+    let matrix: [f32; 9] = [0.0; 9]
+    for i in 0u64..9 {
+        matrix[i] = s.channel(15, pixel, i)
+    }
+    Settings {
+        kind: s.at(2, pixel)
+        lift: setting(s, 3, pixel)
+        gamma: setting(s, 5, pixel)
+        gain: setting(s, 7, pixel)
+        offset: setting(s, 9, pixel)
+        power: setting(s, 11, pixel)
+        slope: setting(s, 13, pixel)
+        matrix
+    }
+}
+
+@inline(always)
+fn balance(color: [f32; 4], factor: f32, s: Settings) -> [f32; 4] needs { blender.libm.F32 } {
+    let t = if 1.0 < factor { 1.0 } else { factor }
+    let r = color
+    for i in 0u64..3 {
+        let c: f32 = 0.0
+        if s.kind == LIFT_GAMMA_GAIN {
+            let lift = s.lift.base + s.lift.color[i]
+            let gain = s.gain.base * s.gain.color[i]
+            let gamma = s.gamma.base * s.gamma.color[i]
+            c = (color[i] - 1.0) * (2.0 - lift) + 1.0
+            c = blender.libm.F32.pow(max(0.0, c * gain), 1.0 / max(gamma, 0.000001))
+        } else if s.kind == OFFSET_POWER_SLOPE {
+            let slope = s.slope.base * s.slope.color[i]
+            let offset = s.offset.base + s.offset.color[i]
+            let power = s.power.base * s.power.color[i]
+            c = blender.libm.F32.pow(max(color[i] * slope + offset, 0.0), power)
+        } else if s.kind == WHITE_POINT {
+            c = color[0] * s.matrix[i] + color[1] * s.matrix[i + 3] + color[2] * s.matrix[i + 6]
+        }
+        r[i] = color[i] * (1.0 - t) + c * t
+    }
+    r
+}
+
+/// White points, with the same matrix for all pixels.
+fn white_point(s: blender.nodes.composite.inputs.Inputs, mut result: [f32]) {
+    let m = settings(s, 0).matrix
+    let x = std.simd.f32x4.from_array([m[0], m[1], m[2], 0.0])
+    let y = std.simd.f32x4.from_array([m[3], m[4], m[5], 0.0])
+    let z = std.simd.f32x4.from_array([m[6], m[7], m[8], 0.0])
+    let from = s.inputs[0].offset.to_u64()
+    let stride = s.inputs[0].stride.to_u64()
+    for i in 0..result.len() / 4 {
+        let factor = s.at(1, i)
+        let color = std.simd.f32x4.load_slice(s.values, from + stride * i)
+        let c = std.simd.f32x4.mul(std.simd.f32x4.splat(std.simd.f32x4.lane(color, 0)), x)
+        c = std.simd.f32x4.add(c, std.simd.f32x4.mul(std.simd.f32x4.splat(std.simd.f32x4.lane(color, 1)), y))
+        c = std.simd.f32x4.add(c, std.simd.f32x4.mul(std.simd.f32x4.splat(std.simd.f32x4.lane(color, 2)), z))
+        let r = blender.nodes.composite.mix(color, c, if 1.0 < factor { 1.0 } else { factor })
+        std.simd.f32x4.store_slice(r, mut result, i * 4)
+        result[i * 4 + 3] = std.simd.f32x4.lane(color, 3)
+    }
+}
+
+@export("bld_node_color_balance")
+pub fn color_balance(values: [f32], inputs: [blender.nodes.composite.inputs.Input], mut result: [f32]) {
+    let s = blender.nodes.composite.inputs.Inputs { values, inputs }
+    let is_single = s.is_single_from(2)
+    let p = settings(s, 0)
+    if is_single && p.kind == WHITE_POINT {
+        white_point(s, mut result)
+        return
+    }
+    provide { std.Unsafe } {
+        provide { blender.libm.F32 } {
+            for i in 0..result.len() / 4 {
+                if !is_single {
+                    p = settings(s, i)
+                }
+                let color = [s.channel(0, i, 0), s.channel(0, i, 1), s.channel(0, i, 2), s.channel(0, i, 3)]
+                let r = balance(color, s.at(1, i), p)
+                for k in 0u64..4 {
+                    result[i * 4 + k] = r[k]
+                }
+            }
+        }
+    }
+}

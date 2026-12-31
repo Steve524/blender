@@ -1,0 +1,418 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenkernel/intern/pbvh_pixels_copy.cc@3e22ea585793f653e7703f56629c479b136eceaf
+// port-uses: source/blender/blenkernel/BKE_paint_bvh_pixels.hh@905b79acf5d5411b1b2093661d392d9c9621b1c4
+// port-uses: source/blender/blenlib/intern/math_geom.cc@18e763eadcaa9fb8e9cdccab7c145f61647707d0
+// port-uses: source/blender/blenlib/intern/rct.cc@c8e4bef4b6a35260614cfa18470c5c149a912038
+
+/// Fixes bleeding of non-manifold edges in texture painting. Pixels near such an edge, which brushes do
+/// not paint, become a mix of two pixels that they do.
+namespace blender.pbvh_pixels_copy
+
+/// This pixel is directly affected by a brush and doesn't need to be solved.
+const BRUSH: u8 = 1
+/// This pixel is close to an edge.
+const SELECTED: u8 = 2
+
+const SEAM_TILE_BITS: i32 = 6
+
+@repr(C)
+@derive(Copy)
+pub struct Size {
+    width: i32
+    height: i32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Coord {
+    x: i32
+    y: i32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Point {
+    x: f32
+    y: f32
+}
+
+/// In pixels of the image.
+@repr(C)
+@derive(Copy)
+pub struct Edge {
+    a: Point
+    b: Point
+}
+
+/// Where a run of pixel rows starts.
+@repr(C)
+@derive(Copy)
+pub struct Start {
+    x: u16
+    y: u16
+}
+
+/// `PackedPixelRow`.
+@repr(C)
+@derive(Copy)
+pub struct Row {
+    num_pixels: u16
+    primitive: u16
+}
+
+/// Pixel copy command to mix 2 source pixels and write to a destination pixel.
+@repr(C)
+@derive(Copy)
+pub struct Command {
+    destination: Coord
+    source_1: Coord
+    source_2: Coord
+    mix_factor: f32
+    /// Not zero when there is something to copy.
+    found: i32
+}
+
+/// `CopyPixelGroup`.
+@repr(C)
+@derive(Copy)
+pub struct Group {
+    start_destination: Coord
+    start_source_1: Coord
+    start_delta: i64
+    num_deltas: i32
+    padding: i32
+}
+
+/// `CopyPixelCommandDelta`.
+@repr(C)
+@derive(Copy)
+pub struct Delta {
+    source_1: [i8; 2]
+    source_2: [i8; 2]
+    mix_factor: u8
+}
+
+@inline(always)
+fn Size.index(s: Size, x: i32, y: i32) -> u64 { (y.to_i64() * s.width.to_i64() + x.to_i64()).to_u64() }
+
+@inline(always)
+fn min(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+
+@inline(always)
+fn max(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+
+/// The same as in C++, where everything that does not fit is the lowest integer.
+@inline(always)
+fn to_int(v: f32) -> i32 { if v < 2147483648.0 { v.to_i32() } else { -2147483648 } }
+
+/// Bounds with a margin inside the image. The maximum is not part of them.
+@derive(Copy)
+struct Box {
+    x: i32
+    y: i32
+    end_x: i32
+    end_y: i32
+}
+
+@inline(always)
+fn bounds(low: Coord, high: Coord, margin: i32, size: Size) -> Box {
+    let b = Box {
+        x: max(low.x.wrapping_sub(margin), 0)
+        y: max(low.y.wrapping_sub(margin), 0)
+        end_x: min(high.x.wrapping_add(margin), size.width - 1)
+        end_y: min(high.y.wrapping_add(margin), size.height - 1)
+    }
+    if b.end_x < b.x || b.end_y < b.y { Box { x: 0, y: 0, end_x: 0, end_y: 0 } } else { b }
+}
+
+/// Mark pixels that are painted on by the brush. Those pixels don't need to be updated, but will act as a
+/// source for other pixels.
+@export("bld_pixels_copy_mark")
+pub fn mark(starts: [Start], run_starts: [i32], rows: [Row], size: Size, begin: i32, end: i32, mut kinds: [u8]) {
+    for run in begin.to_u64()..end.to_u64() {
+        let from = size.index(starts[run].x.to_i32(), starts[run].y.to_i32())
+        let to = from
+        for k in run_starts[run].to_u64()..run_starts[run + 1].to_u64() {
+            to += rows[k].num_pixels.to_u64()
+        }
+        for i in from..to {
+            kinds[i] = BRUSH
+        }
+    }
+}
+
+/// How far the closest point on a line is from its start, as a factor.
+@inline(always)
+fn line_factor(p: Point, e: Edge) -> f32 {
+    let u = Point { x: e.b.x - e.a.x, y: e.b.y - e.a.y }
+    let h = Point { x: p.x - e.a.x, y: p.y - e.a.y }
+    let d = u.x * u.x + u.y * u.y
+    if d == 0.0 { 0.0 } else { (u.x * h.x + u.y * h.y) / d }
+}
+
+@inline(always)
+fn distance_to_segment(p: Point, e: Edge) -> f32 {
+    let f = line_factor(p, e)
+    let c = Point { x: e.a.x + (e.b.x - e.a.x) * f, y: e.a.y + (e.b.y - e.a.y) * f }
+    if !(f > 0.0) {
+        c = e.a
+    } else if !(f < 1.0) {
+        c = e.b
+    }
+    let x = c.x - p.x
+    let y = c.y - p.y
+    (x * x + y * y).sqrt()
+}
+
+/// Finds the pixels near edges that need to be solved, starting with edge `first`. The result is the edge
+/// to continue with, when there may be no space for all pixels of it.
+@export("bld_pixels_copy_filter")
+pub fn filter(
+    edges: [Edge],
+    first: i32,
+    size: Size,
+    margin: i32,
+    mut kinds: [u8],
+    mut distances: [f32],
+    mut edge_indices: [i32],
+    mut selected: [i64],
+    mut num: i64
+) -> i32 {
+    let count = num.to_u64()
+    let limit = margin.to_f32()
+    for i in first.to_u64()..edges.len() {
+        let e = edges[i]
+        let ax = to_int(e.a.x)
+        let ay = to_int(e.a.y)
+        let bx = to_int(e.b.x)
+        let by = to_int(e.b.y)
+        let b = bounds(Coord { x: min(ax, bx), y: min(ay, by) }, Coord { x: max(ax, bx), y: max(ay, by) }, margin, size)
+        let area = (b.end_x - b.x).to_u64() * (b.end_y - b.y).to_u64()
+        if count + area > selected.len() {
+            num = count.to_i64()
+            return i.to_i32()
+        }
+        for y in b.y..b.end_y {
+            for x in b.x..b.end_x {
+                let index = size.index(x, y)
+                if kinds[index] == BRUSH {
+                    continue
+                }
+                let d = distance_to_segment(Point { x: x.to_f32(), y: y.to_f32() }, e)
+                if d < limit && d < distances[index] {
+                    if kinds[index] != SELECTED {
+                        selected[count] = index.to_i64()
+                        count += 1
+                    }
+                    kinds[index] = SELECTED
+                    distances[index] = d
+                    edge_indices[index] = i.to_i32()
+                }
+            }
+        }
+    }
+    num = count.to_i64()
+    edges.len().to_i32()
+}
+
+/// The closest brush pixel in the box, without `skip`. The first one is used when there are more.
+@inline(always)
+fn closest_brush(kinds: [u8], size: Size, b: Box, to: Coord, skip: i64) -> (Coord, bool) {
+    let found = Coord { x: 0, y: 0 }
+    let best: i64 = 9223372036854775807
+    for y in b.y..b.end_y {
+        let dy = (y - to.y).to_i64()
+        if dy * dy >= best {
+            continue
+        }
+        for x in b.x..b.end_x {
+            let index = size.index(x, y)
+            if kinds[index] == BRUSH && index.to_i64() != skip {
+                let dx = (x - to.x).to_i64()
+                let d = dx * dx + dy * dy
+                if d < best {
+                    best = d
+                    found = Coord { x, y }
+                }
+            }
+        }
+    }
+    (found, best != 9223372036854775807)
+}
+
+@inline(always)
+fn point(c: Coord) -> Point { Point { x: c.x.to_f32(), y: c.y.to_f32() } }
+
+fn mix_factor(destination: Coord, source_1: Coord, source_2: Coord, e: Edge) -> f32 {
+    // Use stable result when both sources are the same.
+    if source_1.x == source_2.x && source_1.y == source_2.y {
+        return 0.0
+    }
+    let d = line_factor(point(destination), e)
+    let a = line_factor(point(source_1), e)
+    let b = line_factor(point(source_2), e)
+    let f = (d - a) / (b - a)
+    if f > 1.0 { 1.0 } else if f < 0.0 { 0.0 } else { f }
+}
+
+/// Finds what to copy to each of the selected pixels.
+///
+/// The second source pixel is blended with the first one to improve the quality of the fix. It is the
+/// closest neighbor of the first source that is painted on by the brush, or the same as the first source
+/// when there is none.
+@export("bld_pixels_copy_find_sources")
+pub fn find_sources(
+    selected: [i64],
+    edges: [Edge],
+    size: Size,
+    margin: i32,
+    kinds: [u8],
+    edge_indices: [i32],
+    mut commands: [Command]
+) {
+    for i in 0..selected.len() {
+        let index = selected[i]
+        let to = Coord { x: (index % size.width.to_i64()).to_i32(), y: (index / size.width.to_i64()).to_i32() }
+        let (first, found) = closest_brush(kinds, size, bounds(to, to, margin, size), to, -1)
+        if !found {
+            commands[i].found = 0
+            continue
+        }
+        let near = Box {
+            x: max(first.x - 1, 0)
+            y: max(first.y - 1, 0)
+            end_x: min(first.x + 1, size.width - 1) + 1
+            end_y: min(first.y + 1, size.height - 1) + 1
+        }
+        let (second, has_second) = closest_brush(kinds, size, near, to, size.index(first.x, first.y).to_i64())
+        if !has_second {
+            second = first
+        }
+        let edge = edges[edge_indices[index.to_u64()].to_u64()]
+        commands[i] = Command {
+            destination: to
+            source_1: first
+            source_2: second
+            mix_factor: mix_factor(to, first, second, edge)
+            found: 1
+        }
+    }
+}
+
+@inline(always)
+fn abs(a: i32) -> i32 { if a < 0 { -a } else { a } }
+
+@inline(always)
+fn to_byte(a: i32) -> i8 { a.to_i8() }
+
+/// Packs the commands into groups of pixels next to each other. The results are the number of groups and
+/// deltas.
+@export("bld_pixels_copy_pack")
+pub fn pack(commands: [Command], size: Size, mut groups: [Group], mut deltas: [Delta], mut counts: Coord) {
+    let tiles_x = (size.width + 63) >> SEAM_TILE_BITS
+    let last_tile: i32 = -1
+    let last = Command { destination: Coord { x: 0, y: 0 }, source_1: Coord { x: 0, y: 0 }, source_2: Coord { x: 0, y: 0 }, mix_factor: 0.0, found: 0 }
+    let num_groups: u64 = 0
+    let num: u64 = 0
+    for i in 0..commands.len() {
+        let c = commands[i]
+        if c.found == 0 {
+            continue
+        }
+        // Split group when it cross into another seam tile, so we can cleanly sort each group into a seam
+        // tile later. Can only extend sequential pixels, when the delta with the previous source fits in a
+        // single byte.
+        let tile = (c.source_1.x >> SEAM_TILE_BITS) + (c.source_1.y >> SEAM_TILE_BITS) * tiles_x
+        let extends = last.found != 0
+            && last.destination.x == c.destination.x - 1
+            && last.destination.y == c.destination.y
+            && abs(last.source_1.x - c.source_1.x) <= 127
+            && abs(last.source_1.y - c.source_1.y) <= 127
+        if !extends || tile != last_tile {
+            last_tile = tile
+            last.source_1 = c.source_1
+            groups[num_groups] = Group {
+                start_destination: Coord { x: c.destination.x - 1, y: c.destination.y }
+                start_source_1: c.source_1
+                start_delta: num.to_i64()
+                num_deltas: 0
+                padding: 0
+            }
+            num_groups += 1
+        }
+        deltas[num] = Delta {
+            source_1: [to_byte(c.source_1.x - last.source_1.x), to_byte(c.source_1.y - last.source_1.y)]
+            source_2: [to_byte(c.source_2.x - c.source_1.x), to_byte(c.source_2.y - c.source_1.y)]
+            mix_factor: (c.mix_factor * 255.0).to_u8()
+        }
+        num += 1
+        groups[num_groups - 1].num_deltas += 1
+        last = c
+    }
+    counts = Coord { x: num_groups.to_i32(), y: num.to_i32() }
+}
+
+/// An image with four values for each pixel.
+trait Pixels {
+    fn read(data: [Self], at: u64) -> simd<f32, 4>
+    fn write(mut data: [Self], at: u64, color: simd<f32, 4>)
+}
+
+impl Pixels for f32 {
+    @inline(always)
+    fn read(data: [f32], at: u64) -> simd<f32, 4> { std.simd.f32x4.load_slice(data, at) }
+
+    @inline(always)
+    fn write(mut data: [f32], at: u64, color: simd<f32, 4>) { std.simd.f32x4.store_slice(color, mut data, at) }
+}
+
+impl Pixels for u8 {
+    @inline(always)
+    fn read(data: [u8], at: u64) -> simd<f32, 4> {
+        let c = std.simd.f32x4.from_array([data[at].to_f32(), data[at + 1].to_f32(), data[at + 2].to_f32(), data[at + 3].to_f32()])
+        std.simd.f32x4.mul(c, std.simd.f32x4.splat(1.0 / 255.0))
+    }
+
+    @inline(always)
+    fn write(mut data: [u8], at: u64, color: simd<f32, 4>) {
+        let c = std.simd.f32x4.to_array(color)
+        for i in 0u64..4 {
+            data[at + i] = (255.0 * c[i] + 0.5).to_u8()
+        }
+    }
+}
+
+@inline(always)
+fn copy_all<T: Pixels + std.Copy + std.Storable>(mut data: [T], width: i32, groups: [Group], deltas: [Delta]) {
+    let size = Size { width, height: 0 }
+    for g in 0..groups.len() {
+        let group = groups[g]
+        // The start is one pixel before the first one, which can be outside of the image.
+        let to = size.index(group.start_destination.x + 1, group.start_destination.y) * 4
+        let source = group.start_source_1
+        let start = group.start_delta.to_u64()
+        for i in start..start + group.num_deltas.to_u64() {
+            let delta = deltas[i]
+            source = Coord { x: source.x + delta.source_1[0].to_i32(), y: source.y + delta.source_1[1].to_i32() }
+            let a = Pixels.read<T>(data, size.index(source.x, source.y) * 4)
+            let b = Pixels.read<T>(data, size.index(source.x + delta.source_2[0].to_i32(), source.y + delta.source_2[1].to_i32()) * 4)
+            let f = delta.mix_factor.to_f32() / 255.0
+            let mixed = std.simd.f32x4.add(std.simd.f32x4.mul(a, std.simd.f32x4.splat(1.0 - f)), std.simd.f32x4.mul(b, std.simd.f32x4.splat(f)))
+            Pixels.write<T>(mut data, to, mixed)
+            to += 4
+        }
+    }
+}
+
+@export("bld_pixels_copy_float")
+pub fn copy_float(mut data: [f32], width: i32, groups: [Group], deltas: [Delta]) {
+    copy_all(mut data, width, groups, deltas)
+}
+
+@export("bld_pixels_copy_byte")
+pub fn copy_byte(mut data: [u8], width: i32, groups: [Group], deltas: [Delta]) {
+    copy_all(mut data, width, groups, deltas)
+}
