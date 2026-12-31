@@ -1,0 +1,29 @@
+// SPDX-FileCopyrightText: 2024 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/editors/sculpt_paint/mesh/brushes/grab.cc@265231843ba3384346a1ec451a44cb9dfae25b8b
+// port-uses: source/blender/editors/sculpt_paint/mesh/sculpt.cc@09097240a2bfeed3c45fbc1997541c9067569cf2
+
+/// Drags vertices along with the cursor.
+namespace blender.sculpt_grab
+
+/// `silhouette` is the direction in which vertices have to face, `normals` may be empty to not test it.
+@export("bld_grab_translations")
+pub fn export_translations(
+    offset: blender.geom.V3,
+    silhouette: blender.geom.V3,
+    limits: blender.sculpt.Limits,
+    positions: [blender.geom.V3],
+    normals: [blender.geom.V3],
+    mut factors: [f32],
+    mut translations: [blender.geom.V3]
+) {
+    if !normals.is_empty() {
+        for i in 0..factors.len() {
+            factors[i] *= blender.sculpt.max(silhouette.dot(normals[i]), 0.0)
+        }
+    }
+    blender.sculpt_draw.translate(offset, factors, mut translations)
+    blender.sculpt.limit(limits, positions, mut translations)
+}

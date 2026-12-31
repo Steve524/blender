@@ -1,0 +1,253 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/editors/space_text/text_format_py.cc@26ce3cd7b2734054e6deab196de7d3946088cc44
+
+/// Syntax highlighting of Python.
+namespace blender.text_format.py
+
+/// Keywords, except for the ones below. `keyword.kwlist` and `keyword.softkwlist` of Python have them.
+const KEYWORD: [[u8]; 32] = [
+    b"and"
+    b"as"
+    b"assert"
+    b"async"
+    b"await"
+    b"break"
+    b"case"
+    b"continue"
+    b"del"
+    b"elif"
+    b"else"
+    b"except"
+    b"finally"
+    b"for"
+    b"from"
+    b"global"
+    b"if"
+    b"import"
+    b"in"
+    b"is"
+    b"lambda"
+    b"match"
+    b"nonlocal"
+    b"not"
+    b"or"
+    b"pass"
+    b"raise"
+    b"return"
+    b"try"
+    b"while"
+    b"with"
+    b"yield"
+]
+
+/// Special names.
+const SPECIAL: [[u8]; 2] = [
+    b"class"
+    b"def"
+]
+
+/// Constants.
+const BOOLS: [[u8]; 3] = [
+    b"False"
+    b"None"
+    b"True"
+]
+
+/// Length of an `@` with a name after it.
+priv fn decorator(text: [u8], i: u64) -> u64 {
+    let end = i + 1
+    while end < text.len() && blender.text_format.is_identifier(text[end]) {
+        end += 1
+    }
+    // It is a matrix multiplication without a name.
+    if at(text, i) != '@' || end == i + 1 { 0 } else { end - i }
+}
+
+@inline(always)
+priv fn at(text: [u8], i: u64) -> u8 { blender.text_format.at(text, i) }
+
+/// The end of the digits from `i` on, and the underscores between them.
+priv fn end_of_digits(text: [u8], i: u64, last: u8, use_letters: bool) -> u64 {
+    let end = i
+    while end < text.len() {
+        let c = text[end]
+        let lower = c | 0x20
+        if !(c == '_' || (c >= '0' && c <= last) || (use_letters && lower >= 'a' && lower <= 'f')) {
+            break
+        }
+        end += 1
+    }
+    end
+}
+
+/// The end of the number at `i`, which can start with the dot of a fraction. Without a number that
+/// is `i`, and at the end of the text it is zero.
+priv fn end_of_number(text: [u8], i: u64) -> u64 {
+    if i >= text.len() {
+        return 0
+    }
+    let first = text[i]
+    let second = at(text, i + 1)
+    if first == '.' {
+        // Any number of zeros can be after the dot.
+        return if blender.text_format.is_digit(second) { end_of_digits(text, i + 1, '9', false) } else { i }
+    }
+    if first == '0' {
+        return match second {
+            'x' | 'X' => end_of_digits(text, i + 2, '9', true)
+            'o' | 'O' => end_of_digits(text, i + 2, '7', false)
+            'b' | 'B' => end_of_digits(text, i + 2, '1', false)
+            '0' | '_' => end_of_digits(text, i + 2, '0', false)
+            _ => i + 1
+        }
+    }
+    if first > '0' && first <= '9' { end_of_digits(text, i + 1, '9', false) } else { i }
+}
+
+/// The end of a part of a number at `i`, or a value that is not more than `i`. `prev` is the type of
+/// what is before it.
+priv fn end_of_numeral(text: [u8], i: u64, prev: u8) -> u64 {
+    let first = text[i]
+    let second = at(text, i + 1)
+    let is_digit = blender.text_format.is_digit(second)
+    if prev == blender.text_format.NUMERAL {
+        // The exponent of a number.
+        if (first == 'e' || first == 'E') && (is_digit || second == '-') {
+            return std.num.max(end_of_number(text, i + 1), i + 1)
+        }
+        if first == '.' {
+            return end_of_number(text, i)
+        }
+        // An imaginary number.
+        return if (first == 'j' || first == 'J') && !is_digit { i + 1 } else { i }
+    }
+    if prev != blender.text_format.DEFAULT && (blender.text_format.is_digit(first) || (first == '.' && is_digit)) {
+        return end_of_number(text, i)
+    }
+    i
+}
+
+@inline(always)
+priv fn is_quote(c: u8) -> bool { c == '"' || c == '\'' }
+
+/// Length of the letters before the quote of a string, or 3 when there is no string.
+priv fn string_prefix(text: [u8], i: u64) -> u64 {
+    let a = text[i]
+    if is_quote(a) {
+        return 0
+    }
+    let b = at(text, i + 1)
+    let x = a | 0x20
+    let y = b | 0x20
+    if is_quote(b) && (x == 'f' || x == 'r' || x == 'u') {
+        return 1
+    }
+    if is_quote(at(text, i + 2)) && ((x == 'f' && y == 'r') || (x == 'r' && y == 'f')) { 2 } else { 3 }
+}
+
+@inline(always)
+priv fn has_triple(text: [u8], i: u64) -> bool { at(text, i + 1) == text[i] && at(text, i + 2) == text[i] }
+
+/// Finds a special word at `i`. Returns its length, or zero.
+priv fn find_any_word(text: [u8], i: u64, mut type: u8) -> u64 {
+    type = blender.text_format.SPECIAL
+    let n = blender.text_format.find_word(SPECIAL[..], text, i)
+    if n > 0 {
+        return n
+    }
+    type = blender.text_format.KEYWORD
+    n = blender.text_format.find_word(KEYWORD[..], text, i)
+    if n > 0 {
+        return n
+    }
+    type = blender.text_format.DIRECTIVE
+    decorator(text, i)
+}
+
+@export("bld_text_format_py_identifier")
+pub fn format_identifier(text: [u8]) -> u8 {
+    let type = blender.text_format.DEFAULT
+    if find_any_word(text, 0, mut type) == 0 {
+        return blender.text_format.DEFAULT
+    }
+    // Decorators have another type here.
+    if type == blender.text_format.DIRECTIVE { blender.text_format.RESERVED } else { type }
+}
+
+/// Writes the format of a line. `cont` is what continues from the line before.
+@export("bld_text_format_py_line")
+pub fn format_line(text: [u8], mut format: [u8], cont: u8) -> u8 {
+    let c = blender.text_format.Cursor { i: 0, out: 0 }
+    let state = cont
+    // So backslashes at the start of a string that continues look right.
+    let prev: u8 = if (cont & 7) != 0 { blender.text_format.STRING } else { ' ' }
+    while c.i < text.len() {
+        let ch = text[c.i]
+        if ch == '\\' {
+            blender.text_format.escape(text, mut format, mut c, prev)
+            continue
+        }
+        let type = blender.text_format.DEFAULT
+        // How many characters have the type.
+        let count: u64 = 1
+        if state != blender.text_format.CONT_NONE {
+            type = blender.text_format.STRING
+            if ch == (if (state & blender.text_format.CONT_DOUBLE) != 0 { '"' } else { '\'' }) {
+                if (state & blender.text_format.CONT_TRIPLE) == 0 {
+                    state = blender.text_format.CONT_NONE
+                } else if has_triple(text, c.i) {
+                    count = 3
+                    state = blender.text_format.CONT_NONE
+                }
+            }
+        } else if ch == '#' {
+            type = blender.text_format.COMMENT
+            count = text.len()
+        } else if ch == ' ' {
+            type = blender.text_format.WHITESPACE
+        } else {
+            let prefix = string_prefix(text, c.i)
+            let number_end = if prefix < 3 { 0 } else { end_of_numeral(text, c.i, prev) }
+            if prefix < 3 {
+                type = blender.text_format.STRING
+                let quote = c.i + prefix
+                state = if text[quote] == '"' { blender.text_format.CONT_DOUBLE } else { blender.text_format.CONT_SINGLE }
+                count = prefix + 1
+                if has_triple(text, quote) {
+                    state |= blender.text_format.CONT_TRIPLE
+                    count += 2
+                }
+            } else if number_end > c.i {
+                type = blender.text_format.NUMERAL
+                count = number_end - c.i
+            } else {
+                let bool_len = if prev != blender.text_format.DEFAULT { blender.text_format.find_word(BOOLS[..], text, c.i) } else { 0 }
+                if bool_len > 0 {
+                    type = blender.text_format.NUMERAL
+                    count = bool_len
+                } else if ch != '@' && blender.text_format.is_delim(ch) {
+                    type = blender.text_format.SYMBOL
+                } else if prev != blender.text_format.DEFAULT {
+                    let word_type = blender.text_format.DEFAULT
+                    let n = find_any_word(text, c.i, mut word_type)
+                    if n > 0 {
+                        type = word_type
+                        count = n
+                    }
+                }
+            }
+        }
+        blender.text_format.fill(text, mut format, mut c, type, count)
+        prev = type
+    }
+    if c.out < format.len() {
+        format[c.out] = 0
+    }
+    if c.out + 1 < format.len() {
+        format[c.out + 1] = state
+    }
+    state
+}

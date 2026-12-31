@@ -1,0 +1,419 @@
+// SPDX-FileCopyrightText: 2026 Clement Foucault
+//
+// SPDX-License-Identifier: MIT
+
+// port-of: source/blender/gpu/shader_tool/lexit/lexit.cc@84148a9bc5f440129a12f0cce2948171c6c11493
+// port-uses: source/blender/gpu/shader_tool/lexit/types.hh@9864c8fee922f4114c0808b2d717ec0fbe1c449c
+// port-uses: source/blender/gpu/shader_tool/lexit/identifier.hh@32061141675d780bba32d0d1751ce55fced307d7
+
+/// Splits shader source code into tokens. C++ has the memory of the tokens and identifiers.
+///
+/// A token is a type, and the offsets where it and the space after it start. After the last token
+/// there is one that marks the end. Characters that are not ASCII are tokens of their own.
+namespace blender.gpu.lexit
+
+// `CharClass`.
+const CLASS_NONE: u8 = 0
+const CLASS_MULTI: u8 = 4
+const CLASS_SPACE: u8 = 8
+/// Characters of the classes above this get the class as their type.
+const CLASS_TO_TYPE: u8 = 48
+
+// `TokenType`.
+const END: u8 = 0
+const WORD: u8 = 'A'
+const NUMBER: u8 = '1'
+const STRING: u8 = '"'
+const SLASH: u8 = '/'
+const STAR: u8 = '*'
+const LESS: u8 = '<'
+const GREATER: u8 = '>'
+const ASSIGN: u8 = '='
+const MINUS: u8 = '-'
+const COMMENT: u8 = 'Z'
+const ASSIGN_MUL: u8 = '3'
+
+@inline(always)
+priv fn class_of(classes: [u8], c: u8) -> u8 { if c < 0x80 { classes[c.to_u64()] } else { CLASS_NONE } }
+
+/// The characters of a block that begin a token, and that end one or its space.
+@derive(Copy)
+priv struct Block {
+    starts: u64
+    ends: u64
+}
+
+/// What the character before a block was, as the lowest bit.
+@derive(Copy)
+priv struct Previous {
+    word: u64
+    multi: u64
+    space: u64
+}
+
+/// Finds the tokens of 64 characters, given which of them can be part of a word, of an operator
+/// or of a space. Neighbors of the same kind are one token.
+@inline(always)
+@overflow(wrap)
+priv fn split(word: u64, multi: u64, space: u64, mut prev: Previous) -> Block {
+    let after_space = space << 1 | prev.space
+    let merge = word & (word << 1 | prev.word) | multi & (multi << 1 | prev.multi) | space & after_space
+    prev.word = word >> 63
+    prev.multi = multi >> 63
+    prev.space = space >> 63
+    let starts = ~merge & ~space
+    Block { starts: starts, ends: ~merge & space | starts & ~after_space }
+}
+
+/// Splits text by the classes of its characters. `classes` has one for each ASCII character. The
+/// others have space for a token for each character, and one more. Returns the number of tokens.
+@export("bld_lexit_tokenize")
+@overflow(wrap)
+pub fn tokenize(text: [u8], classes: [u8], mut types: [u8], mut offsets: [u32], mut offsets_end: [u32]) -> u32 {
+    let n = text.len()
+    let starts_num: u64 = 0
+    // The first token has no end before it.
+    let ends_num: u64 = 0
+    let is_first = true
+    let prev = Previous { word: 0, multi: 0, space: 0 }
+    let tables = [
+        std.simd.u8x16.load_slice(classes, 0),
+        std.simd.u8x16.load_slice(classes, 16),
+        std.simd.u8x16.load_slice(classes, 32),
+        std.simd.u8x16.load_slice(classes, 48),
+        std.simd.u8x16.load_slice(classes, 64),
+        std.simd.u8x16.load_slice(classes, 80),
+        std.simd.u8x16.load_slice(classes, 96),
+        std.simd.u8x16.load_slice(classes, 112)
+    ]
+    let at: u64 = 0
+    while at < n {
+        let word: u64 = 0
+        let multi: u64 = 0
+        let space: u64 = 0
+        let size = std.num.min(n - at, 64)
+        if size == 64 {
+            for part in 0..4 {
+                let c = std.simd.u8x16.load_slice(text, at + part * 16)
+                let class = std.simd.u8x16.splat(0)
+                for t in 0..8 {
+                    let index = std.simd.u8x16.wrapping_sub(c, std.simd.u8x16.splat((t * 16).to_u8()))
+                    class = class | std.simd.u8x16.swizzle(tables[t], index)
+                }
+                let shift = part * 16
+                word |= std.simd.boolx16.bitmask(std.simd.u8x16.in_range(class, CLASS_TO_TYPE + 1, 255)).to_u64() << shift
+                multi |= std.simd.boolx16.bitmask(std.simd.u8x16.in_range(class, CLASS_MULTI, CLASS_MULTI)).to_u64() << shift
+                space |= std.simd.boolx16.bitmask(std.simd.u8x16.in_range(class, CLASS_SPACE, CLASS_SPACE)).to_u64() << shift
+            }
+        } else {
+            for i in 0..size {
+                let class = class_of(classes, text[at + i])
+                let bit = 1u64 << i
+                if class > CLASS_TO_TYPE {
+                    word |= bit
+                } else if class == CLASS_MULTI {
+                    multi |= bit
+                } else if class == CLASS_SPACE {
+                    space |= bit
+                }
+            }
+        }
+        let block = split(word, multi, space, mut prev)
+        let starts = block.starts
+        let ends = block.ends
+        if is_first {
+            // The first character always starts a token, even if it is a space.
+            // Nothing ends there otherwise.
+            is_first = false
+            starts |= 1
+            ends &= space | ~1u64
+        }
+        if size < 64 {
+            let mask = (1u64 << size) - 1
+            starts &= mask
+            ends &= mask
+        }
+        while starts != 0 {
+            let offset = at + starts.trailing_zeros()
+            let c = text[offset]
+            let class = class_of(classes, c)
+            types[starts_num] = if class > CLASS_TO_TYPE { class } else { c }
+            offsets[starts_num] = offset.to_u32()
+            starts_num += 1
+            starts &= starts - 1
+        }
+        while ends != 0 {
+            offsets_end[ends_num] = (at + ends.trailing_zeros()).to_u32()
+            ends_num += 1
+            ends &= ends - 1
+        }
+        at += 64
+    }
+    offsets[starts_num] = n.to_u32()
+    offsets_end[ends_num] = n.to_u32()
+    offsets_end[starts_num] = n.to_u32()
+    types[starts_num] = END
+    starts_num.to_u32()
+}
+
+/// Length of each token without space, or 127 when it is longer.
+@export("bld_lexit_lengths")
+@overflow(wrap)
+pub fn compute_lengths(offsets: [u32], offsets_end: [u32], mut lengths: [u8]) {
+    let n = lengths.len()
+    let starts = offsets[..n]
+    let ends = offsets_end[..n]
+    for i in 0..n {
+        lengths[i] = std.num.min(ends[i] - starts[i], 127).to_u8()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tokens that are more than one kind of character.
+
+/// Whether space comes after a token.
+@inline(always)
+priv fn has_space_after(offsets: [u32], offsets_end: [u32], i: u64) -> bool { offsets_end[i] != offsets[i + 1] }
+
+/// Goes to the end of a string.
+priv fn end_of_string(types: [u8], start: u64, last: u64) -> u64 {
+    let i = start + 1
+    while i < last && types[i] != STRING && types[i] != END {
+        // Skip the character after a backslash.
+        i += if types[i] == '\\' { 2 } else { 1 }
+    }
+    std.num.min(i, last)
+}
+
+/// Goes to the last part of a number.
+priv fn end_of_number(text: [u8], types: [u8], offsets: [u32], offsets_end: [u32], start: u64) -> u64 {
+    if has_space_after(offsets, offsets_end, start) {
+        return start
+    }
+    let i = start
+    while true {
+        i += 1
+        let type = types[i]
+        let is_sign = type == '+' || type == '-'
+        // Signs are only a part of it after the "e" of an exponent.
+        if is_sign && text[offsets[i].to_u64() - 1] != 'e' {
+            return i - 1
+        }
+        if !(type == WORD || type == NUMBER || type == '.' || is_sign) {
+            return i - 1
+        }
+        if has_space_after(offsets, offsets_end, i) {
+            return i
+        }
+    }
+    i
+}
+
+/// Goes to the last token of a comment. Returns `start` when it is not a comment.
+priv fn end_of_comment(text: [u8], types: [u8], offsets: [u32], start: u64, mut is_comment: bool) -> u64 {
+    let from = offsets[start].to_u64()
+    let next: u8 = if from + 1 < text.len() { text[from + 1] } else { 0 }
+    let end = text.len()
+    if next == '/' {
+        end = std.bytes.find_byte(text, from + 2, text.len(), '\n')
+    } else if next == '*' {
+        let i = from + 2
+        while i + 1 < text.len() && !(text[i] == '*' && text[i + 1] == '/') {
+            i += 1
+        }
+        if i + 1 < text.len() {
+            end = i + 1
+        }
+    } else {
+        return start
+    }
+    is_comment = true
+    let i = start
+    while types[i] != END && offsets[i].to_u64() <= end {
+        i += 1
+    }
+    i - 1
+}
+
+@inline(always)
+priv fn is_whitespace(c: u8) -> bool { c == ' ' || (c >= '\t' && c <= '\r') }
+
+/// Merges `<<`, `<=`, `<<=` and the same for `>`, unless it is a bracket of a template. `prev` is
+/// the type of the token before it.
+priv fn end_of_angle(text: [u8], types: [u8], offsets: [u32], offsets_end: [u32], start: u64, prev: u8) -> u64 {
+    let type = types[start]
+    let from = offsets[start].to_u64()
+    let after_space = from > 0 && is_whitespace(text[from - 1])
+    if type == LESS {
+        if !after_space && prev != LESS {
+            return start
+        }
+    } else if !after_space && prev != MINUS {
+        if prev != GREATER {
+            return start
+        }
+        // Go back to what is before the brackets, as the one before could be of a template.
+        let i = from - 1
+        while i > 0 && text[i] == '>' {
+            i -= 1
+        }
+        if i > 0 && !is_whitespace(text[i]) {
+            return start
+        }
+    }
+    let i = start
+    if types[i + 1] == type && !has_space_after(offsets, offsets_end, i) {
+        i += 1
+    }
+    if types[i + 1] == ASSIGN && !has_space_after(offsets, offsets_end, i) {
+        i += 1
+    }
+    i
+}
+
+/// Merges the tokens of strings, numbers and comments, and with `use_bsl` also those of operators.
+/// Returns how many are left.
+@export("bld_lexit_merge")
+pub fn merge(text: [u8], use_bsl: bool, count: u32, mut types: [u8], mut offsets: [u32], mut offsets_end: [u32]) -> u32 {
+    let n = count.to_u64()
+    let out: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let type = types[i]
+        let start = offsets[i]
+        let last = i
+        if type == STRING {
+            last = end_of_string(types, i, n)
+        } else if type == NUMBER {
+            last = end_of_number(text, types, offsets, offsets_end, i)
+        } else if type == SLASH {
+            let is_comment = false
+            last = end_of_comment(text, types, offsets, i, mut is_comment)
+            if is_comment {
+                type = COMMENT
+            }
+        } else if use_bsl && (type == LESS || type == GREATER) && out > 0 {
+            last = end_of_angle(text, types, offsets, offsets_end, i, types[out - 1])
+        } else if use_bsl && type == STAR && types[i + 1] == ASSIGN {
+            type = ASSIGN_MUL
+            last = i + 1
+        }
+        types[out] = type
+        offsets[out] = start
+        offsets_end[out] = offsets_end[last]
+        out += 1
+        i = last + 1
+    }
+    types[out] = END
+    offsets[out] = text.len().to_u32()
+    out.to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// Identifiers.
+
+// `IdentifierMap` has the identifiers in `items`. Each one has the index of the next one with the
+// same hash, the size and the hash, and then the text. `table` has the first ones by hash.
+
+/// No identifier.
+const NONE: u16 = 0xffff
+
+/// Finds an identifier or adds it. There has to be space for it. Returns its index.
+@inline(always)
+@overflow(wrap)
+priv fn lookup_or_add(text: [u8], start: u64, size: u64, mut items: [u64], mut used: u64, mut table: [u16]) -> u16 {
+    let hash: u32 = 5381
+    hash = hash * 33 + size.to_u32()
+    hash = hash * 33 + text[start].to_u32()
+    hash = hash * 33 + text[start + size / 2].to_u32()
+    hash = hash * 33 + text[start + size - 1].to_u32()
+    hash &= 0xffff
+    // The first part of an identifier, except for the next one.
+    let head = hash.to_u64() << 32 | (size & 0xffff) << 16
+    let words = (size + 7) / 8
+    let slot = (hash & 16383).to_u64()
+
+    let last_mask = ~0u64 >> ((8 - (size & 7)) & 7) * 8
+    let is_safe = start + words * 8 <= text.len()
+    let index = table[slot]
+    let last = NONE
+    while index != NONE {
+        let at = index.to_u64()
+        let item = items[at]
+        if item & 0xffffffffffff0000 == head {
+            let same = for w in 0..words {
+                let x = if is_safe { std.bytes.load_u64_le(text, start + w * 8) } else { load_end(text, start + w * 8) }
+                if w + 1 == words {
+                    x &= last_mask
+                }
+                if items[at + 1 + w] != x {
+                    break false
+                }
+            } else {
+                true
+            }
+            if same {
+                return index
+            }
+        }
+        last = index
+        index = (item & 0xffff).to_u16()
+    }
+
+    let added = used.to_u16()
+    if last == NONE {
+        table[slot] = added
+    } else {
+        items[last.to_u64()] = items[last.to_u64()] & 0xffffffffffff0000 | added.to_u64()
+    }
+    items[used] = head | NONE.to_u64()
+    for w in 0..words {
+        let x = if is_safe { std.bytes.load_u64_le(text, start + w * 8) } else { load_end(text, start + w * 8) }
+        items[used + 1 + w] = if w + 1 == words { x & last_mask } else { x }
+    }
+    used += 1 + words
+    added
+}
+
+/// The bytes at the end of the text, followed by zeros.
+priv fn load_end(text: [u8], at: u64) -> u64 {
+    let x: u64 = 0
+    for k in 0..8 {
+        if at + k < text.len() {
+            x |= text[at + k].to_u64() << (k * 8)
+        }
+    }
+    x
+}
+
+/// Gives each word from `first` on the index of its identifier. `keywords` has the types of the
+/// first ones. Returns the number of tokens, or the one where `items` needs to be larger.
+@export("bld_lexit_atomize")
+pub fn atomize(
+    text: [u8],
+    offsets: [u32],
+    offsets_end: [u32],
+    keywords: [u8],
+    first: u32,
+    count: u32,
+    mut types: [u8],
+    mut atoms: [u16],
+    mut items: [u64],
+    mut used: u64,
+    mut table: [u16]
+) -> u32 {
+    for i in first.to_u64()..count.to_u64() {
+        if types[i] != WORD {
+            continue
+        }
+        let start = offsets[i].to_u64()
+        let size = offsets_end[i].to_u64() - start
+        if used + size / 8 + 2 > items.len() {
+            return i.to_u32()
+        }
+        let atom = lookup_or_add(text, start, size, mut items, mut used, mut table)
+        atoms[i] = atom
+        types[i] = if atom < 128 { keywords[(atom / 2).to_u64()] } else { keywords[0] }
+    }
+    count
+}

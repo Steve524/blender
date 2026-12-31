@@ -1,0 +1,63 @@
+// SPDX-FileCopyrightText: 2024 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/editors/sculpt_paint/mesh/brushes/clay_strips.cc@5201a657764d3463f5b79ac518dbb29e0b7383da
+// port-uses: source/blender/editors/sculpt_paint/mesh/sculpt.cc@09097240a2bfeed3c45fbc1997541c9067569cf2
+
+/// Adds flat strips of clay.
+namespace blender.sculpt_clay_strips
+
+/// Scales the factors by the distance from a square tip, and by how deep the vertices are in it. That
+/// is `plane_offset` for all of them with tube falloff.
+@export("bld_clay_strips_factors")
+pub fn export_factors(
+    s: blender.sculpt.Falloff,
+    plane_offset: f32,
+    use_plane_trim: bool,
+    plane_trim: f32,
+    positions: [blender.geom.V3],
+    normals: [blender.geom.V3],
+    normal_verts: [u32],
+    mut factors: [f32],
+    mut distances: [f32]
+) {
+    if s.use_front_face {
+        blender.sculpt.front_face(s.view_normal, normals, normal_verts, mut factors)
+    }
+    let local = Vec.filled<blender.geom.V3>(positions.len(), blender.geom.ZERO)
+    blender.sculpt.tip_positions(s, positions, mut local)
+    let roundness_rcp = blender.sculpt.safe_rcp(s.roundness)
+    let hardness = 1.0 - s.roundness
+    for i in 0..distances.len() {
+        let p = local[i]
+        let z = if s.use_tube { plane_offset } else { p.z }
+        // Negative above one.
+        let depth = z * (1.0 - z)
+        let factor = factors[i] * (if 0.0 < depth { depth } else { 0.0 })
+        factors[i] = if use_plane_trim && z > plane_trim { 0.0 } else { factor }
+
+        // Like the square distance, but without the depth.
+        let x = blender.sculpt.abs(p.x)
+        let y = blender.sculpt.abs(p.y)
+        let ex = blender.sculpt.max(x - hardness, 0.0)
+        let ey = blender.sculpt.max(y - hardness, 0.0)
+        let distance = (ex * ex + ey * ey).sqrt() * roundness_rcp
+        distances[i] = if (if y > x { y } else { x }) > 1.0 {
+            1.0
+        } else if (if ey > ex { ey } else { ex }) == 0.0 {
+            0.0
+        } else if 1.0 < distance {
+            1.0
+        } else {
+            distance
+        }
+    }
+    blender.sculpt.falloff(s, 1.0, mut distances, mut factors)
+}
+
+@export("bld_clay_strips_translations")
+pub fn export_translations(offset: blender.geom.V3, limits: blender.sculpt.Limits, positions: [blender.geom.V3], factors: [f32], mut translations: [blender.geom.V3]) {
+    blender.sculpt_draw.translate(offset, factors, mut translations)
+    blender.sculpt.limit(limits, positions, mut translations)
+}

@@ -1,0 +1,192 @@
+// SPDX-FileCopyrightText: 2006 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/nodes/composite/nodes/node_composite_bokeh_blur.cc@bece6e2c9367a9b2c578a640a87ac5228359f2bf
+
+namespace blender.nodes.composite.bokeh_blur
+
+/// Interpolates the bokeh image to the size of the kernel. It gets flipped in both directions, so that
+/// the blur keeps its shape: a pixel to the right of a white one finds that in the left half of its
+/// window.
+pub fn fill_kernel(
+    bokeh: [f32],
+    bokeh_size: blender.nodes.composite.Size,
+    size: blender.nodes.composite.Size,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    let is_single = bokeh.len() == 4
+    for i in 0..rows.len() / 4 {
+        let x = (i % size.width.to_u64()).to_f32()
+        let y = first_row.to_f32() + (i / size.width.to_u64()).to_f32()
+        let color = if is_single {
+            blender.nodes.composite.color_at(bokeh, 0)
+        } else {
+            blender.nodes.composite.sample_extended(
+                bokeh,
+                bokeh_size,
+                1.0 - (x + 0.5) / size.width.to_f32(),
+                1.0 - (y + 0.5) / size.height.to_f32()
+            )
+        }
+        blender.nodes.composite.store(mut rows, i, color)
+    }
+}
+
+/// Blurs with the same kernel everywhere. Pixels where the mask is zero stay as they are.
+pub fn blur_constant(
+    input: [f32],
+    size: blender.nodes.composite.Size,
+    mask: [f32],
+    kernel: [f32],
+    radius: i32,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    let width = size.width
+    for row in 0..(rows.len() / 4 / width.to_u64()).to_i32() {
+        let y = first_row + row
+        for x in 0..width {
+            let out = size.index(x, row)
+            let pixel = size.index(x, y)
+            if blender.nodes.composite.value_at(mask, pixel) == 0.0 {
+                blender.nodes.composite.store(mut rows, out, blender.nodes.composite.color_at(input, pixel))
+                continue
+            }
+            let sum = blender.nodes.composite.zero()
+            let weights = blender.nodes.composite.zero()
+            let k = 0u64
+            for j in -radius..radius + 1 {
+                for i in -radius..radius + 1 {
+                    let weight = blender.nodes.composite.color_at(kernel, k)
+                    let color = blender.nodes.composite.color_at(input, size.closest(x + i, y + j))
+                    sum = blender.nodes.composite.add(sum, blender.nodes.composite.mul(color, weight))
+                    weights = blender.nodes.composite.add(weights, weight)
+                    k += 1
+                }
+            }
+            blender.nodes.composite.store(mut rows, out, blender.nodes.composite.safe_divide(sum, weights))
+        }
+    }
+}
+
+/// Settings for a blur whose size changes per pixel.
+@repr(C)
+@derive(Copy)
+pub struct Variable {
+    pub size: blender.nodes.composite.Size
+    pub weights_size: blender.nodes.composite.Size
+    /// How far to look for pixels that reach this one.
+    pub search_radius: i32
+    /// Turns the values of the size image into pixels.
+    pub size_scale: f32
+    /// Always count the pixel itself, even if the center of the weights is zero.
+    pub has_center: bool
+}
+
+/// The weight for a pixel at a distance, for a blur of this radius. Flipped like the kernel.
+@inline(always)
+priv fn Variable.weight(o: Variable, weights: [f32], x: i32, y: i32, radius: f32) -> simd<f32, 4> {
+    if o.has_center && x == 0 && y == 0 {
+        return std.simd.f32x4.splat(1.0)
+    }
+    if weights.len() == 4 {
+        return blender.nodes.composite.color_at(weights, 0)
+    }
+    let offset = radius + 0.5
+    let range = radius * 2.0 + 1.0
+    blender.nodes.composite.sample_extended(
+        weights,
+        o.weights_size,
+        1.0 - (x.to_f32() + offset) / range,
+        1.0 - (y.to_f32() + offset) / range
+    )
+}
+
+/// Blurs with a size for each pixel. A pixel only spreads to others that are within both sizes.
+/// `mask` and `sizes` can be single values.
+pub fn blur_variable(
+    o: Variable,
+    input: [f32],
+    sizes: [f32],
+    mask: [f32],
+    weights: [f32],
+    first_row: i32,
+    mut rows: [f32]
+) {
+    let width = o.size.width
+    let radius = o.search_radius
+    for row in 0..(rows.len() / 4 / width.to_u64()).to_i32() {
+        let y = first_row + row
+        for x in 0..width {
+            let out = o.size.index(x, row)
+            let pixel = o.size.index(x, y)
+            if blender.nodes.composite.value_at(mask, pixel) == 0.0 {
+                blender.nodes.composite.store(mut rows, out, blender.nodes.composite.color_at(input, pixel))
+                continue
+            }
+            let center = blender.nodes.composite.max(0.0, blender.nodes.composite.value_at(sizes, pixel) * o.size_scale)
+            let sum = blender.nodes.composite.zero()
+            let total = blender.nodes.composite.zero()
+            // Pixels that are further away than the size of this one don't count.
+            let reach = if center < radius.to_f32() { blender.nodes.composite.to_int(center) } else { radius }
+            for j in -reach..reach + 1 {
+                for i in -reach..reach + 1 {
+                    let near = o.size.closest(x + i, y + j)
+                    let candidate = blender.nodes.composite.max(
+                        0.0,
+                        blender.nodes.composite.value_at(sizes, near) * o.size_scale
+                    )
+                    let size = blender.nodes.composite.min(center, candidate)
+                    let distance = if i.abs() > j.abs() { i.abs() } else { j.abs() }
+                    if distance.to_f32() > size {
+                        continue
+                    }
+                    let weight = o.weight(weights, i, j, size)
+                    let color = blender.nodes.composite.color_at(input, near)
+                    sum = blender.nodes.composite.add(sum, blender.nodes.composite.mul(color, weight))
+                    total = blender.nodes.composite.add(total, weight)
+                }
+            }
+            blender.nodes.composite.store(mut rows, out, blender.nodes.composite.safe_divide(sum, total))
+        }
+    }
+}
+
+@export("bld_node_bokeh_blur_kernel")
+pub fn export_kernel(
+    bokeh: [f32],
+    bokeh_size: blender.nodes.composite.Size,
+    size: blender.nodes.composite.Size,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    fill_kernel(bokeh, bokeh_size, size, first_row, mut rows)
+}
+
+@export("bld_node_bokeh_blur_constant")
+pub fn export_constant(
+    input: [f32],
+    size: blender.nodes.composite.Size,
+    mask: [f32],
+    kernel: [f32],
+    radius: i32,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    blur_constant(input, size, mask, kernel, radius, first_row, mut rows)
+}
+
+@export("bld_node_bokeh_blur_variable")
+pub fn export_variable(
+    o: Variable,
+    input: [f32],
+    sizes: [f32],
+    mask: [f32],
+    weights: [f32],
+    first_row: i32,
+    mut rows: [f32]
+) {
+    blur_variable(o, input, sizes, mask, weights, first_row, mut rows)
+}

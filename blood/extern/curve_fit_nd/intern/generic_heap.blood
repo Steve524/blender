@@ -1,0 +1,128 @@
+// SPDX-FileCopyrightText: 2016 Blender Foundation. All rights reserved.
+//
+// SPDX-License-Identifier: BSD-3-Clause
+
+// port-of: extern/curve_fit_nd/intern/generic_heap.c@ccc36c20fc6c228075349682e86fe5bdec258646
+
+/// A min-heap of `u32` items, each with a value. An item is in the heap at most once, which is why
+/// it can also be the name of its node. Ties go to the lowest position in the tree.
+namespace blender.curve_fit_heap
+
+const NONE: u32 = 0xffffffff
+
+pub struct Heap {
+    /// Items, as a binary tree.
+    tree: Vec<u32>
+    /// Per item, where it is in the tree.
+    index: Vec<u32>
+    /// Per item.
+    value: Vec<f64>
+}
+
+/// For items below `items`.
+pub fn Heap.new(items: u64) -> Heap {
+    Heap { tree: Vec.with_capacity<u32>(items), index: Vec.filled<u32>(items, NONE), value: Vec.filled<f64>(items, 0.0) }
+}
+
+@inline(always)
+pub fn Heap.is_empty(h: Heap) -> bool { h.tree.is_empty() }
+
+@inline(always)
+pub fn Heap.contains(h: Heap, item: u32) -> bool { h.index[item.to_u64()] != NONE }
+
+@inline(always)
+pub fn Heap.top_value(h: Heap) -> f64 { h.value[h.tree[0].to_u64()] }
+
+/// Compares the items at two positions.
+@inline(always)
+priv fn Heap.less(h: Heap, a: u64, b: u64) -> bool {
+    let va = h.value[h.tree[a].to_u64()]
+    let vb = h.value[h.tree[b].to_u64()]
+    va < vb || (va == vb && a < b)
+}
+
+@inline(always)
+priv fn Heap.swap(mut h: Heap, a: u64, b: u64) {
+    let ia = h.tree[a]
+    let ib = h.tree[b]
+    h.tree[a] = ib
+    h.tree[b] = ia
+    h.index[ib.to_u64()] = a.to_u32()
+    h.index[ia.to_u64()] = b.to_u32()
+}
+
+priv fn Heap.down(mut h: Heap, start: u64) {
+    let size = h.tree.len()
+    let i = start
+    loop {
+        let left = i * 2 + 1
+        let right = left + 1
+        let smallest = if left < size && h.less(left, i) { left } else { i }
+        if right < size && h.less(right, smallest) {
+            smallest = right
+        }
+        if smallest == i {
+            return
+        }
+        h.swap(i, smallest)
+        i = smallest
+    }
+}
+
+priv fn Heap.up(mut h: Heap, start: u64) {
+    let i = start
+    while i > 0 {
+        let parent = (i - 1) / 2
+        if h.less(parent, i) {
+            return
+        }
+        h.swap(parent, i)
+        i = parent
+    }
+}
+
+pub fn Heap.insert_or_update(mut h: Heap, item: u32, value: f64) {
+    let at = h.index[item.to_u64()]
+    if at == NONE {
+        let end = h.tree.len()
+        h.tree.push(item)
+        h.index[item.to_u64()] = end.to_u32()
+        h.value[item.to_u64()] = value
+        h.up(end)
+        return
+    }
+    if h.value[item.to_u64()] == value {
+        return
+    }
+    h.value[item.to_u64()] = value
+    h.up(at.to_u64())
+    h.down(h.index[item.to_u64()].to_u64())
+}
+
+/// Takes the item with the lowest value out.
+pub fn Heap.pop(mut h: Heap) -> u32 {
+    let item = h.tree[0]
+    let last = h.tree.len() - 1
+    if last > 0 {
+        h.swap(0, last)
+    }
+    let _ = h.tree.pop() ?? NONE
+    h.index[item.to_u64()] = NONE
+    h.down(0)
+    item
+}
+
+/// Takes `item` out, if it is in the heap.
+pub fn Heap.remove(mut h: Heap, item: u32) {
+    let at = h.index[item.to_u64()]
+    if at == NONE {
+        return
+    }
+    let i = at.to_u64()
+    while i > 0 {
+        let parent = (i - 1) / 2
+        h.swap(parent, i)
+        i = parent
+    }
+    let _ = h.pop()
+}

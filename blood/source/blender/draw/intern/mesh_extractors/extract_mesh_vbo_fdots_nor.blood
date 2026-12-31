@@ -1,0 +1,49 @@
+// SPDX-FileCopyrightText: 2021 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/draw/intern/mesh_extractors/extract_mesh_vbo_fdots_nor.cc@7cb067ca81c468d3f6eb6008130fa12848d1e2a3
+
+/// Normals and flags for the dots in the middle of faces.
+namespace blender.extract_fdots_nor
+
+// `NOR_AND_FLAG_*`, as 16 bits. The packed normals only have space for the lowest two of them, the
+// highest ones fall off.
+const DEFAULT: u32 = 0
+const SELECT: u32 = 1
+const ACTIVE: u32 = 0xffff
+const HIDDEN: u32 = 0xfffe
+
+/// `hide` and `select` are of the original mesh, and may be empty.
+@inline(always)
+fn face_flag(orig_face: i32, hide: [u8], select: [u8], active: i32) -> u32 {
+    if orig_face == -1 {
+        return HIDDEN
+    }
+    let at = orig_face.to_u64()
+    if !hide.is_empty() && hide[at] != 0 {
+        HIDDEN
+    } else if select.is_empty() || select[at] == 0 {
+        DEFAULT
+    } else if orig_face == active {
+        ACTIVE
+    } else {
+        SELECT
+    }
+}
+
+@export("bld_extract_mesh_vbo_fdots_nor_10")
+pub fn export_10(face_normals: [blender.geom.V3], orig_faces: [i32], hide: [u8], select: [u8], active: i32, mut out: [u32]) {
+    for i in 0..out.len() {
+        let flag = face_flag(if orig_faces.is_empty() { -1 } else { orig_faces[i] }, hide, select, active)
+        out[i] = if flag == HIDDEN { HIDDEN << 30 } else { blender.gpu_normals.pack_10(face_normals[i]) | flag << 30 }
+    }
+}
+
+@export("bld_extract_mesh_vbo_fdots_nor_16")
+pub fn export_16(face_normals: [blender.geom.V3], orig_faces: [i32], hide: [u8], select: [u8], active: i32, mut out: [u64]) {
+    for i in 0..out.len() {
+        let flag = face_flag(if orig_faces.is_empty() { -1 } else { orig_faces[i] }, hide, select, active)
+        out[i] = if flag == HIDDEN { HIDDEN.to_u64() << 48 } else { blender.gpu_normals.pack_16(face_normals[i]) | (flag.to_u64() << 48) }
+    }
+}

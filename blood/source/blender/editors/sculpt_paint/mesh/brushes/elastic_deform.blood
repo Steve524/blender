@@ -1,0 +1,50 @@
+// SPDX-FileCopyrightText: 2024 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/editors/sculpt_paint/mesh/brushes/elastic_deform.cc@16a8c26e552cad48621dba943eb8c81ba7e3f8ad
+// port-uses: source/blender/editors/sculpt_paint/mesh/sculpt.cc@09097240a2bfeed3c45fbc1997541c9067569cf2
+// port-uses: source/blender/makesdna/DNA_brush_enums.h@fb7b8f76b720b3e7f507ad5a6ef966734ef236c7
+
+/// Deforms like an elastic material.
+namespace blender.sculpt_elastic_deform
+
+// `eBrushElasticDeformType`
+const GRAB: i32 = 0
+const GRAB_BISCALE: i32 = 1
+const GRAB_TRISCALE: i32 = 2
+const SCALE: i32 = 3
+const TWIST: i32 = 4
+
+@repr(C)
+@derive(Copy)
+pub struct Settings {
+    params: blender.kelvinlet.Params
+    kind: i32
+    location: blender.geom.V3
+    offset: blender.geom.V3
+    normal: blender.geom.V3
+    /// Only for grabbing.
+    strength: f32
+}
+
+@inline(always)
+fn deform(s: Settings, p: blender.geom.V3) -> blender.geom.V3 {
+    let distance = p.sub(s.location).length()
+    match s.kind {
+        GRAB => s.offset.scale(blender.kelvinlet.grab(s.params, distance)).scale(s.strength),
+        GRAB_BISCALE => s.offset.scale(blender.kelvinlet.grab_biscale(s.params, distance)).scale(s.strength),
+        GRAB_TRISCALE => s.offset.scale(blender.kelvinlet.grab_triscale(s.params, distance)).scale(s.strength),
+        SCALE => blender.kelvinlet.scale(s.params, p, s.location),
+        _ => blender.kelvinlet.twist(s.params, p, s.location, s.normal),
+    }
+}
+
+/// `positions` are for the limits.
+@export("bld_elastic_deform_translations")
+pub fn export_translations(s: Settings, limits: blender.sculpt.Limits, positions: [blender.geom.V3], orig_positions: [blender.geom.V3], factors: [f32], mut translations: [blender.geom.V3]) {
+    for i in 0..translations.len() {
+        translations[i] = deform(s, orig_positions[i]).scale(factors[i])
+    }
+    blender.sculpt.limit(limits, positions, mut translations)
+}

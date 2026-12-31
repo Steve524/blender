@@ -1,0 +1,194 @@
+// SPDX-FileCopyrightText: 2024 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/io/grease_pencil/intern/grease_pencil_io_import_svg.cc@22762eb439aa05755fc926717d100ca7bdf5a740
+// port-uses: source/blender/blenlib/BLI_math_vector.hh@efae354f17f64ace2a1e02b7425aec06a12cfc17
+// port-uses: source/blender/makesdna/DNA_curves_types.h@d33bcef14e39eff7f837c6e77282e2d685bafdb1
+
+/// Converts the paths of SVG files to Bézier curves. C++ has `thorvg` read the file, and makes the
+/// strokes.
+namespace blender.io.svg_import
+
+/// Finds the value of the next `id="..."` from `start` on. Returns the length of the text when there
+/// is none, or else where the value starts. `end` is its end, where the search can continue.
+///
+/// This does not parse the XML. At worst it finds one that is not used.
+@export("bld_svg_import_next_id")
+pub fn next_id(text: [u8], start: u64, mut end: u64) -> u64 {
+    let i = start
+    while i + 3 < text.len() {
+        if text[i] != 'i' || text[i + 1] != 'd' || text[i + 2] != '=' {
+            i += 1
+            continue
+        }
+        let found = i
+        i += 3
+        // Something like `gradientTransform-id=` is not one.
+        if found > 0 {
+            let before = text[found - 1]
+            if before != ' ' && before != '\t' && before != '\n' && before != '\r' {
+                continue
+            }
+        }
+        let quote = text[i]
+        if quote != '"' && quote != '\'' {
+            continue
+        }
+        let first = i + 1
+        let last = first
+        while last < text.len() && text[last] != quote {
+            last += 1
+        }
+        if last == text.len() {
+            break
+        }
+        if last > first {
+            end = last
+            return first
+        }
+        i = last + 1
+    }
+    text.len()
+}
+
+/// `tvg::PathCommand`.
+const CLOSE: u8 = 0
+const MOVE_TO: u8 = 1
+const LINE_TO: u8 = 2
+const CUBIC_TO: u8 = 3
+
+const HANDLE_FREE: i8 = 0
+const HANDLE_VECTOR: i8 = 2
+
+@repr(C)
+@derive(Copy)
+pub struct P2 {
+    x: f32
+    y: f32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct CurvePoint {
+    position: P2
+    handle_left: P2
+    handle_right: P2
+    handle_type_left: i8
+    handle_type_right: i8
+}
+
+@repr(C)
+@derive(Copy)
+pub struct SubPath {
+    start: u64
+    count: u64
+    cyclic: bool
+}
+
+@inline(always)
+priv fn transform(m: [f32], p: P2) -> P2 { P2 { x: p.x * m[0] + p.y * m[3] + m[6], y: p.x * m[1] + p.y * m[4] + m[7] } }
+
+@inline(always)
+priv fn interpolate(a: P2, b: P2, t: f32) -> P2 {
+    let s = 1.0 - t
+    P2 { x: a.x * s + b.x * t, y: a.y * s + b.y * t }
+}
+
+@inline(always)
+priv fn almost_equal(a: f32, b: f32) -> bool { !((a - b).abs() > 1.0e-6 * a.abs()) }
+
+/// Converts the commands of a shape. `matrix` is a `float3x3`. The results have space for as many
+/// points and paths as there are commands. Returns the number of paths.
+@export("bld_svg_import_paths")
+pub fn convert_paths(commands: [u8], coords: [P2], matrix: [f32], mut points: [CurvePoint], mut paths: [SubPath]) -> u64 {
+    let paths_num: u64 = 0
+    let is_open = false
+    let path = SubPath { start: 0, count: 0, cyclic: false }
+    let k: u64 = 0
+    let third: f32 = 1.0 / 3.0
+    let two_thirds: f32 = 2.0 / 3.0
+    for command in commands {
+        if command == CLOSE {
+            if !is_open {
+                continue
+            }
+            path.cyclic = true
+            // Some paths end on their start point before closing. Merge the duplicate so that the
+            // closing segment is not degenerate.
+            if path.count > 1 {
+                let first = points[path.start]
+                let last = points[path.start + path.count - 1]
+                if almost_equal(first.position.x, last.position.x) && almost_equal(first.position.y, last.position.y) {
+                    points[path.start].handle_left = last.handle_left
+                    points[path.start].handle_type_left = last.handle_type_left
+                    path.count -= 1
+                }
+            }
+            continue
+        }
+        let point = CurvePoint {
+            position: P2 { x: 0.0, y: 0.0 },
+            handle_left: P2 { x: 0.0, y: 0.0 },
+            handle_right: P2 { x: 0.0, y: 0.0 },
+            handle_type_left: HANDLE_VECTOR,
+            handle_type_right: HANDLE_VECTOR
+        }
+        if command == MOVE_TO {
+            point.position = transform(matrix, coords[k])
+            point.handle_left = point.position
+            k += 1
+            // Paths of one point can't be curves.
+            if is_open && path.count >= 2 {
+                paths[paths_num] = path
+                paths_num += 1
+                path.start += path.count
+            }
+            path.count = 0
+            path.cyclic = false
+            is_open = true
+        } else if command == LINE_TO {
+            point.position = transform(matrix, coords[k])
+            k += 1
+            // A path that starts without a move, which should not happen.
+            if !is_open {
+                continue
+            }
+            let last = path.start + path.count - 1
+            let from = points[last].position
+            points[last].handle_right = interpolate(from, point.position, third)
+            points[last].handle_type_right = HANDLE_VECTOR
+            point.handle_left = interpolate(from, point.position, two_thirds)
+        } else if command == CUBIC_TO {
+            let handle_right = transform(matrix, coords[k])
+            point.handle_left = transform(matrix, coords[k + 1])
+            point.position = transform(matrix, coords[k + 2])
+            k += 3
+            if !is_open {
+                continue
+            }
+            let last = path.start + path.count - 1
+            points[last].handle_right = handle_right
+            points[last].handle_type_right = HANDLE_FREE
+            point.handle_type_left = HANDLE_FREE
+        } else {
+            continue
+        }
+        point.handle_right = point.position
+        points[path.start + path.count] = point
+        path.count += 1
+    }
+    if is_open && path.count >= 2 {
+        paths[paths_num] = path
+        paths_num += 1
+    }
+    paths_num
+}
+
+test "next id" {
+    let text = b"<g id='a' xid=\"b\" id=\"\" id=c id=\"d\">"
+    let end: u64 = 0
+    assert next_id(text, 0, mut end) == 7 && end == 8
+    assert next_id(text, end + 1, mut end) == text.len() - 3
+    assert next_id(text, end + 1, mut end) == text.len()
+}

@@ -1,0 +1,533 @@
+// SPDX-FileCopyrightText: 2024 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/sequencer/intern/effects/effect_text.cc@5bc3b6d6b586320a113eae1c8cb47820bed707f1
+// port-uses: source/blender/sequencer/SEQ_effects.hh@0b5a9045c0fdb212d36b45c73a1b23a3baf13ea4
+// port-uses: source/blender/makesdna/DNA_sequence_types.h@abf252283350c2d776d7c4f64dab770c04ffe1d1
+
+// Functions get the rows to write, and the index of the first one.
+
+namespace blender.seq.text
+
+/// `rcti`. The largest coordinates are inside.
+@repr(C)
+@derive(Copy)
+pub struct Rect {
+    pub xmin: i32
+    pub xmax: i32
+    pub ymin: i32
+    pub ymax: i32
+}
+
+@inline(always)
+priv fn clamp_int(x: i64, low: i64, high: i64) -> i64 { if x < low { low } else if x > high { high } else { x } }
+
+// ---------------------------------------------------------------------------------------------
+// Layout
+
+/// `CharInfo`.
+@repr(C)
+@derive(Copy)
+pub struct Char {
+    pub index: i32
+    /// Position in the text, in bytes.
+    pub offset: i32
+    pub byte_length: i32
+    pub position: [f32; 2]
+    /// Distance to the next character.
+    pub advance_x: i32
+    /// The next character goes on a new line.
+    pub do_wrap: bool
+}
+
+/// Finds where lines end, and the position of each character. The first line starts at zero.
+pub fn wrap(text: [u8], wrap_width: i32, line_spacing: f32, mut chars: [Char]) {
+    let limit = wrap_width.to_f32()
+    let x: f32 = 0.0
+    // Lines break at the last space before the limit, or not at all.
+    let has_space = false
+    let space: u64 = 0
+    let space_end: f32 = 0.0
+    for i in 0..chars.len() {
+        let c = text[chars[i].offset.to_u64()]
+        let advance = chars[i].advance_x.to_f32()
+        if c == 0 {
+            break
+        }
+        if c == 32 {
+            has_space = true
+            space = i
+            space_end = x + advance
+        } else if c == 10 {
+            chars[i].do_wrap = true
+            x = 0.0
+            has_space = false
+        } else if x + advance > limit && has_space {
+            chars[space].do_wrap = true
+            x -= space_end
+            has_space = false
+        }
+        x += advance
+    }
+
+    x = 0.0
+    let y: f32 = 0.0
+    for i in 0..chars.len() {
+        chars[i].position = [x, y]
+        x += chars[i].advance_x.to_f32()
+        if chars[i].do_wrap {
+            x = 0.0
+            y -= line_spacing
+        }
+    }
+}
+
+/// Where the text goes.
+@repr(C)
+@derive(Copy)
+pub struct Box {
+    /// `SEQ_TEXT_ALIGN_X_LEFT`, `_CENTER` or `_RIGHT`.
+    pub align: i32
+    /// The same for the side of the text that is at the location.
+    pub anchor_x: i32
+    /// `SEQ_TEXT_ANCHOR_Y_TOP`, `_CENTER` or `_BOTTOM`.
+    pub anchor_y: i32
+    /// The location in the image, in pixels.
+    pub center: [f32; 2]
+    /// Size of all lines.
+    pub width: i32
+    pub height: i32
+}
+
+@inline
+priv fn Box.anchor(b: Box) -> [f32; 2] {
+    let width = b.width.to_f32()
+    let height = b.height.to_f32()
+    [
+        if b.anchor_x == 1 { -width / 2.0 } else if b.anchor_x == 2 { -width } else { 0.0 },
+        if b.anchor_y == 1 { height / 2.0 } else if b.anchor_y == 2 { height } else { 0.0 }
+    ]
+}
+
+/// How much to move the characters of a line. `drop` is the distance from the top to the baseline.
+pub fn line_offset(b: Box, drop: f32, line_width: i32) -> [f32; 2] {
+    let rest = (b.width - line_width).to_f32()
+    let align = if b.align == 2 { rest } else if b.align == 1 { rest / 2.0 } else { 0.0 }
+    let anchor = b.anchor()
+    [std.f32.round(b.center[0] + align + anchor[0]), std.f32.round(b.center[1] + drop + anchor[1])]
+}
+
+/// The box around the text, for drawing and selecting.
+pub fn bounds(b: Box) -> Rect {
+    let anchor = b.anchor()
+    let x = anchor[0] + b.center[0]
+    let ymin = blender.imbuf.pixel.to_int(anchor[1] + b.center[1] - b.height.to_f32())
+    Rect {
+        xmin: blender.imbuf.pixel.to_int(x),
+        xmax: blender.imbuf.pixel.to_int(x + b.width.to_f32()),
+        ymin: ymin,
+        ymax: ymin + b.height
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shadow
+
+/// Copies the alpha of the image, moved by the offset of the shadow.
+pub fn start_shadow(
+    image: [blender.seq.B4],
+    width: i32,
+    offset_x: i32,
+    offset_y: i32,
+    rect: Rect,
+    first_row: i64,
+    mut rows: [u8]
+) {
+    let size = width.to_i64()
+    let height = image.len().to_i64() / size
+    for row in 0..rows.len().to_i64() / size {
+        let from = clamp_int(first_row + row + offset_y.to_i64(), 0, height - 1) * size
+        for x in rect.xmin.to_i64()..rect.xmax.to_i64() + 1 {
+            let c = image[(from + clamp_int(x - offset_x.to_i64(), 0, size - 1)).to_u64()]
+            rows[(row * size + x).to_u64()] = c.a
+        }
+    }
+}
+
+/// Blurs rows, only inside the rectangle. The rest becomes zero. `sums` and `totals` are temporary, with
+/// a value for each column. Going over the columns in the inner loop fits vectors.
+pub fn blur_x(
+    kernel: [f32],
+    source: [u8],
+    rect: Rect,
+    mut sums: [f32],
+    mut totals: [f32],
+    mut rows: [u8]
+) {
+    let width = sums.len()
+    let half = kernel.len().to_i64() / 2
+    let xmin = rect.xmin.to_i64()
+    let xmax = rect.xmax.to_i64()
+    let count = (xmax - xmin + 1).to_u64()
+    for row in 0..rows.len() / width {
+        let line = source[row * width + xmin.to_u64()..row * width + xmin.to_u64() + count]
+        for i in 0..count {
+            sums[i] = 0.0
+            totals[i] = 0.0
+        }
+        for k in 0..kernel.len() {
+            // The pixels that have the one at this distance inside the rectangle.
+            let shift = k.to_i64() - half
+            let from = if shift < 0 { -shift } else { 0 }
+            let to = if shift > 0 { count.to_i64() - shift } else { count.to_i64() }
+            if from >= to {
+                continue
+            }
+            let weight = kernel[k]
+            let length = (to - from).to_u64()
+            let start = from.to_u64()
+            let near = line[(from + shift).to_u64()..(from + shift).to_u64() + length]
+            for i in 0..length {
+                sums[start + i] = sums[start + i] + near[i].to_f32() * weight
+                totals[start + i] = totals[start + i] + weight
+            }
+        }
+        let out = row * width
+        for x in 0..width {
+            rows[out + x] = 0
+        }
+        for i in 0..count {
+            rows[out + xmin.to_u64() + i] = (sums[i] * (1.0 / totals[i])).to_u8()
+        }
+    }
+}
+
+/// Blurs columns, only inside the rectangle. The rest becomes zero.
+pub fn blur_y(
+    kernel: [f32],
+    source: [u8],
+    rect: Rect,
+    first_row: i64,
+    mut sums: [f32],
+    mut rows: [u8]
+) {
+    let width = sums.len()
+    let half = kernel.len().to_i64() / 2
+    let start = rect.xmin.to_u64()
+    let count = (rect.xmax - rect.xmin + 1).to_u64()
+    for row in 0..rows.len() / width {
+        let y = first_row + row.to_i64()
+        for i in 0..count {
+            sums[i] = 0.0
+        }
+        let total: f32 = 0.0
+        for k in 0..kernel.len() {
+            let near = y + k.to_i64() - half
+            if near < rect.ymin.to_i64() || near > rect.ymax.to_i64() {
+                continue
+            }
+            let weight = kernel[k]
+            let from = near.to_u64() * width + start
+            let line = source[from..from + count]
+            for i in 0..count {
+                sums[i] = sums[i] + line[i].to_f32() * weight
+            }
+            total += weight
+        }
+        let out = row * width
+        for x in 0..width {
+            rows[out + x] = 0
+        }
+        let scale = 1.0 / total
+        for i in 0..count {
+            rows[out + start + i] = (sums[i] * scale).to_u8()
+        }
+    }
+}
+
+/// Puts the shadow under the image. The color has premultiplied alpha.
+pub fn composite_shadow(
+    color: blender.seq.F4,
+    mask: [u8],
+    width: u64,
+    rect: Rect,
+    mut rows: [blender.seq.B4]
+) {
+    for row in 0..rows.len() / width {
+        for i in row * width + rect.xmin.to_u64()..row * width + rect.xmax.to_u64() + 1 {
+            if mask[i] == 0 {
+                continue
+            }
+            let alpha = mask[i].to_f32() * (1.0 / 255.0)
+            let c = rows[i].to_premul()
+            let shadow = blender.seq.F4 {
+                r: color.r * alpha,
+                g: color.g * alpha,
+                b: color.b * alpha,
+                a: color.a * alpha
+            }
+            rows[i] = c.mix(1.0, shadow, 1.0 - c.a).to_straight()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Outline. The distance to the text comes from jump flooding, see "The Quest for Very Wide Outlines" by
+// Ben Golus, https://bgolus.medium.com/the-quest-for-very-wide-outlines-ba82ed442cd9.
+
+/// `JFACoord`: the position of an opaque pixel.
+@repr(C)
+@derive(Copy)
+pub struct Coord {
+    pub x: u16
+    pub y: u16
+}
+
+/// `JFA_INVALID`.
+const NONE: u16 = 0xffff
+
+/// Gives opaque pixels their own position.
+pub fn start_outline(text: [blender.seq.B4], width: u64, first_row: u64, mut rows: [Coord]) {
+    for row in 0..rows.len() / width {
+        for x in 0..width {
+            let i = row * width + x
+            rows[i] = if text[i].a >= 128 {
+                Coord { x: x.to_u16(), y: (first_row + row).to_u16() }
+            } else {
+                Coord { x: NONE, y: NONE }
+            }
+        }
+    }
+}
+
+/// Finds the closest opaque pixel that the pixels at a distance of `step` know.
+pub fn flood(input: [Coord], width: i64, rect: Rect, step: i64, first_row: i64, mut rows: [Coord]) {
+    let height = input.len().to_i64() / width
+    for row in 0..rows.len().to_i64() / width {
+        let y = first_row + row
+        for x in rect.xmin.to_i64()..rect.xmax.to_i64() + 1 {
+            let closest = Coord { x: NONE, y: NONE }
+            let least: f32 = 3.4028234663852886e38
+            for j in -1i64..2 {
+                let from_y = y + j * step
+                if from_y < 0 || from_y >= height {
+                    continue
+                }
+                for i in -1i64..2 {
+                    let from_x = x + i * step
+                    if from_x < 0 || from_x >= width {
+                        continue
+                    }
+                    let c = input[(from_y * width + from_x).to_u64()]
+                    if c.x == NONE {
+                        continue
+                    }
+                    let dx = c.x.to_f32() - x.to_f32()
+                    let dy = c.y.to_f32() - y.to_f32()
+                    let distance = dx * dx + dy * dy
+                    if distance < least {
+                        least = distance
+                        closest = c
+                    }
+                }
+            }
+            rows[(row * width + x).to_u64()] = closest
+        }
+    }
+}
+
+/// Puts the outline over the image. `text` is the text in white.
+pub fn composite_outline(
+    color: blender.seq.F4,
+    text_alpha: f32,
+    outline_width: i32,
+    closest: [Coord],
+    text: [blender.seq.B4],
+    width: u64,
+    rect: Rect,
+    first_row: u64,
+    mut rows: [blender.seq.B4]
+) {
+    for row in 0..rows.len() / width {
+        let y = (first_row + row).to_f32()
+        for x in rect.xmin.to_u64()..rect.xmax.to_u64() + 1 {
+            let i = row * width + x
+            let c = closest[i]
+            if c.x == NONE {
+                continue
+            }
+            // Fade out over the last pixel.
+            let dx = x.to_f32() - c.x.to_f32()
+            let dy = y - c.y.to_f32()
+            let alpha = outline_width.to_f32() - (dx * dx + dy * dy).sqrt() + 1.0
+            alpha = if alpha < 0.0 { 0.0 } else if alpha > 1.0 { 1.0 } else { alpha }
+
+            // The outline must not show through the text. For opaque text, only leave out where that is fully
+            // opaque, so that the pixels at its edge get opaque too. For transparent text, fade at the edge.
+            let inside = text[i].a.to_f32() * (1.0 / 255.0)
+            let around_opaque: f32 = if inside >= 1.0 { 0.0 } else { 1.0 }
+            alpha *= (1.0 - inside) * (1.0 - text_alpha) + around_opaque * text_alpha
+
+            let over = blender.seq.F4 {
+                r: color.r * alpha,
+                g: color.g * alpha,
+                b: color.b * alpha,
+                a: color.a * alpha
+            }
+            rows[i] = over.mix(1.0, rows[i].to_premul(), 1.0 - over.a).to_straight()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Box
+
+/// Puts a box with rounded corners under the image. The largest coordinates of the rectangle are outside.
+pub fn fill_under(
+    color: blender.seq.F4,
+    rect: Rect,
+    radius: f32,
+    width: u64,
+    first_row: i32,
+    mut rows: [blender.seq.B4]
+) needs { blender.libm.F32 } {
+    let left = rect.xmin.to_f32() + radius
+    let right = rect.xmax.to_f32() - radius
+    let lower = rect.ymin.to_f32() + radius
+    let upper = rect.ymax.to_f32() - radius
+    for row in 0..(rows.len() / width).to_i32() {
+        let y = (first_row + row).to_f32()
+        let in_lower = y < lower
+        let in_upper = y >= upper
+        for column in rect.xmin..rect.xmax {
+            let x = column.to_f32()
+            let i = row.to_u64() * width + column.to_u64()
+            let c = rows[i].to_premul()
+            let under = color
+            if (x < left || x >= right) && (in_lower || in_upper) {
+                // A superellipse looks a bit nicer than a circle.
+                let dx = (x - (if x < left { left - 1.0 } else { right })).abs()
+                let dy = (y - (if in_lower { lower - 1.0 } else { upper })).abs()
+                let distance = blender.libm.F32.pow(
+                    blender.libm.F32.pow(dx, 2.1) + blender.libm.F32.pow(dy, 2.1),
+                    1.0 / 2.1
+                )
+                let alpha = radius - distance
+                alpha = if alpha < 0.0 { 0.0 } else if alpha > 1.0 { 1.0 } else { alpha }
+                under = blender.seq.F4 {
+                    r: color.r * alpha,
+                    g: color.g * alpha,
+                    b: color.b * alpha,
+                    a: color.a * alpha
+                }
+            }
+            rows[i] = under.mix(1.0 - c.a, c, 1.0).to_straight()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Exports
+
+@export("bld_effect_text_wrap")
+pub fn export_wrap(text: [u8], wrap_width: i32, line_spacing: f32, mut chars: [Char]) {
+    wrap(text, wrap_width, line_spacing, mut chars)
+}
+
+@export("bld_effect_text_line_offset")
+pub fn export_line_offset(b: Box, drop: f32, line_width: i32, mut offset: [f32]) {
+    let r = line_offset(b, drop, line_width)
+    offset[0] = r[0]
+    offset[1] = r[1]
+}
+
+@export("bld_effect_text_bounds")
+pub fn export_bounds(b: Box, mut rect: Rect) { rect = bounds(b) }
+
+@export("bld_effect_text_start_shadow")
+pub fn export_start_shadow(
+    image: [blender.seq.B4],
+    width: i32,
+    offset_x: i32,
+    offset_y: i32,
+    rect: Rect,
+    first_row: i64,
+    mut rows: [u8]
+) {
+    start_shadow(image, width, offset_x, offset_y, rect, first_row, mut rows)
+}
+
+@export("bld_effect_text_blur_x")
+pub fn export_blur_x(
+    kernel: [f32],
+    source: [u8],
+    rect: Rect,
+    mut sums: [f32],
+    mut totals: [f32],
+    mut rows: [u8]
+) {
+    blur_x(kernel, source, rect, mut sums, mut totals, mut rows)
+}
+
+@export("bld_effect_text_blur_y")
+pub fn export_blur_y(
+    kernel: [f32],
+    source: [u8],
+    rect: Rect,
+    first_row: i64,
+    mut sums: [f32],
+    mut rows: [u8]
+) {
+    blur_y(kernel, source, rect, first_row, mut sums, mut rows)
+}
+
+@export("bld_effect_text_composite_shadow")
+pub fn export_composite_shadow(
+    color: blender.seq.F4,
+    mask: [u8],
+    width: u64,
+    rect: Rect,
+    mut rows: [blender.seq.B4]
+) {
+    composite_shadow(color, mask, width, rect, mut rows)
+}
+
+@export("bld_effect_text_start_outline")
+pub fn export_start_outline(text: [blender.seq.B4], width: u64, first_row: u64, mut rows: [Coord]) {
+    start_outline(text, width, first_row, mut rows)
+}
+
+@export("bld_effect_text_flood")
+pub fn export_flood(input: [Coord], width: i64, rect: Rect, step: i64, first_row: i64, mut rows: [Coord]) {
+    flood(input, width, rect, step, first_row, mut rows)
+}
+
+@export("bld_effect_text_composite_outline")
+pub fn export_composite_outline(
+    color: blender.seq.F4,
+    text_alpha: f32,
+    outline_width: i32,
+    closest: [Coord],
+    text: [blender.seq.B4],
+    width: u64,
+    rect: Rect,
+    first_row: u64,
+    mut rows: [blender.seq.B4]
+) {
+    composite_outline(color, text_alpha, outline_width, closest, text, width, rect, first_row, mut rows)
+}
+
+@export("bld_effect_text_fill_under")
+pub fn export_fill_under(
+    color: blender.seq.F4,
+    rect: Rect,
+    radius: f32,
+    width: u64,
+    first_row: i32,
+    mut rows: [blender.seq.B4]
+) {
+    provide { std.Unsafe } {
+        provide { blender.libm.F32 } { fill_under(color, rect, radius, width, first_row, mut rows) }
+    }
+}

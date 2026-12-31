@@ -1,0 +1,872 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/io/wavefront_obj/importer/obj_import_file_reader.cc@7f4dfe0ba6820d8a7ff0d5644a6ddcc21bde8fca
+// port-uses: source/blender/io/wavefront_obj/importer/obj_import_objects.hh@ef6a03598259b150e5eb150aeefcf8d1f877bc47
+// port-uses: source/blender/io/common/intern/string_utils.cc@8308e8305e47503df7740edc2a515d0d3cc974d8
+
+/// Parses OBJ and MTL files. C++ keeps the geometry and the materials.
+///
+/// The numerous elements of an OBJ file, such as vertices and faces, are written to arrays. For the
+/// other lines `read` returns an event, so that C++ can change its objects before going on.
+namespace blender.io.obj_reader
+
+/// `INT32_MAX`, for an index that is missing.
+const NO_INDEX: i32 = 2147483647
+
+/// Same layout as `FaceCorner`.
+@repr(C)
+@derive(Copy)
+pub struct Corner {
+    vert: i32
+    uv: i32
+    normal: i32
+}
+
+/// Same layout as `FaceElem`.
+@repr(C)
+@derive(Copy)
+pub struct Face {
+    vertex_group: i32
+    material: i32
+    smooth: bool
+    start: i64
+    corners_num: i64
+}
+
+/// The color of a vertex, or its weight in `r`.
+@repr(C)
+@derive(Copy)
+pub struct Color {
+    vertex: i64
+    r: f32
+    g: f32
+    b: f32
+}
+
+/// Something to log. For an index, `size` is how many elements there are.
+@repr(C)
+@derive(Copy)
+pub struct Warning {
+    kind: i32
+    index: i32
+    size: u64
+}
+
+const WARN_VERTEX: i32 = 0
+const WARN_POLYLINE: i32 = 1
+const WARN_FACE_VERTEX: i32 = 2
+const WARN_FACE_UV: i32 = 3
+const WARN_FACE_NORMAL: i32 = 4
+
+/// The state of the parser. C++ keeps it between calls.
+@repr(C)
+@derive(Copy)
+pub struct State {
+    /// Start of the next line.
+    at: u64
+
+    // How many elements there are in the file so far.
+    all_vertices: u64
+    all_uvs: u64
+    all_normals: u64
+
+    // Set by C++ from the lines it handles.
+    /// Number of corners in the geometry at the start of the call.
+    first_corner: i64
+    group: i32
+    material: i32
+    /// The next face needs a material from the object before. Gives `EVENT_FACE_MATERIAL`.
+    needs_material: bool
+    /// There are `#MRGB` colors for the vertices before. Gives `EVENT_VERTEX_COLORS`.
+    has_color_block: bool
+
+    smooth: bool
+    has_invalid_faces: bool
+    has_vertex_groups: bool
+
+    // How many elements this call wrote to each array.
+    vertices_num: u64
+    uvs_num: u64
+    normals_num: u64
+    colors_num: u64
+    weights_num: u64
+    corners_num: u64
+    faces_num: u64
+    edges_num: u64
+    used_vertices_num: u64
+    warnings_num: u64
+
+    // The line of an event. The text is from `text_start` to `text_end` in the line.
+    line_start: u64
+    text_start: u64
+    text_end: u64
+    /// The line goes on after a backslash. `join_line` gives its text.
+    is_joined: bool
+}
+
+/// The end of the file.
+const EVENT_DONE: i32 = 0
+/// An array is full.
+const EVENT_FULL: i32 = 1
+const EVENT_VERTEX_COLORS: i32 = 2
+const EVENT_FACE_MATERIAL: i32 = 3
+const EVENT_OBJECT: i32 = 4
+const EVENT_GROUP: i32 = 5
+const EVENT_USEMTL: i32 = 6
+const EVENT_MTLLIB: i32 = 7
+const EVENT_MRGB: i32 = 8
+const EVENT_CURVE_TYPE: i32 = 9
+const EVENT_CURVE_TYPE_UNSUPPORTED: i32 = 10
+const EVENT_CURVE_DEGREE: i32 = 11
+const EVENT_CURVE_INDICES: i32 = 12
+const EVENT_CURVE_PARAMETERS: i32 = 13
+const EVENT_UNKNOWN: i32 = 14
+
+// ---------------------------------------------------------------------------
+// Lines and words.
+
+@inline(always)
+priv fn at(line: [u8], i: u64) -> u8 { if i < line.len() { line[i] } else { 0 } }
+
+/// Steps over `word` and the white-space after it, if the line continues with that.
+@inline(always)
+priv fn read_word(line: [u8], mut i: u64, word: [u8]) -> bool {
+    let end = i + word.len()
+    if end >= line.len() || !blender.io.numbers.is_whitespace(line[end]) {
+        return false
+    }
+    for k in 0..word.len() {
+        if line[i + k] != word[k] {
+            return false
+        }
+    }
+    i = end + 1
+    true
+}
+
+/// End of the line that begins at `start`, or the first backslash in it.
+priv fn line_end(data: [u8], start: u64) -> u64 {
+    let i = start
+    while i < data.len() && data[i] != '\n' && data[i] != '\\' {
+        i += 1
+    }
+    i
+}
+
+/// Reads a line with backslashes. One at the end of the line joins it with the next one.
+/// Returns the start of the line after it.
+priv fn read_joined(data: [u8], start: u64, mut line: Vec<u8>) -> u64 {
+    let i = start
+    while i < data.len() {
+        let c = data[i]
+        i += 1
+        if c == '\n' {
+            break
+        }
+        if c == '\\' {
+            let ahead = i
+            while ahead < data.len() && blender.io.numbers.is_whitespace(data[ahead]) && data[ahead] != '\n' {
+                ahead += 1
+            }
+            if ahead < data.len() && data[ahead] == '\n' {
+                c = ' '
+                i = ahead + 1
+            }
+        }
+        line.push(c)
+    }
+    i
+}
+
+/// Writes the text of a joined line to `out`, which is as large as the rest of the file or the
+/// length this returned before.
+@export("bld_obj_reader_join_line")
+pub fn join_line(data: [u8], start: u64, mut out: [u8]) -> u64 {
+    let line: Vec<u8> = []
+    let _ = read_joined(data, start, mut line)
+    if line.len() <= out.len() {
+        let _ = std.slice.copy_bytes(mut out, line)
+    }
+    line.len()
+}
+
+// ---------------------------------------------------------------------------
+// Elements.
+
+/// Reads numbers, with `fallback` for those that are not valid.
+@inline(always)
+priv fn read_floats(line: [u8], mut i: u64, fallback: f32, mut out: [f32], start: u64, count: u64) {
+    for k in start..start + count {
+        let r = blender.io.numbers.read_f32(line, i, true, true)
+        out[k] = if r.ok { r.value } else { fallback }
+        i = r.next
+    }
+}
+
+@inline(always)
+priv fn read_index(line: [u8], mut i: u64, allow_space: bool) -> i32 {
+    let r = blender.io.numbers.read_i32(line, i, allow_space, true)
+    i = r.next
+    if r.ok { r.value } else { NO_INDEX }
+}
+
+/// Makes an index begin at zero. A negative one counts back from the last element.
+@inline(always)
+@overflow(wrap)
+priv fn absolute_index(index: i32, size: u64) -> i32 {
+    (index.to_i64() + (if index < 0 { size.to_i64() } else { -1 })).to_i32()
+}
+
+@inline(always)
+priv fn is_in_range(index: i32, size: u64) -> bool { index >= 0 && index.to_u64() < size }
+
+priv fn warn(mut s: State, mut warnings: [Warning], kind: i32, index: i32, size: u64) {
+    if s.warnings_num < warnings.len() {
+        warnings[s.warnings_num] = Warning { kind, index, size }
+    }
+    s.warnings_num += 1
+}
+
+/// Adds a vertex that the geometry uses. The count can go past the end, which means it is full.
+@inline(always)
+priv fn use_vertex(mut s: State, mut used: [i32], index: i32) {
+    if s.used_vertices_num < used.len() {
+        used[s.used_vertices_num] = index
+    }
+    s.used_vertices_num += 1
+}
+
+priv fn read_vertex(line: [u8], start: u64, mut s: State, mut vertices: [f32], mut colors: [Color], mut weights: [Color]) {
+    let i = start
+    read_floats(line, mut i, 0.0, mut vertices, s.vertices_num * 3, 3)
+    let vertex = s.all_vertices.to_i64()
+    s.vertices_num += 1
+    s.all_vertices += 1
+    // An extension has the color after the position.
+    // See http://paulbourke.net/dataformats/obj/colour.html
+    if i >= line.len() {
+        return
+    }
+    let c: [f32; 3] = [0.0; 3]
+    read_floats(line, mut i, -1.0, mut c, 0, 3)
+    if c[0] >= 0.0 && c[1] >= 0.0 && c[2] >= 0.0 {
+        colors[s.colors_num] = Color { vertex, r: c[0], g: c[1], b: c[2] }
+        s.colors_num += 1
+    } else if c[0] > 0.0 {
+        weights[s.weights_num] = Color { vertex, r: c[0], g: 0.0, b: 0.0 }
+        s.weights_num += 1
+    }
+}
+
+/// Reads the index of a vertex in a polyline.
+priv fn read_line_vertex(line: [u8], mut i: u64, mut s: State, mut warnings: [Warning]) -> i32 {
+    let index = read_index(line, mut i, false)
+    if index == NO_INDEX {
+        return NO_INDEX
+    }
+    index = absolute_index(index, s.all_vertices)
+    if !is_in_range(index, s.all_vertices) {
+        warn(mut s, mut warnings, WARN_VERTEX, index, s.all_vertices)
+        return NO_INDEX
+    }
+    index
+}
+
+/// Adds the segments of a polyline as loose edges, from `l v1/vt1 v2/vt2 ...` or `l v1 v2 ...`.
+/// A line with only one vertex makes no edge, but the vertex is still used.
+priv fn read_polyline(
+    line: [u8], start: u64, mut s: State, mut edges: [i32], mut used: [i32], mut warnings: [Warning]
+) {
+    let i = blender.io.numbers.skip_whitespace(line, start)
+    let last = read_line_vertex(line, mut i, mut s, mut warnings)
+    if last == NO_INDEX {
+        warn(mut s, mut warnings, WARN_POLYLINE, 0, 0)
+        return
+    }
+    use_vertex(mut s, mut used, last)
+    while i < line.len() {
+        // Ignore the index of a texture coordinate.
+        i = blender.io.numbers.skip_non_whitespace(line, i)
+        i = blender.io.numbers.skip_whitespace(line, i)
+        let index = read_line_vertex(line, mut i, mut s, mut warnings)
+        if index == NO_INDEX {
+            break
+        }
+        if s.edges_num * 2 + 1 < edges.len() {
+            edges[s.edges_num * 2] = last
+            edges[s.edges_num * 2 + 1] = index
+        }
+        s.edges_num += 1
+        use_vertex(mut s, mut used, index)
+        last = index
+    }
+}
+
+/// Makes the index of a UV or normal absolute. Returns whether it is valid.
+@inline(always)
+priv fn check_index(mut s: State, mut warnings: [Warning], mut index: i32, size: u64, kind: i32) -> bool {
+    index = absolute_index(index, size)
+    if is_in_range(index, size) {
+        return true
+    }
+    warn(mut s, mut warnings, kind, index, size)
+    false
+}
+
+priv fn read_face(
+    line: [u8],
+    start: u64,
+    mut s: State,
+    mut corners: [Corner],
+    mut faces: [Face],
+    mut used: [i32],
+    mut warnings: [Warning]
+) {
+    if s.group >= 0 {
+        s.has_vertex_groups = true
+    }
+    let first = s.corners_num
+    let n = first
+    let valid = true
+    let i = blender.io.numbers.skip_whitespace(line, start)
+    while i < line.len() && valid {
+        let vert = read_index(line, mut i, false)
+        // The rest is a comment.
+        if at(line, i) == '#' {
+            break
+        }
+        valid = vert != NO_INDEX
+        let uv: i32 = -1
+        let normal: i32 = -1
+        let has_uv = false
+        let has_normal = false
+        if at(line, i) == '/' && i < line.len() {
+            i += 1
+            if i < line.len() && line[i] != '/' {
+                uv = read_index(line, mut i, false)
+                has_uv = uv != NO_INDEX
+            }
+            if i < line.len() && line[i] == '/' {
+                i += 1
+                normal = read_index(line, mut i, false)
+                has_normal = normal != NO_INDEX
+            }
+        }
+        if check_index(mut s, mut warnings, mut vert, s.all_vertices, WARN_FACE_VERTEX) {
+            use_vertex(mut s, mut used, vert)
+        } else {
+            valid = false
+        }
+        // Some files have faces with UV or normal indices without having any UVs or normals.
+        if has_uv && s.all_uvs > 0 && !check_index(mut s, mut warnings, mut uv, s.all_uvs, WARN_FACE_UV) {
+            valid = false
+        }
+        if has_normal && s.all_normals > 0 && !check_index(mut s, mut warnings, mut normal, s.all_normals, WARN_FACE_NORMAL) {
+            valid = false
+        }
+        if n < corners.len() {
+            corners[n] = Corner { vert, uv, normal }
+        }
+        n += 1
+        // Some files have more after each corner, such as a 4th index.
+        i = blender.io.numbers.skip_non_whitespace(line, i)
+        i = blender.io.numbers.skip_whitespace(line, i)
+    }
+    if !valid {
+        s.has_invalid_faces = true
+        return
+    }
+    faces[s.faces_num] = Face {
+        vertex_group: if s.group >= 0 { s.group } else { -1 },
+        material: s.material,
+        smooth: s.smooth,
+        start: s.first_corner + first.to_i64(),
+        corners_num: (n - first).to_i64(),
+    }
+    s.faces_num += 1
+    s.corners_num = n
+}
+
+/// Whether the text from `i` begins with `prefix`.
+priv fn has_prefix(line: [u8], i: u64, prefix: [u8]) -> bool { line[i..].starts_with(prefix) }
+
+priv fn read_smooth(line: [u8], start: u64) -> bool {
+    let i = blender.io.numbers.skip_whitespace(line, start)
+    // Some files use "0" and "null" too, in addition to "off".
+    if has_prefix(line, i, b"off") || has_prefix(line, i, b"null") {
+        return false
+    }
+    let r = blender.io.numbers.read_i32(line, i, true, true)
+    r.ok && r.value != 0
+}
+
+/// Finds which event a line is, and where its text begins.
+priv fn read_event(line: [u8], mut i: u64) -> i32 {
+    if read_word(line, mut i, b"o") { return EVENT_OBJECT }
+    if read_word(line, mut i, b"g") { return EVENT_GROUP }
+    if read_word(line, mut i, b"usemtl") { return EVENT_USEMTL }
+    if read_word(line, mut i, b"mtllib") { return EVENT_MTLLIB }
+    if read_word(line, mut i, b"#MRGB") { return EVENT_MRGB }
+    if line[i] == '#' { return EVENT_DONE }
+    if read_word(line, mut i, b"cstype") {
+        i = blender.io.numbers.skip_whitespace(line, i)
+        let is_supported = has_prefix(line, i, b"bspline") || has_prefix(line, i, b"rat bspline")
+        return if is_supported { EVENT_CURVE_TYPE } else { EVENT_CURVE_TYPE_UNSUPPORTED }
+    }
+    if read_word(line, mut i, b"deg") { return EVENT_CURVE_DEGREE }
+    if read_word(line, mut i, b"curv") { return EVENT_CURVE_INDICES }
+    if read_word(line, mut i, b"parm") { return EVENT_CURVE_PARAMETERS }
+    // The end of a curve needs nothing.
+    if has_prefix(line, i, b"end") { EVENT_DONE } else { EVENT_UNKNOWN }
+}
+
+priv fn is_trimmed(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' }
+
+priv fn trim(line: [u8], mut start: u64, mut end: u64) {
+    while start < end && is_trimmed(line[start]) {
+        start += 1
+    }
+    while end > start && is_trimmed(line[end - 1]) {
+        end -= 1
+    }
+}
+
+/// Parses lines until there is an event. Before the next call, C++ has to take the elements out of
+/// the arrays and set the counts to zero.
+@export("bld_obj_reader_read")
+pub fn read(
+    data: [u8],
+    mut state: State,
+    mut vertices: [f32],
+    mut uvs: [f32],
+    mut normals: [f32],
+    mut colors: [Color],
+    mut weights: [Color],
+    mut corners: [Corner],
+    mut faces: [Face],
+    mut edges: [i32],
+    mut used: [i32],
+    mut warnings: [Warning]
+) -> i32 {
+    // A local copy is faster.
+    let s = state
+    let joined: Vec<u8> = []
+    let event = EVENT_DONE
+    while s.at < data.len() {
+        let line_start = s.at
+        let end = line_end(data, line_start)
+        let next = end + 1
+        s.is_joined = end < data.len() && data[end] == '\\'
+        if s.is_joined {
+            joined.clear()
+            next = read_joined(data, line_start, mut joined)
+        }
+        let line: [u8] = if s.is_joined { joined.view_of() } else { data[line_start..end] }
+        next = std.num.min(next, data.len())
+
+        let i = blender.io.numbers.skip_whitespace(line, 0)
+        if i == line.len() {
+            s.at = next
+            continue
+        }
+        // The arrays for these have space for one more element than is checked here.
+        if line[i] == 'v' {
+            if read_word(line, mut i, b"v") {
+                if s.has_color_block {
+                    event = EVENT_VERTEX_COLORS
+                    break
+                }
+                if (s.vertices_num + 1) * 3 > vertices.len() {
+                    event = EVENT_FULL
+                    break
+                }
+                read_vertex(line, i, mut s, mut vertices, mut colors, mut weights)
+            } else if read_word(line, mut i, b"vn") {
+                if (s.normals_num + 1) * 3 > normals.len() {
+                    event = EVENT_FULL
+                    break
+                }
+                read_floats(line, mut i, 0.0, mut normals, s.normals_num * 3, 3)
+                s.normals_num += 1
+                s.all_normals += 1
+            } else if read_word(line, mut i, b"vt") {
+                if (s.uvs_num + 1) * 2 > uvs.len() {
+                    event = EVENT_FULL
+                    break
+                }
+                read_floats(line, mut i, 0.0, mut uvs, s.uvs_num * 2, 2)
+                s.uvs_num += 1
+                s.all_uvs += 1
+            }
+            s.at = next
+            continue
+        }
+        let is_face = read_word(line, mut i, b"f")
+        if is_face || read_word(line, mut i, b"l") {
+            if is_face && s.needs_material {
+                event = EVENT_FACE_MATERIAL
+                break
+            }
+            if s.faces_num >= faces.len() {
+                event = EVENT_FULL
+                break
+            }
+            let before = s
+            if is_face {
+                read_face(line, i, mut s, mut corners, mut faces, mut used, mut warnings)
+            } else {
+                read_polyline(line, i, mut s, mut edges, mut used, mut warnings)
+            }
+            if s.corners_num > corners.len() || s.edges_num * 2 > edges.len() ||
+                s.used_vertices_num > used.len() || s.warnings_num > warnings.len() {
+                // This line did not fit, so read it again later.
+                s = before
+                event = EVENT_FULL
+                break
+            }
+            s.at = next
+            continue
+        }
+        if read_word(line, mut i, b"s") {
+            s.smooth = read_smooth(line, i)
+            s.at = next
+            continue
+        }
+        event = read_event(line, mut i)
+        s.at = next
+        if event != EVENT_DONE {
+            s.line_start = line_start
+            s.text_start = i
+            s.text_end = line.len()
+            if event == EVENT_OBJECT || event == EVENT_GROUP || event == EVENT_USEMTL || event == EVENT_MTLLIB {
+                trim(line, mut s.text_start, mut s.text_end)
+            }
+            break
+        }
+    }
+    state = s
+    event
+}
+
+/// Reads `#MRGB MMRRGGBBMMRRGGBB ...` colors. Returns their number.
+@export("bld_obj_reader_mrgb")
+pub fn mrgb(text: [u8], mut colors: [u32]) -> u64 {
+    let i = blender.io.numbers.skip_whitespace(text, 0)
+    let n: u64 = 0
+    while i + 8 <= text.len() {
+        let value: u32 = 0
+        let k: u64 = 0
+        while k < 8 {
+            let digit = std.num.digit_value(text[i + k])
+            if digit >= 16 {
+                break
+            }
+            value = (value << 4) | digit.to_u32()
+            k += 1
+        }
+        if k == 0 {
+            break
+        }
+        colors[n] = value
+        n += 1
+        i += 8
+    }
+    n
+}
+
+/// Reads the degree of a curve.
+@export("bld_obj_reader_curve_degree")
+pub fn curve_degree(text: [u8]) -> i32 {
+    let r = blender.io.numbers.read_i32(text, 0, true, true)
+    if r.ok { r.value } else { 3 }
+}
+
+/// Reads the range of a curve and the indices of its vertices. Returns the number of indices.
+@export("bld_obj_reader_curve_indices")
+pub fn curve_indices(text: [u8], vertices_num: u64, mut range: [f32], mut indices: [i32]) -> u64 {
+    let i: u64 = 0
+    read_floats(text, mut i, 0.0, mut range, 0, 2)
+    let n: u64 = 0
+    while i < text.len() {
+        let index = read_index(text, mut i, true)
+        if index == NO_INDEX {
+            break
+        }
+        index = absolute_index(index, vertices_num)
+        indices[n] = if is_in_range(index, vertices_num) { index } else { 0 }
+        n += 1
+    }
+    n
+}
+
+const PARAMETERS_OK: i32 = 0
+const PARAMETERS_EMPTY: i32 = 1
+const PARAMETERS_SURFACE: i32 = 2
+const PARAMETERS_INVALID: i32 = 3
+
+/// Reads the knots of a curve, and sets their number.
+@export("bld_obj_reader_curve_parameters")
+pub fn curve_parameters(text: [u8], mut values: [f32], mut values_num: u64) -> i32 {
+    values_num = 0
+    let i = blender.io.numbers.skip_whitespace(text, 0)
+    if i == text.len() {
+        return PARAMETERS_EMPTY
+    }
+    if text[i] != 'u' {
+        return PARAMETERS_SURFACE
+    }
+    i += 1
+    while i < text.len() {
+        let r = blender.io.numbers.read_f32(text, i, true, true)
+        i = r.next
+        if !r.ok || r.value == std.f32.MAX {
+            return PARAMETERS_INVALID
+        }
+        values[values_num] = r.value
+        values_num += 1
+    }
+    PARAMETERS_OK
+}
+
+// ---------------------------------------------------------------------------
+// Materials.
+
+/// One line of an MTL file.
+@repr(C)
+@derive(Copy)
+pub struct Property {
+    /// One of the kinds below.
+    kind: i32
+    values: [f32; 3]
+    /// Where the name or path is in the file. For a texture that is not supported, the whole line.
+    text_start: u64
+    text_end: u64
+
+    // For textures.
+    /// The value of `MTLTexMapType`.
+    texture: i32
+    has_translation: bool
+    translation: [f32; 3]
+    has_scale: bool
+    scale: [f32; 3]
+    has_normal_strength: bool
+    normal_strength: f32
+    is_sphere: bool
+    /// Where projections begin that are not supported. This is enough for any real file.
+    bad_projections: [u64; 8]
+    bad_projections_num: u64
+}
+
+const KIND_NONE: i32 = 0
+const KIND_NEW_MATERIAL: i32 = 1
+const KIND_TEXTURE: i32 = 2
+const KIND_TEXTURE_UNSUPPORTED: i32 = 3
+const KIND_END: i32 = 4
+
+/// The numbers of a material. The kind is the index plus `KIND_FIRST_VALUE`.
+const KIND_FIRST_VALUE: i32 = 10
+
+priv struct ValueName {
+    name: str
+    count: u64
+    fallback: f32
+}
+
+const VALUES_NUM: u64 = 17
+
+priv fn value(move name: str, count: u64, fallback: f32) -> ValueName { ValueName { name, count, fallback } }
+
+priv fn value_name(index: u64) -> ValueName {
+    match index {
+        0 => value("Ns", 1, 324.0)
+        1 => value("Ka", 3, 0.0)
+        2 => value("Kd", 3, 0.8)
+        3 => value("Ks", 3, 0.5)
+        4 => value("Ke", 3, 0.0)
+        5 => value("Ni", 1, 1.45)
+        6 => value("d", 1, 1.0)
+        7 => value("illum", 1, 1.0)
+        8 => value("Pr", 1, 0.5)
+        9 => value("Pm", 1, 0.0)
+        10 => value("Ps", 1, 0.0)
+        11 => value("Pc", 1, 0.0)
+        12 => value("Pcr", 1, 0.0)
+        13 => value("aniso", 1, 0.0)
+        14 => value("anisor", 1, 0.0)
+        15 => value("Kt", 3, 0.0)
+        _ => value("Tf", 3, 0.0)
+    }
+}
+
+const TEXTURE_COLOR: i32 = 0
+const TEXTURE_METALLIC: i32 = 1
+const TEXTURE_SPECULAR: i32 = 2
+const TEXTURE_SPECULAR_EXPONENT: i32 = 3
+const TEXTURE_ROUGHNESS: i32 = 4
+const TEXTURE_SHEEN: i32 = 5
+const TEXTURE_REFLECTION: i32 = 6
+const TEXTURE_EMISSION: i32 = 7
+const TEXTURE_ALPHA: i32 = 8
+const TEXTURE_NORMAL: i32 = 9
+const TEXTURE_NONE: i32 = 10
+
+priv fn read_texture_type(line: [u8], mut i: u64) -> i32 {
+    if read_word(line, mut i, b"map_Kd") { return TEXTURE_COLOR }
+    if read_word(line, mut i, b"map_Ks") { return TEXTURE_SPECULAR }
+    if read_word(line, mut i, b"map_Ns") { return TEXTURE_SPECULAR_EXPONENT }
+    if read_word(line, mut i, b"map_d") { return TEXTURE_ALPHA }
+    if read_word(line, mut i, b"refl") || read_word(line, mut i, b"map_refl") { return TEXTURE_REFLECTION }
+    if read_word(line, mut i, b"map_Ke") { return TEXTURE_EMISSION }
+    if read_word(line, mut i, b"bump") || read_word(line, mut i, b"map_Bump") || read_word(line, mut i, b"map_bump") {
+        return TEXTURE_NORMAL
+    }
+    if read_word(line, mut i, b"map_Pr") { return TEXTURE_ROUGHNESS }
+    if read_word(line, mut i, b"map_Pm") { return TEXTURE_METALLIC }
+    if read_word(line, mut i, b"map_Ps") { return TEXTURE_SHEEN }
+    TEXTURE_NONE
+}
+
+/// Reads a number that has to end before white-space. If it does not, it is not a number but the
+/// start of a path, and is left to be read again.
+priv fn read_option_float(line: [u8], mut i: u64, fallback: f32) -> f32 {
+    let start = i
+    let r = blender.io.numbers.read_f32(line, i, true, true)
+    i = r.next
+    if !r.ok {
+        // A number that is too large is skipped, whatever comes after it.
+        return fallback
+    }
+    if i < line.len() && !blender.io.numbers.is_whitespace(line[i]) {
+        i = blender.io.numbers.skip_whitespace(line, start)
+        if at(line, i) == '+' {
+            i += 1
+        }
+        return fallback
+    }
+    r.value
+}
+
+priv fn read_option_vector(line: [u8], mut i: u64, fallback: f32) -> [f32; 3] {
+    let x = read_option_float(line, mut i, fallback)
+    let y = read_option_float(line, mut i, fallback)
+    let z = read_option_float(line, mut i, fallback)
+    [x, y, z]
+}
+
+/// Number of arguments of an option that is not supported, or zero.
+priv fn read_unsupported_option(line: [u8], mut i: u64) -> u64 {
+    if read_word(line, mut i, b"-blendu") || read_word(line, mut i, b"-blendv") || read_word(line, mut i, b"-boost") ||
+        read_word(line, mut i, b"-cc") || read_word(line, mut i, b"-clamp") || read_word(line, mut i, b"-imfchan") ||
+        read_word(line, mut i, b"-texres") {
+        return 1
+    }
+    if read_word(line, mut i, b"-mm") { return 2 }
+    if read_word(line, mut i, b"-t") { 3 } else { 0 }
+}
+
+/// Reads one option of a texture. False when the path comes next.
+priv fn read_option(line: [u8], line_start: u64, mut i: u64, mut p: Property) -> bool {
+    i = blender.io.numbers.skip_whitespace(line, i)
+    if read_word(line, mut i, b"-o") {
+        p.has_translation = true
+        p.translation = read_option_vector(line, mut i, 0.0)
+        return true
+    }
+    if read_word(line, mut i, b"-s") {
+        p.has_scale = true
+        p.scale = read_option_vector(line, mut i, 1.0)
+        return true
+    }
+    if read_word(line, mut i, b"-bm") {
+        p.has_normal_strength = true
+        p.normal_strength = read_option_float(line, mut i, 1.0)
+        return true
+    }
+    if read_word(line, mut i, b"-type") {
+        i = blender.io.numbers.skip_whitespace(line, i)
+        // Only spheres are supported, so use that for the others too.
+        p.is_sphere = true
+        if !has_prefix(line, i, b"sphere") && p.bad_projections_num < 8 {
+            p.bad_projections[p.bad_projections_num] = line_start + i
+            p.bad_projections_num += 1
+        }
+        i = blender.io.numbers.skip_non_whitespace(line, i)
+        return true
+    }
+    let arguments_num = read_unsupported_option(line, mut i)
+    for _ in 0..arguments_num {
+        i = blender.io.numbers.skip_whitespace(line, i)
+        i = blender.io.numbers.skip_non_whitespace(line, i)
+    }
+    arguments_num > 0
+}
+
+priv fn read_texture(line: [u8], line_start: u64, start: u64, mut p: Property) {
+    let i = start
+    if !has_prefix(line, i, b"map_") && !has_prefix(line, i, b"refl") && !has_prefix(line, i, b"bump") {
+        return
+    }
+    p.texture = read_texture_type(line, mut i)
+    if p.texture == TEXTURE_NONE {
+        p.kind = KIND_TEXTURE_UNSUPPORTED
+        p.text_start = line_start + start
+        p.text_end = line_start + line.len()
+        return
+    }
+    p.kind = KIND_TEXTURE
+    while read_option(line, line_start, mut i, mut p) {}
+    // What remains is the path of the image.
+    let end = line.len()
+    trim(line, mut i, mut end)
+    p.text_start = line_start + i
+    p.text_end = line_start + end
+}
+
+priv fn read_property(line: [u8], line_start: u64, mut p: Property) {
+    let i = blender.io.numbers.skip_whitespace(line, 0)
+    if i == line.len() {
+        return
+    }
+    if read_word(line, mut i, b"newmtl") {
+        let end = line.len()
+        trim(line, mut i, mut end)
+        p.kind = KIND_NEW_MATERIAL
+        p.text_start = line_start + i
+        p.text_end = line_start + end
+        return
+    }
+    for index in 0..VALUES_NUM {
+        let v = value_name(index)
+        if read_word(line, mut i, v.name) {
+            read_floats(line, mut i, v.fallback, mut p.values, 0, v.count)
+            // `Kt` and `Tf` are the same.
+            p.kind = KIND_FIRST_VALUE + std.num.min(index, 15).to_i32()
+            return
+        }
+    }
+    read_texture(line, line_start, i, mut p)
+}
+
+/// Reads the next line of an MTL file that has a property.
+@export("bld_obj_reader_mtl_read")
+pub fn mtl_read(data: [u8], mut start: u64, mut property: Property) {
+    let zero: [f32; 3] = [0.0; 3]
+    let p = Property {
+        kind: KIND_NONE, values: zero, text_start: 0, text_end: 0, texture: TEXTURE_NONE, has_translation: false,
+        translation: zero, has_scale: false, scale: zero, has_normal_strength: false, normal_strength: 0.0,
+        is_sphere: false, bad_projections: [0; 8], bad_projections_num: 0
+    }
+    while p.kind == KIND_NONE {
+        if start >= data.len() {
+            p.kind = KIND_END
+            break
+        }
+        let line_start = start
+        let end = std.bytes.find_byte(data, start, data.len(), '\n')
+        start = std.num.min(end + 1, data.len())
+        read_property(data[line_start..end], line_start, mut p)
+    }
+    property = p
+}

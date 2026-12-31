@@ -1,0 +1,2324 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/modifiers/intern/MOD_solidify_nonmanifold.cc@4bf37dc40af6be051521bd192606afbf7a934a56
+// port-uses: source/blender/blenlib/intern/math_matrix_c.cc@3fc9daf0844fdfb52e5f853a1768f5558259bb02
+// port-uses: source/blender/makesdna/DNA_modifier_types.h@d97b2a2b7bd5a0ab84f6529bd580ce2687602295
+
+// The C++ side looks up attributes, and makes a mesh of the finished arrays.
+//
+// Every face has two sides, numbered `face * 2` and `face * 2 + 1` (reversed). Around each edge the
+// sides are sorted by angle, and each gap between two sides becomes a new edge. At each vertex the
+// new edges that belong together form a group, and each group becomes a new vertex.
+//
+// C++ links all this with pointers. Here they are indices into a few growing arrays.
+
+namespace blender.solidify_nonmanifold
+
+const NONE: u32 = 0xffff_ffff
+
+const OFFSET_EVEN: i32 = 1
+const OFFSET_CONSTRAINTS: i32 = 2
+const BOUNDARY_NONE: i32 = 0
+const BOUNDARY_FLAT: i32 = 2
+
+/// Bits of `Result.vert_marks`.
+const MARK_RIM: u8 = 1
+const MARK_SHELL: u8 = 2
+
+@repr(C)
+@derive(Copy)
+pub struct Settings {
+    pub offset: f32
+    pub offset_fac: f32
+    pub offset_fac_vg: f32
+    pub offset_clamp: f32
+    pub merge_tolerance: f32
+    pub bevel_convex: f32
+    pub offset_mode: i32
+    pub boundary_mode: i32
+    pub mat_nrs: i32
+    pub mat_ofs: i32
+    pub mat_ofs_rim: i32
+    pub do_angle_clamp: bool
+    pub do_flip: bool
+    pub do_rim: bool
+    pub do_shell: bool
+    pub do_flat_faces: bool
+    pub defgrp_invert: bool
+    /// The result has bevel weights or creases on its edges.
+    pub has_edge_bweight: bool
+    pub has_edge_crease: bool
+}
+
+/// How many edges, faces and corners were expected, and how many were made.
+@repr(C)
+@derive(Copy)
+pub struct Counts {
+    pub edges: u32
+    pub faces: u32
+    pub loops: u32
+    pub made_edges: u32
+    pub made_faces: u32
+    pub made_loops: u32
+}
+
+/// A face side and its angle around an edge.
+@repr(C)
+@derive(Copy)
+pub struct SideAngle {
+    pub angle: f32
+    pub side: u32
+}
+
+pub extern service Host {
+    /// `qsort`. How it orders equal angles depends on the C library.
+    @indirect
+    fn sort(fp: u64, mut sides: [SideAngle])
+    /// Gets the finished mesh. The `_src` arrays tell which original element to copy data from,
+    /// or -1. `edge_unique` is 0 for edges that have no original edge.
+    @indirect
+    fn done(
+        fp: u64,
+        userdata: u64,
+        counts: Counts,
+        positions: [blender.mod_math.V3],
+        vert_src: [i32],
+        vert_marks: [u8],
+        edges: [blender.mod_math.Edge],
+        edge_src: [i32],
+        edge_original: [u8],
+        bweights: [f32],
+        creases: [f32],
+        face_offsets: [i32],
+        face_src: [i32],
+        face_original: [u8],
+        materials: [i32],
+        corner_verts: [i32],
+        corner_edges: [i32],
+        corner_src: [i32]
+    )
+}
+
+/// The original mesh. Optional attributes are empty when they don't exist.
+@derive(Copy)
+priv struct Input {
+    positions: [blender.mod_math.V3]
+    edges: [blender.mod_math.Edge]
+    face_offsets: [i32]
+    corner_verts: [i32]
+    corner_edges: [i32]
+    weights: [f32]
+    vert_bweight: [f32]
+    edge_bweight: [f32]
+    vert_crease: [f32]
+    edge_crease: [f32]
+    materials: [i32]
+}
+
+@inline(always)
+priv fn Input.start(m: Input, face: u32) -> u32 { m.face_offsets[face.to_u64()].to_u32() }
+
+@inline(always)
+priv fn Input.size(m: Input, face: u32) -> u32 {
+    (m.face_offsets[face.to_u64() + 1] - m.face_offsets[face.to_u64()]).to_u32()
+}
+
+@inline(always)
+priv fn Input.material(m: Input, face: u32) -> i32 { if m.materials.len() > 0 { m.materials[face.to_u64()] } else { 0 } }
+
+/// `OldEdgeFaceRef`: the faces around an edge, a range in `State.ref_faces`.
+@derive(Copy)
+priv struct FaceRef {
+    start: u32
+    len: u32
+    /// The number of edges that share this.
+    used: u32
+}
+
+/// A range in an array.
+@derive(Copy)
+priv struct Range {
+    start: u32
+    len: u32
+}
+
+/// `NewEdgeRef`
+@derive(Copy)
+priv struct NewEdge {
+    old_edge: u32
+    /// Two face sides, the second can be `NONE`.
+    side0: u32
+    side1: u32
+    group0: u32
+    group1: u32
+    angle: f32
+    new_edge: u32
+}
+
+/// `EdgeGroup`
+@derive(Copy)
+priv struct Group {
+    valid: bool
+    is_orig_closed: bool
+    is_even_split: bool
+    is_singularity: bool
+    /// A range in `State.group_edges`.
+    start: u32
+    len: u32
+    open_face_edge: u32
+    split: u32
+    topo_group: u32
+    new_vert: u32
+    co: blender.mod_math.V3
+}
+
+const NO_GROUP: Group = Group {
+    valid: false,
+    is_orig_closed: false,
+    is_even_split: false,
+    is_singularity: false,
+    start: 0,
+    len: 0,
+    open_face_edge: 0,
+    split: 0,
+    topo_group: 0,
+    new_vert: 0,
+    co: blender.mod_math.ZERO,
+}
+
+priv struct State {
+    /// Vertices merged by distance: maps each vertex to the one it became.
+    vm: Vec<u32>
+    /// Moved for merged vertices.
+    co: Vec<blender.mod_math.V3>
+    face_nors: Vec<blender.mod_math.V3>
+    null_faces: Vec<bool>
+
+    /// How many faces each edge has.
+    faces_len: Vec<u32>
+    edge_lengths: Vec<f32>
+
+    /// Index in `refs` for each edge.
+    edge_ref: Vec<u32>
+    refs: Vec<FaceRef>
+    ref_faces: Vec<u32>
+    ref_reversed: Vec<bool>
+
+    /// The edges of each vertex, a range in `adj_edges`. `NONE` as start for no edges.
+    vert_adj: Vec<Range>
+    adj_edges: Vec<u32>
+
+    new_edges: Vec<NewEdge>
+    /// The new edges of each original edge. `NONE` as start for no edges.
+    edge_data: Vec<Range>
+    /// For each corner of the front and then of the back sides: the new edge.
+    links: Vec<u32>
+
+    groups: Vec<Group>
+    group_edges: Vec<u32>
+    /// The groups of each vertex.
+    vert_groups: Vec<Range>
+
+    verts_num: u32
+    edges_num: u32
+    faces_num: u32
+    loops_num: u32
+    has_singularities: bool
+}
+
+@inline(always)
+priv fn is_reversed(side: u32) -> bool { side & 1 == 1 }
+
+@inline(always)
+priv fn group_of(e: NewEdge, i: u32) -> u32 { if i == 0 { e.group0 } else { e.group1 } }
+
+/// `clamp_nonzero`: the closest value that is at least `epsilon` away from zero.
+priv fn clamp_nonzero(v: f32, epsilon: f32) -> f32 {
+    if v < 0.0 { blender.mod_math.min_ff(v, -epsilon) } else { blender.mod_math.max_ff(v, epsilon) }
+}
+
+@inline(always)
+priv fn V3_get(v: blender.mod_math.V3, i: u64) -> f32 {
+    match i {
+        0 => v.x,
+        1 => v.y,
+        _ => v.z,
+    }
+}
+
+// Topology.
+
+/// Makes normals for faces without area, and counts the faces of the shell.
+@overflow(wrap)
+priv fn prepare_faces(s: Settings, m: Input, mut st: State) {
+    let faces = st.face_nors.len()
+    for i in 0..faces {
+        let n = st.face_nors[i]
+        if n.len_squared() < 0.5 {
+            let e = m.edges[m.corner_edges[m.face_offsets[i].to_u64()].to_u64()]
+            let dir = m.positions[e.b.to_u64()].sub(m.positions[e.a.to_u64()])
+            if dir.z.abs() < dir.y.abs() {
+                n.z = 1.0
+            } else {
+                n.y = 1.0
+            }
+            st.face_nors[i] = n
+            st.null_faces[i] = true
+        }
+        if s.do_shell {
+            st.faces_num += 2
+            st.loops_num += m.size(i.to_u32()) * 2
+        }
+    }
+    for e in m.corner_edges {
+        st.faces_len[e.to_u64()] += 1
+    }
+}
+
+/// Collects the faces of each edge.
+@overflow(wrap)
+priv fn link_faces(m: Input, mut st: State) {
+    let total: u32 = 0
+    for e in 0..m.edges.len() {
+        let len = st.faces_len[e]
+        if len > 0 {
+            st.edge_ref[e] = st.refs.len().to_u32()
+            st.refs.push(FaceRef { start: total, len, used: 1 })
+            total += len
+        }
+    }
+    st.ref_faces = Vec.filled(total.to_u64(), NONE)
+    st.ref_reversed = Vec.filled(total.to_u64(), false)
+    // How many are filled in.
+    let filled: Vec<u32> = Vec.filled(st.refs.len(), 0)
+    for face in 0..st.face_nors.len() {
+        for corner in m.face_offsets[face].to_u64()..m.face_offsets[face + 1].to_u64() {
+            let e = m.corner_edges[corner].to_u64()
+            let r = st.edge_ref[e].to_u64()
+            let at = (st.refs[r].start + filled[r]).to_u64()
+            st.ref_faces[at] = face.to_u32()
+            st.ref_reversed[at] = m.edges[e].b != m.corner_verts[corner]
+            filled[r] += 1
+        }
+    }
+}
+
+@inline(always)
+priv fn either(v: u32, a: u32, b: u32) -> bool { v == a || v == b }
+
+/// True if no face around the two vertices would fall apart, or lose its area, by merging them.
+@overflow(wrap)
+priv fn can_merge(m: Input, st: State, edge: u64, v1: u32, v2: u32) -> bool {
+    for k in 0..m.edges.len() {
+        if k == edge || st.faces_len[k] == 0 {
+            continue
+        }
+        let ends = m.edges[k]
+        if either(st.vm[ends.a.to_u64()], v1, v2) == either(st.vm[ends.b.to_u64()], v1, v2) {
+            continue
+        }
+        let r = st.refs[st.edge_ref[k].to_u64()]
+        for j in r.start..r.start + r.len {
+            let face = st.ref_faces[j.to_u64()]
+            let start = m.start(face).to_u64()
+            let size = m.size(face).to_u64()
+            let changes: u32 = 0
+            // At least two other vertices have to be left.
+            let several_others = false
+            let other = NONE
+            let cur = size - 1
+            let next: u64 = 0
+            while next < size && changes <= 2 {
+                let cur_v = st.vm[m.corner_verts[start + cur].to_u64()]
+                let next_v = st.vm[m.corner_verts[start + next].to_u64()]
+                let cur_in = either(cur_v, v1, v2)
+                if cur_in != either(next_v, v1, v2) {
+                    changes += 1
+                }
+                if !cur_in {
+                    if other == NONE {
+                        other = cur_v
+                    } else if other != cur_v {
+                        several_others = true
+                    }
+                }
+                cur = next
+                next += 1
+            }
+            if changes > 2 || (changes == 2 && !several_others) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Drops an edge between merged vertices from its faces.
+@overflow(wrap)
+priv fn drop_edge(s: Settings, mut st: State, e: u64) {
+    if s.do_shell {
+        st.loops_num -= st.faces_len[e] * 2
+    }
+    st.faces_len[e] = 0
+    st.edge_ref[e] = NONE
+}
+
+/// Merges close vertices, and gets the length of every edge. Returns how many edges each
+/// vertex has.
+@overflow(wrap)
+priv fn merge_verts(s: Settings, m: Input, mut st: State) -> Vec<u32> {
+    let edges = m.edges.len()
+    let adj_len: Vec<u32> = Vec.filled(m.positions.len(), 0)
+    let combined: Vec<u32> = Vec.filled(m.positions.len(), 0)
+    let tolerance_sq = s.merge_tolerance * s.merge_tolerance
+    for i in 0..edges {
+        if st.faces_len[i] == 0 {
+            continue
+        }
+        let v1 = st.vm[m.edges[i].a.to_u64()]
+        let v2 = st.vm[m.edges[i].b.to_u64()]
+        if v1 == v2 {
+            continue
+        }
+        if v2 < v1 {
+            let tmp = v1
+            v1 = v2
+            v2 = tmp
+        }
+        let a = v1.to_u64()
+        let b = v2.to_u64()
+        let dir = st.co[b].sub(st.co[a])
+        let len_sq = dir.len_squared()
+        if !(len_sq <= tolerance_sq) {
+            st.edge_lengths[i] = len_sq.sqrt()
+            adj_len[a] += 1
+            adj_len[b] += 1
+            continue
+        }
+        if !can_merge(m, st, i, v1, v2) {
+            st.edge_lengths[i] = 0.0
+            adj_len[a] += 1
+            adj_len[b] += 1
+            continue
+        }
+        st.edge_lengths[i] = len_sq
+        let f = (combined[b] + 1).to_f32() / (combined[a] + combined[b] + 2).to_f32()
+        st.co[a] = st.co[a].add(dir.scale(f))
+        for j in b..st.vm.len() {
+            if st.vm[j] == v2 {
+                st.vm[j] = v1
+            }
+        }
+        adj_len[a] += adj_len[b]
+        adj_len[b] = 0
+        combined[a] += combined[b] + 1
+        drop_edge(s, mut st, i)
+    }
+
+    // Remove faces that became a point.
+    let is_point: Vec<bool> = Vec.filled(st.face_nors.len(), false)
+    for i in 0..edges {
+        let v = st.vm[m.edges[i].a.to_u64()]
+        if v != st.vm[m.edges[i].b.to_u64()] || st.edge_ref[i] == NONE {
+            continue
+        }
+        let r = st.refs[st.edge_ref[i].to_u64()]
+        for j in r.start..r.start + r.len {
+            let face = st.ref_faces[j.to_u64()]
+            if is_point[face.to_u64()] {
+                continue
+            }
+            let all = true
+            for corner in m.start(face)..m.start(face) + m.size(face) {
+                if st.vm[m.corner_verts[corner.to_u64()].to_u64()] != v {
+                    all = false
+                    break
+                }
+            }
+            if all {
+                is_point[face.to_u64()] = true
+                if s.do_shell {
+                    st.faces_num -= 2
+                }
+            }
+        }
+        drop_edge(s, mut st, i)
+    }
+    adj_len
+}
+
+/// Two edges between the same vertices become one. Faces between them disappear.
+/// `keep` is the edge that was found first.
+@overflow(wrap)
+priv fn join_edges(s: Settings, mut st: State, keep: u64, drop: u64, flip: bool) {
+    let keep_ref = st.edge_ref[keep]
+    let a = st.refs[keep_ref.to_u64()]
+    let b = st.refs[st.edge_ref[drop].to_u64()]
+    let shared: u32 = 0
+    for k in a.start..a.start + a.len {
+        for l in b.start..b.start + b.len {
+            if st.ref_faces[k.to_u64()] == st.ref_faces[l.to_u64()] && st.ref_faces[k.to_u64()] != NONE {
+                st.ref_faces[k.to_u64()] = NONE
+                st.ref_faces[l.to_u64()] = NONE
+                shared += 1
+            }
+        }
+    }
+    if s.do_shell {
+        st.faces_num -= 2 * shared
+        st.loops_num -= 4 * shared
+    }
+    let start = st.ref_faces.len().to_u32()
+    for k in a.start..a.start + a.len {
+        let face = st.ref_faces[k.to_u64()]
+        if face != NONE {
+            let reversed = st.ref_reversed[k.to_u64()]
+            st.ref_faces.push(face)
+            st.ref_reversed.push(reversed)
+        }
+    }
+    for k in b.start..b.start + b.len {
+        let face = st.ref_faces[k.to_u64()]
+        if face != NONE {
+            let reversed = flip != st.ref_reversed[k.to_u64()]
+            st.ref_faces.push(face)
+            st.ref_reversed.push(reversed)
+        }
+    }
+    let len = st.ref_faces.len().to_u32() - start
+    st.faces_len[drop] = 0
+    st.faces_len[keep] = len
+    st.refs[keep_ref.to_u64()] = FaceRef { start, len, used: a.used + b.used }
+    st.edge_ref[drop] = keep_ref
+}
+
+/// Collects the edges of each vertex.
+@overflow(wrap)
+priv fn link_verts(s: Settings, m: Input, adj_len: Vec<u32>, mut st: State) {
+    for i in 0..m.edges.len() {
+        if st.faces_len[i] == 0 {
+            continue
+        }
+        let ends: [u32; 2] = [st.vm[m.edges[i].a.to_u64()], st.vm[m.edges[i].b.to_u64()]]
+        let found = NONE
+        let found_flip = false
+        for j in 0u64..2 {
+            let vert = ends[j].to_u64()
+            let other = ends[1 - j]
+            let len = adj_len[vert]
+            if len == 0 {
+                continue
+            }
+            let r = st.vert_adj[vert]
+            if r.start == NONE {
+                let start = st.adj_edges.len().to_u32()
+                st.adj_edges.push(i.to_u32())
+                for _ in 1..len {
+                    st.adj_edges.push(NONE)
+                }
+                st.vert_adj[vert] = Range { start, len: 1 }
+                continue
+            }
+            let k: u32 = 0
+            while k < len && k <= r.len {
+                let at = (r.start + k).to_u64()
+                let e = st.adj_edges[at]
+                if e == NONE || k == r.len {
+                    st.adj_edges[at] = i.to_u32()
+                    st.vert_adj[vert].len += 1
+                    break
+                }
+                let e_ends = m.edges[e.to_u64()]
+                if st.vm[e_ends.a.to_u64()] == other {
+                    found = e
+                    found_flip = j == 0
+                    break
+                }
+                if st.vm[e_ends.b.to_u64()] == other {
+                    found = e
+                    found_flip = j == 1
+                    break
+                }
+                k += 1
+            }
+            if found != NONE {
+                if j == 1 {
+                    // Should never actually be executed.
+                    st.vert_adj[ends[0].to_u64()].len -= 1
+                }
+                break
+            }
+        }
+        if found != NONE {
+            join_edges(s, mut st, found.to_u64(), i, found_flip)
+        }
+    }
+}
+
+/// True if both faces have the same vertices in the same order.
+@overflow(wrap)
+priv fn same_verts(m: Input, st: State, face1: u32, face2: u32, reversed: bool) -> bool {
+    let size = m.size(face1)
+    if m.size(face2) != size {
+        return false
+    }
+    let start1 = m.start(face1)
+    let start2 = m.start(face2)
+    let first = st.vm[m.corner_verts[start1.to_u64()].to_u64()]
+    let l: u32 = 0
+    while l < size && st.vm[m.corner_verts[(start2 + l).to_u64()].to_u64()] != first {
+        l += 1
+    }
+    if l == size {
+        return false
+    }
+    let n = l + size
+    for i in 0..size {
+        let a = m.corner_verts[(start1 + i).to_u64()].to_u64()
+        let b = m.corner_verts[(start2 + n % size).to_u64()].to_u64()
+        if st.vm[a] != st.vm[b] {
+            return false
+        }
+        if reversed {
+            n -= 1
+        } else {
+            n += 1
+        }
+    }
+    true
+}
+
+/// Takes a face away from all its edges. `r` is what the caller looks at, where the face is at
+/// `at`. Returns how many faces that lost.
+@overflow(wrap)
+priv fn remove_face(s: Settings, m: Input, mut st: State, face: u32, r: u32, at: u32) -> u32 {
+    let del_loops: u32 = 0
+    let lost: u32 = 0
+    for corner in m.start(face)..m.start(face) + m.size(face) {
+        let e = m.corner_edges[corner.to_u64()].to_u64()
+        let er = st.edge_ref[e]
+        if er == NONE {
+            continue
+        }
+        let ref = st.refs[er.to_u64()]
+        let index = at
+        if er != r {
+            index = 0
+            while index < ref.len && st.ref_faces[(ref.start + index).to_u64()] != face {
+                index += 1
+            }
+            if index == ref.len {
+                continue
+            }
+        } else {
+            lost += 1
+        }
+        for k in ref.start + index + 1..ref.start + ref.len {
+            st.ref_faces[k.to_u64() - 1] = st.ref_faces[k.to_u64()]
+            st.ref_reversed[k.to_u64() - 1] = st.ref_reversed[k.to_u64()]
+        }
+        ref.len -= 1
+        if st.faces_len[e] > 0 {
+            st.faces_len[e] -= 1
+            if st.faces_len[e] == 0 {
+                ref.used -= 1
+                st.edge_ref[e] = NONE
+            }
+        } else if ref.used > 1 {
+            for n in 0..m.edges.len() {
+                if st.edge_ref[n] == er && st.faces_len[n] > 0 {
+                    st.faces_len[n] -= 1
+                    if st.faces_len[n] == 0 {
+                        ref.used -= 1
+                        st.edge_ref[n] = NONE
+                    }
+                    break
+                }
+            }
+        }
+        st.refs[er.to_u64()] = ref
+        del_loops += 1
+    }
+    if s.do_shell {
+        st.faces_num -= 2
+        st.loops_num -= 2 * del_loops
+    }
+    lost
+}
+
+/// Removes faces that have the same vertices as another one. Only looks at faces around the
+/// same edge.
+@overflow(wrap)
+priv fn remove_doubles(s: Settings, m: Input, mut st: State) {
+    for i in 0..m.edges.len() {
+        if st.faces_len[i] == 0 {
+            continue
+        }
+        let r = st.edge_ref[i]
+        // The start does not change.
+        let start = st.refs[r.to_u64()].start
+        // Not always the same as `faces_len`, since edges can share this.
+        let len = st.refs[r.to_u64()].len
+        if len <= 1 {
+            continue
+        }
+        let j: u32 = 0
+        while j < len {
+            let face = st.ref_faces[(start + j).to_u64()]
+            let k = j + 1
+            while k < len {
+                let other = st.ref_faces[(start + k).to_u64()]
+                let reversed = st.ref_reversed[(start + j).to_u64()] != st.ref_reversed[(start + k).to_u64()]
+                if same_verts(m, st, face, other, reversed) {
+                    len -= remove_face(s, m, mut st, face, r, j)
+                    break
+                }
+                k += 1
+            }
+            j += 1
+        }
+    }
+}
+
+// New edges.
+
+/// The sum of the directions to the neighbors of a vertex.
+priv fn sum_directions(m: Input, st: State, vert: u32, skip: u32, pos: blender.mod_math.V3) -> blender.mod_math.V3 {
+    let sum = blender.mod_math.ZERO
+    let r = st.vert_adj[vert.to_u64()]
+    for j in r.start..r.start + r.len {
+        let e = st.adj_edges[j.to_u64()]
+        if e != skip && st.faces_len[e.to_u64()] > 0 {
+            let ends = m.edges[e.to_u64()]
+            let a = st.vm[ends.a.to_u64()]
+            let other = if a == vert { st.vm[ends.b.to_u64()] } else { a }
+            sum = sum.add(st.co[other.to_u64()].sub(pos))
+        }
+    }
+    sum
+}
+
+/// `angle_signed_on_axis_normalized_v3v3_v3`
+priv fn signed_angle(n: blender.mod_math.V3, r: blender.mod_math.V3, axis: blender.mod_math.V3) -> f32 needs { blender.libm.F32 } {
+    let a = blender.mod_math.safe_acos(n.dot(r))
+    if n.cross(r).dot(axis) >= 0.0 { (2.0 * blender.mod_math.PI_F64 - a.to_f64()).to_f32() } else { a }
+}
+
+/// Sorts the face sides around every edge, and makes a new edge for every gap.
+@overflow(wrap)
+priv fn make_edges(s: Settings, m: Input, mut st: State, sort: u64) needs { blender.libm.F32, Host } {
+    let corners = m.corner_verts.len().to_u32()
+    let sorted: Vec<SideAngle> = []
+    for i in 0..m.edges.len() {
+        if st.faces_len[i] == 0 {
+            continue
+        }
+        let v1 = st.vm[m.edges[i].a.to_u64()]
+        let v2 = st.vm[m.edges[i].b.to_u64()]
+        let dir = blender.mod_math.ZERO
+        if st.edge_lengths[i] > blender.mod_math.FLT_EPSILON {
+            dir = st.co[v2.to_u64()].sub(st.co[v1.to_u64()]).scale(1.0 / st.edge_lengths[i])
+        } else {
+            // Smart fallback. Correct merging still gives way better results.
+            let pos = st.co[v2.to_u64()]
+            let dir1 = sum_directions(m, st, v1, i.to_u32(), pos)
+            let dir2 = sum_directions(m, st, v2, i.to_u32(), pos)
+            dir = dir2.sub(dir1)
+            if dir.normalize() == 0.0 {
+                dir = blender.mod_math.V3 { x: 0.0, y: 0.0, z: 1.0 }
+            }
+        }
+
+        let own_ref = st.edge_ref[i]
+        let r = st.refs[own_ref.to_u64()]
+        sorted.clear()
+        let first_nor = blender.mod_math.ZERO
+        for j in 0..r.len {
+            let face = st.ref_faces[(r.start + j).to_u64()]
+            let reversed = st.ref_reversed[(r.start + j).to_u64()]
+            let angle: f32 = 0.0
+            if r.len > 1 {
+                let nor = st.face_nors[face.to_u64()]
+                if reversed {
+                    nor = nor.neg()
+                }
+                let d: f32 = 1.0
+                if m.size(face) > 3 {
+                    d = nor.dot(dir)
+                    nor = blender.mod_math.V3 { x: nor.x - dir.x * d, y: nor.y - dir.y * d, z: nor.z - dir.z * d }
+                    if d != 0.0 {
+                        d = nor.normalize()
+                    } else {
+                        d = 1.0
+                    }
+                }
+                if d == 0.0 {
+                    angle = 0.0
+                } else if j == 0 {
+                    first_nor = nor
+                } else {
+                    angle = -signed_angle(nor, first_nor, dir)
+                }
+            }
+            sorted.push(SideAngle { angle, side: face * 2 + (if reversed { 1 } else { 0 }) })
+        }
+        let start = st.new_edges.len().to_u32()
+        let count: u32 = 2
+        if r.len > 1 {
+            count = r.len
+            if r.len == 2 && sorted[0].angle < sorted[1].angle {
+                // Already sorted, the most common case.
+            } else if r.len == 2 && sorted[0].angle > sorted[1].angle {
+                let tmp = sorted[0]
+                sorted[0] = sorted[1]
+                sorted[1] = tmp
+            } else {
+                Host.sort(sort, mut sorted.view_of_mut())
+            }
+        } else if s.do_rim {
+            // Only add the loops parallel to the edge for now.
+            st.loops_num += 2
+            st.faces_num += 1
+        }
+        let on_mesh = s.do_shell || (r.len == 1 && s.do_rim)
+        for j in 0..count {
+            let side0 = sorted[0].side
+            let side1 = NONE
+            let angle: f32 = 0.0
+            if r.len > 1 {
+                let here = sorted[j.to_u64()]
+                let next = sorted[(if j + 1 == r.len { 0 } else { j + 1 }).to_u64()]
+                side0 = here.side
+                side1 = next.side ^ 1
+                angle = next.angle - here.angle
+                if angle < 0.0 {
+                    angle = (angle.to_f64() + 2.0 * blender.mod_math.PI_F64).to_f32()
+                }
+            } else if j == 1 {
+                side0 = side0 ^ 1
+            }
+            let id = start + j
+            st.new_edges.push(NewEdge {
+                old_edge: i.to_u32(),
+                side0,
+                side1,
+                group0: NONE,
+                group1: NONE,
+                angle,
+                new_edge: if on_mesh { 0 } else { NONE },
+            })
+            for k in 0u64..2 {
+                let side = if k == 0 { side0 } else { side1 }
+                if side == NONE {
+                    continue
+                }
+                let first = m.start(side / 2)
+                for corner in first..first + m.size(side / 2) {
+                    let e = m.corner_edges[corner.to_u64()].to_u64()
+                    if st.edge_ref[e] == own_ref {
+                        if e != i && st.edge_data[e].start == NONE {
+                            st.edge_data[e] = Range { start, len: count }
+                        }
+                        st.links[(corner + (side & 1) * corners).to_u64()] = id
+                        break
+                    }
+                }
+            }
+        }
+        st.edge_data[i] = Range { start, len: count }
+        if on_mesh {
+            st.edges_num += count
+        }
+    }
+}
+
+// Groups of new edges at each vertex.
+
+@overflow(wrap)
+priv fn freeze_group(mut st: State, mut g: Group, edges: Vec<u32>) {
+    g.start = st.group_edges.len().to_u32()
+    g.len = edges.len().to_u32()
+    for e in edges {
+        st.group_edges.push(e)
+    }
+}
+
+/// Puts the new edges at a vertex into sorted groups. Returns true if a group has more than 3.
+@overflow(wrap)
+priv fn collect_groups(m: Input, mut st: State, vert: u32, mut groups: Vec<Group>) -> bool {
+    let todo: Vec<u32> = []
+    let adj = st.vert_adj[vert.to_u64()]
+    for j in adj.start..adj.start + adj.len {
+        let r = st.edge_data[st.adj_edges[j.to_u64()].to_u64()]
+        if r.start != NONE {
+            for id in r.start..r.start + r.len {
+                todo.push(id)
+            }
+        }
+    }
+
+    let has_long = false
+    let topo: u32 = 0
+    let assigned: u64 = 0
+    // The sides at both ends of the current group.
+    let track0 = NONE
+    let track1 = NONE
+    let last_open = NONE
+    // The edges of the last group.
+    let cur: Vec<u32> = []
+    while assigned < todo.len() {
+        let found: Option<u64> = .None
+        let at_start = false
+        if groups.len() > 0 && cur.len() == 0 {
+            // Find an unused edge to start the group with.
+            let last = groups.len() - 1
+            for j in 0..todo.len() {
+                if todo[j] != NONE {
+                    let e = st.new_edges[todo[j].to_u64()]
+                    if last_open == NONE || (e.side0 == last_open && e.side1 == NONE) {
+                        found = .Some(j)
+                        break
+                    }
+                }
+            }
+            if !found.is_some() && last_open != NONE {
+                topo += 1
+                last_open = NONE
+                groups[last].topo_group += 1
+                for j in 0..todo.len() {
+                    if todo[j] != NONE {
+                        found = .Some(j)
+                        break
+                    }
+                }
+            } else if last_open == NONE && last > 0 {
+                topo += 1
+                groups[last].topo_group += 1
+            }
+            if found is .Some(j) {
+                let e = st.new_edges[todo[j].to_u64()]
+                if last_open == NONE && st.vm[m.edges[e.old_edge.to_u64()].a.to_u64()] == vert {
+                    track0 = e.side0
+                    track1 = e.side1
+                    if e.side1 == NONE {
+                        last_open = e.side0 ^ 1
+                    }
+                } else {
+                    track0 = e.side1
+                    track1 = e.side0
+                }
+            }
+        } else if groups.len() > 0 {
+            let last = groups.len() - 1
+            for j in 0..todo.len() {
+                if todo[j] == NONE {
+                    continue
+                }
+                let e = st.new_edges[todo[j].to_u64()]
+                if e.side0 == track1 {
+                    track1 = e.side1
+                    if e.side1 == NONE {
+                        groups[last].is_orig_closed = false
+                        last_open = e.side0 ^ 1
+                    }
+                    found = .Some(j)
+                    break
+                }
+                if e.side0 == track0 {
+                    at_start = true
+                    track0 = e.side1
+                    if e.side1 == NONE {
+                        groups[last].is_orig_closed = false
+                    }
+                    found = .Some(j)
+                    break
+                }
+                if e.side1 != NONE {
+                    if e.side1 == track1 {
+                        track1 = e.side0
+                        found = .Some(j)
+                        break
+                    }
+                    if e.side1 == track0 {
+                        at_start = true
+                        track0 = e.side0
+                        found = .Some(j)
+                        break
+                    }
+                }
+            }
+        }
+
+        if found is .Some(j) {
+            let id = todo[j]
+            todo[j] = NONE
+            assigned += 1
+            cur.push(id)
+            if at_start {
+                let k = cur.len() - 1
+                while k > 0 {
+                    cur[k] = cur[k - 1]
+                    k -= 1
+                }
+                cur[0] = id
+            }
+            if st.new_edges[cur[cur.len() - 1].to_u64()].side1 != NONE {
+                last_open = NONE
+            }
+            if cur.len() > 3 {
+                has_long = true
+            }
+        } else {
+            // The group is complete, or there is none yet.
+            if groups.len() > 0 {
+                freeze_group(mut st, mut groups[groups.len() - 1], cur)
+            }
+            cur.clear()
+            groups.push(Group {
+                valid: true,
+                is_orig_closed: true,
+                open_face_edge: NONE,
+                topo_group: topo,
+                new_vert: NONE,
+                ..NO_GROUP
+            })
+            track0 = NONE
+            track1 = NONE
+        }
+    }
+    if groups.len() > 0 {
+        freeze_group(mut st, mut groups[groups.len() - 1], cur)
+    }
+    has_long
+}
+
+/// Moves `count` groups from `from` one place up, like `memmove`.
+priv fn shift_groups(mut groups: Vec<Group>, from: u64, count: u64) {
+    while groups.len() < from + count + 1 {
+        groups.push(NO_GROUP)
+    }
+    let i = count
+    while i > 0 {
+        i -= 1
+        groups[from + i + 1] = groups[from + i]
+    }
+}
+
+@overflow(wrap)
+priv fn part_of_group(mut st: State, g: Group, from: u32, len: u32, is_even_split: bool, split: u32) -> Group {
+    let start = st.group_edges.len().to_u32()
+    for i in 0..len {
+        // Can run past the end and start over.
+        let e = st.group_edges[(g.start + (from + i) % g.len).to_u64()]
+        st.group_edges.push(e)
+    }
+    Group {
+        valid: true,
+        is_orig_closed: g.is_orig_closed,
+        is_even_split,
+        start,
+        len,
+        open_face_edge: NONE,
+        split,
+        topo_group: g.topo_group,
+        new_vert: NONE,
+        ..NO_GROUP
+    }
+}
+
+/// Splits long groups that contain an edge twice, between those edges.
+@overflow(wrap)
+priv fn split_groups(mut st: State, mut groups: Vec<Group>) {
+    let groups_len = groups.len()
+    let add_index: u64 = 0
+    let splits: u32 = 0
+    for j in 0..groups_len {
+        let g = groups[j + add_index]
+        let len = g.len
+        if len <= 3 {
+            continue
+        }
+        let doubles: Vec<bool> = Vec.filled(len.to_u64(), false)
+        let has_doubles = false
+        for k in 0..len {
+            let e = st.new_edges[st.group_edges[(g.start + k).to_u64()].to_u64()].old_edge
+            for l in k + 1..len {
+                if e == st.new_edges[st.group_edges[(g.start + l).to_u64()].to_u64()].old_edge {
+                    doubles[k.to_u64()] = true
+                    doubles[l.to_u64()] = true
+                    has_doubles = true
+                }
+            }
+        }
+        if !has_doubles {
+            continue
+        }
+        let prior_splits = splits
+        let prior_index = add_index
+        let unique_start = NONE
+        let first_unique_end = NONE
+        let last_split = NONE
+        let first_split = NONE
+        let first_even_split = false
+        let real_k: u32 = 0
+        while real_k < len || (g.is_orig_closed && (real_k <= (if first_unique_end == NONE { 0 } else { first_unique_end }) + len || first_split != last_split)) {
+            let k = real_k % len
+            if !doubles[k.to_u64()] {
+                if first_unique_end != NONE && unique_start == NONE {
+                    unique_start = real_k
+                }
+            } else if first_unique_end == NONE {
+                first_unique_end = k
+            } else if unique_start != NONE {
+                let split = ((unique_start + real_k + 1) / 2) % len
+                let is_even_split = (unique_start + real_k) & 1 == 1
+                if last_split != NONE {
+                    // The first split overwrites the group.
+                    if prior_splits != splits {
+                        shift_groups(mut groups, j + add_index, groups_len - j)
+                        add_index += 1
+                    }
+                    let part = if last_split > split { split + len - last_split } else { split - last_split }
+                    let number = (add_index - prior_index).to_u32() + (if g.is_orig_closed { 1 } else { 2 })
+                    groups[j + add_index] = part_of_group(mut st, g, last_split, part, is_even_split, number)
+                    splits += 1
+                }
+                last_split = split
+                if first_split == NONE {
+                    first_split = split
+                    first_even_split = is_even_split
+                }
+                unique_start = NONE
+            }
+            real_k += 1
+        }
+        if first_split != NONE && !g.is_orig_closed {
+            // The parts before the first and after the last split.
+            if prior_splits != splits {
+                shift_groups(mut groups, j + prior_index, groups_len + add_index - (j + prior_index))
+                shift_groups(mut groups, j + add_index + 1, groups_len - j)
+                add_index += 1
+            } else {
+                shift_groups(mut groups, j + add_index + 1, groups_len - j - 1)
+            }
+            groups[j + prior_index] = part_of_group(mut st, g, 0, first_split, first_even_split, 1)
+            add_index += 1
+            splits += 1
+            let number = (add_index - prior_index).to_u32() + 1
+            groups[j + add_index] = part_of_group(mut st, g, last_split, len - last_split, false, number)
+        }
+        if first_unique_end != NONE && prior_splits == splits {
+            st.has_singularities = true
+            groups[j + add_index].is_singularity = true
+        }
+    }
+}
+
+/// Links the edges to their groups, and counts what the groups of a vertex add to the mesh.
+@overflow(wrap)
+priv fn count_groups(s: Settings, m: Input, mut st: State, vert: u32, range: Range) {
+    let new_verts: u32 = 0
+    let open_splits = false
+    let open_edges: u32 = 0
+    let split_num: u32 = 0
+    let last_added: u32 = 0
+    let first_added: u32 = 0
+    let first_set = false
+    for at in range.start..range.start + range.len {
+        let g = st.groups[at.to_u64()]
+        for j in g.start..g.start + g.len {
+            let id = st.group_edges[j.to_u64()].to_u64()
+            if st.vm[m.edges[st.new_edges[id].old_edge.to_u64()].b.to_u64()] == vert {
+                st.new_edges[id].group1 = at
+            } else {
+                st.new_edges[id].group0 = at
+            }
+        }
+        let added: u32 = 0
+        if s.do_shell || (s.do_rim && !g.is_orig_closed) {
+            st.groups[at.to_u64()].new_vert = st.verts_num
+            st.verts_num += 1
+            if s.do_rim || (s.do_shell && g.split != 0) {
+                new_verts += 1
+                if g.split != 0 {
+                    split_num += 1
+                    if !g.is_orig_closed {
+                        open_splits = true
+                    }
+                }
+                added = g.split
+            }
+        }
+        if added < last_added {
+            open_edges += 1
+        }
+        if !first_set {
+            first_set = true
+            first_added = added
+        }
+        last_added = added
+        if at + 1 < range.start + range.len && g.topo_group == st.groups[at.to_u64() + 1].topo_group {
+            continue
+        }
+        if new_verts > 2 {
+            st.faces_num += 1
+            st.edges_num += new_verts
+            if first_added < last_added {
+                open_edges += 1
+            }
+            if open_edges != 0 && !open_splits {
+                open_edges -= 1
+            }
+            st.loops_num += new_verts * 2
+            if s.do_shell && !s.do_rim {
+                st.loops_num -= open_edges
+            } else if !s.do_shell {
+                st.loops_num += open_edges - split_num
+            }
+        } else if new_verts == 2 {
+            st.edges_num += 1
+            st.loops_num += if !(s.do_rim && s.do_shell) && open_splits { 1 } else { 2 }
+        }
+        new_verts = 0
+        open_splits = false
+        split_num = 0
+        open_edges = 0
+        last_added = 0
+        first_added = 0
+        first_set = false
+    }
+}
+
+priv fn make_groups(s: Settings, m: Input, mut st: State) {
+    let groups: Vec<Group> = []
+    for v in 0..st.vert_adj.len() {
+        let adj = st.vert_adj[v]
+        if adj.start == NONE || adj.len < 2 {
+            continue
+        }
+        groups.clear()
+        if collect_groups(m, mut st, v.to_u32(), mut groups) {
+            split_groups(mut st, mut groups)
+        }
+        let start = st.groups.len().to_u32()
+        for g in groups {
+            if !g.valid {
+                break
+            }
+            st.groups.push(g)
+        }
+        let range = Range { start, len: st.groups.len().to_u32() - start }
+        st.vert_groups[v] = range
+        count_groups(s, m, mut st, v.to_u32(), range)
+    }
+}
+
+// Where the new vertices go.
+
+@derive(Copy)
+priv struct Plane {
+    n: blender.mod_math.V3
+    ofs: f32
+}
+
+priv fn swap_planes(mut p: Vec<Plane>, a: u64, b: u64) {
+    let tmp = p[a]
+    p[a] = p[b]
+    p[b] = tmp
+}
+
+/// Values that every group needs.
+@derive(Copy)
+priv struct Offsets {
+    front: f32
+    back: f32
+    clamp: f32
+}
+
+/// The offset of a group from its vertex, and what is needed for the boundary fix.
+@derive(Copy)
+priv struct Move {
+    nor: blender.mod_math.V3
+    /// A direction in which the vertex can move without changing the thickness.
+    free: blender.mod_math.V3
+    disable_boundary_fix: bool
+    /// `free` still has to come from the edges.
+    guess_free: bool
+}
+
+/// Collects the most different planes first, and joins those that are almost the same.
+priv fn reduce_planes(mut planes: Vec<Plane>) {
+    let len = planes.len()
+    if len > 2 {
+        // Find the two most different normals.
+        let min_p: f32 = 2.0
+        let n0: u64 = 0
+        let n1: u64 = 0
+        for k in 0..len {
+            for l in k + 1..len {
+                let p = planes[k].n.dot(planes[l].n)
+                if p < min_p {
+                    min_p = p
+                    n0 = k
+                    n1 = l
+                }
+            }
+        }
+        if n1 != 0 {
+            swap_planes(mut planes, n0, 0)
+            swap_planes(mut planes, n1, 1)
+        } else {
+            swap_planes(mut planes, n0, 1)
+        }
+        // Find the third most different normal.
+        min_p = 1.0
+        n1 = 2
+        for k in 2..len {
+            let max_p = blender.mod_math.max_ff(planes[0].n.dot(planes[k].n), planes[1].n.dot(planes[k].n))
+            if max_p <= min_p {
+                min_p = max_p
+                n1 = k
+            }
+        }
+        swap_planes(mut planes, n1, 2)
+    }
+    while planes.len() > 2 {
+        let n0: u64 = 0
+        let n1: u64 = 0
+        let best_p: f32 = -1.0
+        let best_diff: f32 = 0.0
+        for k in 0..planes.len() {
+            for l in k + 1..planes.len() {
+                let p = planes[l].n.dot(planes[k].n)
+                let diff = (planes[l].ofs - planes[k].ofs).abs()
+                if p > best_p + blender.mod_math.FLT_EPSILON || (p >= best_p && diff < best_diff) {
+                    best_p = p
+                    best_diff = diff
+                    n0 = k
+                    n1 = l
+                }
+            }
+        }
+        // Make sure there are no equal planes. This threshold is crucial for the methods that
+        // use them to work without numerical issues.
+        if best_p < 0.98 {
+            break
+        }
+        planes[n0] = Plane {
+            n: planes[n0].n.add(planes[n1].n).normalized(),
+            ofs: (planes[n0].ofs + planes[n1].ofs) * 0.5,
+        }
+        for k in n1 + 1..planes.len() {
+            planes[k - 1] = planes[k]
+        }
+        planes.truncate(planes.len() - 1)
+    }
+}
+
+/// `invert_m3`, then multiplied with `v`. The matrix is not scaled when it has no inverse.
+priv fn solve_m3(a: blender.mod_math.V3, b: blender.mod_math.V3, c: blender.mod_math.V3, v: blender.mod_math.V3) -> blender.mod_math.V3 {
+    let r0 = blender.mod_math.V3 { x: b.y * c.z - b.z * c.y, y: -a.y * c.z + a.z * c.y, z: a.y * b.z - a.z * b.y }
+    let r1 = blender.mod_math.V3 { x: -b.x * c.z + b.z * c.x, y: a.x * c.z - a.z * c.x, z: -a.x * b.z + a.z * b.x }
+    let r2 = blender.mod_math.V3 { x: b.x * c.y - b.y * c.x, y: -a.x * c.y + a.y * c.x, z: a.x * b.y - a.y * b.x }
+    let det = a.x * (b.y * c.z - b.z * c.y) - b.x * (a.y * c.z - a.z * c.y) + c.x * (a.y * b.z - a.z * b.y)
+    if det != 0.0 {
+        let f = 1.0 / det
+        r0 = r0.scale(f)
+        r1 = r1.scale(f)
+        r2 = r2.scale(f)
+    }
+    blender.mod_math.V3 {
+        x: r0.x * v.x + r1.x * v.y + r2.x * v.z,
+        y: r0.y * v.x + r1.y * v.y + r2.y * v.z,
+        z: r0.z * v.x + r1.z * v.y + r2.z * v.z,
+    }
+}
+
+/// The boundary fix may only change the thickness this little (1 is not at all).
+const BOUNDARY_FIX_THRESHOLD: f32 = 0.7
+
+/// The point with the right distance to all planes. Changes `planes`.
+priv fn solve_planes(s: Settings, mut planes: Vec<Plane>, fallback: Plane, edges_len: u32, no_fix: bool) -> Move {
+    let r = Move { nor: blender.mod_math.ZERO, free: blender.mod_math.ZERO, disable_boundary_fix: no_fix, guess_free: false }
+    let size = planes.len()
+    if size > 3 {
+        // Use the most general least squares method to find the best position.
+        let mat: [blender.mod_math.V3; 3] = [blender.mod_math.ZERO, blender.mod_math.ZERO, blender.mod_math.ZERO]
+        for k in 0u64..3 {
+            for p in planes {
+                mat[k] = mat[k].madd(p.n, V3_get(p.n, k))
+            }
+        }
+        // Add a small epsilon to ensure the invert is going to work.
+        mat[0].x += 5e-5
+        mat[1].y += 5e-5
+        mat[2].z += 5e-5
+        for p in planes {
+            r.nor = r.nor.madd(p.n, p.ofs)
+        }
+        r.nor = solve_m3(mat[0], mat[1], mat[2], r.nor)
+        if !r.disable_boundary_fix {
+            let greatest_angle_cos: f32 = 1.0
+            for k in 0u64..2 {
+                for l in 2..size {
+                    let p = planes[l].n.dot(planes[k].n)
+                    greatest_angle_cos = if greatest_angle_cos < p { greatest_angle_cos } else { p }
+                }
+            }
+            if greatest_angle_cos > BOUNDARY_FIX_THRESHOLD {
+                r.guess_free = true
+            } else {
+                r.disable_boundary_fix = true
+            }
+        }
+    } else if size > 1 {
+        // With up to 3 planes there is a simple solution.
+        let a = planes[0]
+        let b = planes[1]
+        let stop_explosion: f32 = 0.999 - s.offset_fac.abs() * 0.05
+        let q = a.n.dot(b.n)
+        let d = 1.0 - q * q
+        r.free = a.n.cross(b.n).normalized()
+        if d > blender.mod_math.FLT_EPSILON * 10.0 && q < stop_explosion {
+            d = 1.0 / d
+            r.nor = a.n.scale((a.ofs - b.ofs * q) * d).add(b.n.scale((b.ofs - a.ofs * q) * d))
+        } else {
+            d = 1.0 / (q.abs() + 1.0)
+            r.nor = a.n.scale(a.ofs * d).add(b.n.scale(b.ofs * d))
+        }
+        if size == 3 {
+            let c = planes[2]
+            d = c.n.dot(r.free)
+            // Ignore the third plane if it is almost orthogonal to the free direction.
+            if d.abs() > 0.02 {
+                let tmp = r.nor.madd(c.n, -c.ofs)
+                r.nor = r.nor.sub(r.free.scale(c.n.dot(tmp) / d))
+                // The planes would be majorly wrong after a fix.
+                if d.abs() > 1.0 - BOUNDARY_FIX_THRESHOLD {
+                    r.disable_boundary_fix = true
+                }
+            }
+        }
+    } else if size == 1 {
+        r.nor = planes[0].n.scale(planes[0].ofs)
+        if edges_len > 2 {
+            r.disable_boundary_fix = true
+            r.guess_free = true
+        }
+    } else {
+        r.nor = fallback.n.scale(fallback.ofs)
+        r.disable_boundary_fix = true
+    }
+    r
+}
+
+/// The face sides of a group, each once. Skips those that a neighbor already had.
+priv fn group_sides(st: State, g: Group, mut sides: Vec<u32>) {
+    sides.clear()
+    let cycle = (g.is_orig_closed && g.split == 0) || g.is_even_split
+    let first: Option<NewEdge> = .None
+    for k in 0..g.len {
+        if k & 1 == 1 && (cycle || k != g.len - 1) {
+            continue
+        }
+        let e = st.new_edges[st.group_edges[(g.start + k).to_u64()].to_u64()]
+        for l in 0u64..2 {
+            let side = if l == 0 { e.side0 } else { e.side1 }
+            if side == NONE {
+                continue
+            }
+            if first is .Some(f) {
+                if f.side0 == side || f.side1 == side {
+                    continue
+                }
+            }
+            sides.push(side)
+        }
+        if (cycle && k == 0) || (!cycle && k + 3 >= g.len) {
+            first = .Some(e)
+        }
+    }
+}
+
+/// Constraints method: every face is a plane that the vertex should be on.
+priv fn move_constraints(s: Settings, st: State, o: Offsets, face_weight: Vec<f32>, sides: Vec<u32>, g: Group, no_fix: bool, mut planes: Vec<Plane>) -> Move {
+    planes.clear()
+    let fallback = Plane { n: blender.mod_math.ZERO, ofs: 0.0 }
+    for side in sides {
+        let face = (side / 2).to_u64()
+        let ofs = if is_reversed(side) { o.back } else { o.front }
+        if s.do_flat_faces {
+            ofs *= face_weight[face]
+        }
+        let sign: f32 = if is_reversed(side) { -1.0 } else { 1.0 }
+        let plane = Plane { n: st.face_nors[face].scale(sign), ofs }
+        if st.null_faces[face] {
+            // Only used if there is no other normal.
+            fallback = plane
+        } else {
+            planes.push(plane)
+        }
+    }
+    reduce_planes(mut planes)
+    solve_planes(s, mut planes, fallback, g.len, no_fix)
+}
+
+/// Fixed and even method: a sum of the face normals.
+priv fn move_sum(s: Settings, m: Input, st: State, o: Offsets, face_weight: Vec<f32>, sides: Vec<u32>, g: Group, vert: u32, no_fix: bool) -> Move needs { blender.libm.F32 } {
+    let even = s.offset_mode == OFFSET_EVEN
+    let nor = blender.mod_math.ZERO
+    let nor_back = blender.mod_math.ZERO
+    let total: f32 = 0.0
+    let total_back: f32 = 0.0
+    let has_front = false
+    let has_back = false
+    for side in sides {
+        let face = side / 2
+        let reversed = is_reversed(side)
+        let ofs = if reversed { -o.back } else { o.front }
+        if s.do_flat_faces {
+            ofs *= face_weight[face.to_u64()]
+        }
+        let angle: f32 = 1.0
+        let amount: f32 = 1.0
+        if even {
+            let next = m.start(face)
+            let size = m.size(face)
+            let corner = next + size - 1
+            let prev = corner - 1
+            let i: u32 = 0
+            while i < size && st.vm[m.corner_verts[corner.to_u64()].to_u64()] != vert {
+                prev = corner
+                corner = next
+                i += 1
+                next += 1
+            }
+            angle = blender.mod_math.corner_angle(
+                st.co[st.vm[m.corner_verts[prev.to_u64()].to_u64()].to_u64()],
+                st.co[vert.to_u64()],
+                st.co[st.vm[m.corner_verts[next.to_u64()].to_u64()].to_u64()]
+            )
+            amount = angle * ofs * ofs
+        }
+        let n = st.face_nors[face.to_u64()].scale(angle * ofs)
+        if reversed {
+            total_back += amount
+            nor_back = nor_back.add(n)
+            has_back = true
+        } else {
+            total += amount
+            nor = nor.add(n)
+            has_front = true
+        }
+    }
+
+    let eps = blender.mod_math.FLT_EPSILON
+    if even {
+        if has_front {
+            let len_sq = nor.len_squared()
+            if len_sq > eps {
+                nor = nor.scale(total / len_sq)
+            }
+        }
+        if has_back {
+            let len_sq = nor_back.len_squared()
+            if len_sq > eps {
+                nor_back = nor_back.scale(total_back / len_sq)
+            }
+            if !has_front {
+                nor = nor_back
+            }
+        }
+        if has_front && has_back {
+            let len = nor.length()
+            let len_back = nor_back.length()
+            let q = nor.dot(nor_back)
+            if q.abs() > eps {
+                q /= len * len_back
+            }
+            let d = 1.0 - q * q
+            if d > eps {
+                d = 1.0 / d
+                if len > eps {
+                    nor = nor.scale((1.0 - len_back * q / len) * d)
+                }
+                if len_back > eps {
+                    nor_back = nor_back.scale((1.0 - len * q / len_back) * d)
+                }
+                nor = nor.add(nor_back)
+            } else {
+                nor = nor.scale(0.5).add(nor_back.scale(0.5))
+            }
+        }
+    } else {
+        if has_front && total > eps {
+            nor = nor.scale(1.0 / total)
+        }
+        if has_back && total_back > eps {
+            nor = nor.add(nor_back.scale(1.0 / total_back))
+            if has_front && total > eps {
+                nor = nor.scale(0.5)
+            }
+        }
+    }
+    let fix = !no_fix && g.len > 2
+    Move { nor, free: blender.mod_math.ZERO, disable_boundary_fix: !fix, guess_free: fix }
+}
+
+/// The direction to the other vertex of an edge.
+priv fn edge_away(m: Input, st: State, e: NewEdge, vert: u32) -> blender.mod_math.V3 {
+    let ends = m.edges[e.old_edge.to_u64()]
+    let other = if st.vm[ends.a.to_u64()] == vert { ends.b } else { ends.a }
+    // Not merged, like in C++.
+    st.co[other.to_u64()].sub(st.co[vert.to_u64()])
+}
+
+@inline(always)
+priv fn side_normal(st: State, side: u32) -> blender.mod_math.V3 {
+    let n = st.face_nors[(side / 2).to_u64()]
+    if is_reversed(side) { n.neg() } else { n }
+}
+
+/// Moves an open end so that the boundary is flat or round.
+priv fn fix_boundary(s: Settings, m: Input, st: State, g: Group, vert: u32, mut mv: Move) {
+    if mv.guess_free {
+        if g.len <= 2 {
+            mv.disable_boundary_fix = true
+        } else {
+            for k in 1..g.len - 1 {
+                mv.free = mv.free.add(edge_away(m, st, st.new_edges[st.group_edges[(g.start + k).to_u64()].to_u64()], vert))
+            }
+            mv.disable_boundary_fix = mv.free.normalize() == 0.0
+        }
+    }
+    if mv.disable_boundary_fix {
+        return
+    }
+    let first = st.new_edges[st.group_edges[g.start.to_u64()].to_u64()]
+    let last = st.new_edges[st.group_edges[(g.start + g.len - 1).to_u64()].to_u64()]
+    let e0 = edge_away(m, st, first, vert)
+    let e1 = edge_away(m, st, last, vert)
+    // `nor` has no part in this direction after the fix.
+    let constraint = if s.boundary_mode == BOUNDARY_FLAT {
+        e0.cross(e1).normalized()
+    } else {
+        let n0 = e0.cross(side_normal(st, first.side0)).normalized()
+        let n1 = side_normal(st, last.side0).cross(e1).normalized()
+        n0.add(n1).normalized()
+    }
+    let d = constraint.dot(mv.free)
+    // Only allow the thickness to increase about 10 times.
+    if d.abs() > 0.1 {
+        mv.nor = mv.nor.sub(mv.free.scale(constraint.dot(mv.nor) / d))
+    }
+}
+
+/// How much to scale the offset, so that it is not too long for the edges.
+priv fn clamp_scale(s: Settings, st: State, g: Group, limit: f32) -> f32 needs { blender.libm.F32 } {
+    if s.do_angle_clamp && g.len <= 2 {
+        return 1.0
+    }
+    let min_length: f32 = 0.0
+    let angle: f32 = (0.5 * blender.mod_math.PI_F64).to_f32()
+    for k in 0..g.len {
+        let e = st.new_edges[st.group_edges[(g.start + k).to_u64()].to_u64()]
+        let length = st.edge_lengths[e.old_edge.to_u64()]
+        if e.angle < angle {
+        } else {
+            angle = e.angle
+        }
+        if length < min_length || k == 0 {
+            min_length = length
+        }
+    }
+    if s.do_angle_clamp {
+        let cos_ang = blender.libm.F32.cos(angle * 0.5)
+        if cos_ang > 0.0 {
+            let max_off = min_length * 0.5 / cos_ang
+            if max_off < limit * 0.5 {
+                return max_off / limit * 2.0
+            }
+        }
+    } else if min_length < limit {
+        return min_length / limit
+    }
+    1.0
+}
+
+@inline(always)
+priv fn group_weight(s: Settings, weight: f32) -> f32 { if s.defgrp_invert { 1.0 - weight } else { weight } }
+
+@inline(always)
+priv fn weight_factor(s: Settings, weight: f32) -> f32 { s.offset_fac_vg + weight * (1.0 - s.offset_fac_vg) }
+
+priv fn place_groups(s: Settings, m: Input, mut st: State) needs { blender.libm.F32 } {
+    let front = (s.offset_fac + 1.0) * 0.5 * s.offset
+    let back = front - s.offset * s.offset_fac
+    let o = Offsets {
+        front: clamp_nonzero(front, 1e-5),
+        back: clamp_nonzero(back, 1e-5),
+        clamp: s.offset.abs() * s.offset_clamp,
+    }
+
+    let face_weight: Vec<f32> = []
+    if s.do_flat_faces {
+        for face in 0..st.face_nors.len() {
+            let w: f32 = 1.0
+            for corner in m.face_offsets[face].to_u64()..m.face_offsets[face + 1].to_u64() {
+                w = blender.mod_math.min_ff(group_weight(s, m.weights[m.corner_verts[corner].to_u64()]), w)
+            }
+            face_weight.push(weight_factor(s, w))
+        }
+    }
+
+    let sides: Vec<u32> = []
+    let planes: Vec<Plane> = []
+    for v in 0..st.vert_groups.len() {
+        let vert = v.to_u32()
+        let range = st.vert_groups[v]
+        for at in range.start..range.start + range.len {
+            let g = st.groups[at.to_u64()]
+            if g.is_singularity {
+                st.groups[at.to_u64()].co = st.co[v]
+                continue
+            }
+            group_sides(st, g, mut sides)
+            let no_fix = s.boundary_mode == BOUNDARY_NONE || g.is_orig_closed || g.split != 0
+            let mv = if s.offset_mode == OFFSET_CONSTRAINTS {
+                move_constraints(s, st, o, face_weight, sides, g, no_fix, mut planes)
+            } else {
+                move_sum(s, m, st, o, face_weight, sides, g, vert, no_fix)
+            }
+            fix_boundary(s, m, st, g, vert, mut mv)
+
+            let scale: f32 = 1.0
+            if m.weights.len() > 0 && !s.do_flat_faces {
+                scale = weight_factor(s, group_weight(s, m.weights[v]))
+            }
+            if s.offset_clamp != 0.0 {
+                scale *= clamp_scale(s, st, g, o.clamp)
+            }
+            st.groups[at.to_u64()].co = mv.nor.scale(scale).add(st.co[v])
+        }
+    }
+}
+
+// The new mesh.
+
+priv struct Output {
+    positions: Vec<blender.mod_math.V3>
+    vert_src: Vec<i32>
+    vert_marks: Vec<u8>
+    edges: Vec<blender.mod_math.Edge>
+    edge_src: Vec<i32>
+    edge_original: Vec<u8>
+    bweights: Vec<f32>
+    creases: Vec<f32>
+    face_offsets: Vec<i32>
+    face_src: Vec<i32>
+    face_original: Vec<u8>
+    materials: Vec<i32>
+    corner_verts: Vec<i32>
+    corner_edges: Vec<i32>
+    corner_src: Vec<i32>
+    edge_index: u32
+    face_index: u32
+    loop_index: u32
+}
+
+@overflow(wrap)
+priv fn Output.corner(mut out: Output, src: i32, vert: i32, edge: u32) {
+    let at = out.loop_index.to_u64()
+    out.corner_src[at] = src
+    out.corner_verts[at] = vert
+    out.corner_edges[at] = edge.to_i32()
+    out.loop_index += 1
+}
+
+@overflow(wrap)
+priv fn Output.face(mut out: Output, src: u32, material: i32, original: u8) {
+    let at = out.face_index.to_u64()
+    out.face_src[at] = src.to_i32()
+    out.face_original[at] = original
+    out.face_offsets[at] = out.loop_index.to_i32()
+    out.materials[at] = material
+    out.face_index += 1
+}
+
+@inline(always)
+priv fn is_pair(e: blender.mod_math.Edge, a: i32, b: i32) -> bool { (e.a == a && e.b == b) || (e.a == b && e.b == a) }
+
+/// The new edges between two singularities, which can be the same for several original edges.
+@overflow(wrap)
+priv fn find_singular_edges(s: Settings, mut st: State) -> Vec<blender.mod_math.Edge> {
+    let found: Vec<blender.mod_math.Edge> = []
+    if !st.has_singularities {
+        return found
+    }
+    st.has_singularities = false
+    for i in 0..st.edge_data.len() {
+        let r = st.edge_data[i]
+        if !is_own_data(s, st, i, r) {
+            continue
+        }
+        for id in r.start..r.start + r.len {
+            let e = st.new_edges[id.to_u64()]
+            let g0 = st.groups[e.group0.to_u64()]
+            let g1 = st.groups[e.group1.to_u64()]
+            if !g0.is_singularity || !g1.is_singularity {
+                continue
+            }
+            let v0 = g0.new_vert.to_i32()
+            let v1 = g1.new_vert.to_i32()
+            let exists = false
+            for other in found {
+                if is_pair(other, v0, v1) {
+                    exists = true
+                    break
+                }
+            }
+            if exists {
+                st.edges_num -= 1
+            } else {
+                st.has_singularities = true
+                found.push(blender.mod_math.Edge { a: v0, b: v1 })
+                if st.faces_len[i] == 1 && s.do_rim {
+                    st.loops_num -= 2
+                    st.faces_num -= 1
+                }
+            }
+        }
+    }
+    found
+}
+
+/// True if the new edges were made for this edge, and are part of the mesh.
+@inline(always)
+priv fn is_own_data(s: Settings, st: State, i: u64, r: Range) -> bool {
+    r.start != NONE && (s.do_shell || st.faces_len[i] == 1) && st.new_edges[r.start.to_u64()].old_edge.to_u64() == i
+}
+
+@overflow(wrap)
+priv fn output_edges(s: Settings, m: Input, mut st: State, singular: Vec<blender.mod_math.Edge>, mut out: Output) {
+    let pi = blender.mod_math.PI_F64
+    let eps = blender.mod_math.FLT_EPSILON.to_f64()
+    let convex = blender.mod_math.clamp_f(s.bevel_convex, 0.0, 1.0)
+    let concave = blender.mod_math.clamp_f(s.bevel_convex, -1.0, 0.0)
+    out.edge_index += singular.len().to_u32()
+    for i in 0..st.edge_data.len() {
+        let r = st.edge_data[i]
+        if !is_own_data(s, st, i, r) {
+            continue
+        }
+        for id in r.start..r.start + r.len {
+            let e = st.new_edges[id.to_u64()]
+            if e.new_edge == NONE {
+                continue
+            }
+            let g0 = st.groups[e.group0.to_u64()]
+            let g1 = st.groups[e.group1.to_u64()]
+            let v0 = g0.new_vert.to_i32()
+            let v1 = g1.new_vert.to_i32()
+            let at = out.edge_index
+            if st.has_singularities && g0.is_singularity && g1.is_singularity {
+                for j in 0..singular.len() {
+                    if is_pair(singular[j], v0, v1) {
+                        at = j.to_u32()
+                        break
+                    }
+                }
+            } else {
+                out.edge_index += 1
+            }
+            let k = at.to_u64()
+            out.edge_src[k] = i.to_i32()
+            out.edge_original[k] = 1
+            out.edges[k] = blender.mod_math.Edge { a: v0, b: v1 }
+            if s.has_edge_crease {
+                out.creases[k] = if m.edge_crease.len() > 0 { m.edge_crease[i] } else { 0.0 }
+            }
+            if s.has_edge_bweight {
+                let w: f32 = if m.edge_bweight.len() > 0 { m.edge_bweight[i] } else { 0.0 }
+                if s.bevel_convex != 0.0 && e.side1 != NONE {
+                    let angle = e.angle.to_f64()
+                    let add: f32 = if angle > pi + eps { convex } else if angle < pi - eps { concave } else { 0.0 }
+                    w = blender.mod_math.clamp_f(w + add, 0.0, 1.0)
+                }
+                out.bweights[k] = w
+            }
+            st.new_edges[id.to_u64()].new_edge = at
+        }
+    }
+}
+
+/// The highest crease and bevel weight of the edges in a group, for the edge at its end.
+@derive(Copy)
+priv struct Weights {
+    crease: f32
+    bweight: f32
+}
+
+priv fn group_weights(s: Settings, m: Input, st: State, g: Group, out: Output) -> Weights {
+    let r = Weights { crease: 0.0, bweight: 0.0 }
+    let first = st.new_edges[st.group_edges[g.start.to_u64()].to_u64()].old_edge.to_u64()
+    let last = st.new_edges[st.group_edges[(g.start + g.len - 1).to_u64()].to_u64()].old_edge.to_u64()
+    let use_crease = s.has_edge_crease && m.edge_crease.len() > 0
+    if g.len == 2 {
+        if use_crease {
+            r.crease = blender.mod_math.min_ff(m.edge_crease[first], m.edge_crease[last])
+        }
+    } else {
+        for k in 1..g.len - 1 {
+            let e = st.new_edges[st.group_edges[(g.start + k).to_u64()].to_u64()]
+            if use_crease && m.edge_crease[e.old_edge.to_u64()] > r.crease {
+                r.crease = m.edge_crease[e.old_edge.to_u64()]
+            }
+            if s.has_edge_bweight && e.new_edge != NONE {
+                let w = out.bweights[e.new_edge.to_u64()]
+                if !(w < r.bweight) {
+                    r.bweight = w
+                }
+            }
+        }
+    }
+    let open_edge: f32 = if m.edge_bweight.len() > 0 { blender.mod_math.min_ff(m.edge_bweight[first], m.edge_bweight[last]) } else { 0.0 }
+    if open_edge > 0.0 {
+        r.bweight = blender.mod_math.min_ff(open_edge, r.bweight)
+    } else if s.bevel_convex < 0.0 {
+        r.bweight = 0.0
+    }
+    r
+}
+
+/// Adds an edge between two groups of a vertex.
+@overflow(wrap)
+priv fn output_open_edge(s: Settings, st: State, a: Group, b: Group, wa: Weights, wb: Weights, vert: Weights, mut out: Output) {
+    let at = out.edge_index.to_u64()
+    out.edge_src[at] = st.new_edges[st.group_edges[a.start.to_u64()].to_u64()].old_edge.to_i32()
+    out.edge_original[at] = 0
+    out.edges[at] = blender.mod_math.Edge { a: a.new_vert.to_i32(), b: b.new_vert.to_i32() }
+    if s.has_edge_crease {
+        out.creases[at] = blender.mod_math.max_ff(vert.crease, blender.mod_math.min_ff(wa.crease, wb.crease))
+    }
+    if s.has_edge_bweight {
+        out.bweights[at] = blender.mod_math.max_ff(vert.bweight, blender.mod_math.min_ff(wa.bweight, wb.bweight))
+    }
+    out.edge_index += 1
+}
+
+/// The face and material that most faces at the ends of the groups have.
+@derive(Copy)
+priv struct Consensus {
+    material: i32
+    face: u32
+}
+
+priv fn material_consensus(s: Settings, m: Input, st: State, ring: [u32]) -> Consensus {
+    let r = Consensus { material: 0, face: 0 }
+    let most: u32 = 0
+    for l in 0..s.mat_nrs {
+        let count: u32 = 0
+        let face: u32 = 0
+        for at in ring {
+            let g = st.groups[at.to_u64()]
+            let first = st.new_edges[st.group_edges[g.start.to_u64()].to_u64()].side0 / 2
+            if m.material(first) == l {
+                face = first
+                count += 1
+            }
+            let e = st.new_edges[st.group_edges[(g.start + g.len - 1).to_u64()].to_u64()]
+            let last = (if e.side1 != NONE { e.side1 } else { e.side0 }) / 2
+            if m.material(last) == l {
+                face = last
+                count += 1
+            }
+        }
+        if count > most {
+            r = Consensus { material: l, face }
+            most = count
+        }
+    }
+    r
+}
+
+/// Closes the hole at a vertex: edges between its open groups, and a face if there are 3 or more.
+@overflow(wrap)
+priv fn output_vert_holes(s: Settings, m: Input, mut st: State, v: u64, mut open: Vec<u32>, mut ring: Vec<u32>, mut out: Output) {
+    let range = st.vert_groups[v]
+    let vert = Weights {
+        crease: if m.vert_crease.len() > 0 { m.vert_crease[v] } else { 0.0 },
+        bweight: if m.vert_bweight.len() > 0 { m.vert_bweight[v] } else { 0.0 },
+    }
+    let none = Weights { crease: 0.0, bweight: 0.0 }
+    let first_w = none
+    let last_w = none
+    // The open groups with the same topology group.
+    ring.clear()
+    // All open groups of this vertex, and how many of those a face was made of. When a topology group
+    // is too small for a face, its groups are left for the next one, like in C++.
+    open.clear()
+    let used: u64 = 0
+    for at in range.start..range.start + range.len {
+        let g = st.groups[at.to_u64()]
+        if (s.do_rim && !g.is_orig_closed) || (s.do_shell && g.split != 0) {
+            let w = group_weights(s, m, st, g, out)
+            if ring.len() == 0 {
+                first_w = w
+            } else {
+                let last = ring[ring.len() - 1].to_u64()
+                st.groups[last].open_face_edge = out.edge_index
+                output_open_edge(s, st, st.groups[last], g, last_w, w, vert, mut out)
+            }
+            last_w = w
+            ring.push(at)
+            open.push(at)
+        }
+        if at + 1 < range.start + range.len && g.topo_group == st.groups[at.to_u64() + 1].topo_group {
+            continue
+        }
+        let j = ring.len().to_u32()
+        if j == 2 {
+            st.groups[ring[1].to_u64()].open_face_edge = out.edge_index - 1
+        }
+        if j > 2 {
+            let last = ring[ring.len() - 1].to_u64()
+            st.groups[last].open_face_edge = out.edge_index
+            output_open_edge(s, st, st.groups[last], st.groups[ring[0].to_u64()], last_w, first_w, vert, mut out)
+
+            let source = open.view_of()[used..used + j.to_u64()]
+            let most = material_consensus(s, m, st, source)
+            let material = most.material + (if g.is_orig_closed || !s.do_rim { 0 } else { s.mat_ofs_rim })
+            out.face(most.face, blender.mod_math.clamp_i(material, 0, s.mat_nrs - 1), 0)
+
+            for n in 0..j {
+                // The edges in the order they were added, or backwards.
+                let k = if s.do_flip { j - 1 - n } else { n }
+                let face = st.new_edges[st.group_edges[st.groups[source[k.to_u64()].to_u64()].start.to_u64()].to_u64()].side0 / 2
+                let src: i32 = 0
+                for corner in m.start(face)..m.start(face) + m.size(face) {
+                    if st.vm[m.corner_verts[corner.to_u64()].to_u64()].to_u64() == v {
+                        src = corner.to_i32()
+                        break
+                    }
+                }
+                let e = out.edge_index - j + k
+                let ends = out.edges[e.to_u64()]
+                out.corner(src, if s.do_flip { ends.b } else { ends.a }, e)
+            }
+            used += j.to_u64()
+        }
+        ring.clear()
+        first_w = none
+        last_w = none
+    }
+}
+
+/// One corner pair of a rim face: where the face goes from one side to the other at a vertex.
+/// `a` is the edge that is left and `b` the one that comes next.
+priv fn open_edge_between(st: State, ga: u32, gb: u32, b_vert: i32, out: Output) -> u32 {
+    let first = st.groups[ga.to_u64()].open_face_edge
+    let ends = out.edges[first.to_u64()]
+    if ends.a == b_vert || ends.b == b_vert { first } else { st.groups[gb.to_u64()].open_face_edge }
+}
+
+/// Fills the gap between both sides at every open edge.
+@overflow(wrap)
+priv fn output_rim(s: Settings, m: Input, st: State, mut out: Output) {
+    for i in 0..st.edge_data.len() {
+        let r = st.edge_data[i]
+        if st.faces_len[i] != 1 || r.start == NONE || st.new_edges[r.start.to_u64()].old_edge.to_u64() != i {
+            continue
+        }
+        let e1 = st.new_edges[r.start.to_u64()]
+        let e2 = st.new_edges[r.start.to_u64() + 1]
+        let singular1 = st.groups[e1.group0.to_u64()].is_singularity && st.groups[e2.group0.to_u64()].is_singularity
+        let singular2 = st.groups[e1.group1.to_u64()].is_singularity && st.groups[e2.group1.to_u64()].is_singularity
+        if singular1 && singular2 {
+            continue
+        }
+        let face = e1.side0 / 2
+        out.face(face, blender.mod_math.clamp_i(m.material(face) + s.mat_ofs_rim, 0, s.mat_nrs - 1), 1)
+
+        let loop1: i32 = -1
+        let loop2: i32 = -1
+        let old_v1 = st.vm[m.edges[i].a.to_u64()]
+        let old_v2 = st.vm[m.edges[i].b.to_u64()]
+        for corner in m.start(face)..m.start(face) + m.size(face) {
+            let v = st.vm[m.corner_verts[corner.to_u64()].to_u64()]
+            if v == old_v1 {
+                loop1 = corner.to_i32()
+            } else if v == old_v2 {
+                loop2 = corner.to_i32()
+            }
+        }
+        let first = out.loop_index
+        let ends1 = out.edges[e1.new_edge.to_u64()]
+        let ends2 = out.edges[e2.new_edge.to_u64()]
+        if !s.do_flip {
+            out.corner(loop1, ends1.a, e1.new_edge)
+            if !singular2 {
+                let e = open_edge_between(st, e1.group1, e2.group1, ends2.b, out)
+                out.corner(loop2, ends1.b, e)
+            }
+            out.corner(loop2, ends2.b, e2.new_edge)
+            if !singular1 {
+                let e = open_edge_between(st, e2.group0, e1.group0, ends1.a, out)
+                out.corner(loop1, ends2.a, e)
+            }
+        } else {
+            if !singular1 {
+                let e = open_edge_between(st, e1.group0, e2.group0, ends2.a, out)
+                out.corner(loop1, ends1.a, e)
+            }
+            out.corner(loop1, ends2.a, e2.new_edge)
+            if !singular2 {
+                let e = open_edge_between(st, e2.group1, e1.group1, ends1.b, out)
+                out.corner(loop2, ends2.b, e)
+            }
+            out.corner(loop2, ends1.b, e1.new_edge)
+        }
+        for k in first..out.loop_index {
+            let v = out.corner_verts[k.to_u64()].to_u64()
+            out.vert_marks[v] = out.vert_marks[v] | MARK_RIM
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Corner {
+    src: u32
+    vert: u32
+    edge: u32
+}
+
+/// Adds both sides of every face.
+@overflow(wrap)
+priv fn output_shell(s: Settings, m: Input, st: State, mut out: Output) {
+    let corners = m.corner_verts.len().to_u32()
+    let ring: Vec<Corner> = []
+    for side in 0..st.face_nors.len().to_u32() * 2 {
+        let face = side / 2
+        let reversed = is_reversed(side)
+        let start = m.start(face)
+        let links = start + (if reversed { corners } else { 0 })
+        let size = m.size(face)
+        while size > 0 {
+            let id = st.links[(links + size - 1).to_u64()]
+            if id != NONE && st.new_edges[id.to_u64()].new_edge != NONE {
+                break
+            }
+            size -= 1
+        }
+        if size == 0 {
+            continue
+        }
+        let prior = st.new_edges[st.links[(links + size - 1).to_u64()].to_u64()]
+        let last_vert = st.vm[m.corner_verts[(start + size - 1).to_u64()].to_u64()]
+        let prior_flip: u32 = if st.vm[m.edges[prior.old_edge.to_u64()].a.to_u64()] == last_vert { 1 } else { 0 }
+        let valid_edges: u32 = 0
+        ring.clear()
+        for j in 0..size {
+            let id = st.links[(links + j).to_u64()]
+            if id == NONE {
+                continue
+            }
+            let e = st.new_edges[id.to_u64()]
+            if e.new_edge == NONE {
+                continue
+            }
+            valid_edges += 1
+            let vert = st.vm[m.corner_verts[(start + j).to_u64()].to_u64()]
+            let flip: u32 = if st.vm[m.edges[e.old_edge.to_u64()].b.to_u64()] == vert { 1 } else { 0 }
+            let g1 = st.groups[group_of(e, flip).to_u64()]
+            let v1 = g1.new_vert
+            let v2 = st.groups[group_of(e, 1 - flip).to_u64()].new_vert
+            if ring.len() == 0 || ring[ring.len() - 1].vert != v1 {
+                let open = if reversed { st.groups[group_of(prior, prior_flip).to_u64()].open_face_edge } else { g1.open_face_edge }
+                ring.push(Corner { src: start + j, vert: v1, edge: open })
+            }
+            prior = e
+            prior_flip = 1 - flip
+            if j < size - 1 || ring[0].vert != v2 {
+                ring.push(Corner { src: start + (j + 1) % size, vert: v2, edge: e.new_edge })
+            } else {
+                ring[0].edge = e.new_edge
+            }
+        }
+        if ring.len() <= 2 || valid_edges <= 2 {
+            continue
+        }
+        let backwards = reversed != s.do_flip
+        let material = m.material(face) + (if backwards { s.mat_ofs } else { 0 })
+        out.face(face, blender.mod_math.clamp_i(material, 0, s.mat_nrs - 1), 1)
+        let n = ring.len()
+        for l in 0..n {
+            if backwards {
+                let c = ring[n - 1 - l]
+                out.vert_marks[c.vert.to_u64()] = out.vert_marks[c.vert.to_u64()] | MARK_SHELL
+                out.corner(c.src.to_i32(), c.vert.to_i32(), c.edge)
+            } else {
+                let c = ring[if l == 0 { n - 1 } else { l - 1 }]
+                out.corner(c.src.to_i32(), c.vert.to_i32(), ring[l].edge)
+            }
+        }
+    }
+}
+
+priv fn solidify(s: Settings, m: Input, face_normals: [blender.mod_math.V3], sort: u64, done: u64, userdata: u64) needs { blender.libm.F32, Host } {
+    let verts = m.positions.len()
+    let edges = m.edges.len()
+    let nowhere = Range { start: NONE, len: 0 }
+    let st = State {
+        vm: Vec.with_capacity(verts),
+        co: m.positions.to_vec(),
+        face_nors: face_normals.to_vec(),
+        null_faces: Vec.filled(face_normals.len(), false),
+        faces_len: Vec.filled(edges, 0),
+        edge_lengths: Vec.filled(edges, 0.0),
+        edge_ref: Vec.filled(edges, NONE),
+        refs: Vec.with_capacity(edges),
+        ref_faces: [],
+        ref_reversed: [],
+        vert_adj: Vec.filled(verts, nowhere),
+        adj_edges: Vec.with_capacity(edges * 2),
+        new_edges: Vec.with_capacity(edges * 2),
+        edge_data: Vec.filled(edges, nowhere),
+        links: Vec.filled(m.corner_verts.len() * 2, NONE),
+        groups: Vec.with_capacity(verts * 2),
+        group_edges: Vec.with_capacity(edges * 4),
+        vert_groups: Vec.filled(verts, Range { start: 0, len: 0 }),
+        verts_num: 0,
+        edges_num: 0,
+        faces_num: 0,
+        loops_num: 0,
+        has_singularities: false,
+    }
+    for v in 0..verts {
+        st.vm.push(v.to_u32())
+    }
+    prepare_faces(s, m, mut st)
+    link_faces(m, mut st)
+    let adj_len = merge_verts(s, m, mut st)
+    link_verts(s, m, adj_len, mut st)
+    remove_doubles(s, m, mut st)
+    make_edges(s, m, mut st, sort)
+    make_groups(s, m, mut st)
+    place_groups(s, m, mut st)
+    let singular = find_singular_edges(s, mut st)
+
+    let new_verts = st.verts_num.to_u64()
+    let new_edges = st.edges_num.to_u64()
+    let new_faces = st.faces_num.to_u64()
+    let new_loops = st.loops_num.to_u64()
+    let out = Output {
+        positions: Vec.filled(new_verts, blender.mod_math.ZERO),
+        vert_src: Vec.filled(new_verts, -1),
+        vert_marks: Vec.filled(new_verts, 0),
+        edges: Vec.filled(new_edges, blender.mod_math.Edge { a: 0, b: 0 }),
+        edge_src: Vec.filled(new_edges, -1),
+        edge_original: Vec.filled(new_edges, 1),
+        bweights: Vec.filled(if s.has_edge_bweight { new_edges } else { 0 }, 0.0),
+        creases: Vec.filled(if s.has_edge_crease { new_edges } else { 0 }, 0.0),
+        face_offsets: Vec.filled(new_faces, st.loops_num.to_i32()),
+        face_src: Vec.filled(new_faces, -1),
+        face_original: Vec.filled(new_faces, 1),
+        materials: Vec.filled(new_faces, 0),
+        corner_verts: Vec.filled(new_loops, 0),
+        corner_edges: Vec.filled(new_loops, 0),
+        corner_src: Vec.filled(new_loops, -1),
+        edge_index: 0,
+        face_index: 0,
+        loop_index: 0,
+    }
+    for v in 0..verts {
+        let range = st.vert_groups[v]
+        for at in range.start..range.start + range.len {
+            let g = st.groups[at.to_u64()]
+            if g.new_vert != NONE {
+                out.vert_src[g.new_vert.to_u64()] = v.to_i32()
+                out.positions[g.new_vert.to_u64()] = g.co
+            }
+        }
+    }
+    output_edges(s, m, mut st, singular, mut out)
+    let open: Vec<u32> = []
+    let ring: Vec<u32> = []
+    for v in 0..verts {
+        output_vert_holes(s, m, mut st, v, mut open, mut ring, mut out)
+    }
+    if s.do_rim {
+        output_rim(s, m, st, mut out)
+    }
+    if s.do_shell {
+        output_shell(s, m, st, mut out)
+    }
+
+    let counts = Counts {
+        edges: st.edges_num,
+        faces: st.faces_num,
+        loops: st.loops_num,
+        made_edges: out.edge_index,
+        made_faces: out.face_index,
+        made_loops: out.loop_index,
+    }
+    Host.done(
+        done,
+        userdata,
+        counts,
+        out.positions,
+        out.vert_src,
+        out.vert_marks,
+        out.edges,
+        out.edge_src,
+        out.edge_original,
+        out.bweights,
+        out.creases,
+        out.face_offsets,
+        out.face_src,
+        out.face_original,
+        out.materials,
+        out.corner_verts,
+        out.corner_edges,
+        out.corner_src
+    )
+}
+
+/// Calls `done` with the mesh.
+@export("bld_solidify_nonmanifold_run")
+pub fn export_run(
+    s: Settings,
+    positions: [blender.mod_math.V3],
+    edges: [blender.mod_math.Edge],
+    face_offsets: [i32],
+    corner_verts: [i32],
+    corner_edges: [i32],
+    face_normals: [blender.mod_math.V3],
+    weights: [f32],
+    vert_bweight: [f32],
+    edge_bweight: [f32],
+    vert_crease: [f32],
+    edge_crease: [f32],
+    materials: [i32],
+    sort: u64,
+    done: u64,
+    userdata: u64
+) {
+    let m = Input {
+        positions,
+        edges,
+        face_offsets,
+        corner_verts,
+        corner_edges,
+        weights,
+        vert_bweight,
+        edge_bweight,
+        vert_crease,
+        edge_crease,
+        materials,
+    }
+    provide { std.Unsafe } {
+        provide { blender.libm.F32, Host } { solidify(s, m, face_normals, sort, done, userdata) }
+    }
+}

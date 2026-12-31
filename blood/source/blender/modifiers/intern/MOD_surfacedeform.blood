@@ -1,0 +1,981 @@
+// SPDX-FileCopyrightText: 2017 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/modifiers/intern/MOD_surfacedeform.cc@3b7a2ad7055c9e7380e6df8824e5aec09220d107
+// port-uses: source/blender/blenlib/intern/math_geom.cc@18e763eadcaa9fb8e9cdccab7c145f61647707d0
+// port-uses: source/blender/makesdna/DNA_modifier_types.h@d97b2a2b7bd5a0ab84f6529bd580ce2687602295
+// port-uses: source/blender/blenlib/intern/math_vector.cc@e9e556092168708ac542509aa097be61785fc2a5
+
+// Binding finds the target faces around each vertex, and how much each one counts. Deforming puts
+// the vertex back at the same place relative to those faces.
+//
+// The C++ side finds the nearest target face, owns the bind data, and splits the vertices over
+// threads.
+
+namespace blender.surface_deform
+
+const SUCCESS: i32 = 1
+const GENERIC_ERR: i32 = 0
+const NONMANY_ERR: i32 = -2
+const CONCAVE_ERR: i32 = -3
+const OVERLAP_ERR: i32 = -4
+
+const MODE_CORNER_TRIS: i32 = 0
+const MODE_NGONS: i32 = 1
+const MODE_CENTROID: i32 = 2
+
+/// Which part of a weight is infinite.
+const INFINITE_ANGULAR: i32 = 1
+const INFINITE_DIST_PROJ: i32 = 2
+const INFINITE_DIST: i32 = 4
+
+const NONE: u32 = 0xffff_ffff
+
+const HALF_PI: f64 = 1.57079632679489661923
+
+/// The two edges that a vertex slot belongs to: slot `i` is for edge `i / 2`.
+/// `first` and `next` link the slots of a vertex.
+@derive(Copy)
+priv struct Target {
+    positions: [blender.mod_math.V3]
+    edges: [blender.mod_math.Edge]
+    face_offsets: [i32]
+    corner_verts: [i32]
+    corner_edges: [i32]
+    first: [u32]
+    next: [u32]
+    /// Twice the number of faces at each vertex.
+    face_counts: [u32]
+    edge_faces: [EdgeFaces]
+}
+
+/// The faces of an edge. The second is `NONE` if there is only one.
+@repr(C)
+@derive(Copy)
+pub struct EdgeFaces {
+    pub a: u32
+    pub b: u32
+    pub num: u32
+}
+
+/// How a vertex is bound to one face. The indices and weights are in separate arrays, in the
+/// same order as the binds.
+@repr(C)
+@derive(Copy)
+pub struct Bind {
+    pub mode: i32
+    pub verts_num: u32
+    pub weights_num: u32
+    pub normal_dist: f32
+    pub influence: f32
+}
+
+pub extern service Host {
+    /// Gets the binds of a range of vertices. `counts` is the number of binds for each.
+    @indirect
+    fn bound(fp: u64, userdata: u64, counts: [u32], binds: [Bind], verts: [u32], weights: [f32])
+}
+
+/// Links edges to faces and vertices to edges.
+pub fn build_adjacency(
+    edges: [blender.mod_math.Edge],
+    face_offsets: [i32],
+    corner_edges: [i32],
+    mut first: [u32],
+    mut next: [u32],
+    mut face_counts: [u32],
+    mut edge_faces: [EdgeFaces]
+) -> i32 {
+    for i in 0..edge_faces.len() {
+        edge_faces[i] = EdgeFaces { a: NONE, b: NONE, num: 0 }
+    }
+    for face in 1..face_offsets.len() {
+        for corner in face_offsets[face - 1].to_u64()..face_offsets[face].to_u64() {
+            let e = corner_edges[corner].to_u64()
+            let faces = edge_faces[e]
+            if faces.num == 0 {
+                faces.a = face.to_u32() - 1
+            } else if faces.num == 1 {
+                faces.b = face.to_u32() - 1
+            } else {
+                return NONMANY_ERR
+            }
+            faces.num += 1
+            edge_faces[e] = faces
+        }
+    }
+    for i in 0..first.len() {
+        first[i] = NONE
+        face_counts[i] = 0
+    }
+    for i in 0..edges.len() {
+        for end in 0u64..2 {
+            let v = (if end == 0 { edges[i].a } else { edges[i].b }).to_u64()
+            next[i * 2 + end] = first[v]
+            first[v] = (i * 2 + end).to_u32()
+            face_counts[v] += edge_faces[i].num
+        }
+    }
+    SUCCESS
+}
+
+/// The relation between a point and one target face around the nearest vertex.
+@derive(Copy)
+priv struct Poly {
+    index: u32
+    start: u64
+    size: u64
+    /// Where the coordinates are in `Work.co` and `Work.co2`.
+    first: u64
+    point: blender.mod_math.V2
+    weight_angular: f32
+    weight_dist_proj: f32
+    weight_dist: f32
+    weight: f32
+    /// Distances from the centroid to edges flanking the corner vertex, used to penalize small or
+    /// long and narrow faces in favor of bigger and more square ones.
+    scales: [f32; 2]
+    /// Distance weight from the corner vertex to the chord line, used to penalize cases with the
+    /// three consecutive vertices being nearly in line.
+    scale_mid: f32
+    centroid: blender.mod_math.V3
+    normal: blender.mod_math.V3
+    /// Angle between the vectors from the centroid to the middle of both edges.
+    edgemid_angle: f32
+    /// Angles between the vector to the point and those vectors, not negative.
+    point_edgemid_angles: [f32; 2]
+    /// Angles between the vector to the corner and those vectors.
+    corner_edgemid_angles: [f32; 2]
+    /// Weight of the bind mode with the corner and two adjacent vertices, versus the one with the
+    /// centroid and the dominant edge.
+    dominant_angle_weight: f32
+    dominant_edge: u64
+    edge_inds: [i32; 2]
+    edge_vert_inds: [u64; 2]
+    /// The point is inside the face.
+    inside: bool
+}
+
+/// Reused for every vertex.
+priv struct Work {
+    polys: Vec<Poly>
+    co: Vec<blender.mod_math.V3>
+    /// The same, flattened.
+    co2: Vec<blender.mod_math.V2>
+    infinite: i32
+}
+
+/// The same as `T interpolate(a, b, t)`.
+@inline(always)
+priv fn mix(a: f32, b: f32, t: f32) -> f32 { a * (1.0 - t) + b * t }
+
+/// `closest_to_line_segment_v3`, as squared distance.
+priv fn dist_squared_to_segment(p: blender.mod_math.V3, a: blender.mod_math.V3, b: blender.mod_math.V3) -> f32 {
+    let f = blender.mod_math.line_factor(p, a, b)
+    let closest = if f <= 0.0 { a } else if f >= 1.0 { b } else { a.madd(b.sub(a), f) }
+    p.sub(closest).len_squared()
+}
+
+/// `closest_to_line_v2`
+priv fn line_factor2(p: blender.mod_math.V2, a: blender.mod_math.V2, b: blender.mod_math.V2) -> f32 {
+    let u = b.sub(a)
+    let d = u.dot(u)
+    if d == 0.0 { 0.0 } else { u.dot(p.sub(a)) / d }
+}
+
+priv fn dist_to_line2(p: blender.mod_math.V2, a: blender.mod_math.V2, b: blender.mod_math.V2) -> f32 {
+    p.sub(a.add(b.sub(a).scale(line_factor2(p, a, b)))).length()
+}
+
+/// The vertex of the nearest face that is closest, on the closest edge.
+priv fn nearest_vert(t: Target, face: u64, p: blender.mod_math.V3) -> i32 {
+    let best = blender.mod_math.FLT_MAX
+    let index: u64 = 0
+    for corner in t.face_offsets[face].to_u64()..t.face_offsets[face + 1].to_u64() {
+        let e = t.corner_edges[corner].to_u64()
+        let dist = dist_squared_to_segment(p, t.positions[t.edges[e].a.to_u64()], t.positions[t.edges[e].b.to_u64()])
+        if dist < best {
+            best = dist
+            index = e
+        }
+    }
+    let e = t.edges[index]
+    if t.positions[e.a.to_u64()].sub(p).len_squared() < t.positions[e.b.to_u64()].sub(p).len_squared() { e.a } else { e.b }
+}
+
+/// `is_poly_convex_v2`
+priv fn is_convex(co: [blender.mod_math.V2]) -> bool {
+    let n = co.len()
+    let prev = co[n - 1]
+    let dir_prev = co[n - 2].sub(prev)
+    let positive = false
+    let negative = false
+    for c in co {
+        let dir = prev.sub(c)
+        let cross = dir_prev.x * dir.y - dir_prev.y * dir.x
+        if cross < 0.0 {
+            negative = true
+        } else if cross > 0.0 {
+            positive = true
+        }
+        if negative && positive {
+            return false
+        }
+        dir_prev = dir
+        prev = c
+    }
+    true
+}
+
+priv fn check_poly(co: [blender.mod_math.V2]) -> i32 {
+    let eps = blender.mod_math.FLT_EPSILON
+    if !is_convex(co) {
+        return CONCAVE_ERR
+    }
+    let n = co.len()
+    let prev_prev = co[n - 2]
+    let prev = co[n - 1]
+    let prev_dir = prev.sub(prev_prev).normalized()
+    for c in co {
+        let dir = c.sub(prev)
+        // Check overlap between directly adjacent vertices.
+        if dir.normalize() < eps {
+            return OVERLAP_ERR
+        }
+        // Check overlap between vertices skipping one.
+        let skip = c.sub(prev_prev)
+        if skip.dot(skip) < eps * eps {
+            return OVERLAP_ERR
+        }
+        // Check for adjacent parallel edges.
+        if 1.0 - prev_dir.dot(dir) < eps {
+            return CONCAVE_ERR
+        }
+        prev_prev = prev
+        prev = c
+        prev_dir = dir
+    }
+    SUCCESS
+}
+
+/// `isect_point_poly_v2`
+priv fn is_inside(p: blender.mod_math.V2, co: [blender.mod_math.V2]) -> bool {
+    let r = false
+    let b = co[co.len() - 1]
+    for a in co {
+        if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x {
+            r = !r
+        }
+        b = a
+    }
+    r
+}
+
+/// `angle_normalized_v2v2`
+priv fn angle2(a: blender.mod_math.V2, b: blender.mod_math.V2) -> f32 needs { blender.libm.F32 } {
+    if a.dot(b) >= 0.0 {
+        return 2.0 * blender.mod_math.safe_asin(a.sub(b).length() / 2.0)
+    }
+    let neg = blender.mod_math.V2 { x: -b.x, y: -b.y }
+    blender.mod_math.PI - 2.0 * blender.mod_math.safe_asin(a.sub(neg).length() / 2.0)
+}
+
+/// `angle_signed_v2v2`
+priv fn signed_angle(a: blender.mod_math.V2, b: blender.mod_math.V2) -> f32 needs { blender.libm.F32 } {
+    blender.libm.F32.atan2(a.y * b.x - a.x * b.y, a.dot(b))
+}
+
+@inline(always)
+priv fn sign(v: f32) -> f32 { if v < 0.0 { -1.0 } else { 1.0 } }
+
+@inline(always)
+priv fn quarter_sin(v: f32) -> f32 needs { blender.libm.F32 } { blender.libm.F32.sin((v.to_f64() * HALF_PI).to_f32()) }
+
+/// Measures one face. Returns an error if it is not usable.
+priv fn measure_poly(t: Target, face: u32, nearest: i32, co: blender.mod_math.V3, mut w: Work) -> i32 needs { blender.libm.F32 } {
+    let eps = blender.mod_math.FLT_EPSILON
+    let start = t.face_offsets[face.to_u64()].to_u64()
+    let size = t.face_offsets[face.to_u64() + 1].to_u64() - start
+    let first = w.co.len()
+    let corner: u64 = 0
+    let edge_inds: [i32; 2] = [0, 0]
+    let edge_vert_inds: [u64; 2] = [0, 0]
+    for j in 0..size {
+        let v = t.corner_verts[start + j]
+        w.co.push(t.positions[v.to_u64()])
+        if v == nearest {
+            corner = j
+            edge_vert_inds[0] = if j == 0 { size - 1 } else { j - 1 }
+            edge_vert_inds[1] = if j == size - 1 { 0 } else { j + 1 }
+            edge_inds[0] = t.corner_edges[start + edge_vert_inds[0]]
+            edge_inds[1] = t.corner_edges[start + j]
+        }
+    }
+    let verts = w.co.view_of()[first..]
+    let centroid = blender.mod_math.center_poly(verts)
+    let normal = blender.mod_math.normal_poly(verts)
+
+    // Turn the face to look up, and drop the height.
+    let up = blender.mod_math.V3 { x: 0.0, y: 0.0, z: 1.0 }
+    let angle = blender.mod_math.angle_normalized(normal, up)
+    let axis = normal.cross(up).normalized()
+    let turned = blender.mod_math.rotate_normalized(co, axis, angle)
+    let point = blender.mod_math.V2 { x: turned.x, y: turned.y }
+    let centroid2 = blender.mod_math.V2 { x: 0.0, y: 0.0 }
+    let f = 1.0 / size.to_f32()
+    for j in 0..size {
+        let r = blender.mod_math.rotate_normalized(w.co[first + j], axis, angle)
+        let flat = blender.mod_math.V2 { x: r.x, y: r.y }
+        w.co2.push(flat)
+        centroid2 = blender.mod_math.V2 { x: centroid2.x + flat.x * f, y: centroid2.y + flat.y * f }
+    }
+    let flat = w.co2.view_of()[first..]
+    let status = check_poly(flat)
+    if status != SUCCESS {
+        return status
+    }
+
+    let p = Poly {
+        index: face,
+        start,
+        size,
+        first,
+        point,
+        weight_angular: 1.0,
+        weight_dist_proj: centroid2.sub(point).length(),
+        weight_dist: centroid.sub(co).length(),
+        weight: 0.0,
+        scales: [0.0, 0.0],
+        scale_mid: 0.0,
+        centroid,
+        normal,
+        edgemid_angle: 0.0,
+        point_edgemid_angles: [0.0, 0.0],
+        corner_edgemid_angles: [0.0, 0.0],
+        dominant_angle_weight: 0.0,
+        dominant_edge: 0,
+        edge_inds,
+        edge_vert_inds,
+        inside: is_inside(point, flat),
+    }
+
+    let vert0 = flat[edge_vert_inds[0]]
+    let vert1 = flat[edge_vert_inds[1]]
+    let corner2 = flat[corner]
+    // From the centroid to the middle of both edges.
+    let mid0 = vert0.mid(corner2).sub(centroid2).normalized()
+    let mid1 = vert1.mid(corner2).sub(centroid2).normalized()
+    p.scales = [dist_to_line2(centroid2, vert0, corner2), dist_to_line2(centroid2, vert1, corner2)]
+    p.edgemid_angle = angle2(mid0, mid1)
+
+    // The angles are signed in order to correctly clamp `point_edgemid_angles` later.
+    let to_corner = corner2.sub(centroid2).normalized()
+    let corner_angle0 = signed_angle(to_corner, mid0)
+    let corner_angle1 = signed_angle(to_corner, mid1)
+    p.corner_edgemid_angles = [corner_angle0.abs(), corner_angle1.abs()]
+
+    // Verify that the face isn't somehow degenerate despite having passed `check_poly`.
+    if p.scales[0] < eps || p.scales[1] < eps || p.edgemid_angle < eps || p.corner_edgemid_angles[0] < eps || p.corner_edgemid_angles[1] < eps {
+        return GENERIC_ERR
+    }
+
+    if p.weight_dist < eps {
+        w.infinite = w.infinite | INFINITE_DIST_PROJ | INFINITE_DIST
+    } else if p.weight_dist_proj < eps {
+        w.infinite = w.infinite | INFINITE_DIST_PROJ
+    } else {
+        let to_point = point.sub(centroid2).normalized()
+        let angle0 = signed_angle(to_point, mid0) * sign(corner_angle0)
+        let angle1 = signed_angle(to_point, mid1) * sign(corner_angle1)
+        if angle0 <= 0.0 && angle1 <= 0.0 {
+            // If the point is outside the corner formed by the edge mid vectors, choose to clamp the
+            // closest side and flip the other.
+            if angle0 < angle1 {
+                angle0 = p.edgemid_angle - angle1
+            } else {
+                angle1 = p.edgemid_angle - angle0
+            }
+        }
+        p.point_edgemid_angles = [blender.mod_math.max_ff(0.0, angle0), blender.mod_math.max_ff(0.0, angle1)]
+
+        // The distance from the corner to the chord, scaled by `sqrt(2)` to preserve the old values
+        // in case of a square grid. This doesn't use the centroid because the corner triangle only
+        // uses these three vertices.
+        let area = (0.5 * ((vert0.x - corner2.x) * (corner2.y - vert1.y) + (vert0.y - corner2.y) * (vert1.x - corner2.x))).abs()
+        let two: f32 = 2.0
+        p.scale_mid = area / vert0.sub(vert1).length() * two.sqrt()
+        if p.inside {
+            // When inside, interpolate to centroid-based scale close to the center.
+            let min_dist = blender.mod_math.min_ff(p.scales[0], p.scales[1])
+            p.scale_mid = mix(
+                (p.scales[0] + p.scales[1]) / 2.0,
+                p.scale_mid,
+                blender.mod_math.min_ff(p.weight_dist_proj / min_dist, 1.0)
+            )
+        }
+        if p.scale_mid < eps || p.point_edgemid_angles[0] + p.point_edgemid_angles[1] < eps {
+            return GENERIC_ERR
+        }
+    }
+    w.polys.push(p)
+    SUCCESS
+}
+
+priv fn angular_weight(p: Poly, edge: i32) -> f32 needs { blender.libm.F32 } {
+    let side: u64 = if p.edge_inds[0] == edge { 0 } else { 1 }
+    quarter_sin(blender.mod_math.min_ff(p.point_edgemid_angles[side] / p.edgemid_angle, 1.0))
+}
+
+/// Faces on both sides of an edge share its angular weight.
+priv fn weigh_angles(t: Target, nearest: i32, mut polys: Vec<Poly>) needs { blender.libm.F32 } {
+    let slot = t.first[nearest.to_u64()]
+    while slot != NONE {
+        let e = slot / 2
+        let faces = t.edge_faces[e.to_u64()]
+        slot = t.next[slot.to_u64()]
+        let found: [u64; 2] = [0, 0]
+        let j: u64 = 0
+        for i in 0..polys.len() {
+            if j < faces.num.to_u64() && (polys[i].index == faces.a || polys[i].index == faces.b) {
+                found[j] = i
+                j += 1
+            }
+        }
+        if faces.num == 1 {
+            let a = angular_weight(polys[found[0]], e.to_i32())
+            polys[found[0]].weight_angular *= a * a
+        } else if faces.num == 2 {
+            let a = angular_weight(polys[found[0]], e.to_i32())
+            let b = angular_weight(polys[found[1]], e.to_i32())
+            polys[found[0]].weight_angular *= a * b
+            polys[found[1]].weight_angular *= a * b
+        }
+    }
+}
+
+/// Scales the distances by the size of the face, and applies falloff. Returns false for invalid
+/// weights.
+priv fn scale_weights(falloff: f32, avg_dist: f32, mut p: Poly, mut infinite: i32) -> bool needs { blender.libm.F32 } {
+    let eps = blender.mod_math.FLT_EPSILON
+    let w0 = p.point_edgemid_angles[0] / p.corner_edgemid_angles[0]
+    let w1 = p.point_edgemid_angles[1] / p.corner_edgemid_angles[1]
+    if w0.is_nan() || w1.is_nan() {
+        return false
+    }
+    // Find which edge the point is closer to.
+    let edge: u64 = if w0 < w1 { 0 } else { 1 }
+    let other = 1 - edge
+    p.dominant_edge = edge
+    p.dominant_angle_weight = if w0 < w1 { w0 } else { w1 }
+    // Check for invalid weights just in case computations fail.
+    if p.dominant_angle_weight < 0.0 || p.dominant_angle_weight > 1.0 {
+        return false
+    }
+    p.dominant_angle_weight = quarter_sin(p.dominant_angle_weight)
+
+    // Compute quadratic angular scale interpolation weight.
+    let angle_a = p.point_edgemid_angles[edge]
+    let angle_b = p.point_edgemid_angles[other]
+    // Clamp so skinny faces with near zero `edgemid_angle` won't cause numeric problems. See #81988.
+    let f = angle_a / blender.mod_math.max_ff(angle_a, p.edgemid_angle)
+    f /= f + angle_b / blender.mod_math.max_ff(angle_b, p.edgemid_angle)
+    let sqr = f * f
+    let inv_sqr = 1.0 - f
+    inv_sqr *= inv_sqr
+    f = sqr / (sqr + inv_sqr)
+
+    let scale = mix(mix(p.scales[edge], p.scales[other], f), p.scale_mid, p.dominant_angle_weight)
+    p.weight_dist_proj = blender.libm.F32.pow(p.weight_dist_proj / scale, falloff)
+    p.weight_dist = blender.libm.F32.pow(p.weight_dist / avg_dist, falloff)
+
+    // Check for infinite weights again, now that all scalings and interpolations are done.
+    if p.weight_dist < eps {
+        infinite = infinite | INFINITE_DIST_PROJ | INFINITE_DIST
+    } else if p.weight_dist_proj < eps {
+        infinite = infinite | INFINITE_DIST_PROJ
+    } else if p.weight_angular < eps {
+        infinite = infinite | INFINITE_ANGULAR
+    }
+    true
+}
+
+@inline(always)
+priv fn poly_weight(p: Poly, infinite: i32) -> f32 {
+    let eps = blender.mod_math.FLT_EPSILON
+    if infinite & INFINITE_DIST != 0 {
+        if p.weight_dist < eps { 1.0 } else { 0.0 }
+    } else if infinite & INFINITE_DIST_PROJ != 0 {
+        if p.weight_dist_proj < eps { 1.0 / p.weight_dist } else { 0.0 }
+    } else if infinite & INFINITE_ANGULAR != 0 {
+        if p.weight_angular < eps { 1.0 / p.weight_dist_proj / p.weight_dist } else { 0.0 }
+    } else {
+        1.0 / p.weight_angular / p.weight_dist_proj / p.weight_dist
+    }
+}
+
+/// Measures all faces around the vertex that is nearest to `co`, and gets their weights.
+priv fn weigh_polys(t: Target, falloff: f32, nearest_face: u64, co: blender.mod_math.V3, mut w: Work) -> i32 needs { blender.libm.F32 } {
+    w.polys.clear()
+    w.co.clear()
+    w.co2.clear()
+    w.infinite = 0
+    let nearest = nearest_vert(t, nearest_face, co)
+    let faces_num = t.face_counts[nearest.to_u64()] / 2
+    let slot = t.first[nearest.to_u64()]
+    let avg_dist: f32 = 0.0
+    while slot != NONE {
+        let faces = t.edge_faces[(slot / 2).to_u64()]
+        slot = t.next[slot.to_u64()]
+        for i in 0..faces.num {
+            let face = if i == 0 { faces.a } else { faces.b }
+            let known = false
+            for p in w.polys {
+                if p.index == face {
+                    known = true
+                    break
+                }
+            }
+            if known {
+                continue
+            }
+            let status = measure_poly(t, face, nearest, co, mut w)
+            if status != SUCCESS {
+                return status
+            }
+            avg_dist += w.polys[w.polys.len() - 1].weight_dist
+        }
+    }
+    avg_dist /= faces_num.to_f32()
+
+    // Scale all weights if no infinite weight is found, only the distance if the projected distance
+    // is infinite, and nothing if both are.
+    if w.infinite == 0 {
+        weigh_angles(t, nearest, mut w.polys)
+        let infinite: i32 = 0
+        for i in 0..w.polys.len() {
+            if !scale_weights(falloff, avg_dist, mut w.polys[i], mut infinite) {
+                return GENERIC_ERR
+            }
+        }
+        w.infinite = infinite
+    } else if w.infinite & INFINITE_DIST == 0 {
+        for i in 0..w.polys.len() {
+            let d = blender.libm.F32.pow(w.polys[i].weight_dist / avg_dist, falloff)
+            w.polys[i].weight_dist = d
+            if d < blender.mod_math.FLT_EPSILON {
+                w.infinite = w.infinite | INFINITE_DIST
+            }
+        }
+    }
+
+    let total: f32 = 0.0
+    for i in 0..w.polys.len() {
+        let p = w.polys[i]
+        // Apply after other kinds of scaling so the faces corner angle is always scaled in a uniform
+        // way, preventing heavily sub-divided triangle fans from having a lop-sided influence on the
+        // weighting. See #81988.
+        let weight = (poly_weight(p, w.infinite).to_f64() * (p.edgemid_angle.to_f64() / blender.mod_math.PI_F64)).to_f32()
+        w.polys[i].weight = weight
+        total += weight
+    }
+    for i in 0..w.polys.len() {
+        w.polys[i].weight /= total
+    }
+    SUCCESS
+}
+
+// Interpolation weights.
+
+@derive(Copy)
+priv struct Direction {
+    x: f64
+    y: f64
+    len: f64
+}
+
+@inline(always)
+priv fn direction(a: blender.mod_math.V2, b: blender.mod_math.V2) -> Direction {
+    let x = a.x.to_f64() - b.x.to_f64()
+    let y = a.y.to_f64() - b.y.to_f64()
+    Direction { x, y, len: (x * x + y * y).sqrt() }
+}
+
+/// `mean_value_half_tan_v2_db`
+@inline(always)
+priv fn half_tan(a: Direction, b: Direction) -> f64 {
+    let area = a.x * b.y - a.y * b.x
+    if area == 0.0 {
+        return 0.0
+    }
+    let r = (a.len * b.len - (a.x * b.x + a.y * b.y)) / area
+    if r.is_finite() { r } else { 0.0 }
+}
+
+/// `interp_weights_poly_v2`. Adds the weights to `out`.
+priv fn poly_weights(co: [blender.mod_math.V2], p: blender.mod_math.V2, mut out: Vec<f32>) {
+    let n = co.len()
+    let first = out.len()
+    let max_value: f32 = 0.0
+    for c in co {
+        max_value = blender.mod_math.max_ff(max_value, (c.x - p.x).abs())
+        max_value = blender.mod_math.max_ff(max_value, (c.y - p.y).abs())
+        out.push(0.0)
+    }
+    // Derived by empirically testing different values.
+    let eps = 16.0 * blender.mod_math.FLT_EPSILON * max_value
+    let eps_sq = eps * eps
+
+    let total: f32 = 0.0
+    let curr = n - 1
+    let next: u64 = 0
+    let d_next = direction(co[curr], p)
+    let ht_prev = half_tan(direction(co[n - 2], p), d_next)
+    while next < n {
+        // This does not operate well if the vertex is close to borders of the face. In that case, do
+        // simple linear interpolation between the two edge vertices.
+        let on_point = d_next.len < eps.to_f64()
+        let on_edge = false
+        let f: f32 = 0.0
+        if !on_point {
+            f = line_factor2(p, co[curr], co[next])
+            let closest = if f <= 0.0 {
+                co[curr]
+            } else if f >= 1.0 {
+                co[next]
+            } else {
+                co[curr].add(co[next].sub(co[curr]).scale(f))
+            }
+            let d = p.sub(closest)
+            on_edge = d.dot(d) < eps_sq
+        }
+        if on_point || on_edge {
+            for i in 0..n {
+                out[first + i] = 0.0
+            }
+            if on_point {
+                out[first + curr] = 1.0
+            } else {
+                // `line_point_factor_v2`
+                let dir = co[next].sub(co[curr])
+                let len_sq = dir.dot(dir)
+                f = if len_sq > 0.0 { dir.dot(p.sub(co[curr])) / len_sq } else { 0.0 }
+                f = if f < 0.0 { 0.0 } else if f > 1.0 { 1.0 } else { f }
+                out[first + curr] = 1.0 - f
+                out[first + next] = f
+            }
+            return
+        }
+        let d_curr = d_next
+        d_next = direction(co[next], p)
+        let ht = half_tan(d_curr, d_next)
+        let weight: f32 = if d_curr.len == 0.0 { 0.0 } else { ((ht_prev + ht) / d_curr.len).to_f32() }
+        out[first + curr] = weight
+        total += weight
+        curr = next
+        next += 1
+        ht_prev = ht
+    }
+    if total != 0.0 {
+        for i in 0..n {
+            out[first + i] /= total
+        }
+    }
+}
+
+/// `interp_weights_tri_v3`
+priv fn triangle_weights(a: blender.mod_math.V3, b: blender.mod_math.V3, c: blender.mod_math.V3, p: blender.mod_math.V3) -> [f32; 3] {
+    let n = blender.mod_math.normal_tri(a, b, c)
+    let xn = n.x.abs()
+    let yn = n.y.abs()
+    let zn = n.z.abs()
+    // Drop the axis that the triangle faces the most.
+    let drop: u32 = if zn >= xn && zn >= yn { 2 } else if yn >= xn && yn >= zn { 1 } else { 0 }
+    let a2 = flatten(a, drop)
+    let b2 = flatten(b, drop)
+    let c2 = flatten(c, drop)
+    let p2 = flatten(p, drop)
+    let w0 = triangle_area(b2, c2, p2)
+    let w1 = triangle_area(c2, a2, p2)
+    let w2 = triangle_area(a2, b2, p2)
+    let f = 1.0 / (w0 + w1 + w2)
+    w0 *= f
+    w1 *= f
+    w2 *= f
+    if w0.is_finite() && w1.is_finite() && w2.is_finite() {
+        return [w0, w1, w2]
+    }
+    // Zero area triangle.
+    let third: f32 = 1.0 / 3.0
+    [third, third, third]
+}
+
+@inline(always)
+priv fn flatten(v: blender.mod_math.V3, drop: u32) -> blender.mod_math.V2 {
+    if drop == 2 {
+        blender.mod_math.V2 { x: v.x, y: v.y }
+    } else if drop == 1 {
+        blender.mod_math.V2 { x: v.x, y: v.z }
+    } else {
+        blender.mod_math.V2 { x: v.y, y: v.z }
+    }
+}
+
+/// `tri_signed_area`
+@inline(always)
+priv fn triangle_area(a: blender.mod_math.V2, b: blender.mod_math.V2, c: blender.mod_math.V2) -> f32 {
+    0.5 * ((a.x - b.x) * (b.y - c.y) + (a.y - b.y) * (c.x - b.x))
+}
+
+/// The distance to the projected point, negative below the face.
+priv fn displacement(co: blender.mod_math.V3, projected: blender.mod_math.V3, normal: blender.mod_math.V3) -> f32 {
+    let d = co.sub(projected)
+    let len = d.length()
+    if d.dot(normal) < 0.0 { len * -1.0 } else { len }
+}
+
+priv struct Binds {
+    counts: Vec<u32>
+    binds: Vec<Bind>
+    verts: Vec<u32>
+    weights: Vec<f32>
+}
+
+/// Binds to the triangle `a`, `b`, `c`. `projected` keeps its value if the line misses the plane.
+priv fn bind_triangle(
+    mode: i32,
+    p: Poly,
+    influence: f32,
+    a: blender.mod_math.V3,
+    b: blender.mod_math.V3,
+    c: blender.mod_math.V3,
+    co: blender.mod_math.V3,
+    mut projected: blender.mod_math.V3,
+    mut out: Binds
+) {
+    let sum = a.add(b).add(c)
+    let center = blender.mod_math.V3 { x: sum.x / 3.0, y: sum.y / 3.0, z: sum.z / 3.0 }
+    let normal = blender.mod_math.normal_tri(a, b, c)
+    // `isect_line_plane_v3`, along the normal of the face.
+    let u = co.add(p.normal).sub(co)
+    let d = normal.dot(u)
+    if d.abs() > blender.mod_math.FLT_EPSILON {
+        projected = co.madd(u, -normal.dot(co.sub(center)) / d)
+    }
+    let w = triangle_weights(a, b, c, projected)
+    out.weights.push(w[0])
+    out.weights.push(w[1])
+    out.weights.push(w[2])
+    out.binds.push(Bind {
+        mode,
+        verts_num: p.size.to_u32(),
+        weights_num: 3,
+        normal_dist: displacement(co, projected, p.normal),
+        influence,
+    })
+}
+
+priv fn push_verts(t: Target, p: Poly, from: u64, mut out: Binds) {
+    for j in from..p.size {
+        out.verts.push(t.corner_verts[p.start + j].to_u32())
+    }
+    for j in 0..from {
+        out.verts.push(t.corner_verts[p.start + j].to_u32())
+    }
+}
+
+priv fn bind_polys(t: Target, w: Work, co: blender.mod_math.V3, mut out: Binds) {
+    let eps = blender.mod_math.FLT_EPSILON
+    let before = out.binds.len()
+    let projected = blender.mod_math.ZERO
+    for p in w.polys {
+        if !(p.weight >= eps) {
+            continue
+        }
+        let end = p.first + p.size
+        if p.inside {
+            let first_weight = out.weights.len()
+            poly_weights(w.co2.view_of()[p.first..end], p.point, mut out.weights)
+            push_verts(t, p, 0, mut out)
+            // Project again based on weights and original vertices, to reintroduce face
+            // non-planarity.
+            projected = blender.mod_math.ZERO
+            for j in 0..p.size {
+                projected = projected.madd(w.co[p.first + j], out.weights[first_weight + j])
+            }
+            out.binds.push(Bind {
+                mode: MODE_NGONS,
+                verts_num: p.size.to_u32(),
+                weights_num: p.size.to_u32(),
+                normal_dist: displacement(co, projected, p.normal),
+                influence: p.weight,
+            })
+            continue
+        }
+        if 1.0 - p.dominant_angle_weight >= eps {
+            // Start at the dominant edge.
+            let from: u64 = 0
+            while t.corner_edges[p.start + from] != p.edge_inds[p.dominant_edge] {
+                from += 1
+            }
+            let first = out.verts.len()
+            push_verts(t, p, from, mut out)
+            let a = t.positions[out.verts[first].to_u64()]
+            let b = t.positions[out.verts[first + 1].to_u64()]
+            bind_triangle(
+                MODE_CENTROID,
+                p,
+                p.weight * (1.0 - p.dominant_angle_weight),
+                a,
+                b,
+                p.centroid,
+                co,
+                mut projected,
+                mut out
+            )
+        }
+        if p.dominant_angle_weight >= eps {
+            let first = out.verts.len()
+            push_verts(t, p, p.edge_vert_inds[0], mut out)
+            let a = t.positions[out.verts[first].to_u64()]
+            let b = t.positions[out.verts[first + 1].to_u64()]
+            let c = t.positions[out.verts[first + 2].to_u64()]
+            bind_triangle(MODE_CORNER_TRIS, p, p.weight * p.dominant_angle_weight, a, b, c, co, mut projected, mut out)
+        }
+    }
+    out.counts.push((out.binds.len() - before).to_u32())
+}
+
+/// Binds a range of vertices. `nearest_faces` is -1 for those that are left out.
+priv fn bind_verts(t: Target, falloff: f32, positions: [blender.mod_math.V3], nearest_faces: [i32], bound: u64, userdata: u64) -> i32 needs { blender.libm.F32, Host } {
+    let w = Work { polys: [], co: [], co2: [], infinite: 0 }
+    let out = Binds { counts: [], binds: [], verts: [], weights: [] }
+    for i in 0..positions.len() {
+        if nearest_faces[i] < 0 {
+            out.counts.push(0)
+            continue
+        }
+        let status = weigh_polys(t, falloff, nearest_faces[i].to_u64(), positions[i], mut w)
+        if status != SUCCESS {
+            return status
+        }
+        bind_polys(t, w, positions[i], mut out)
+    }
+    Host.bound(bound, userdata, out.counts, out.binds, out.verts, out.weights)
+    SUCCESS
+}
+
+// Deforming.
+
+/// `SDefBind`
+@repr(C)
+@derive(Copy)
+pub struct DnaBind {
+    pub vert_inds: u64
+    pub verts_num: u32
+    pub mode: i32
+    pub vert_weights: u64
+    pub normal_dist: f32
+    pub influence: f32
+}
+
+/// `SDefVert`
+@repr(C)
+@derive(Copy)
+pub struct DnaVert {
+    pub binds: u64
+    pub binds_num: u32
+    pub vertex_idx: u32
+}
+
+/// Moves a range of vertices. `weights` is empty, or has one for each of `verts`.
+priv fn deform(verts: [DnaVert], target: [blender.mod_math.V3], weights: [f32], strength: f32, positions: std.ffi.MutPtr<blender.mod_math.V3>) needs { std.Unsafe } {
+    let co: Vec<blender.mod_math.V3> = []
+    for i in 0..verts.len() {
+        let weight: f32 = if weights.len() > 0 { weights[i] } else { 1.0 }
+        if weight == 0.0 {
+            continue
+        }
+        let vert = verts[i]
+        let offset = blender.mod_math.ZERO
+        for j in 0..vert.binds_num.to_u64() {
+            let bind = std.ffi.Ptr.from_raw<DnaBind>(vert.binds).read_at(j)
+            let inds = std.ffi.Ptr.from_raw<u32>(bind.vert_inds)
+            let vert_weights = std.ffi.Ptr.from_raw<f32>(bind.vert_weights)
+            co.clear()
+            for k in 0..bind.verts_num.to_u64() {
+                co.push(target[inds.read_at(k).to_u64()])
+            }
+            let normal = blender.mod_math.normal_poly(co)
+            let sum = blender.mod_math.ZERO
+            if bind.mode == MODE_NGONS {
+                for k in 0..co.len() {
+                    sum = sum.madd(co[k], vert_weights.read_at(k))
+                }
+            } else {
+                let last = if bind.mode == MODE_CENTROID { blender.mod_math.center_poly(co) } else { co[2] }
+                sum = sum.madd(co[0], vert_weights.read_at(0))
+                sum = sum.madd(co[1], vert_weights.read_at(1))
+                sum = sum.madd(last, vert_weights.read_at(2))
+            }
+            sum = sum.madd(normal, bind.normal_dist)
+            offset = offset.madd(sum, bind.influence)
+        }
+        let index = vert.vertex_idx.to_u64()
+        let old = positions.read_at(index)
+        positions.write_at(index, old.madd(offset.sub(old), strength * weight))
+    }
+}
+
+@export("bld_surface_deform_adjacency")
+pub fn export_adjacency(
+    edges: [blender.mod_math.Edge],
+    face_offsets: [i32],
+    corner_edges: [i32],
+    mut first: [u32],
+    mut next: [u32],
+    mut face_counts: [u32],
+    mut edge_faces: [EdgeFaces]
+) -> i32 {
+    build_adjacency(edges, face_offsets, corner_edges, mut first, mut next, mut face_counts, mut edge_faces)
+}
+
+/// Returns a `MOD_SDEF_BIND_RESULT_*`. Calls `bound` only on success.
+@export("bld_surface_deform_bind")
+pub fn export_bind(
+    target_positions: [blender.mod_math.V3],
+    edges: [blender.mod_math.Edge],
+    face_offsets: [i32],
+    corner_verts: [i32],
+    corner_edges: [i32],
+    first: [u32],
+    next: [u32],
+    face_counts: [u32],
+    edge_faces: [EdgeFaces],
+    falloff: f32,
+    positions: [blender.mod_math.V3],
+    nearest_faces: [i32],
+    bound: u64,
+    userdata: u64
+) -> i32 {
+    let t = Target {
+        positions: target_positions,
+        edges,
+        face_offsets,
+        corner_verts,
+        corner_edges,
+        first,
+        next,
+        face_counts,
+        edge_faces,
+    }
+    provide { std.Unsafe } {
+        provide { blender.libm.F32, Host } { bind_verts(t, falloff, positions, nearest_faces, bound, userdata) }
+    }
+}
+
+/// `positions` is a pointer, because threads work on different vertices of the same array.
+@export("bld_surface_deform_deform")
+pub fn export_deform(verts: [DnaVert], target: [blender.mod_math.V3], weights: [f32], strength: f32, positions: std.ffi.MutPtr<blender.mod_math.V3>) {
+    provide { std.Unsafe } { deform(verts, target, weights, strength, positions) }
+}

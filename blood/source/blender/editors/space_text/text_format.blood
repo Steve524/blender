@@ -1,0 +1,309 @@
+// SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/editors/space_text/text_format.cc@7829e6583cb7ee4181d20358e781bafbb83c18f9
+// port-uses: source/blender/editors/space_text/text_format.hh@93fd622273046eea32ca3cb5621a8fba4d93b768
+// port-uses: source/blender/blenkernel/intern/text.cc@e094f24dd4b24bb017d9930e2a5e002dbe31cf49
+
+/// Shared by the syntax highlighting of all languages. C++ has the lines and their formats.
+///
+/// The text of a line has no tabs, see `flatten`. Its format has one byte for each character,
+/// which is one of the types below. What continues on the next line is returned.
+namespace blender.text_format
+
+// `FMT_TYPE_*`.
+pub const WHITESPACE: u8 = '_'
+pub const COMMENT: u8 = '#'
+pub const SYMBOL: u8 = '!'
+pub const NUMERAL: u8 = 'n'
+pub const STRING: u8 = 'l'
+pub const DIRECTIVE: u8 = 'd'
+pub const SPECIAL: u8 = 'v'
+pub const RESERVED: u8 = 'r'
+pub const KEYWORD: u8 = 'b'
+pub const DEFAULT: u8 = 'q'
+
+// `FMT_CONT_*`, as bits.
+pub const CONT_NONE: u8 = 0
+pub const CONT_SINGLE: u8 = 1
+pub const CONT_DOUBLE: u8 = 2
+pub const CONT_TRIPLE: u8 = 4
+pub const CONT_COMMENT: u8 = 8
+
+@inline(always)
+pub fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Same as `text_check_identifier`.
+@inline(always)
+pub fn is_identifier(c: u8) -> bool { is_digit(c) || (c >= 'A' && c <= 'Z') || c == '_' || (c >= 'a' && c <= 'z') }
+
+/// Same as `text_check_delim`: all symbols except for a few, and white-space.
+@inline(always)
+pub fn is_delim(c: u8) -> bool {
+    match c {
+        '(' | ')' | ':' | '"' | '\'' | ' ' | '~' | '!' | '%' | '^' | '&' | '*' | '-' | '+' | '=' | '[' => true
+        ']' | '{' | '}' | ';' | '/' | '<' | '>' | '|' | '.' | '#' | '\t' | ',' | '@' => true
+        _ => false
+    }
+}
+
+@inline(always)
+pub fn at(text: [u8], i: u64) -> u8 { if i < text.len() { text[i] } else { 0 } }
+
+/// The end of the character at `i`.
+@inline(always)
+pub fn next(text: [u8], i: u64) -> u64 {
+    if text[i] < 0x80 { i + 1 } else { std.num.min(i + blender.utf8.size_safe(text, i), text.len()) }
+}
+
+/// Copies `line` and replaces tabs with spaces. `columns` gets the character of the line that each
+/// byte is from. Both end with a zero. Returns the size that is needed for that, and only writes
+/// what fits.
+@export("bld_text_format_flatten")
+pub fn flatten(line: [u8], tab_size: i32, mut out: [u8], mut columns: [i32], mut width: i32) -> u64 {
+    let used: u64 = 0
+    let total: i32 = 0
+    let column: i32 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        if line[i] == '\t' {
+            let spaces = tab_size - total % tab_size
+            for _ in 0..spaces {
+                if used < out.len() {
+                    out[used] = ' '
+                    columns[used] = column
+                }
+                used += 1
+            }
+            total += spaces
+            i += 1
+        } else {
+            let end = next(line, i)
+            while i < end {
+                if used < out.len() {
+                    out[used] = line[i]
+                    columns[used] = column
+                }
+                used += 1
+                i += 1
+            }
+            total += 1
+        }
+        column += 1
+    }
+    if used < out.len() {
+        out[used] = 0
+        columns[used] = column
+    }
+    width = total
+    used + 1
+}
+
+/// Compares a word with the text at `i` like `strcmp`. The text ends with a zero.
+priv fn is_word_after(word: [u8], text: [u8], i: u64) -> bool {
+    for k in 0..word.len() {
+        let c = at(text, i + k)
+        if word[k] != c {
+            return word[k] > c
+        }
+    }
+    false
+}
+
+/// Finds the word that is at `i` in a sorted list. Returns its length, or zero.
+///
+/// This only looks at the last word that is not after the text, as C++ does.
+pub fn find_word(words: [[u8]], text: [u8], i: u64) -> u64 {
+    let low: u64 = 0
+    let high = words.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if is_word_after(words[middle], text, i) {
+            high = middle
+        } else {
+            low = middle + 1
+        }
+    }
+    if low == 0 {
+        return 0
+    }
+    let word = words[low - 1]
+    for k in 0..word.len() {
+        if word[k] != at(text, i + k) {
+            return 0
+        }
+    }
+    // Not when it is only the start of a longer name.
+    if is_identifier(at(text, i + word.len())) { 0 } else { word.len() }
+}
+
+/// The format of a line while it is written.
+@derive(Copy)
+pub struct Cursor {
+    /// Where in the text.
+    i: u64
+    /// Where in the format.
+    out: u64
+}
+
+@inline(always)
+pub fn put(mut format: [u8], mut c: Cursor, type: u8) {
+    if c.out < format.len() {
+        format[c.out] = type
+    }
+    c.out += 1
+}
+
+/// Writes the type for `count` characters, or until the end of the text.
+pub fn fill(text: [u8], mut format: [u8], mut c: Cursor, type: u8, count: u64) {
+    let left = count
+    while left > 0 && c.i < text.len() {
+        put(mut format, mut c, type)
+        c.i = next(text, c.i)
+        left -= 1
+    }
+}
+
+/// Skips a backslash and the character after it, which stay a part of what is before them.
+pub fn escape(text: [u8], mut format: [u8], mut c: Cursor, prev: u8) { fill(text, mut format, mut c, prev, 2) }
+
+@derive(Copy)
+pub enum LineComment {
+    Slashes
+    Semicolon
+}
+
+/// What is special in a language that is like C.
+@derive(Copy)
+pub struct Rules {
+    line_comment: LineComment
+    has_block_comments: bool
+    block_end: u8
+    block_end_2: u8
+    hash_is_delim: bool
+    /// Words with `#` before them are directives.
+    has_preprocessor: bool
+}
+
+/// The special words of a language, sorted.
+pub struct Words {
+    special: [[u8]]
+    keyword: [[u8]]
+    reserved: [[u8]]
+    directive: [[u8]]
+    bools: [[u8]]
+}
+
+/// Length of a `#` with a word after it.
+priv fn preprocessor(text: [u8], i: u64) -> u64 {
+    if text[i] != '#' {
+        return 0
+    }
+    let end = i + 1
+    while end < text.len() && (text[end] == ' ' || text[end] == '\t' || text[end] == '\r' || text[end] == '\n') {
+        end += 1
+    }
+    while end < text.len() && is_identifier(text[end]) {
+        end += 1
+    }
+    end - i
+}
+
+/// Finds a special word at `i`. Returns its length, or zero.
+priv fn find_any_word(rules: Rules, words: Words, text: [u8], i: u64, mut type: u8) -> u64 {
+    type = SPECIAL
+    let n = find_word(words.special, text, i)
+    if n > 0 {
+        return n
+    }
+    type = KEYWORD
+    n = find_word(words.keyword, text, i)
+    if n > 0 {
+        return n
+    }
+    type = RESERVED
+    n = find_word(words.reserved, text, i)
+    if n > 0 {
+        return n
+    }
+    type = DIRECTIVE
+    n = find_word(words.directive, text, i)
+    if n == 0 && rules.has_preprocessor && i < text.len() {
+        n = preprocessor(text, i)
+    }
+    n
+}
+
+pub fn format_identifier(rules: Rules, words: Words, text: [u8]) -> u8 {
+    let type = DEFAULT
+    if find_any_word(rules, words, text, 0, mut type) > 0 { type } else { DEFAULT }
+}
+
+/// Writes the format of a line. `cont` is what continues from the line before.
+pub fn format_line(rules: Rules, words: Words, text: [u8], mut format: [u8], cont: u8) -> u8 {
+    let c = Cursor { i: 0, out: 0 }
+    let state = cont
+    let prev: u8 = ' '
+    while c.i < text.len() {
+        let ch = text[c.i]
+        if ch == '\\' {
+            escape(text, mut format, mut c, prev)
+            continue
+        }
+        let after = at(text, c.i + 1)
+        let type = DEFAULT
+        // How many characters have the type.
+        let count: u64 = 1
+        if (state & CONT_COMMENT) != 0 {
+            type = COMMENT
+            if ch == rules.block_end && after == rules.block_end_2 {
+                count = 2
+                state = CONT_NONE
+            }
+        } else if state != CONT_NONE {
+            type = STRING
+            if ch == (if (state & CONT_DOUBLE) != 0 { '"' } else { '\'' }) {
+                state = CONT_NONE
+            }
+        } else if match rules.line_comment { .Slashes => ch == '/' && after == '/', .Semicolon => ch == ';' } {
+            type = COMMENT
+            count = text.len()
+        } else if rules.has_block_comments && ch == '/' && after == '*' {
+            type = COMMENT
+            count = 2
+            state = CONT_COMMENT
+        } else if ch == '"' || ch == '\'' {
+            type = STRING
+            state = if ch == '"' { CONT_DOUBLE } else { CONT_SINGLE }
+        } else if ch == ' ' {
+            type = WHITESPACE
+        } else if (prev != DEFAULT && is_digit(ch)) || (ch == '.' && is_digit(after)) {
+            type = NUMERAL
+        } else {
+            let bool_len: u64 = if prev != DEFAULT && words.bools.len() > 0 { find_word(words.bools, text, c.i) } else { 0 }
+            if bool_len > 0 {
+                type = NUMERAL
+                count = bool_len
+            } else if (ch != '#' || rules.hash_is_delim) && is_delim(ch) {
+                type = SYMBOL
+            } else if prev != DEFAULT {
+                let word_type = DEFAULT
+                let n = find_any_word(rules, words, text, c.i, mut word_type)
+                if n > 0 {
+                    type = word_type
+                    count = n
+                }
+            }
+        }
+        fill(text, mut format, mut c, type, count)
+        prev = type
+    }
+    if c.out < format.len() {
+        format[c.out] = 0
+    }
+    if c.out + 1 < format.len() {
+        format[c.out + 1] = state
+    }
+    state
+}

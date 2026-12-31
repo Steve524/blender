@@ -1,0 +1,667 @@
+// SPDX-FileCopyrightText: 2020 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenkernel/intern/multires_unsubdivide.cc@71dd416b0fd81011f75f888ceaeb887952bdb011
+// port-uses: source/blender/bmesh/intern/bmesh_query.cc@4ec075f46d1db49042a0a1868a0894632eb2afd1
+
+// Finds the mesh that was subdivided, and moves the detail of the current one into grids:
+//
+// - `find_solution` tags the vertices in the center of the faces of a coarser mesh. It starts at one
+//   vertex and jumps over the diagonals of quads, two at a time. When that can't tag all of them, the
+//   mesh was not made by a subdivision.
+// - The C++ side dissolves the tagged vertices, and does it all again for every level.
+// - `extract_grids` walks over the original mesh from each vertex of the coarse one, and stores what
+//   it passes in the grids. The original mesh can have grids too, then those get combined.
+//
+// The C++ side turns each `BMesh` into arrays, with everything in the order of the `BMesh`.
+
+namespace blender.multires_unsubdivide
+
+@repr(C)
+@derive(Copy)
+pub struct Edge {
+    a: i32
+    b: i32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Quad {
+    verts: [i32; 4]
+    edges: [i32; 4]
+}
+
+/// A `BMLoop` of a vertex.
+@repr(C)
+@derive(Copy)
+pub struct Corner {
+    face: i32
+    /// The edge to the next vertex of the face.
+    edge: i32
+    /// Its place in the mesh.
+    index: i32
+}
+
+const NONE: i32 = -1
+
+/// A mesh with only quads. Items of vertex `v` go from `first[v]` to `first[v + 1]`.
+@derive(Copy)
+priv struct Topology {
+    quads: view [Quad]
+    edges: view [Edge]
+    vert_edges_first: view [i32]
+    vert_edges: view [i32]
+    vert_corners_first: view [i32]
+    vert_corners: view [Corner]
+    edge_faces_first: view [i32]
+    edge_faces: view [i32]
+}
+
+@inline(always)
+priv fn Topology.edges_of(t: Topology, v: i32) -> [i32] {
+    t.vert_edges[t.vert_edges_first[v.to_u64()].to_u64()..t.vert_edges_first[v.to_u64() + 1].to_u64()]
+}
+
+@inline(always)
+priv fn Topology.corners_of(t: Topology, v: i32) -> [Corner] {
+    t.vert_corners[t.vert_corners_first[v.to_u64()].to_u64()..t.vert_corners_first[v.to_u64() + 1].to_u64()]
+}
+
+@inline(always)
+priv fn Topology.faces_of(t: Topology, edge: i32) -> [i32] {
+    t.edge_faces[t.edge_faces_first[edge.to_u64()].to_u64()..t.edge_faces_first[edge.to_u64() + 1].to_u64()]
+}
+
+@inline(always)
+priv fn Topology.has_edge(t: Topology, a: i32, b: i32) -> bool {
+    for e in t.edges_of(a) {
+        if t.other_vert(e, a) == b {
+            return true
+        }
+    }
+    false
+}
+
+@inline(always)
+priv fn Topology.other_vert(t: Topology, edge: i32, v: i32) -> i32 {
+    let e = t.edges[edge.to_u64()]
+    if e.a == v { e.b } else { e.a }
+}
+
+priv fn Topology.is_boundary(t: Topology, v: i32) -> bool {
+    for e in t.edges_of(v) {
+        if t.faces_of(e).len() == 1 {
+            return true
+        }
+    }
+    false
+}
+
+/// The vertex of a quad on the other side of `v`, unless an edge connects them.
+@inline(always)
+priv fn Topology.diagonal(t: Topology, face: i32, v: i32) -> i32 {
+    let verts = t.quads[face.to_u64()].verts
+    for i in 0..4 {
+        if verts[i] == v {
+            let other = verts[(i + 2) & 3]
+            return if t.has_edge(v, other) { NONE } else { other }
+        }
+    }
+    NONE
+}
+
+// Find a solution.
+
+/// Gives connected vertices the same number, and returns how many numbers there are.
+priv fn find_parts(t: Topology, mut parts: [i32]) -> i32 {
+    for p in mut parts {
+        p = NONE
+    }
+    let count: i32 = 0
+    let todo: Vec<i32> = []
+    for i in 0..parts.len() {
+        if parts[i] != NONE {
+            continue
+        }
+        parts[i] = count
+        todo.push(i.to_i32())
+        while (try todo.pop()).ok() is .Some(v) {
+            for e in t.edges_of(v) {
+                let other = t.other_vert(e, v)
+                if parts[other.to_u64()] == NONE {
+                    parts[other.to_u64()] = count
+                    todo.push(other)
+                }
+            }
+        }
+        count += 1
+    }
+    count
+}
+
+/// A vertex where not four edges meet. A solution always keeps those. Prefers three edges, because
+/// that gives better results when there is more than one solution.
+priv fn find_pole(t: Topology, parts: [i32], part: i32) -> i32 {
+    let pole = NONE
+    for i in 0..parts.len() {
+        let v = i.to_i32()
+        if parts[i] != part {
+            continue
+        }
+        let edges = t.edges_of(v).len()
+        if (edges == 3 || edges > 4) && !t.is_boundary(v) {
+            if edges == 3 {
+                return v
+            }
+            pole = v
+        }
+    }
+    pole
+}
+
+/// Tags the vertices that have to go when `start` stays.
+priv fn tag_from(t: Topology, start: i32, mut tags: [bool]) {
+    let seen = Vec.filled<bool>(tags.len(), false)
+    let todo: Vec<i32> = []
+    for c in t.corners_of(start) {
+        tag(t.diagonal(c.face, start), mut seen, mut tags, mut todo)
+    }
+    while (try todo.pop()).ok() is .Some(from) {
+        for c in t.corners_of(from) {
+            let middle = t.diagonal(c.face, from)
+            if middle == NONE {
+                continue
+            }
+            for d in t.corners_of(middle) {
+                tag(t.diagonal(d.face, middle), mut seen, mut tags, mut todo)
+            }
+        }
+    }
+}
+
+@inline(always)
+priv fn tag(v: i32, mut seen: Vec<bool>, mut tags: [bool], mut todo: Vec<i32>) {
+    if v != NONE && !seen[v.to_u64()] {
+        seen[v.to_u64()] = true
+        tags[v.to_u64()] = true
+        todo.push(v)
+    }
+}
+
+/// Checks that:
+/// - No vertex on the boundary is tagged.
+/// - No tagged vertices share a face.
+/// - Every vertex on the boundary shares a face with a tagged one.
+priv fn is_valid(t: Topology, parts: [i32], part: i32, tags: [bool]) -> bool {
+    for i in 0..parts.len() {
+        if parts[i] != part {
+            continue
+        }
+        let v = i.to_i32()
+        let boundary = t.is_boundary(v)
+        if !tags[i] && !boundary {
+            continue
+        }
+        let tagged_neighbor = false
+        for c in t.corners_of(v) {
+            for other in t.quads[c.face.to_u64()].verts {
+                if other != v && tags[other.to_u64()] {
+                    tagged_neighbor = true
+                }
+            }
+        }
+        // A tagged vertex may have neither, the others here need the neighbor.
+        if tags[i] && (boundary || tagged_neighbor) || !tags[i] && !tagged_neighbor {
+            return false
+        }
+    }
+    true
+}
+
+priv fn solve_part(t: Topology, parts: [i32], part: i32, mut tags: [bool]) -> bool {
+    let starts: Vec<i32> = []
+    let pole = find_pole(t, parts, part)
+    if pole != NONE {
+        starts.push(pole)
+    }
+    // Without a pole, one of the vertices of a face has to stay.
+    for q in t.quads {
+        if parts[q.verts[0].to_u64()] == part {
+            for v in q.verts {
+                starts.push(v)
+            }
+            break
+        }
+    }
+    for start in starts {
+        tag_from(t, start, mut tags)
+        if is_valid(t, parts, part, tags) {
+            return true
+        }
+        for i in 0..tags.len() {
+            if parts[i] == part {
+                tags[i] = false
+            }
+        }
+    }
+    false
+}
+
+/// Tags the vertices in the center of the faces of a coarser mesh. False when there is none.
+priv fn find_solution(t: Topology, mut tags: [bool]) -> bool {
+    let parts = Vec.filled<i32>(tags.len(), NONE)
+    for part in 0..find_parts(t, mut parts.view_of_mut()) {
+        if !solve_part(t, parts.view_of(), part, mut tags) {
+            return false
+        }
+    }
+    true
+}
+
+// Extract the grids.
+
+/// The next edge in a straight line, or `NONE`. Moves `v` to the other end of `edge`.
+priv fn edge_step(t: Topology, edge: i32, mut v: i32) -> i32 {
+    if edge == NONE {
+        return NONE
+    }
+    v = t.other_vert(edge, v)
+    for e in t.edges_of(v) {
+        if !share_face(t, e, edge) {
+            return e
+        }
+    }
+    NONE
+}
+
+@inline(always)
+priv fn share_face(t: Topology, a: i32, b: i32) -> bool {
+    for f in t.faces_of(a) {
+        for g in t.faces_of(b) {
+            if f == g {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// The face at the other side of an edge.
+@inline(always)
+priv fn face_step(t: Topology, edge: i32, face: i32) -> i32 {
+    let faces = t.faces_of(edge)
+    if faces.len() == 2 {
+        if faces[0] == face {
+            return faces[1]
+        }
+        if faces[1] == face {
+            return faces[0]
+        }
+    }
+    face
+}
+
+/// Where a grid starts: at a vertex that stays, along two edges of a face.
+@derive(Copy)
+priv struct Start {
+    vert: i32
+    face: i32
+    edge_x: i32
+    edge_y: i32
+}
+
+priv fn start_at(t: Topology, stays: [bool], c: Corner) -> Start {
+    let e = t.edges[c.edge.to_u64()]
+    let v = if stays[e.a.to_u64()] { e.a } else { e.b }
+    let edge_y = NONE
+    for other in t.quads[c.face.to_u64()].edges {
+        let o = t.edges[other.to_u64()]
+        if other != c.edge && (o.a == v || o.b == v) {
+            edge_y = other
+            break
+        }
+    }
+    Start { vert: v, face: c.face, edge_x: c.edge, edge_y: edge_y }
+}
+
+/// Walks to a vertex that stays, or returns `NONE` when the walk goes in circles. Every walk has its own
+/// `id`, so that `visits` does not have to be cleared.
+priv fn walk(t: Topology, stays: [bool], edge: i32, from: i32, id: i32, mut visits: [i32]) -> i32 {
+    let v = from
+    let e = edge_step(t, edge, mut v)
+    while !stays[v.to_u64()] {
+        if visits[v.to_u64()] == id {
+            return NONE
+        }
+        visits[v.to_u64()] = id
+        e = edge_step(t, e, mut v)
+    }
+    v
+}
+
+/// The sizes of the grids, as vertices along a side.
+@repr(C)
+@derive(Copy)
+pub struct Sizes {
+    /// Of the grids that this makes.
+    grid: i32
+    /// The part of those that comes from vertices of the original mesh.
+    verts: i32
+    /// Of the grids of the original mesh, or 0.
+    original: i32
+}
+
+/// What the grids get filled with.
+@derive(Copy)
+priv struct Original {
+    positions: view [blender.geom.V3]
+    /// The address of the grid at each corner, and where the corners of each face start.
+    grids: view [u64]
+    face_offsets: view [i32]
+    sizes: Sizes
+}
+
+/// Copies the four grids of a face to a part of a new one. `v` is the corner of the face that comes
+/// first.
+priv fn store_face(
+    t: Topology,
+    o: Original,
+    v: i32,
+    face: i32,
+    grid_x: i32,
+    grid_y: i32,
+    out: std.ffi.MutPtr<blender.geom.V3>
+) needs { std.Unsafe } {
+    let verts = t.quads[face.to_u64()].verts
+    let offset: u64 = 0
+    for i in 0..4 {
+        if verts[i] == v {
+            offset = i
+            break
+        }
+    }
+    let size = o.sizes.original
+    let last = size - 1
+    for i in 0..4 {
+        let address = o.grids[o.face_offsets[face.to_u64()].to_u64() + i]
+        if address == 0 {
+            continue
+        }
+        let from = std.ffi.Ptr.from_raw<blender.geom.V3>(address)
+        let turn = (i + 4 - offset) & 3
+        for y in 0..size {
+            for x in 0..size {
+                // Every grid starts in the center of the face and goes another way.
+                let fx = last + (if turn == 0 { -y } else if turn == 1 { x } else if turn == 2 { y } else { -x })
+                let fy = last + (if turn == 0 { -x } else if turn == 1 { -y } else if turn == 2 { x } else { y })
+                put(o.sizes.grid, last * 2 * grid_x + fx, last * 2 * grid_y + fy, from.read_at((x + y * size).to_u64()), out)
+            }
+        }
+    }
+}
+
+/// The new grids start at the opposite corner, with x and y swapped.
+@inline(always)
+priv fn put(
+    size: i32,
+    x: i32,
+    y: i32,
+    co: blender.geom.V3,
+    out: std.ffi.MutPtr<blender.geom.V3>
+) needs { std.Unsafe } {
+    let to_x = size - 1 - y
+    let to_y = size - 1 - x
+    if to_x >= 0 && to_y >= 0 {
+        out.write_at((to_x + to_y * size).to_u64(), co)
+    }
+}
+
+/// Fills a grid by walking over the original mesh. Returns false when some of it was not there.
+priv fn extract_grid(
+    t: Topology,
+    o: Original,
+    s: Start,
+    out: std.ffi.MutPtr<blender.geom.V3>
+) -> bool needs { std.Unsafe } {
+    let use_grids = o.sizes.original != 0
+    // The last vertices are in the grids of the faces before them.
+    let steps = o.sizes.verts - (if use_grids { 1 } else { 0 })
+    let ok = true
+    let row_vert = s.vert
+    let row_face = s.face
+    let edge_x = s.edge_x
+    let edge_y = s.edge_y
+    let previous_y = s.edge_y
+    for y in 0..steps {
+        let v = row_vert
+        let face = row_face
+        for x in 0..steps {
+            if !use_grids {
+                put(o.sizes.grid, x, y, o.positions[v.to_u64()], out)
+            } else if face != NONE {
+                store_face(t, o, v, face, x, y, out)
+            } else {
+                ok = false
+            }
+            edge_x = edge_step(t, edge_x, mut v)
+            face = if edge_x != NONE && face != NONE { face_step(t, edge_x, face) } else { NONE }
+        }
+        edge_y = edge_step(t, edge_y, mut row_vert)
+        // The first edge of the next row. There can be another one, that belongs to another grid.
+        edge_x = NONE
+        for e in t.edges_of(row_vert) {
+            if e != previous_y && has_face(t, e, row_face) {
+                edge_x = e
+                break
+            }
+        }
+        row_face = if edge_x != NONE { face_step(t, edge_x, row_face) } else { NONE }
+        previous_y = edge_y
+    }
+    ok
+}
+
+@inline(always)
+priv fn has_face(t: Topology, edge: i32, face: i32) -> bool {
+    for f in t.faces_of(edge) {
+        if f == face {
+            return true
+        }
+    }
+    false
+}
+
+/// The coarse mesh.
+@derive(Copy)
+priv struct Base {
+    face_offsets: view [i32]
+    corner_verts: view [i32]
+    vert_corners_first: view [i32]
+    vert_corners: view [Corner]
+}
+
+@inline(always)
+priv fn Base.face(b: Base, face: i32) -> [i32] {
+    b.corner_verts[b.face_offsets[face.to_u64()].to_u64()..b.face_offsets[face.to_u64() + 1].to_u64()]
+}
+
+@inline(always)
+priv fn Base.corners_of(b: Base, v: u64) -> [Corner] {
+    b.vert_corners[b.vert_corners_first[v].to_u64()..b.vert_corners_first[v + 1].to_u64()]
+}
+
+@inline(always)
+priv fn has_vert(face: [i32], v: i32) -> bool {
+    for other in face {
+        if other == v {
+            return true
+        }
+    }
+    false
+}
+
+/// Is `v` the next vertex of the face after a corner?
+@inline(always)
+priv fn Base.is_next(b: Base, c: Corner, v: i32) -> bool {
+    let first = b.face_offsets[c.face.to_u64()]
+    let stop = b.face_offsets[c.face.to_u64() + 1]
+    if c.index + 1 < stop {
+        b.corner_verts[c.index.to_u64() + 1] == v
+    } else {
+        b.corner_verts[first.to_u64()] == v
+    }
+}
+
+/// What the walks need to know about the vertices of the original mesh.
+@derive(Copy)
+priv struct Marks {
+    /// The vertex in the coarse mesh, or `NONE`.
+    to_base: view [i32]
+    stays: view [bool]
+}
+
+/// Fills the grid that corner `c` of the original mesh belongs to. `vert` is its vertex in the coarse
+/// mesh. Returns false when the shape is not supported.
+priv fn extract_corner(
+    t: Topology,
+    o: Original,
+    b: Base,
+    marks: Marks,
+    vert: u64,
+    c: Corner,
+    id: i32,
+    grids: [u64],
+    mut visits: [i32],
+    mut done: [bool]
+) -> bool needs { std.Unsafe } {
+    // Find the corners of the face that this grid is a part of.
+    let s = start_at(t, marks.stays, c)
+    let end_x = walk(t, marks.stays, s.edge_x, s.vert, id, mut visits)
+    if end_x == NONE {
+        return false
+    }
+    let end_y = walk(t, marks.stays, s.edge_y, s.vert, id + 1, mut visits)
+    if end_y == NONE {
+        return false
+    }
+    let corner_x = marks.to_base[end_x.to_u64()]
+    let corner_y = marks.to_base[end_y.to_u64()]
+    for bc in b.corners_of(vert) {
+        let face = b.face(bc.face)
+        let at = bc.index.to_u64()
+        // Quads can share two edges, like in the nose of Suzanne. Then this finds a grid that was done
+        // before, and the right one comes later.
+        if !has_vert(face, corner_x) || !has_vert(face, corner_y) || done[at] {
+            continue
+        }
+        done[at] = true
+        let start = if b.is_next(bc, corner_x) {
+            s
+        } else {
+            Start { vert: s.vert, face: s.face, edge_x: s.edge_y, edge_y: s.edge_x }
+        }
+        return extract_grid(t, o, start, std.ffi.MutPtr.from_raw<blender.geom.V3>(grids[at]))
+    }
+    true
+}
+
+/// Fills the grids of all corners of the coarse mesh. `grids` has their addresses, and `done` gets which
+/// ones were found. Returns how many had a shape that this does not support.
+priv fn extract_grids(
+    t: Topology,
+    o: Original,
+    b: Base,
+    verts_num: u64,
+    to_original: [i32],
+    grids: [u64],
+    mut done: [bool]
+) -> i32 needs { std.Unsafe } {
+    let to_base = Vec.filled<i32>(verts_num, NONE)
+    let stays = Vec.filled<bool>(verts_num, false)
+    let visits = Vec.filled<i32>(verts_num, 0)
+    for i in 0..to_original.len() {
+        to_base[to_original[i].to_u64()] = i.to_i32()
+        stays[to_original[i].to_u64()] = true
+    }
+    let marks = Marks { to_base: to_base.view_of(), stays: stays.view_of() }
+    let unsupported: i32 = 0
+    let id: i32 = 1
+    for i in 0..to_original.len() {
+        for c in t.corners_of(to_original[i]) {
+            if !extract_corner(t, o, b, marks, i, c, id, grids, mut visits.view_of_mut(), mut done) {
+                unsupported += 1
+            }
+            id += 2
+        }
+    }
+    unsupported
+}
+
+@export("bld_multires_unsubdivide_find_solution")
+pub fn export_find_solution(
+    quads: [Quad],
+    edges: [Edge],
+    vert_edges_first: [i32],
+    vert_edges: [i32],
+    vert_corners_first: [i32],
+    vert_corners: [Corner],
+    edge_faces_first: [i32],
+    edge_faces: [i32],
+    mut tags: [bool]
+) -> bool {
+    let t = Topology {
+        quads,
+        edges,
+        vert_edges_first,
+        vert_edges,
+        vert_corners_first,
+        vert_corners,
+        edge_faces_first,
+        edge_faces,
+    }
+    find_solution(t, mut tags)
+}
+
+/// The arguments after `edge_faces` are the ones of `Original` and `Base`.
+@export("bld_multires_unsubdivide_extract_grids")
+pub fn export_extract_grids(
+    quads: [Quad],
+    edges: [Edge],
+    vert_edges_first: [i32],
+    vert_edges: [i32],
+    vert_corners_first: [i32],
+    vert_corners: [Corner],
+    edge_faces_first: [i32],
+    edge_faces: [i32],
+    positions: [blender.geom.V3],
+    original_grids: [u64],
+    original_face_offsets: [i32],
+    sizes: Sizes,
+    to_original: [i32],
+    face_offsets: [i32],
+    corner_verts: [i32],
+    base_corners_first: [i32],
+    base_corners: [Corner],
+    grids: [u64],
+    mut done: [bool]
+) -> i32 {
+    let t = Topology {
+        quads,
+        edges,
+        vert_edges_first,
+        vert_edges,
+        vert_corners_first,
+        vert_corners,
+        edge_faces_first,
+        edge_faces,
+    }
+    let o = Original { positions, grids: original_grids, face_offsets: original_face_offsets, sizes }
+    let b = Base {
+        face_offsets,
+        corner_verts,
+        vert_corners_first: base_corners_first,
+        vert_corners: base_corners,
+    }
+    provide { std.Unsafe } { extract_grids(t, o, b, positions.len(), to_original, grids, mut done) }
+}

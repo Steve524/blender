@@ -1,0 +1,221 @@
+// SPDX-FileCopyrightText: 2006 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/nodes/composite/nodes/node_composite_blur.cc@aadc915a7a10c5ba99325ebb939d6b65b7686efb
+
+namespace blender.nodes.composite.blur
+
+/// Loads the pixel at an offset from another one. `inside` says that it can't be outside the image.
+@inline(always)
+priv fn near(
+    input: [f32],
+    size: blender.nodes.composite.Size,
+    x: i32,
+    y: i32,
+    dx: i32,
+    dy: i32,
+    inside: bool
+) -> simd<f32, 4> {
+    blender.nodes.composite.color_at(
+        input,
+        if inside { size.index(x + dx, y + dy) } else { size.closest(x + dx, y + dy) }
+    )
+}
+
+@inline(always)
+priv fn add_scaled(sum: simd<f32, 4>, c: simd<f32, 4>, weight: f32) -> simd<f32, 4> {
+    blender.nodes.composite.add(sum, blender.nodes.composite.scale(c, weight))
+}
+
+/// Whether all pixels within the radius are inside the image.
+@inline(always)
+priv fn fits(size: blender.nodes.composite.Size, x: i32, y: i32, rx: i32, ry: i32) -> bool {
+    let sx = x.to_i64()
+    let sy = y.to_i64()
+    let dx = rx.to_i64()
+    let dy = ry.to_i64()
+    sx >= dx && sy >= dy && sx + dx < size.width.to_i64() && sy + dy < size.height.to_i64()
+}
+
+/// The weights are symmetric, so there are only those for one quarter of the filter.
+@inline(always)
+priv fn filter_pixel(
+    input: [f32],
+    size: blender.nodes.composite.Size,
+    weights: [f32],
+    reach: blender.nodes.composite.Size,
+    x: i32,
+    y: i32,
+    inside: bool
+) -> simd<f32, 4> {
+    let sum = add_scaled(blender.nodes.composite.zero(), near(input, size, x, y, 0, 0, true), weights[0])
+    for i in 1..reach.width {
+        let weight = weights[i.to_u64()]
+        sum = add_scaled(sum, near(input, size, x, y, i, 0, inside), weight)
+        sum = add_scaled(sum, near(input, size, x, y, -i, 0, inside), weight)
+    }
+    for j in 1..reach.height {
+        let weight = weights[reach.index(0, j)]
+        sum = add_scaled(sum, near(input, size, x, y, 0, j, inside), weight)
+        sum = add_scaled(sum, near(input, size, x, y, 0, -j, inside), weight)
+    }
+    for j in 1..reach.height {
+        for i in 1..reach.width {
+            let weight = weights[reach.index(i, j)]
+            sum = add_scaled(sum, near(input, size, x, y, i, j, inside), weight)
+            sum = add_scaled(sum, near(input, size, x, y, -i, j, inside), weight)
+            sum = add_scaled(sum, near(input, size, x, y, i, -j, inside), weight)
+            sum = add_scaled(sum, near(input, size, x, y, -i, -j, inside), weight)
+        }
+    }
+    sum
+}
+
+/// Blurs with the same size for all pixels.
+pub fn constant(
+    input: [f32],
+    size: blender.nodes.composite.Size,
+    weights: [f32],
+    weights_size: blender.nodes.composite.Size,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    for row in 0..size.row_count(rows, 4) {
+        let y = first_row + row
+        for x in 0..size.width {
+            let sum = if fits(size, x, y, weights_size.width - 1, weights_size.height - 1) {
+                filter_pixel(input, size, weights, weights_size, x, y, true)
+            } else {
+                filter_pixel(input, size, weights, weights_size, x, y, false)
+            }
+            blender.nodes.composite.store(mut rows, size.index(x, row), sum)
+        }
+    }
+}
+
+/// Weights of a filter with the largest size. Smaller ones are interpolated.
+@derive(Copy)
+priv struct Weights {
+    values: [f32]
+    size: blender.nodes.composite.Size
+}
+
+@inline(always)
+priv fn Weights.at(w: Weights, u: f32, v: f32) -> f32 {
+    std.simd.f32x4.lane(
+        blender.imbuf.interp.bilinear_float(
+            w.values,
+            w.size.width,
+            w.size.height,
+            1,
+            u * w.size.width.to_f32() - 0.5,
+            v * w.size.height.to_f32() - 0.5,
+            false
+        ),
+        0
+    )
+}
+
+@inline(always)
+priv fn filter_pixel_scaled(
+    input: [f32],
+    size: blender.nodes.composite.Size,
+    weights: Weights,
+    x: i32,
+    y: i32,
+    rx: i32,
+    ry: i32,
+    scale_x: f32,
+    scale_y: f32,
+    inside: bool
+) -> simd<f32, 4> {
+    let total = weights.values[0]
+    let sum = add_scaled(blender.nodes.composite.zero(), near(input, size, x, y, 0, 0, true), total)
+    for i in 1..rx.to_i64() + 1 {
+        let dx = i.to_i32()
+        let weight = weights.at((dx.to_f32() + 0.5) * scale_x, 0.0)
+        sum = add_scaled(sum, near(input, size, x, y, dx, 0, inside), weight)
+        sum = add_scaled(sum, near(input, size, x, y, -dx, 0, inside), weight)
+        total += weight * 2.0
+    }
+    for j in 1..ry.to_i64() + 1 {
+        let dy = j.to_i32()
+        let weight = weights.at(0.0, (dy.to_f32() + 0.5) * scale_y)
+        sum = add_scaled(sum, near(input, size, x, y, 0, dy, inside), weight)
+        sum = add_scaled(sum, near(input, size, x, y, 0, -dy, inside), weight)
+        total += weight * 2.0
+    }
+    for j in 1..ry.to_i64() + 1 {
+        let dy = j.to_i32()
+        let v = (dy.to_f32() + 0.5) * scale_y
+        for i in 1..rx.to_i64() + 1 {
+            let dx = i.to_i32()
+            let weight = weights.at((dx.to_f32() + 0.5) * scale_x, v)
+            sum = add_scaled(sum, near(input, size, x, y, dx, dy, inside), weight)
+            sum = add_scaled(sum, near(input, size, x, y, -dx, dy, inside), weight)
+            sum = add_scaled(sum, near(input, size, x, y, dx, -dy, inside), weight)
+            sum = add_scaled(sum, near(input, size, x, y, -dx, -dy, inside), weight)
+            total += weight * 4.0
+        }
+    }
+    if total != 0.0 { blender.nodes.composite.divide(sum, total) } else { blender.nodes.composite.zero() }
+}
+
+/// Blurs with a size for each pixel, of which `sizes` has two channels.
+pub fn variable(
+    input: [f32],
+    size: blender.nodes.composite.Size,
+    sizes: [f32],
+    pixel_size: [f32],
+    weights: [f32],
+    weights_size: blender.nodes.composite.Size,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    let w = Weights { values: weights, size: weights_size }
+    for row in 0..size.row_count(rows, 4) {
+        let y = first_row + row
+        for x in 0..size.width {
+            let at = size.index(x, y)
+            let size_x = blender.nodes.composite.max(0.0, sizes[at * 2] * pixel_size[0])
+            let size_y = blender.nodes.composite.max(0.0, sizes[at * 2 + 1] * pixel_size[1])
+            let rx = blender.nodes.composite.to_int(std.f32.ceil(size_x))
+            let ry = blender.nodes.composite.to_int(std.f32.ceil(size_y))
+            let scale_x = 1.0 / (size_x + 1.0)
+            let scale_y = 1.0 / (size_y + 1.0)
+            let result = if rx >= 0 && ry >= 0 && fits(size, x, y, rx, ry) {
+                filter_pixel_scaled(input, size, w, x, y, rx, ry, scale_x, scale_y, true)
+            } else {
+                filter_pixel_scaled(input, size, w, x, y, rx, ry, scale_x, scale_y, false)
+            }
+            blender.nodes.composite.store(mut rows, size.index(x, row), result)
+        }
+    }
+}
+
+@export("bld_node_blur_constant")
+pub fn export_constant(
+    input: [f32],
+    size: blender.nodes.composite.Size,
+    weights: [f32],
+    weights_size: blender.nodes.composite.Size,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    constant(input, size, weights, weights_size, first_row, mut rows)
+}
+
+@export("bld_node_blur_variable")
+pub fn export_variable(
+    input: [f32],
+    size: blender.nodes.composite.Size,
+    sizes: [f32],
+    pixel_size: [f32],
+    weights: [f32],
+    weights_size: blender.nodes.composite.Size,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    variable(input, size, sizes, pixel_size, weights, weights_size, first_row, mut rows)
+}

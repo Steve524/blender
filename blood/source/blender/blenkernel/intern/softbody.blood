@@ -1,0 +1,1364 @@
+// SPDX-FileCopyrightText: Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenkernel/intern/softbody.cc@c707f561890ac6eb1c9a777e67ad74f349ef3567
+// port-uses: source/blender/blenkernel/BKE_softbody.h@c916ac751f890bb79b8e9bcd3022231dc686f0e8
+// port-uses: source/blender/makesdna/DNA_curve_types.h@fff0d15f3eb61d88e4babcaa25a54b40d267dfae
+// port-uses: source/blender/makesdna/DNA_object_force_types.h@871301f003360a91e47db09ed2da4476db6625e0
+
+// Soft body simulation: masses connected by springs, and a Heun solver that picks its own step size.
+//
+// The points and springs stay in arrays owned by C++, because the point cache reads them as well.
+
+namespace blender.softbody
+
+// `type_spring`
+const SPRING_EDGE: i32 = 1
+const SPRING_BEND: i32 = 2
+const SPRING_STIFFQUAD: i32 = 3
+const SPRING_HANDLE: i32 = 4
+
+// `Object.softflag`
+const OB_GOAL: i32 = 1 << 1
+const OB_EDGES: i32 = 1 << 2
+const OB_SELF: i32 = 1 << 9
+const OB_EDGECOLL: i32 = 1 << 11
+const OB_AERO_ANGLE: i32 = 1 << 14
+
+// `SoftBody.sbc_mode`
+const BALL_MANUAL: i32 = 0
+const BALL_AVG: i32 = 1
+const BALL_MIN: i32 = 2
+const BALL_MAX: i32 = 3
+const BALL_AVGMINMAX: i32 = 4
+
+/// A point with a higher goal follows it exactly and skips the solver, which keeps the system less stiff.
+const GOAL_SNAP: f32 = 0.999
+
+// `BodyPoint.loc_flag`
+const POINT_FUZZY: i16 = 1
+const POINT_NO_COLLISION: i16 = 2
+
+/// `BodySpring.flag`: the edge intersects a collider face.
+const SPRING_INTERSECT: i16 = 1
+
+// `BodyFace.flag`
+const FACE_INTERSECT: i16 = 1
+const FACE_CLOSEVERT: i16 = 2
+
+/// Rescales the unit of mass to one gram.
+const GRAVITY_SCALE: f32 = 0.001
+/// Rescales drag to something reasonable.
+const FRICTION_SCALE: f32 = 0.01
+
+const FIELD_FACTOR: f32 = -1.0
+const WIND_FACTOR: f32 = 0.25
+
+@repr(C)
+@derive(Copy)
+pub struct BodyPoint {
+    orig_s: blender.vec3.V3
+    orig_e: blender.vec3.V3
+    orig_t: blender.vec3.V3
+    pos: blender.vec3.V3
+    vec: blender.vec3.V3
+    force: blender.vec3.V3
+    goal: f32
+    prevpos: blender.vec3.V3
+    prevvec: blender.vec3.V3
+    prevdx: blender.vec3.V3
+    prevdv: blender.vec3.V3
+    impdv: blender.vec3.V3
+    impdx: blender.vec3.V3
+    nofsprings: i32
+    /// `int *`, indices of the attached springs.
+    springs: u64
+    choke: f32
+    choke2: f32
+    frozen: f32
+    colball: f32
+    loc_flag: i16
+    mass: f32
+    springweight: f32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct BodySpring {
+    v1: i32
+    v2: i32
+    len: f32
+    cf: f32
+    load: f32
+    ext_force: blender.vec3.V3
+    kind: i32
+    flag: i16
+}
+
+@repr(C)
+@derive(Copy)
+pub struct BodyFace {
+    v1: i32
+    v2: i32
+    v3: i32
+    ext_force: blender.vec3.V3
+    flag: i16
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Bounds {
+    min: blender.vec3.V3
+    max: blender.vec3.V3
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Tri {
+    v: [i32; 3]
+}
+
+/// A mesh to collide with. The pointers are arrays of C++.
+@repr(C)
+@derive(Copy)
+pub struct Collider {
+    /// `float3 *`
+    positions: u64
+    /// `float3 *`, null before the second frame.
+    positions_prev: u64
+    /// `int3 *`
+    tris: u64
+    /// `Bounds *`, one per triangle.
+    tri_bounds: u64
+    vert_num: i32
+    tri_num: i32
+    bounds: Bounds
+    damp: f32
+    inner_thickness: f32
+    outer_thickness: f32
+}
+
+/// `BPoint`
+@repr(C)
+@derive(Copy)
+pub struct LatticePoint {
+    pos: blender.vec3.V3
+    w: f32
+    tilt: f32
+    weight: f32
+    flags: [u8; 4]
+    radius: f32
+    pad: [u8; 4]
+}
+
+/// `BezTriple`
+@repr(C)
+@derive(Copy)
+pub struct BezTriple {
+    vec: [blender.vec3.V3; 3]
+    tilt: f32
+    weight: f32
+    radius: f32
+    flags: [u8; 8]
+    back: f32
+    amplitude: f32
+    period: f32
+    pad: [u8; 4]
+}
+
+/// Settings of the object and its soft body.
+@repr(C)
+@derive(Copy)
+pub struct Settings {
+    softflag: i32
+    ball_mode: i32
+    nodemass: f32
+    mediafrict: f32
+    goalspring: f32
+    goalfrict: f32
+    mingoal: f32
+    maxgoal: f32
+    inspring: f32
+    inpush: f32
+    infrict: f32
+    secondspring: f32
+    shearstiff: f32
+    colball: f32
+    balldamp: f32
+    ballstiff: f32
+    aeroedge: f32
+    choke: f32
+    /// Zero when there is no gravity.
+    gravity: blender.vec3.V3
+    gravity_weight: f32
+    use_gravity: bool
+}
+
+extern service SoftbodyCallbacks {
+    /// Force and speed of the force fields at a point. `index` is -1 between points.
+    @indirect fn field(
+        fp: u64,
+        userdata: u64,
+        index: i32,
+        pos: blender.vec3.V3,
+        vel: blender.vec3.V3,
+        mut force: blender.vec3.V3,
+        mut speed: blender.vec3.V3
+    );
+}
+
+@inline
+priv fn Settings.goal(p: Settings, bp: BodyPoint) -> f32 needs { blender.libm.F32 } {
+    if (p.softflag & OB_GOAL) == 0 || bp.goal < 0.0 {
+        return 0.0
+    }
+    blender.libm.F32.pow(p.mingoal + bp.goal * (p.maxgoal - p.mingoal).abs(), 4.0)
+}
+
+/// Inner spring constant.
+@inline
+priv fn stiffness(f: f32) -> f32 {
+    1.0 / (1.0 - f) - 1.0
+}
+
+// -----------------------------------------------------------------------------
+// Colliders.
+
+@inline
+priv fn Bounds.disjoint(a: Bounds, b: Bounds) -> bool {
+    a.max.x < b.min.x || a.max.y < b.min.y || a.max.z < b.min.z || a.min.x > b.max.x || a.min.y > b.max.y || a.min.z > b.max.z
+}
+
+@inline
+priv fn Bounds.outside(b: Bounds, p: blender.vec3.V3) -> bool {
+    p.x < b.min.x || p.y < b.min.y || p.z < b.min.z || p.x > b.max.x || p.y > b.max.y || p.z > b.max.z
+}
+
+/// Extends the bounds with a point and a margin around it.
+@inline
+priv fn Bounds.add(mut b: Bounds, p: blender.vec3.V3, hull: f32) {
+    b.min = blender.vec3.V3 {
+        x: blender.vec3.min_f(b.min.x, p.x - hull),
+        y: blender.vec3.min_f(b.min.y, p.y - hull),
+        z: blender.vec3.min_f(b.min.z, p.z - hull),
+    }
+    b.max = blender.vec3.V3 {
+        x: blender.vec3.max_f(b.max.x, p.x + hull),
+        y: blender.vec3.max_f(b.max.y, p.y + hull),
+        z: blender.vec3.max_f(b.max.z, p.z + hull),
+    }
+}
+
+@inline
+priv fn no_bounds(limit: f32) -> Bounds {
+    Bounds { min: blender.vec3.splat(limit), max: blender.vec3.splat(-limit) }
+}
+
+@inline
+priv fn bounds_of(a: blender.vec3.V3, b: blender.vec3.V3, c: blender.vec3.V3) -> Bounds {
+    Bounds { min: a.min(b).min(c), max: a.max(b).max(c) }
+}
+
+@inline
+priv fn Collider.tri_bounds_at(c: Collider, i: u64) -> Bounds needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<Bounds>(c.tri_bounds).read_at(i)
+}
+
+@inline
+priv fn Collider.tri_at(c: Collider, i: u64) -> Tri needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<Tri>(c.tris).read_at(i)
+}
+
+@inline
+priv fn Collider.now(c: Collider, vert: i32) -> blender.vec3.V3 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<blender.vec3.V3>(c.positions).read_at(vert.to_u64())
+}
+
+@inline
+priv fn Collider.before(c: Collider, vert: i32) -> blender.vec3.V3 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<blender.vec3.V3>(c.positions_prev).read_at(vert.to_u64())
+}
+
+/// Position of a vertex, `time` is between the last two frames.
+@inline
+priv fn Collider.at(c: Collider, vert: i32, time: f32) -> blender.vec3.V3 needs { std.Unsafe } {
+    let v = c.now(vert)
+    if c.positions_prev == 0 { v } else { v.scale(time).madd(c.before(vert), 1.0 - time) }
+}
+
+/// A triangle of a collider.
+@derive(Copy)
+priv struct Corners {
+    a: blender.vec3.V3
+    b: blender.vec3.V3
+    c: blender.vec3.V3
+    normal: blender.vec3.V3
+}
+
+@inline
+priv fn tri_normal(a: blender.vec3.V3, b: blender.vec3.V3, c: blender.vec3.V3) -> blender.vec3.V3 {
+    c.sub(b).cross(a.sub(b)).normalized()
+}
+
+@inline
+priv fn Collider.corners(m: Collider, tri: Tri, time: f32) -> Corners needs { std.Unsafe } {
+    let a = m.at(tri.v[0], time)
+    let b = m.at(tri.v[1], time)
+    let c = m.at(tri.v[2], time)
+    Corners { a, b, c, normal: tri_normal(a, b, c) }
+}
+
+/// What a collider does to an edge or a face.
+@derive(Copy)
+priv struct Hit {
+    found: bool
+    /// Only valid when something was found.
+    damp: f32
+    force: blender.vec3.V3
+}
+
+const NO_HIT: Hit = Hit { found: false, damp: 0.0, force: blender.vec3.ZERO }
+
+/// Vertices of the colliders close to a face.
+priv fn face_verts(colliders: [Collider], a: blender.vec3.V3, b: blender.vec3.V3, c: blender.vec3.V3, time: f32) -> Hit needs { blender.libm.F32, std.Unsafe } {
+    let hit = NO_HIT
+    let bounds = bounds_of(a, b, c)
+    let normal = tri_normal(a, b, c)
+    for i in 0..colliders.len() {
+        let m = colliders[i]
+        if bounds.disjoint(m.bounds) {
+            continue
+        }
+        let thickness = m.outer_thickness
+        let vert = m.vert_num
+        while vert > 0 {
+            vert -= 1
+            // The origin is `b`, although the prism test below doesn't account for that.
+            let v = m.at(vert, time).sub(b)
+            let distance = v.dot(normal)
+            if distance.abs() < thickness && blender.geom3.in_tri_prism(v, a, b, c) {
+                let df = if distance > 0.0 { (thickness - distance) / thickness } else { (thickness + distance) / thickness }
+                hit.damp = df * 10.0 * m.damp
+                hit.force = hit.force.madd(normal, -(0.01 * blender.libm.F32.exp(-100.0 * df)))
+                hit.found = true
+            }
+        }
+    }
+    hit
+}
+
+/// Edges of the colliders that go through a face.
+priv fn face_edges(colliders: [Collider], a: blender.vec3.V3, b: blender.vec3.V3, c: blender.vec3.V3, time: f32) -> Hit needs { std.Unsafe } {
+    let hit = NO_HIT
+    let bounds = bounds_of(a, b, c)
+    for i in 0..colliders.len() {
+        let m = colliders[i]
+        if bounds.disjoint(m.bounds) {
+            continue
+        }
+        for t in 0..m.tri_num.to_u64() {
+            if bounds.disjoint(m.tri_bounds_at(t)) {
+                continue
+            }
+            let n = m.corners(m.tri_at(t), time)
+            if blender.geom3.segment_hits_tri(n.a, n.b, a, b, c) || blender.geom3.segment_hits_tri(n.b, n.c, a, b, c) || blender.geom3.segment_hits_tri(n.c, n.a, a, b, c) {
+                hit.force = hit.force.madd(n.normal, -0.5)
+                hit.damp = 10.0 * m.damp
+                hit.found = true
+            }
+        }
+    }
+    hit
+}
+
+/// Faces of the colliders that an edge goes through.
+priv fn edge_faces(colliders: [Collider], a: blender.vec3.V3, b: blender.vec3.V3, time: f32) -> Hit needs { std.Unsafe } {
+    let hit = NO_HIT
+    // C++ starts from uninitialized bounds here. Those can only be too large, which finds the same faces.
+    let bounds = Bounds { min: a.min(b), max: a.max(b) }
+    let length = a.distance(b)
+    for i in 0..colliders.len() {
+        let m = colliders[i]
+        if bounds.disjoint(m.bounds) {
+            continue
+        }
+        for t in 0..m.tri_num.to_u64() {
+            if bounds.disjoint(m.tri_bounds_at(t)) {
+                continue
+            }
+            let n = m.corners(m.tri_at(t), time)
+            if blender.geom3.segment_hits_tri(a, b, n.a, n.b, n.c) {
+                let i1 = a.sub(n.b).dot(n.normal)
+                let i2 = b.sub(n.b).dot(n.normal)
+                hit.force = hit.force.madd(n.normal, -blender.vec3.min_f(i1, i2) / length)
+                hit.damp = m.damp
+                hit.found = true
+            }
+        }
+    }
+    hit
+}
+
+@derive(Copy)
+priv struct PointHit {
+    found: bool
+    damp: f32
+    force: blender.vec3.V3
+    /// Average speed of the colliders.
+    vel: blender.vec3.V3
+    intrusion: f32
+}
+
+/// Faces of the colliders close to a point. They push it away with an exponential force.
+priv fn point_faces(colliders: [Collider], p: blender.vec3.V3, time: f32) -> PointHit needs { blender.libm.F64, std.Unsafe } {
+    let outer_found = false
+    let inner_found = false
+    let outer = blender.vec3.ZERO
+    let inner = blender.vec3.ZERO
+    let damp: f32 = 1.0
+    let vel = blender.vec3.ZERO
+    let vel_num: i32 = 0
+    let intrusion: f32 = 0.0
+    let intrusion_num: i32 = 0
+
+    for i in 0..colliders.len() {
+        let m = colliders[i]
+        if m.bounds.outside(p) {
+            continue
+        }
+        let thickness = m.outer_thickness
+        let fa = 0.1 * thickness - thickness
+        fa = fa * fa
+        fa = 1.0 / fa
+        vel = blender.vec3.ZERO
+        for t in 0..m.tri_num.to_u64() {
+            if m.tri_bounds_at(t).outside(p) {
+                continue
+            }
+            let tri = m.tri_at(t)
+            let n = m.corners(tri, time)
+            let distance = p.sub(n.b).dot(n.normal)
+            if !(distance > m.inner_thickness && distance < thickness) || !blender.geom3.in_tri_prism(p, n.a, n.b, n.c) {
+                continue
+            }
+            let strength = blender.libm.F64.exp((-5.0 * distance).to_f64()).to_f32()
+            if distance > thickness * 0.1 {
+                strength = strength * fa * (distance - thickness) * (distance - thickness)
+            }
+            damp = m.damp
+            if distance > 0.0 {
+                damp = damp * (1.0 - distance / thickness)
+                outer = outer.madd(n.normal, strength)
+                outer_found = true
+            } else {
+                inner = inner.madd(n.normal, strength)
+                inner_found = true
+            }
+            if m.positions_prev != 0 && damp > 0.0 {
+                // The speed of one of the corners.
+                let corner: u64 = 0
+                let best = p.dot(n.a).abs()
+                let other = p.dot(n.b).abs()
+                if best < other {
+                    best = other
+                    corner = 1
+                }
+                if best < p.dot(n.c).abs() {
+                    corner = 2
+                }
+                vel = vel.add(m.now(tri.v[corner]).sub(m.before(tri.v[corner])))
+                vel_num += 1
+            }
+            intrusion = intrusion + distance
+            intrusion_num += 1
+        }
+    }
+    if vel_num != 0 {
+        vel = vel.scale(1.0 / vel_num.to_f32())
+    }
+    if intrusion_num != 0 {
+        intrusion = intrusion / intrusion_num.to_f32()
+    }
+    PointHit {
+        found: outer_found || inner_found,
+        damp,
+        force: blender.vec3.ZERO.add(if outer_found { outer } else { inner }),
+        vel,
+        intrusion,
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Forces.
+
+/// Forces on faces that intersect a collider, or that are close to it.
+priv fn face_forces(mut points: [BodyPoint], mut faces: [BodyFace], colliders: [Collider], time: f32) needs { blender.libm.F32, std.Unsafe } {
+    let choke: f32 = 1.0
+    let tune: f32 = -10.0
+    for i in 0..faces.len() {
+        let v1 = faces[i].v1.to_u64()
+        let v2 = faces[i].v2.to_u64()
+        let v3 = faces[i].v3.to_u64()
+        let a = points[v1].pos
+        let b = points[v2].pos
+        let c = points[v3].pos
+        faces[i].ext_force = blender.vec3.ZERO
+        let flag = faces[i].flag & ~FACE_INTERSECT
+        let hit = face_edges(colliders, a, b, c, time)
+        if hit.found {
+            flag = flag | FACE_INTERSECT
+        } else {
+            flag = flag & ~FACE_CLOSEVERT
+            // Stays like this for the faces that follow.
+            tune = -1.0
+            hit = face_verts(colliders, a, b, c, time)
+            if hit.found {
+                flag = flag | FACE_CLOSEVERT
+            }
+        }
+        if hit.found {
+            points[v1].force = points[v1].force.madd(hit.force, tune)
+            points[v2].force = points[v2].force.madd(hit.force, tune)
+            points[v3].force = points[v3].force.madd(hit.force, tune)
+            choke = blender.vec3.min_f(blender.vec3.max_f(hit.damp, choke), 1.0)
+        }
+        faces[i].flag = flag
+    }
+    for i in 0..faces.len() {
+        let face = faces[i]
+        if (face.flag & (FACE_INTERSECT | FACE_CLOSEVERT)) != 0 {
+            for v in [face.v1.to_u64(), face.v2.to_u64(), face.v3.to_u64()] {
+                points[v].choke2 = blender.vec3.max_f(points[v].choke2, choke)
+            }
+        }
+    }
+}
+
+/// Forces on springs from colliders and wind.
+priv fn external_spring_forces(
+    p: Settings,
+    points: [BodyPoint],
+    mut springs: [BodySpring],
+    colliders: [Collider],
+    time: f32,
+    field_fn: u64,
+    userdata: u64
+) needs { SoftbodyCallbacks, std.Unsafe } {
+    for i in 0..springs.len() {
+        let force = blender.vec3.ZERO
+        springs[i].flag = springs[i].flag & ~SPRING_INTERSECT
+        if springs[i].kind == SPRING_EDGE {
+            let v1 = springs[i].v1.to_u64()
+            let v2 = springs[i].v2.to_u64()
+            let pos1 = points[v1].pos
+            let pos2 = points[v2].pos
+            if (p.softflag & OB_EDGECOLL) != 0 {
+                let hit = edge_faces(colliders, pos1, pos2, time)
+                if hit.found {
+                    force = force.add(hit.force)
+                    springs[i].flag = springs[i].flag | SPRING_INTERSECT
+                    springs[i].cf = p.choke * 0.01
+                }
+            }
+            // Wind, depending on the orientation of the spring.
+            if p.aeroedge != 0.0 {
+                let vel = points[v1].vec.add(points[v2].vec)
+                if field_fn != 0 {
+                    let field = blender.vec3.ZERO
+                    let speed = blender.vec3.ZERO
+                    vel = points[v1].vec.mid(points[v2].vec)
+                    SoftbodyCallbacks.field(field_fn, userdata, -1, pos1.mid(pos2), vel, mut field, mut speed)
+                    vel = vel.add(speed.scale(WIND_FACTOR))
+                }
+                let wind = vel.normalize()
+                let f = -0.0001 * wind.length * wind.length * p.aeroedge
+                let along = pos1.sub(pos2)
+                let across = wind.v.sub(wind.v.project(along)).normalized()
+                if (p.softflag & OB_AERO_ANGLE) != 0 {
+                    f = f * (1.0 - across.dot(along.normalized()).abs())
+                }
+                force = force.madd(across, f)
+            }
+        }
+        springs[i].ext_force = force
+    }
+}
+
+/// Force of a spring on the point `index`.
+@inline
+priv fn spring_force(p: Settings, points: [BodyPoint], spring: BodySpring, index: i32, force: blender.vec3.V3) -> blender.vec3.V3 {
+    if index != spring.v1 && index != spring.v2 {
+        return force
+    }
+    let i1 = index.to_u64()
+    let i2 = (if index == spring.v1 { spring.v2 } else { spring.v1 }).to_u64()
+
+    // Elastic.
+    let dir = points[i1].pos.sub(points[i2].pos).normalize()
+    let factor = stiffness(if spring.len < dir.length { p.inspring } else { p.inpush })
+    if spring.len > 0.0 {
+        factor = factor / spring.len
+    }
+    let kw = (points[i1].springweight + points[i2].springweight) / 2.0
+    kw = kw * kw
+    kw = kw * kw
+    if spring.kind == SPRING_EDGE || spring.kind == SPRING_HANDLE {
+        factor = factor * kw
+    } else if spring.kind == SPRING_BEND {
+        factor = factor * (p.secondspring * kw)
+    } else if spring.kind == SPRING_STIFFQUAD {
+        factor = factor * (p.shearstiff * p.shearstiff * kw)
+    }
+    let result = force.madd(dir.v, (spring.len - dir.length) * factor)
+
+    // Viscous.
+    let dvel = points[i1].vec.sub(points[i2].vec).normalize()
+    let kd = p.infrict * FRICTION_SCALE * (dvel.length * dir.v.dot(dvel.v))
+    result.madd(dir.v, -kd)
+}
+
+@inline
+priv fn spring_index(bp: BodyPoint, i: i32) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<i32>(bp.springs).read_at(i.to_u64()).to_u64()
+}
+
+/// Every point is a ball that pushes the balls of other points away.
+priv fn self_collision(p: Settings, points: [BodyPoint], springs: [BodySpring], index: u64) -> blender.vec3.V3 needs { std.Unsafe } {
+    let force = blender.vec3.ZERO
+    let pos = points[index].pos
+    let vec = points[index].vec
+    let colball = points[index].colball
+    let id = index.to_i32()
+    for c in 0..points.len() {
+        let compare = points[c].colball + colball
+        let def = pos.sub(points[c].pos)
+        if def.x.abs() > compare || def.y.abs() > compare || def.z.abs() > compare {
+            continue
+        }
+        let dir = def.normalize()
+        if !(dir.length < compare) {
+            continue
+        }
+        // Points on the same spring don't collide.
+        let attached = false
+        for b in 0..points[c].nofsprings {
+            let s = spring_index(points[c], b)
+            if springs[s].v1 == id || springs[s].v2 == id {
+                attached = true
+                break
+            }
+        }
+        if attached {
+            continue
+        }
+        let f = p.ballstiff / dir.length + p.ballstiff / (compare * compare) * dir.length - 2.0 * p.ballstiff / compare
+        let dvel = vec.mid(points[c].vec).sub(vec).scale(points[index].mass * p.nodemass)
+        force = force.madd(dir.v, f * (1.0 - p.balldamp)).madd(dvel, p.balldamp)
+    }
+    force
+}
+
+/// Forces on the points from `first` until `last`. Other threads do other points at the same time.
+/// Returns true when a point is inside of a collider.
+priv fn point_forces(
+    p: Settings,
+    mut points: [BodyPoint],
+    springs: [BodySpring],
+    colliders: [Collider],
+    first: u64,
+    last: u64,
+    forcetime: f32,
+    time: f32,
+    use_spring_forces: bool,
+    field_fn: u64,
+    userdata: u64
+) -> bool needs { SoftbodyCallbacks, blender.libm.F32, blender.libm.F64, std.Unsafe } {
+    let fuzzy = false
+    let use_edges = (p.softflag & OB_EDGES) != 0 && springs.len() != 0
+    let use_self = use_edges && (p.softflag & OB_SELF) != 0
+    for i in first..last {
+        let force = if use_self { self_collision(p, points, springs, i) } else { blender.vec3.ZERO }
+        let goal = p.goal(points[i])
+        if !(goal < GOAL_SNAP) {
+            points[i].force = force
+            continue
+        }
+        let pos = points[i].pos
+        let vec = points[i].vec
+
+        if (p.softflag & OB_GOAL) != 0 {
+            // Elastic.
+            let ks = stiffness(goal * p.goalspring)
+            force = force.madd(pos.sub(points[i].orig_t), -ks)
+            // Damping. Friction must not turn into a rocket motor when time runs backwards.
+            let velgoal = points[i].orig_s.sub(points[i].orig_e)
+            let kd = p.goalfrict * FRICTION_SCALE
+            let v = if forcetime > 0.0 { velgoal.add(vec) } else { velgoal.sub(vec) }
+            force = force.sub(v.scale(kd))
+        }
+
+        if p.use_gravity {
+            force = force.add(p.gravity.scale(GRAVITY_SCALE * (points[i].mass * p.nodemass) * p.gravity_weight))
+        }
+
+        if field_fn != 0 {
+            let field = blender.vec3.ZERO
+            let speed = blender.vec3.ZERO
+            SoftbodyCallbacks.field(field_fn, userdata, i.to_i32(), pos, vec, mut field, mut speed)
+            force = force.add(field.scale(FIELD_FACTOR * FRICTION_SCALE))
+            // Friction in moving media.
+            let kd = p.mediafrict * FRICTION_SCALE
+            force = blender.vec3.V3 {
+                x: force.x - kd * (vec.x + WIND_FACTOR * speed.x / FRICTION_SCALE),
+                y: force.y - kd * (vec.y + WIND_FACTOR * speed.y / FRICTION_SCALE),
+                z: force.z - kd * (vec.z + WIND_FACTOR * speed.z / FRICTION_SCALE),
+            }
+        } else {
+            force = force.sub(vec.scale(p.mediafrict * FRICTION_SCALE))
+        }
+
+        let choke: f32 = 0.0
+        let flag = points[i].loc_flag & ~POINT_FUZZY
+        if colliders.len() != 0 && (flag & POINT_NO_COLLISION) == 0 {
+            let hit = point_faces(colliders, pos, time)
+            if hit.found {
+                if hit.intrusion < 0.0 {
+                    fuzzy = true
+                    flag = flag | POINT_FUZZY
+                    choke = p.choke * 0.01
+                }
+                force = force.madd(vec.sub(hit.vel), -hit.damp * 50.0).madd(hit.force, 1.0)
+            }
+        }
+
+        if use_edges {
+            let b = points[i].nofsprings
+            while b > 0 {
+                b -= 1
+                let spring = springs[spring_index(points[i], b)]
+                if use_spring_forces {
+                    force = force.add(spring.ext_force)
+                    if (spring.flag & SPRING_INTERSECT) != 0 {
+                        choke = spring.cf
+                    }
+                }
+                force = spring_force(p, points, spring, i.to_i32(), force)
+            }
+        }
+        points[i].choke = choke
+        points[i].choke2 = 0.0
+        points[i].loc_flag = flag
+        points[i].force = force
+    }
+    fuzzy
+}
+
+// -----------------------------------------------------------------------------
+// Time steps.
+
+@repr(C)
+@derive(Copy)
+pub struct StepResult {
+    bounds: Bounds
+    /// Largest difference between the Euler and the Heun step.
+    error_pos: f32
+    error_vel: f32
+    fuzzy: bool
+}
+
+/// Moves the points. `pass` 1 is the Euler step, `pass` 2 corrects it with the forces at the new location.
+/// `keep_mid` moves them with the speed from the start of the step instead of the end.
+priv fn apply_forces(p: Settings, mut points: [BodyPoint], forcetime: f32, pass: i32, keep_mid: bool) -> StepResult needs { blender.libm.F32 } {
+    let result = StepResult { bounds: no_bounds(1e20), error_pos: 0.0, error_vel: 0.0, fuzzy: false }
+    for i in 0..points.len() {
+        if p.goal(points[i]) < GOAL_SNAP {
+            // Claim a minimum mass.
+            let mass = points[i].mass * p.nodemass
+            let dv = points[i].force.scale(forcetime / (if mass > 0.009999 { mass } else { 0.009999 }))
+            points[i].force = dv
+            let vec = points[i].vec
+            let dx = vec
+            if pass == 1 {
+                points[i].prevvec = vec
+                points[i].prevdv = dv
+                vec = vec.add(dv)
+            } else {
+                let prev = points[i].prevdv
+                vec = points[i].prevvec.add(blender.vec3.V3 {
+                    x: 0.5 * (dv.x + prev.x),
+                    y: 0.5 * (dv.y + prev.y),
+                    z: 0.5 * (dv.z + prev.z),
+                })
+                result.error_vel = largest(result.error_vel, dv.sub(prev))
+            }
+            if !keep_mid {
+                dx = vec
+            }
+            dx = dx.scale(forcetime)
+            if pass == 1 {
+                points[i].prevpos = points[i].pos
+                points[i].prevdx = dx
+                points[i].pos = points[i].pos.add(dx)
+            } else {
+                let prev = points[i].prevdx
+                points[i].pos = points[i].prevpos.add(blender.vec3.V3 {
+                    x: 0.5 * (dx.x + prev.x),
+                    y: 0.5 * (dx.y + prev.y),
+                    z: 0.5 * (dx.z + prev.z),
+                })
+                result.error_pos = largest(result.error_pos, dx.sub(prev))
+                // Set when a point must get out of a collider, which pushes hard.
+                // Some viscosity keeps the point from ending up in deep space.
+                if points[i].choke2 > 0.0 {
+                    vec = vec.scale(1.0 - points[i].choke2)
+                }
+                if points[i].choke > 0.0 {
+                    vec = vec.scale(1.0 - points[i].choke)
+                }
+            }
+            points[i].vec = vec
+        }
+        result.bounds.min = result.bounds.min.min(points[i].pos)
+        result.bounds.max = result.bounds.max.max(points[i].pos)
+        if (points[i].loc_flag & POINT_FUZZY) != 0 {
+            result.fuzzy = true
+        }
+    }
+    result
+}
+
+@inline
+priv fn largest(value: f32, v: blender.vec3.V3) -> f32 {
+    blender.vec3.max_f(blender.vec3.max_f(blender.vec3.max_f(value, v.x.abs()), v.y.abs()), v.z.abs())
+}
+
+/// Moves snapped points along with their goal.
+priv fn snap_goals(p: Settings, mut points: [BodyPoint]) needs { blender.libm.F32 } {
+    for i in 0..points.len() {
+        if p.goal(points[i]) >= GOAL_SNAP {
+            points[i].prevpos = points[i].pos
+            points[i].pos = points[i].orig_t
+        }
+    }
+}
+
+/// Moves the goals to the fraction `f` of the frame.
+priv fn move_goals(p: Settings, mut points: [BodyPoint], f: f32) needs { blender.libm.F32 } {
+    for i in 0..points.len() {
+        let s = points[i].orig_s
+        let d = points[i].orig_e.sub(s)
+        points[i].orig_t = blender.vec3.V3 { x: s.x + f * d.x, y: s.y + f * d.y, z: s.z + f * d.z }
+        if p.goal(points[i]) >= GOAL_SNAP {
+            points[i].vec = d
+        }
+    }
+}
+
+/// Progress of the solver through a frame.
+@repr(C)
+@derive(Copy)
+pub struct Stepper {
+    dtime: f32
+    step: f32
+    step_min: f32
+    step_max: f32
+    done: f32
+    /// Largest error that is fine.
+    tolerance: f32
+}
+
+/// Picks the next step size. Returns false when the last step was too large and must be undone.
+priv fn Stepper.advance(mut s: Stepper, error: f32, fuzzy: bool) -> bool {
+    if error > s.tolerance {
+        if s.step > s.step_min {
+            s.step = blender.vec3.max_f(s.step / 2.0, s.step_min)
+            return false
+        }
+        s.done = s.done + s.step
+        return true
+    }
+    // Hope for better conditions in the next step, unless there is a reason not to.
+    let next = if fuzzy || error > s.tolerance / 2.0 { s.step } else { s.step * 1.1 }
+    s.done = s.done + s.step
+    next = blender.vec3.min_f(s.step_max, blender.vec3.max_f(next, s.step_min))
+    let left = s.dtime - s.done
+    s.step = if s.step > 0.0 { blender.vec3.min_f(left, next) } else { blender.vec3.max_f(left, next) }
+    true
+}
+
+// -----------------------------------------------------------------------------
+// Building springs.
+
+/// Springs between a point and the neighbors of its neighbors. Returns how many there are.
+/// Only counts them when `out` is empty.
+priv fn second_order_springs(points: [BodyPoint], springs: [BodySpring], mut out: [BodySpring]) -> i32 needs { std.Unsafe } {
+    let num: u64 = 0
+    for i in 0..points.len() {
+        let id = i.to_i32()
+        let b = points[i].nofsprings
+        while b > 0 {
+            b -= 1
+            let spring = springs[spring_index(points[i], b)]
+            let other = if id == spring.v1 { spring.v2 } else { spring.v1 }
+            let c = points[other.to_u64()].nofsprings
+            while c > 0 {
+                c -= 1
+                let next = springs[spring_index(points[other.to_u64()], c)]
+                for v in [next.v1, next.v2] {
+                    if v != other && v > id {
+                        if out.len() != 0 {
+                            out[num].v1 = id
+                            out[num].v2 = v
+                            out[num].kind = SPRING_BEND
+                        }
+                        num += 1
+                    }
+                }
+            }
+        }
+    }
+    num.to_i32()
+}
+
+/// Radius of the balls for self collision, from the lengths of the springs.
+priv fn collision_balls(p: Settings, mut points: [BodyPoint], springs: [BodySpring]) needs { std.Unsafe } {
+    for i in 0..points.len() {
+        let sum: f32 = 0.0
+        let num: i32 = 0
+        let min: f32 = 1e22
+        let max: f32 = -1e22
+        let b = points[i].nofsprings
+        while b > 0 {
+            b -= 1
+            let spring = springs[spring_index(points[i], b)]
+            if spring.kind == SPRING_EDGE {
+                sum = sum + spring.len
+                num += 1
+                min = blender.vec3.min_f(spring.len, min)
+                max = blender.vec3.max_f(spring.len, max)
+            }
+        }
+        let radius: f32 = 0.0
+        if num > 0 {
+            if p.ball_mode == BALL_MANUAL {
+                radius = p.colball
+            } else if p.ball_mode == BALL_AVG {
+                radius = sum / num.to_f32() * p.colball
+            } else if p.ball_mode == BALL_MIN {
+                radius = min * p.colball
+            } else if p.ball_mode == BALL_MAX {
+                radius = max * p.colball
+            } else if p.ball_mode == BALL_AVGMINMAX {
+                radius = (min + max) / 2.0 * p.colball
+            }
+        }
+        points[i].colball = radius
+    }
+}
+
+priv fn lattice_springs(points: [LatticePoint], res: [i32; 3], stiff: bool, mat: blender.vec3.M4, mut out: [BodySpring]) {
+    let num: u64 = 0
+    let dv = res[0]
+    let dw = dv * res[1]
+    let i: i32 = 0
+    for w in 0..res[2] {
+        for v in 0..res[1] {
+            for u in 0..res[0] {
+                if w != 0 {
+                    add_spring(mut out, mut num, points, mat, i, i - dw, i - dw, i, SPRING_EDGE)
+                }
+                if v != 0 {
+                    add_spring(mut out, mut num, points, mat, i, i - dv, i - dv, i, SPRING_EDGE)
+                }
+                if u != 0 {
+                    add_spring(mut out, mut num, points, mat, i - 1, i, i - 1, i, SPRING_EDGE)
+                }
+                if stiff && u != 0 {
+                    let steps = [if w != 0 { -dw } else { 0 }, if w < res[2] - 1 { dw } else { 0 }]
+                    for step in steps {
+                        if step == 0 {
+                            continue
+                        }
+                        if v != 0 {
+                            let j = i + step - dv - 1
+                            add_spring(mut out, mut num, points, mat, i, j, j, i, SPRING_BEND)
+                        }
+                        if v < res[1] - 1 {
+                            let j = i + step + dv - 1
+                            add_spring(mut out, mut num, points, mat, i, j, j, i, SPRING_BEND)
+                        }
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+}
+
+/// The length goes from `from` to `to`, which can round differently than the other way around.
+@inline
+priv fn add_spring(
+    mut out: [BodySpring],
+    mut num: u64,
+    points: [LatticePoint],
+    mat: blender.vec3.M4,
+    v1: i32,
+    v2: i32,
+    from: i32,
+    to: i32,
+    kind: i32
+) {
+    out[num].v1 = v1
+    out[num].v2 = v2
+    out[num].kind = kind
+    out[num].len = mat.point(points[from.to_u64()].pos).distance(mat.point(points[to.to_u64()].pos))
+    num += 1
+}
+
+@inline
+priv fn handle_spring(mut spring: BodySpring, v1: i32, a: blender.vec3.V3, v2: i32, b: blender.vec3.V3, mat: blender.vec3.M4) {
+    spring.v1 = v1
+    spring.v2 = v2
+    spring.kind = SPRING_HANDLE
+    spring.len = mat.point(a).distance(mat.point(b))
+}
+
+// -----------------------------------------------------------------------------
+// C++ interface.
+
+/// Bounds of a collider mesh and of its triangles, with a margin. Includes the last frame if there is one.
+@export("bld_softbody_collider_bounds")
+pub fn c_collider_bounds(
+    positions: [blender.vec3.V3],
+    positions_prev: [blender.vec3.V3],
+    tris: [Tri],
+    hull: f32,
+    mut r_tris: [Bounds],
+    mut r_bounds: Bounds
+) {
+    let bounds = no_bounds(1e30)
+    for i in 0..positions.len() {
+        bounds.add(positions[i], hull)
+    }
+    for i in 0..positions_prev.len() {
+        bounds.add(positions_prev[i], hull)
+    }
+    r_bounds = bounds
+    for t in 0..tris.len() {
+        let b = no_bounds(1e30)
+        for corner in 0..3 {
+            b.add(positions[tris[t].v[corner].to_u64()], hull)
+            if positions_prev.len() != 0 {
+                b.add(positions_prev[tris[t].v[corner].to_u64()], hull)
+            }
+        }
+        r_tris[t] = b
+    }
+}
+
+/// True if the bounds overlap one of the colliders.
+@export("bld_softbody_near_colliders")
+pub fn c_near_colliders(bounds: Bounds, colliders: [Collider]) -> bool {
+    for i in 0..colliders.len() {
+        if !bounds.disjoint(colliders[i].bounds) {
+            return true
+        }
+    }
+    false
+}
+
+@export("bld_softbody_face_forces")
+pub fn c_face_forces(mut points: [BodyPoint], mut faces: [BodyFace], colliders: [Collider], time: f32) {
+    provide { std.Unsafe } {
+        provide { blender.libm.F32 } {
+            face_forces(mut points, mut faces, colliders, time)
+        }
+    }
+}
+
+/// `field_fn` is null when there are no force fields.
+@export("bld_softbody_spring_forces")
+pub fn c_spring_forces(
+    p: Settings,
+    points: [BodyPoint],
+    mut springs: [BodySpring],
+    colliders: [Collider],
+    time: f32,
+    field_fn: u64,
+    userdata: u64
+) {
+    provide { std.Unsafe } {
+        provide { SoftbodyCallbacks } {
+            external_spring_forces(p, points, mut springs, colliders, time, field_fn, userdata)
+        }
+    }
+}
+
+@export("bld_softbody_point_forces")
+pub fn c_point_forces(
+    p: Settings,
+    mut points: [BodyPoint],
+    springs: [BodySpring],
+    colliders: [Collider],
+    first: u64,
+    last: u64,
+    forcetime: f32,
+    time: f32,
+    use_spring_forces: bool,
+    field_fn: u64,
+    userdata: u64
+) -> bool {
+    let fuzzy = false
+    provide { std.Unsafe } {
+        provide { SoftbodyCallbacks, blender.libm.F32, blender.libm.F64 } {
+            fuzzy = point_forces(
+                p, mut points, springs, colliders, first, last, forcetime, time, use_spring_forces, field_fn, userdata
+            )
+        }
+    }
+    fuzzy
+}
+
+@export("bld_softbody_apply_forces")
+pub fn c_apply_forces(p: Settings, mut points: [BodyPoint], forcetime: f32, pass: i32, keep_mid: bool) -> StepResult {
+    provide { blender.libm.F32 } {
+        apply_forces(p, mut points, forcetime, pass, keep_mid)
+    }
+}
+
+@export("bld_softbody_restore_step")
+pub fn c_restore_step(mut points: [BodyPoint]) {
+    for i in 0..points.len() {
+        points[i].vec = points[i].prevvec
+        points[i].pos = points[i].prevpos
+    }
+}
+
+@export("bld_softbody_snap_goals")
+pub fn c_snap_goals(p: Settings, mut points: [BodyPoint]) {
+    provide { blender.libm.F32 } {
+        snap_goals(p, mut points)
+    }
+}
+
+@export("bld_softbody_move_goals")
+pub fn c_move_goals(p: Settings, mut points: [BodyPoint], f: f32) {
+    provide { blender.libm.F32 } {
+        move_goals(p, mut points, f)
+    }
+}
+
+@export("bld_softbody_stepper")
+pub fn c_stepper(dtime: f32, minloops: i32, maxloops: i32, tolerance: f32) -> Stepper {
+    let step_max: f32 = if minloops > 0 { dtime / minloops.to_f32() } else { 1.0 }
+    let step_min: f32 = if maxloops > 0 { dtime / maxloops.to_f32() } else { 0.01 }
+    Stepper { dtime, step: step_max, step_min, step_max, done: 0.0, tolerance }
+}
+
+@export("bld_softbody_stepper_advance")
+pub fn c_stepper_advance(mut stepper: Stepper, error: f32, fuzzy: bool) -> bool {
+    stepper.advance(error, fuzzy)
+}
+
+/// Springs that are stretched or pushed together take on some of their new length.
+@export("bld_softbody_spring_memory")
+pub fn c_spring_memory(points: [BodyPoint], mut springs: [BodySpring], plastic: f32) {
+    for i in 0..springs.len() {
+        let len = springs[i].len
+        let l = points[springs[i].v1.to_u64()].pos.distance(points[springs[i].v2.to_u64()].pos)
+        let r = len / l
+        if r > 1.05 || r < 0.95 {
+            springs[i].len = ((100.0 - plastic) * len + plastic * l) / 100.0
+        }
+    }
+}
+
+/// How many quads there are. Fills `r_springs` with two diagonals for each, unless it is empty.
+@export("bld_softbody_quad_springs")
+pub fn c_quad_springs(offsets: [i32], corner_verts: [i32], mut r_springs: [BodySpring]) -> i32 {
+    let num: u64 = 0
+    for i in 1..offsets.len() {
+        if offsets[i] - offsets[i - 1] != 4 {
+            continue
+        }
+        if r_springs.len() != 0 {
+            let start = offsets[i - 1].to_u64()
+            for diagonal in 0..2 {
+                r_springs[num * 2 + diagonal].v1 = corner_verts[start + diagonal]
+                r_springs[num * 2 + diagonal].v2 = corner_verts[start + diagonal + 2]
+                r_springs[num * 2 + diagonal].kind = SPRING_STIFFQUAD
+            }
+        }
+        num += 1
+    }
+    num.to_i32()
+}
+
+@export("bld_softbody_second_order_springs")
+pub fn c_second_order_springs(points: [BodyPoint], springs: [BodySpring], mut r_springs: [BodySpring]) -> i32 {
+    provide { std.Unsafe } {
+        second_order_springs(points, springs, mut r_springs)
+    }
+}
+
+/// Counts the springs of each point in `BodyPoint.nofsprings`.
+@export("bld_softbody_count_springs")
+pub fn c_count_springs(mut points: [BodyPoint], springs: [BodySpring]) {
+    for i in 0..points.len() {
+        points[i].nofsprings = 0
+    }
+    for i in 0..springs.len() {
+        for v in [springs[i].v1.to_u64(), springs[i].v2.to_u64()] {
+            points[v].nofsprings += 1
+        }
+    }
+}
+
+/// Fills the lists of the points, which C++ allocated after `bld_softbody_count_springs`.
+@export("bld_softbody_list_springs")
+pub fn c_list_springs(points: [BodyPoint], springs: [BodySpring]) {
+    let used: Vec<i32> = Vec.filled(points.len(), 0)
+    provide { std.Unsafe } {
+        for i in 0..springs.len() {
+            for v in [springs[i].v1.to_u64(), springs[i].v2.to_u64()] {
+                std.ffi.MutPtr.from_raw<i32>(points[v].springs + used[v].to_u64() * 4).write(i.to_i32())
+                used[v] = used[v] + 1
+            }
+        }
+    }
+}
+
+@export("bld_softbody_collision_balls")
+pub fn c_collision_balls(p: Settings, mut points: [BodyPoint], springs: [BodySpring]) {
+    provide { std.Unsafe } {
+        collision_balls(p, mut points, springs)
+    }
+}
+
+/// A spring for each edge, which is a pair of vertices.
+@export("bld_softbody_edge_springs")
+pub fn c_edge_springs(edges: [i32], mut springs: [BodySpring]) {
+    for i in 0..edges.len() / 2 {
+        springs[i].v1 = edges[i * 2]
+        springs[i].v2 = edges[i * 2 + 1]
+        springs[i].kind = SPRING_EDGE
+    }
+}
+
+/// Rest lengths from the mesh. `preload` is a percentage, zero for no change.
+/// Leaves the global positions in `BodyPoint.origS`.
+@export("bld_softbody_spring_lengths")
+pub fn c_spring_lengths(positions: [blender.vec3.V3], mat: blender.vec3.M4, preload: f32, mut points: [BodyPoint], mut springs: [BodySpring]) {
+    for i in 0..positions.len() {
+        points[i].orig_s = mat.point(positions[i])
+    }
+    let scale: f32 = if preload != 0.0 { preload / 100.0 } else { 1.0 }
+    for i in 0..springs.len() {
+        springs[i].len = scale * points[springs[i].v1.to_u64()].orig_s.distance(points[springs[i].v2.to_u64()].orig_s)
+    }
+}
+
+@export("bld_softbody_lattice_springs")
+pub fn c_lattice_springs(points: [LatticePoint], u: i32, v: i32, w: i32, stiff: bool, mat: blender.vec3.M4, mut r_springs: [BodySpring]) {
+    lattice_springs(points, [u, v, w], stiff, mat, mut r_springs)
+}
+
+/// Goals and springs of a Bezier curve. `first` is the index of its first point.
+/// `r_springs` is empty when there are no springs, otherwise it has three per point, minus one.
+@export("bld_softbody_bezier")
+pub fn c_bezier(curve: [BezTriple], first: i32, set_goal: bool, mat: blender.vec3.M4, mut points: [BodyPoint], mut r_springs: [BodySpring]) {
+    for i in 0..curve.len() {
+        if set_goal {
+            let goal = points[i * 3].goal * curve[i].weight
+            for part in 0..3 {
+                points[i * 3 + part].goal = goal
+            }
+            // Handles don't collide.
+            points[i * 3 + 1].loc_flag = points[i * 3 + 1].loc_flag | POINT_NO_COLLISION
+            points[i * 3 + 2].loc_flag = points[i * 3 + 2].loc_flag | POINT_NO_COLLISION
+        }
+        if r_springs.len() != 0 {
+            let v = first + (i * 3).to_i32()
+            let co = curve[i].vec
+            if i > 0 {
+                handle_spring(mut r_springs[i * 3 - 1], v - 3, curve[i - 1].vec[0], v, co[0], mat)
+            }
+            handle_spring(mut r_springs[i * 3], v, co[0], v + 1, co[1], mat)
+            handle_spring(mut r_springs[i * 3 + 1], v + 1, co[1], v + 2, co[2], mat)
+        }
+    }
+}
+
+/// The same for other curves, with a spring less than there are points.
+@export("bld_softbody_poly_curve")
+pub fn c_poly_curve(curve: [LatticePoint], first: i32, set_goal: bool, mat: blender.vec3.M4, mut points: [BodyPoint], mut r_springs: [BodySpring]) {
+    let num: u64 = 0
+    for i in 0..curve.len() {
+        if set_goal {
+            points[i].goal = points[i].goal * curve[i].weight
+        }
+        if r_springs.len() != 0 && i > 0 {
+            let v = i.to_i32()
+            add_spring(mut r_springs, mut num, curve, mat, v - 1, v, v - 1, v, SPRING_EDGE)
+            r_springs[num - 1].v1 += first
+            r_springs[num - 1].v2 += first
+        }
+    }
+}
+
+/// New goals for the end of the frame. The old ones become the start.
+@export("bld_softbody_update_goals")
+pub fn c_update_goals(positions: [blender.vec3.V3], mat: blender.vec3.M4, mut points: [BodyPoint]) {
+    for i in 0..positions.len() {
+        points[i].orig_s = points[i].orig_e
+        points[i].orig_e = mat.point(positions[i])
+        points[i].orig_t = points[i].orig_e
+    }
+}
+
+/// Puts the points at rest.
+@export("bld_softbody_reset")
+pub fn c_reset(positions: [blender.vec3.V3], mat: blender.vec3.M4, mut points: [BodyPoint]) {
+    for i in 0..positions.len() {
+        let pos = mat.point(positions[i])
+        points[i].pos = pos
+        points[i].orig_s = pos
+        points[i].orig_e = pos
+        points[i].orig_t = pos
+        points[i].prevpos = pos
+        points[i].vec = blender.vec3.ZERO
+        points[i].prevvec = blender.vec3.ZERO
+        points[i].prevdx = blender.vec3.ZERO
+        points[i].prevdv = blender.vec3.ZERO
+    }
+}
+
+/// Center of mass, and the position of each point.
+@export("bld_softbody_reference")
+pub fn c_reference(p: Settings, points: [BodyPoint], mut r_verts: [Reference]) -> blender.vec3.V3 {
+    let sum = blender.vec3.ZERO
+    let mass: f32 = 0.0
+    for i in 0..points.len() {
+        r_verts[i].pos = points[i].pos
+        sum = sum.add(points[i].pos)
+        mass = mass + points[i].mass * p.nodemass
+    }
+    sum.scale(1.0 / mass)
+}
+
+/// `ReferenceVert`
+@repr(C)
+@derive(Copy)
+pub struct Reference {
+    pos: blender.vec3.V3
+    mass: f32
+}
+
+/// The points in the space of the object. `to_object` is its inverted matrix.
+@export("bld_softbody_result")
+pub fn c_result(points: [BodyPoint], to_object: blender.vec3.M4, use_matrix: bool, mut r_positions: [blender.vec3.V3]) {
+    for i in 0..r_positions.len() {
+        r_positions[i] = if use_matrix { to_object.point(points[i].pos) } else { points[i].pos }
+    }
+}

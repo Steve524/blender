@@ -1,0 +1,29 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/io/stl/exporter/stl_export_writer.cc@c34ee180c65eb827676f7fb649acac27edd556a7
+
+/// Writes triangles to ASCII STL files. C++ has the file, and writes binary ones as they are.
+namespace blender.io.stl_writer
+
+priv fn write_vector(mut out: std.bytes.Bytes, before: [u8], x: f32, y: f32, z: f32) {
+    out.push_bytes(before)
+    blender.io.numbers.write_f32(mut out, x)
+    out.push_byte(' ')
+    blender.io.numbers.write_f32(mut out, y)
+    out.push_byte(' ')
+    blender.io.numbers.write_f32(mut out, z)
+}
+
+/// Writes one triangle and returns the length. `values` has the normal and the 3 vertices.
+@export("bld_stl_writer_triangle")
+pub fn triangle(values: [f32], mut out: [u8]) -> u64 {
+    let text = std.bytes.Bytes.with_capacity(512)
+    write_vector(mut text, b"facet normal ", values[0], values[1], values[2])
+    write_vector(mut text, b"\n outer loop\n  vertex ", values[3], values[4], values[5])
+    write_vector(mut text, b"\n  vertex ", values[6], values[7], values[8])
+    write_vector(mut text, b"\n  vertex ", values[9], values[10], values[11])
+    text.push_bytes(b"\n endloop\nendfacet\n")
+    std.slice.copy_bytes(mut out, text.view_of())
+}

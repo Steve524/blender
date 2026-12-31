@@ -1,0 +1,796 @@
+// SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenkernel/intern/mesh_normals.cc@8d0b1a9670e6df57235c8acbaab49f3d977b8f49
+// port-uses: source/blender/blenkernel/BKE_mesh.hh@b3741c8c287bb6b968b4457e8592ca2460a52ecd
+// port-uses: source/blender/blenlib/BLI_math_base.hh@22f34fc0206fdc5fb10d9179627d6fd98613fe0e
+
+// Normals of faces, vertices and face corners.
+//
+// Faces are given by `offsets`, which has the first corner of each face and one more item for the end.
+// Maps from vertices to faces have the same kind of offsets. The functions for C++ work on a range of
+// the mesh, so that threads can do several at the same time.
+
+namespace blender.mesh_normals
+
+const PI: f32 = 3.14159265358979323846
+const TWO_PI: f32 = 6.28318530717958647693
+
+/// This threshold is a bit touchy (usual float precision issue), this value seems OK.
+const TRIGO_THRESHOLD: f32 = 1.0 - 1e-4
+
+/// `CornerNormalSpace`
+@repr(C)
+@derive(Copy)
+pub struct Space {
+    lnor: blender.vec3.V3
+    reference: blender.vec3.V3
+    ortho: blender.vec3.V3
+    ref_alpha: f32
+    ref_beta: f32
+}
+
+/// `short2`
+@repr(C)
+@derive(Copy)
+pub struct Encoded {
+    x: i16
+    y: i16
+}
+
+/// Topology of a mesh. The slices are separate parameters for C++.
+@derive(Copy)
+priv struct Topology {
+    offsets: view [i32]
+    corner_verts: view [i32]
+    corner_edges: view [i32]
+    map_offsets: view [i32]
+    map_faces: view [i32]
+}
+
+extern service NormalCallbacks {
+    /// Gets the space of a smooth fan, and the corners in it.
+    @indirect fn add_space(fp: u64, userdata: u64, space: Space, corners: [i32]);
+}
+
+/// `math::normalize`, which rounds differently than `normalize_v3`.
+@inline
+priv fn unit(v: blender.vec3.V3) -> blender.vec3.V3 {
+    let d = v.dot(v)
+    if d > 1.0e-35 {
+        let length = d.sqrt()
+        return blender.vec3.V3 { x: v.x / length, y: v.y / length, z: v.z / length }
+    }
+    blender.vec3.ZERO
+}
+
+/// `math::safe_acos_approx`
+@inline
+priv fn acos_approx(x: f32) -> f32 {
+    let f = x.abs()
+    // Clamp and crush denormals.
+    let m = if f < 1.0 { 1.0 - (1.0 - f) } else { 1.0 }
+    let a = (1.0 - m).sqrt() * (1.5707963267 + m * (-0.213300989 + m * (0.077980478 + m * -0.02164095)))
+    if x < 0.0 { PI - a } else { a }
+}
+
+/// `face_find_corner_from_vert`
+@inline
+priv fn find_corner(corner_verts: [i32], start: i32, end: i32, vert: i32) -> i32 {
+    for corner in start..end {
+        if corner_verts[corner.to_u64()] == vert {
+            return corner
+        }
+    }
+    start
+}
+
+@inline
+priv fn previous(start: i32, end: i32, corner: i32) -> i32 {
+    if corner == start { end - 1 } else { corner - 1 }
+}
+
+@inline
+priv fn next(start: i32, end: i32, corner: i32) -> i32 {
+    if corner == end - 1 { start } else { corner + 1 }
+}
+
+// -----------------------------------------------------------------------------
+// Faces and vertices.
+
+/// Newell's method.
+@export("bld_mesh_normals_faces")
+pub fn c_faces(positions: [blender.vec3.V3], offsets: [i32], corner_verts: [i32], first: u64, mut r_normals: [blender.vec3.V3]) {
+    for i in 0..r_normals.len() {
+        let start = offsets[first + i].to_u64()
+        let end = offsets[first + i + 1].to_u64()
+        let n = blender.vec3.ZERO
+        let prev = positions[corner_verts[end - 1].to_u64()]
+        for corner in start..end {
+            let co = positions[corner_verts[corner].to_u64()]
+            n = blender.vec3.V3 {
+                x: n.x + (prev.y - co.y) * (prev.z + co.z),
+                y: n.y + (prev.z - co.z) * (prev.x + co.x),
+                z: n.z + (prev.x - co.x) * (prev.y + co.y),
+            }
+            prev = co
+        }
+        let result = n.normalize()
+        r_normals[i] = if result.length == 0.0 { blender.vec3.V3 { x: 0.0, y: 0.0, z: 1.0 } } else { result.v }
+    }
+}
+
+/// Averages the normals around vertices, weighted by the angle of each corner.
+/// `normals` are of the faces, or of the corners if `use_corners` is set.
+@export("bld_mesh_normals_verts")
+pub fn c_verts(
+    positions: [blender.vec3.V3],
+    offsets: [i32],
+    corner_verts: [i32],
+    map_offsets: [i32],
+    map_faces: [i32],
+    normals: [blender.vec3.V3],
+    use_corners: bool,
+    first: u64,
+    mut r_normals: [blender.vec3.V3]
+) {
+    for i in 0..r_normals.len() {
+        let vert = first + i
+        let co = positions[vert]
+        let faces_start = map_offsets[vert].to_u64()
+        let faces_end = map_offsets[vert + 1].to_u64()
+        if faces_start == faces_end {
+            r_normals[i] = unit(co)
+            continue
+        }
+        let sum = blender.vec3.ZERO
+        for f in faces_start..faces_end {
+            let face = map_faces[f].to_u64()
+            let start = offsets[face]
+            let end = offsets[face + 1]
+            let corner = find_corner(corner_verts, start, end, vert.to_i32())
+            let vert_prev = corner_verts[previous(start, end, corner).to_u64()].to_u64()
+            let vert_next = corner_verts[next(start, end, corner).to_u64()].to_u64()
+            let dir_prev = unit(positions[vert_prev].sub(co))
+            let dir_next = unit(positions[vert_next].sub(co))
+            let factor = acos_approx(dir_prev.dot(dir_next))
+            sum = sum.madd(normals[if use_corners { corner.to_u64() } else { face }], factor)
+        }
+        r_normals[i] = unit(sum)
+    }
+}
+
+/// Averages the normals of the vertices of faces.
+@export("bld_mesh_normals_verts_to_faces")
+pub fn c_verts_to_faces(offsets: [i32], corner_verts: [i32], vert_normals: [blender.vec3.V3], first: u64, mut r_normals: [blender.vec3.V3]) {
+    for i in 0..r_normals.len() {
+        let sum = blender.vec3.ZERO
+        for corner in offsets[first + i].to_u64()..offsets[first + i + 1].to_u64() {
+            sum = sum.add(vert_normals[corner_verts[corner].to_u64()])
+        }
+        r_normals[i] = unit(sum)
+    }
+}
+
+/// Averages the normals of the corners of faces.
+@export("bld_mesh_normals_corners_to_faces")
+pub fn c_corners_to_faces(offsets: [i32], corner_normals: [blender.vec3.V3], first: u64, mut r_normals: [blender.vec3.V3]) {
+    for i in 0..r_normals.len() {
+        let sum = blender.vec3.ZERO
+        for corner in offsets[first + i].to_u64()..offsets[first + i + 1].to_u64() {
+            sum = sum.add(corner_normals[corner])
+        }
+        r_normals[i] = unit(sum)
+    }
+}
+
+@export("bld_mesh_normals_normalize")
+pub fn c_normalize(mut normals: [blender.vec3.V3]) {
+    for i in 0..normals.len() {
+        normals[i] = unit(normals[i])
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Spaces for custom normals.
+
+/// `corner_fan_space_define`. `edges` has the directions of all edges of the fan, if there are several.
+priv fn define_space(lnor: blender.vec3.V3, vec_ref: blender.vec3.V3, vec_other: blender.vec3.V3, edges: [blender.vec3.V3]) -> Space {
+    let space = Space { lnor: blender.vec3.ZERO, reference: blender.vec3.ZERO, ortho: blender.vec3.ZERO, ref_alpha: 0.0, ref_beta: 0.0 }
+    let dtp_ref = vec_ref.dot(lnor)
+    let dtp_other = vec_other.dot(lnor)
+    if dtp_ref.abs() >= TRIGO_THRESHOLD || dtp_other.abs() >= TRIGO_THRESHOLD {
+        // Too much aligned with the normal, which makes the space invalid.
+        return space
+    }
+    space.lnor = lnor
+
+    // Average angle of all available edges to the normal.
+    if edges.len() != 0 {
+        let alpha: f32 = 0.0
+        for i in 0..edges.len() {
+            alpha = alpha + acos_approx(edges[i].dot(lnor))
+        }
+        space.ref_alpha = alpha / edges.len().to_f32()
+    } else {
+        space.ref_alpha = (acos_approx(vec_ref.dot(lnor)) + acos_approx(vec_other.dot(lnor))) / 2.0
+    }
+
+    // Project both edges on the plane of the normal.
+    space.reference = unit(vec_ref.sub(lnor.scale(dtp_ref)))
+    space.ortho = unit(lnor.cross(space.reference))
+    let other = unit(vec_other.sub(lnor.scale(dtp_other)))
+
+    // The angle between them around the normal.
+    let dtp = space.reference.dot(other)
+    if dtp < TRIGO_THRESHOLD {
+        let beta = acos_approx(dtp)
+        space.ref_beta = if space.ortho.dot(other) < 0.0 { TWO_PI - beta } else { beta }
+    } else {
+        space.ref_beta = TWO_PI
+    }
+    space
+}
+
+/// `corner_space_custom_data_to_normal`
+priv fn Space.decode(space: Space, data: Encoded) -> blender.vec3.V3 needs { blender.libm.F32 } {
+    if data.x == 0 || space.ref_alpha == 0.0 || space.ref_beta == 0.0 {
+        return space.lnor
+    }
+    let alpha_factor = data.x.to_f32() / 32767.0
+    let alpha = (if alpha_factor > 0.0 { space.ref_alpha } else { TWO_PI - space.ref_alpha }) * alpha_factor
+    let beta_factor = data.y.to_f32() / 32767.0
+    let normal = space.lnor.scale(blender.libm.F32.cos(alpha))
+    let sin_alpha = blender.libm.F32.sin(alpha)
+    if beta_factor == 0.0 {
+        return normal.madd(space.reference, sin_alpha)
+    }
+    let beta = (if beta_factor > 0.0 { space.ref_beta } else { TWO_PI - space.ref_beta }) * beta_factor
+    normal.madd(space.reference, sin_alpha * blender.libm.F32.cos(beta)).madd(space.ortho, sin_alpha * blender.libm.F32.sin(beta))
+}
+
+/// Rounds a number from -1 to 1 to a `short`. Others wrap, and those that don't fit in an `int` become 0.
+@inline
+priv fn to_short(v: f32) -> i16 {
+    let f = (v * 32767.0 + 0.5).floor()
+    if !(f >= -2147483648.0 && f < 2147483648.0) {
+        return 0
+    }
+    let bits = f.to_i32() & 0xFFFF
+    (if bits >= 0x8000 { bits - 0x10000 } else { bits }).to_i16()
+}
+
+@inline
+priv fn close(a: f32, b: f32) -> bool {
+    (a - b).abs() <= 1e-4
+}
+
+/// `corner_space_custom_normal_to_data`
+priv fn Space.encode(space: Space, normal: blender.vec3.V3) -> Encoded {
+    // Zero means the automatic normal.
+    let zero = Encoded { x: 0, y: 0 }
+    let n = space.lnor
+    if normal.is_zero() || close(n.x, normal.x) && close(n.y, normal.y) && close(n.z, normal.z) {
+        return zero
+    }
+    let cos_alpha = n.dot(normal)
+    let alpha = acos_approx(cos_alpha)
+    let result = zero
+    result.x = if alpha > space.ref_alpha {
+        // Note we could stick to [0, pi] range here, but makes decoding more complex, not worth it.
+        to_short(-(TWO_PI - alpha) / (TWO_PI - space.ref_alpha))
+    } else {
+        to_short(alpha / space.ref_alpha)
+    }
+
+    // Project the normal on the plane of the other two axes.
+    let vec = unit(n.scale(-cos_alpha).add(normal))
+    let cos_beta = space.reference.dot(vec)
+    if cos_beta < TRIGO_THRESHOLD {
+        let beta = acos_approx(cos_beta)
+        if space.ortho.dot(vec) < 0.0 {
+            beta = TWO_PI - beta
+        }
+        result.y = if beta > space.ref_beta {
+            to_short(-(TWO_PI - beta) / (TWO_PI - space.ref_beta))
+        } else {
+            to_short(beta / space.ref_beta)
+        }
+    }
+    result
+}
+
+@export("bld_mesh_normals_space_define")
+pub fn c_space_define(lnor: blender.vec3.V3, vec_ref: blender.vec3.V3, vec_other: blender.vec3.V3, edges: [blender.vec3.V3]) -> Space {
+    define_space(lnor, vec_ref, vec_other, edges)
+}
+
+@export("bld_mesh_normals_space_decode")
+pub fn c_space_decode(space: Space, data: Encoded) -> blender.vec3.V3 {
+    provide { blender.libm.F32 } {
+        space.decode(data)
+    }
+}
+
+@export("bld_mesh_normals_space_encode")
+pub fn c_space_encode(space: Space, normal: blender.vec3.V3) -> Encoded {
+    space.encode(normal)
+}
+
+// -----------------------------------------------------------------------------
+// Sharp edges.
+
+/// Marks edges with a larger angle between their faces as sharp.
+/// `sharp_faces` is empty when there are none.
+@export("bld_mesh_normals_sharp_edges")
+pub fn c_sharp_edges(
+    offsets: [i32],
+    corner_verts: [i32],
+    corner_edges: [i32],
+    face_normals: [blender.vec3.V3],
+    sharp_faces: [u8],
+    split_angle: f32,
+    mut sharp_edges: [bool]
+) {
+    let split_angle_cos: f32 = 0.0
+    provide { blender.libm.F32 } {
+        split_angle_cos = blender.libm.F32.cos(split_angle)
+    }
+    // The first corner and face of each edge.
+    let edges: Vec<EdgeUse> = Vec.filled(sharp_edges.len(), EdgeUse { state: EDGE_NEW, corner: 0, face: 0 })
+    for face in 0..face_normals.len() {
+        let smooth = sharp_faces.len() == 0 || sharp_faces[face] == 0
+        for corner in offsets[face].to_u64()..offsets[face + 1].to_u64() {
+            let edge = corner_edges[corner].to_u64()
+            let e = edges[edge]
+            if e.state == EDGE_NEW {
+                edges[edge] = EdgeUse { state: if smooth { EDGE_ONE } else { EDGE_SHARP }, corner: corner.to_i32(), face: face.to_i32() }
+            } else if e.state == EDGE_ONE {
+                let too_steep = face_normals[e.face.to_u64()].dot(face_normals[face]) < split_angle_cos
+                // Corners that share a vertex are in faces that are flipped.
+                if !smooth || sharp_edges[edge] || corner_verts[corner] == corner_verts[e.corner.to_u64()] || too_steep {
+                    edges[edge].state = EDGE_SHARP
+                    if too_steep {
+                        sharp_edges[edge] = true
+                    }
+                } else {
+                    edges[edge].state = EDGE_TWO
+                }
+            } else if e.state == EDGE_TWO {
+                // More than two faces use this edge. Only tag edges because of their angle.
+                edges[edge].state = EDGE_SHARP
+                sharp_edges[edge] = false
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct EdgeUse {
+    state: i32
+    corner: i32
+    face: i32
+}
+
+const EDGE_NEW: i32 = 0
+const EDGE_ONE: i32 = 1
+const EDGE_TWO: i32 = 2
+/// Sharp, or not manifold.
+const EDGE_SHARP: i32 = 3
+
+// -----------------------------------------------------------------------------
+// Corners.
+
+/// A corner at the current vertex, with everything about it that is needed later.
+@derive(Copy)
+priv struct Corner {
+    face: i32
+    corner: i32
+    corner_prev: i32
+    corner_next: i32
+    vert_prev: i32
+    vert_next: i32
+    /// Indices in `Fans.edges`.
+    edge_prev: u64
+    edge_next: u64
+}
+
+/// An edge at the current vertex.
+/// The states are the same as for whole meshes, but edges between flipped faces are sharp too.
+@derive(Copy)
+priv struct FanEdge {
+    vert: i32
+    state: i32
+    corner_1: u64
+    corner_2: u64
+    /// If the first face goes towards the vertex along this edge.
+    towards_vert: bool
+    dir: blender.vec3.V3
+}
+
+/// Buffers that are used for every vertex.
+priv struct Fans {
+    corners: Vec<Corner>
+    edges: Vec<FanEdge>
+    /// Finds edges when a vertex has many of them, by their other vertex. Slots are an index plus one.
+    table: Vec<u32>
+    visited: Vec<bool>
+    fan: Vec<u64>
+    fan_dirs: Vec<blender.vec3.V3>
+    fan_corners: Vec<i32>
+}
+
+/// Up to this many edges a search through all of them is faster than the table.
+const TABLE_MIN: u64 = 24
+
+/// Index of the edge to another vertex, which is added if needed.
+@inline
+priv fn Fans.edge_to(mut s: Fans, vert: i32) -> u64 {
+    let new = FanEdge { vert, state: EDGE_NEW, corner_1: 0, corner_2: 0, towards_vert: false, dir: blender.vec3.ZERO }
+    let num = s.edges.len()
+    if s.corners.len() * 2 <= TABLE_MIN {
+        for i in 0..num {
+            if s.edges[i].vert == vert {
+                return i
+            }
+        }
+        s.edges.push(new)
+        return num
+    }
+    let mask = s.table.len() - 1
+    let slot = vert.to_u64().wrapping_mul(0x9E3779B97F4A7C15) >> 32 & mask
+    while s.table[slot] != 0 {
+        let i = (s.table[slot] - 1).to_u64()
+        if s.edges[i].vert == vert {
+            return i
+        }
+        slot = slot + 1 & mask
+    }
+    s.table[slot] = (num + 1).to_u32()
+    s.edges.push(new)
+    num
+}
+
+/// Connects a corner to an edge.
+@inline
+priv fn FanEdge.add(mut e: FanEdge, corner: u64, towards_vert: bool, is_sharp: bool) {
+    if e.state == EDGE_NEW {
+        e.state = if is_sharp { EDGE_SHARP } else { EDGE_ONE }
+        e.corner_1 = corner
+        e.towards_vert = towards_vert
+    } else if e.state == EDGE_ONE && e.towards_vert != towards_vert {
+        e.state = EDGE_TWO
+        e.corner_2 = corner
+    } else {
+        // Smooth normals don't go across edges between flipped faces. That also simplifies finding the
+        // fans, because the next and previous corners always continue in the same direction.
+        e.state = EDGE_SHARP
+    }
+}
+
+/// Finds the corners and edges at a vertex.
+@inline
+priv fn Fans.collect(mut s: Fans, positions: [blender.vec3.V3], t: Topology, sharp_edges: [u8], sharp_faces: [u8], vert: u64) {
+    let first = t.map_offsets[vert].to_u64()
+    let num = t.map_offsets[vert + 1].to_u64() - first
+    s.corners.clear()
+    for i in 0..num {
+        let face = t.map_faces[first + i]
+        let start = t.offsets[face.to_u64()]
+        let end = t.offsets[face.to_u64() + 1]
+        let corner = find_corner(t.corner_verts, start, end, vert.to_i32())
+        let corner_prev = previous(start, end, corner)
+        let corner_next = next(start, end, corner)
+        s.corners.push(Corner {
+            face,
+            corner,
+            corner_prev,
+            corner_next,
+            vert_prev: t.corner_verts[corner_prev.to_u64()],
+            vert_next: t.corner_verts[corner_next.to_u64()],
+            edge_prev: 0,
+            edge_next: 0,
+        })
+    }
+
+    s.edges.clear()
+    if num * 2 > TABLE_MIN {
+        let size: u64 = 64
+        while size < num * 4 {
+            size = size * 2
+        }
+        s.table.clear()
+        for _i in 0..size {
+            s.table.push(0)
+        }
+    }
+    let co = positions[vert]
+    for i in 0..num {
+        let c = s.corners[i]
+        let edge_prev = s.edge_to(c.vert_prev)
+        let edge_next = s.edge_to(c.vert_next)
+        s.corners[i].edge_prev = edge_prev
+        s.corners[i].edge_next = edge_next
+        if sharp_faces.len() != 0 && sharp_faces[c.face.to_u64()] != 0 {
+            // Sharp faces make their edges sharp.
+            s.edges[edge_prev].state = EDGE_SHARP
+            s.edges[edge_next].state = EDGE_SHARP
+            continue
+        }
+        // The previous edge goes towards the vertex, the next edge away from it.
+        let use_sharp = sharp_edges.len() != 0
+        let prev_is_sharp = use_sharp && sharp_edges[t.corner_edges[c.corner_prev.to_u64()].to_u64()] != 0
+        let next_is_sharp = use_sharp && sharp_edges[t.corner_edges[c.corner.to_u64()].to_u64()] != 0
+        s.edges[edge_prev].add(i, true, prev_is_sharp)
+        s.edges[edge_next].add(i, false, next_is_sharp)
+    }
+    for i in 0..s.edges.len() {
+        s.edges[i].dir = unit(positions[s.edges[i].vert.to_u64()].sub(co))
+    }
+}
+
+/// Finds the corners around the vertex that are connected by smooth edges.
+@inline
+priv fn Fans.traverse(mut s: Fans, start: u64) {
+    s.fan.clear()
+    s.fan.push(start)
+    // Clockwise around the vertex, based on the normal. These are reversed later.
+    let current = start
+    let edge = s.corners[start].edge_next
+    while s.edges[edge].state == EDGE_TWO {
+        current = if current == s.edges[edge].corner_1 { s.edges[edge].corner_2 } else { s.edges[edge].corner_1 }
+        if current == start {
+            // All around. Rotate the fan so that the smallest corner comes first.
+            let num = s.fan.len()
+            let smallest: u64 = 0
+            for k in 1..num {
+                // The first of equal corners in the reversed order is the last here.
+                if s.corners[s.fan[k]].corner <= s.corners[s.fan[smallest]].corner {
+                    smallest = k
+                }
+            }
+            // `fan[smallest]`, and then backwards.
+            reverse(mut s.fan, 0, smallest + 1)
+            reverse(mut s.fan, smallest + 1, num)
+            return
+        }
+        s.fan.push(current)
+        edge = s.corners[current].edge_next
+    }
+    let num = s.fan.len()
+    reverse(mut s.fan, 0, num)
+
+    // The other direction.
+    current = start
+    edge = s.corners[start].edge_prev
+    while s.edges[edge].state == EDGE_TWO {
+        current = if current == s.edges[edge].corner_1 { s.edges[edge].corner_2 } else { s.edges[edge].corner_1 }
+        s.fan.push(current)
+        edge = s.corners[current].edge_prev
+    }
+}
+
+@inline
+priv fn reverse(mut v: Vec<u64>, start: u64, end: u64) {
+    let i = start
+    let j = end
+    while i + 1 < j {
+        j -= 1
+        let a = v[i]
+        v[i] = v[j]
+        v[j] = a
+        i += 1
+    }
+}
+
+/// The normal of a fan is a weighted combination of the normals of the faces.
+@inline
+priv fn Fans.normal(s: Fans, face_normals: [blender.vec3.V3]) -> blender.vec3.V3 {
+    if s.fan.len() == 1 {
+        // Not needed for the math, but it would round differently.
+        return face_normals[s.corners[s.fan[0]].face.to_u64()]
+    }
+    let sum = blender.vec3.ZERO
+    for i in 0..s.fan.len() {
+        let c = s.corners[s.fan[i]]
+        let factor = acos_approx(s.edges[c.edge_prev].dir.dot(s.edges[c.edge_next].dir))
+        sum = sum.madd(face_normals[c.face.to_u64()], factor)
+    }
+    unit(sum)
+}
+
+/// Applies custom normals to a fan, and gives its space to C++ if that is needed.
+priv fn Fans.custom_normal(mut s: Fans, normal: blender.vec3.V3, custom: [Encoded], space_fn: u64, userdata: u64) -> blender.vec3.V3 needs { NormalCallbacks, blender.libm.F32, std.Unsafe } {
+    let num = s.fan.len()
+    let edge_first = s.corners[s.fan[0]].edge_next
+    let edge_last = s.corners[s.fan[num - 1]].edge_prev
+    s.fan_dirs.clear()
+    if num > 1 {
+        for i in 0..num {
+            s.fan_dirs.push(s.edges[s.corners[s.fan[i]].edge_next].dir)
+        }
+        if edge_last != edge_first {
+            s.fan_dirs.push(s.edges[edge_last].dir)
+        }
+    }
+    let space = define_space(normal, s.edges[edge_first].dir, s.edges[edge_last].dir, s.fan_dirs.view_of())
+
+    let result = normal
+    if custom.len() != 0 {
+        let x: i32 = 0
+        let y: i32 = 0
+        for i in 0..num {
+            let data = custom[s.corners[s.fan[i]].corner.to_u64()]
+            x += data.x.to_i32()
+            y += data.y.to_i32()
+        }
+        result = space.decode(Encoded { x: (x / num.to_i32()).to_i16(), y: (y / num.to_i32()).to_i16() })
+    }
+
+    if space_fn != 0 {
+        s.fan_corners.clear()
+        for i in 0..num {
+            s.fan_corners.push(s.corners[s.fan[i]].corner)
+        }
+        NormalCallbacks.add_space(space_fn, userdata, space, s.fan_corners.view_of())
+    }
+    result
+}
+
+/// Calculates the normals of all corners at the vertices from `first` until `last`.
+/// The slices with sharp edges, sharp faces and custom normals are empty when there are none.
+/// `space_fn` gets the space of each smooth fan, it can be null.
+@export("bld_mesh_normals_corners")
+pub fn c_corners(
+    positions: [blender.vec3.V3],
+    offsets: [i32],
+    corner_verts: [i32],
+    corner_edges: [i32],
+    map_offsets: [i32],
+    map_faces: [i32],
+    face_normals: [blender.vec3.V3],
+    sharp_edges: [u8],
+    sharp_faces: [u8],
+    custom_normals: [Encoded],
+    first: u64,
+    last: u64,
+    space_fn: u64,
+    userdata: u64,
+    r_normals: std.ffi.MutPtr<blender.vec3.V3>
+) {
+    let t = Topology { offsets, corner_verts, corner_edges, map_offsets, map_faces }
+    let s = Fans {
+        corners: Vec.with_capacity(16),
+        edges: Vec.with_capacity(32),
+        table: Vec.new(),
+        visited: Vec.with_capacity(16),
+        fan: Vec.with_capacity(16),
+        fan_dirs: Vec.new(),
+        fan_corners: Vec.new(),
+    }
+    let use_spaces = custom_normals.len() != 0 || space_fn != 0
+    provide { std.Unsafe } {
+        provide { NormalCallbacks, blender.libm.F32 } {
+            for vert in first..last {
+                if map_offsets[vert] == map_offsets[vert + 1] {
+                    continue
+                }
+                s.collect(positions, t, sharp_edges, sharp_faces, vert)
+                let num = s.corners.len()
+                s.visited.clear()
+                for _i in 0..num {
+                    s.visited.push(false)
+                }
+                let visited_num: u64 = 0
+                let start: u64 = 0
+                while true {
+                    s.traverse(start)
+                    let normal = s.normal(face_normals)
+                    if use_spaces {
+                        normal = s.custom_normal(normal, custom_normals, space_fn, userdata)
+                    }
+                    for i in 0..s.fan.len() {
+                        s.visited[s.fan[i]] = true
+                        // Other threads write other corners of the same array.
+                        r_normals.write_at(s.corners[s.fan[i]].corner.to_u64(), normal)
+                    }
+                    visited_num += s.fan.len()
+                    if visited_num >= num {
+                        break
+                    }
+                    while start < num && s.visited[start] {
+                        start += 1
+                    }
+                    if start == num {
+                        break
+                    }
+                }
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Setting custom normals.
+
+/// Replaces normals that are zero.
+@export("bld_mesh_normals_fill_zero")
+pub fn c_fill_zero(defaults: [blender.vec3.V3], mut normals: [blender.vec3.V3]) {
+    for i in 0..normals.len() {
+        if normals[i].is_zero() {
+            normals[i] = defaults[i]
+        }
+    }
+}
+
+/// Makes edges sharp between corners of the same fan that need different normals.
+/// Fan `i` has the corners `fan_corners[fan_offsets[i]..fan_offsets[i + 1]]`.
+///
+/// Each normal is compared to one from the same fan, not to the one before it, because small differences
+/// could add up to a large one.
+@export("bld_mesh_normals_split_fans")
+pub fn c_split_fans(
+    offsets: [i32],
+    corner_edges: [i32],
+    fan_offsets: [i32],
+    fan_corners: [i32],
+    normals: [blender.vec3.V3],
+    mut sharp_edges: [bool]
+) {
+    if corner_edges.is_empty() {
+        return
+    }
+    let corner_faces: Vec<i32> = Vec.filled(corner_edges.len(), 0)
+    for face in 0..offsets.len() - 1 {
+        for corner in offsets[face].to_u64()..offsets[face + 1].to_u64() {
+            corner_faces[corner] = face.to_i32()
+        }
+    }
+    for fan in 0..fan_offsets.len() - 1 {
+        let start = fan_offsets[fan].to_u64()
+        let end = fan_offsets[fan + 1].to_u64()
+        if end - start < 2 {
+            continue
+        }
+        let reference = normals[fan_corners[end - 1].to_u64()]
+        let corner_before = fan_corners[end - 1]
+        // Backwards, and then from the first to the last corner.
+        for k in 1..end - start + 1 {
+            let corner = fan_corners[if k == end - start { end - 1 } else { end - 1 - k }].to_u64()
+            if reference.dot(normals[corner]) < TRIGO_THRESHOLD {
+                // The two corners can't point to the same edge, since a smooth fan has no flipped faces.
+                let face = corner_faces[corner].to_u64()
+                let edge = corner_edges[corner]
+                let edge_prev = corner_edges[previous(offsets[face], offsets[face + 1], corner.to_i32()).to_u64()]
+                let edge_before = corner_edges[corner_before.to_u64()]
+                sharp_edges[(if edge_before == edge_prev { edge_before } else { edge }).to_u64()] = true
+                reference = normals[corner]
+            }
+            corner_before = corner.to_i32()
+        }
+    }
+}
+
+/// Encodes normals. All corners of a fan get the average, since tiny differences between normals can give
+/// large differences between encoded ones. `normals` are of vertices if `corner_verts` isn't empty.
+@export("bld_mesh_normals_encode_fans")
+pub fn c_encode_fans(corner_verts: [i32], spaces: [Space], fan_offsets: [i32], fan_corners: [i32], normals: [blender.vec3.V3], mut r_data: [Encoded]) {
+    for fan in 0..spaces.len() {
+        let start = fan_offsets[fan].to_u64()
+        let end = fan_offsets[fan + 1].to_u64()
+        let sum = blender.vec3.ZERO
+        for i in start..end {
+            let corner = fan_corners[i].to_u64()
+            let normal = normals[if corner_verts.len() != 0 { corner_verts[corner].to_u64() } else { corner }]
+            sum = if end - start == 1 { normal } else { sum.add(normal) }
+        }
+        if end - start > 1 {
+            sum = sum.scale(1.0 / (end - start).to_f32())
+        }
+        let data = spaces[fan].encode(sum)
+        for i in start..end {
+            r_data[fan_corners[i].to_u64()] = data
+        }
+    }
+}

@@ -1,0 +1,3213 @@
+// SPDX-FileCopyrightText: 2026 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/geometry/intern/mesh_bevel.cc@5f5e446ff3d434e6a5e18cdd0e1d968726aa3b5a
+// port-uses: source/blender/geometry/GEO_mesh_bevel.hh@f7b6333c31c100396ae75ccf62e79c0ec06e71cc
+// port-uses: source/blender/blenkernel/intern/mesh_evaluate.cc@fda264fbdefa030e9e524f980e269b6cdab9f431
+// port-uses: source/blender/blenkernel/BKE_mesh_mapping.hh@404dbad19c56e4616c13bca6df021c20e8faed25
+
+// Around each vertex of the bevel (a `Corner`) are its edges (`Half`), in counterclockwise order. The new vertices
+// around the corner start with its `Bound`s, which are where the sides of the beveled edges meet. Between two
+// bounds is a profile, if there is a beveled edge. Then the corner is filled with faces, each beveled edge becomes
+// a strip of faces, and each face around is built again with the new vertices.
+//
+// Indices of vertices, edges and faces first count the source mesh, then the new elements. -1 means none.
+// Halves and bounds are in one array for all corners, and the ones of a corner are a `Ring`. `NIL` means none.
+//
+// The C++ side reads and writes attributes. `Bevel` stays in memory until it has copied the results.
+//
+// Some things in the C++ file can't be reached there, and are left out: the cutoff method, marking edges as seam or
+// sharp, adjusting the offsets of bounds after they were made, and the square inward cube corner.
+
+namespace blender.mesh_bevel
+
+const NIL: u64 = 0xffffffffffffffff
+
+@repr(C)
+@derive(Copy)
+pub struct Edge {
+    pub a: i32
+    pub b: i32
+}
+
+/// The source mesh and the parameters.
+priv struct Source {
+    positions: [V3]
+    edges: [Edge]
+    face_offsets: [i32]
+    corner_verts: [i32]
+    corner_edges: [i32]
+    vert_normals: [V3]
+    face_normals: [V3]
+    vert_edge_offsets: [i32]
+    vert_edges: [i32]
+    edge_face_offsets: [i32]
+    edge_faces: [i32]
+    vert_corner_offsets: [i32]
+    vert_corners: [i32]
+    /// A bit for the last corner of each face, and the number of bits before each integer.
+    face_bits: [u64]
+    face_ranks: [i32]
+    /// These are empty if there is no such attribute.
+    seams: [u8]
+    sharps: [u8]
+    materials: [i32]
+    /// The UVs of all corners for each layer.
+    uvs: [V2]
+
+    /// Selected vertices or edges.
+    selection: [u8]
+    /// For edges, the offset on the left and right of the start, then on the left and right of the end.
+    /// For vertices, only the first is used.
+    offsets_0: [f32]
+    offsets_1: [f32]
+    offsets_2: [f32]
+    offsets_3: [f32]
+    miter: [u8]
+    spread: [f32]
+    custom_profile: [V2]
+    segments: u64
+    shape: f32
+    only_verts: bool
+    /// A pointer to the function for `Host.invert`.
+    invert: u64
+}
+
+@inline
+priv fn group(offsets: [i32], data: [i32], i: i32) -> [i32] {
+    let g = i.to_u64()
+    data[offsets[g].to_u64()..offsets[g + 1].to_u64()]
+}
+
+@inline
+priv fn Source.position(s: Source, v: i32) -> V3 { s.positions[v.to_u64()] }
+
+@inline
+priv fn Source.normal(s: Source, f: i32) -> V3 { s.face_normals[f.to_u64()] }
+
+@inline
+priv fn Source.edge(s: Source, e: i32) -> Edge { s.edges[e.to_u64()] }
+
+@inline
+priv fn Source.edges_of_vert(s: Source, v: i32) -> [i32] { group(s.vert_edge_offsets, s.vert_edges, v) }
+
+@inline
+priv fn Source.faces_of_edge(s: Source, e: i32) -> [i32] { group(s.edge_face_offsets, s.edge_faces, e) }
+
+@inline
+priv fn Source.corners_of_vert(s: Source, v: i32) -> [i32] { group(s.vert_corner_offsets, s.vert_corners, v) }
+
+@inline
+priv fn Source.verts_of_face(s: Source, f: i32) -> [i32] { group(s.face_offsets, s.corner_verts, f) }
+
+@inline
+priv fn Source.face_of_corner(s: Source, c: i32) -> i32 {
+    blender.mesh_split_edges.rank(s.face_bits, s.face_ranks, c)
+}
+
+/// The corner of a face at a vertex, or -1.
+priv fn Source.find_corner(s: Source, f: i32, v: i32) -> i32 {
+    let verts = s.verts_of_face(f)
+    for i in 0..verts.len() {
+        if verts[i] == v {
+            return s.face_offsets[f.to_u64()] + i.to_i32()
+        }
+    }
+    -1
+}
+
+priv fn Source.other_vert(s: Source, e: i32, v: i32) -> i32 {
+    let edge = s.edge(e)
+    if edge.a == v { edge.b } else { edge.a }
+}
+
+/// The position at the other end of an edge.
+priv fn Source.other_position(s: Source, e: i32, v: i32) -> V3 { s.position(s.other_vert(e, v)) }
+
+@inline
+priv fn Source.uv_layers(s: Source) -> u64 {
+    if s.uvs.len() == 0 { 0 } else { s.uvs.len() / s.corner_verts.len() }
+}
+
+@inline
+priv fn Source.is_custom(s: Source) -> bool { s.custom_profile.len() > 0 }
+
+@inline
+priv fn Source.has_flag(s: Source, flags: [u8], e: i32) -> bool {
+    e >= 0 && e.to_u64() < flags.len() && flags[e.to_u64()] != 0
+}
+
+/// The elements of a corner, which form a closed ring.
+@derive(Copy)
+priv struct Ring {
+    start: u64
+    num: u64
+}
+
+@inline
+priv fn Ring.next(r: Ring, i: u64) -> u64 { if i + 1 == r.start + r.num { r.start } else { i + 1 } }
+
+@inline
+priv fn Ring.prev(r: Ring, i: u64) -> u64 { if i == r.start { r.start + r.num - 1 } else { i - 1 } }
+
+/// An edge at a corner. Left and right are as seen when looking at the vertex.
+@derive(Copy)
+priv struct Half {
+    e: i32
+    /// The faces before and after this edge.
+    f_prev: i32
+    f_next: i32
+    /// The bounds on both sides.
+    left: u64
+    right: u64
+    offset_l: f32
+    offset_r: f32
+    is_beveled: bool
+    /// The edge ends at the vertex, instead of starting there.
+    is_reversed: bool
+    is_seam: bool
+    /// Used while finding out which side the profile starts at.
+    visited: bool
+}
+
+priv fn new_half() -> Half {
+    Half {
+        e: -1, f_prev: -1, f_next: -1, left: NIL, right: NIL, offset_l: 0.0, offset_r: 0.0
+        is_beveled: false, is_reversed: false, is_seam: false, visited: false
+    }
+}
+
+/// The shape of a profile: a superellipse in the corner `start`, `middle`, `end`, projected to a plane.
+@derive(Copy)
+priv struct Profile {
+    r: f32
+    start: V3
+    middle: V3
+    end: V3
+    plane_no: V3
+    plane_co: V3
+    /// The direction to project in, or zero.
+    direction: V3
+    /// The values were set in a special way, and must stay.
+    is_fixed: bool
+}
+
+/// A new vertex around a corner where profiles or faces meet.
+@derive(Copy)
+priv struct Bound {
+    v: i32
+    co: V3
+    /// The first and last half that this bound is for, and the beveled one the profile after it is on.
+    first: u64
+    last: u64
+    beveled: u64
+    profile: Profile
+    is_arc_start: bool
+    is_patch_start: bool
+    is_profile_start: bool
+}
+
+const KIND_NONE: u8 = 0
+/// One polygon.
+const KIND_POLY: u8 = 1
+/// A grid.
+const KIND_GRID: u8 = 2
+/// Triangles.
+const KIND_FAN: u8 = 3
+
+/// A vertex that is beveled.
+@derive(Copy)
+priv struct Corner {
+    v: i32
+    selected_num: u64
+    halves: Ring
+    bounds: Ring
+    kind: u8
+    any_seam: bool
+    /// Where the vertices of the grid start, see `Shape`.
+    grid: u64
+}
+
+@derive(Copy)
+priv struct GridVert {
+    v: i32
+    co: V3
+}
+
+priv const FACE_OTHER: u8 = 0
+priv const FACE_VERT: u8 = 1
+priv const FACE_EDGE: u8 = 2
+
+priv const EDGE_OTHER: u8 = 0
+priv const EDGE_OUTER: u8 = 1
+priv const EDGE_MIDDLE: u8 = 2
+
+priv struct Bevel {
+    // Numbers of elements in the source mesh.
+    verts_num: i32
+    edges_num: i32
+    faces_num: i32
+    corners_num: i32
+
+    // New elements. "Examples" are the source elements to copy attributes from.
+    positions: Vec<V3>
+    vert_examples: Vec<i32>
+    edges: Vec<Edge>
+    edge_examples: Vec<i32>
+    /// If a new edge must have (1) or not have (0) the attribute. -1 copies it like the others.
+    edge_seams: Vec<i8>
+    edge_sharps: Vec<i8>
+    edge_kinds: Vec<u8>
+    face_offsets: Vec<i32>
+    face_examples: Vec<i32>
+    face_kinds: Vec<u8>
+    corner_verts: Vec<i32>
+    corner_edges: Vec<i32>
+    /// The face each corner takes its values from, or -1 for the one of the whole face.
+    corner_faces: Vec<i32>
+    /// The edge to move the position to first, or -1.
+    corner_snaps: Vec<i32>
+    /// A hash table with the indices of new edges.
+    edge_slots: Vec<i32>
+
+    // Source elements that are not in the result.
+    dead_verts: Vec<u8>
+    dead_edges: Vec<u8>
+    dead_faces: Vec<u8>
+
+    corners: Vec<Corner>
+    /// The corner for each source vertex, or -1.
+    corner_of_vert: Vec<i32>
+    halves: Vec<Half>
+    bounds: Vec<Bound>
+    grid: Vec<GridVert>
+
+    r: f32
+    spacing: Spacing
+    segments: Segments
+    /// The profiles of the current corner, and their points.
+    arcs: Vec<Arc>
+    points: Vec<V3>
+    /// The grid for the corner of a cube, after it was needed once.
+    cube_corner: Vec<V3>
+
+    all_miters: bool
+    no_miters: bool
+    /// The centers of the faces around the bevel.
+    face_centers: Vec<V3>
+    /// Faces with connected UVs have the same number. Only for an odd number of segments.
+    uv_islands: Vec<i32>
+
+    // The source corners and weights that each new corner is mixed from.
+    weight_offsets: Vec<i32>
+    weight_corners: Vec<i32>
+    weights: Vec<f32>
+    /// The UVs of new corners, for each layer.
+    uvs: Vec<V2>
+}
+
+// -----------------------------------------------------------------------------
+// New elements.
+
+@inline
+@overflow(wrap)
+priv fn hash_edge(edge: Edge) -> u64 {
+    let x = (edge.a.to_u32().to_u64() << 32 | edge.b.to_u32().to_u64()) * 0x9E3779B97F4A7C15
+    x ^ (x >> 32)
+}
+
+@inline
+priv fn ordered(a: i32, b: i32) -> Edge { if a < b { Edge { a, b } } else { Edge { a: b, b: a } } }
+
+/// The slot of an edge in the hash table, or the empty one where it belongs.
+priv fn Bevel.edge_slot(b: Bevel, edge: Edge) -> u64 {
+    let mask = b.edge_slots.len() - 1
+    let slot = hash_edge(edge) & mask
+    loop {
+        let i = b.edge_slots[slot]
+        if i == -1 {
+            return slot
+        }
+        let other = b.edges[i.to_u64()]
+        if other.a == edge.a && other.b == edge.b {
+            return slot
+        }
+        slot = (slot + 1) & mask
+    }
+}
+
+/// The edge between two vertices, or -1.
+priv fn Bevel.find_edge(b: Bevel, s: Source, v1: i32, v2: i32) -> i32 {
+    if v1 < b.verts_num && v2 < b.verts_num {
+        // C++ has the source edges in the hash table too, but only few of them are ever looked up.
+        let edges_1 = s.edges_of_vert(v1)
+        let edges_2 = s.edges_of_vert(v2)
+        for e in if edges_1.len() <= edges_2.len() { edges_1 } else { edges_2 } {
+            let edge = s.edge(e)
+            if (edge.a == v1 && edge.b == v2) || (edge.a == v2 && edge.b == v1) {
+                return e
+            }
+        }
+    }
+    let i = b.edge_slots[b.edge_slot(ordered(v1, v2))]
+    if i == -1 { -1 } else { b.edges_num + i }
+}
+
+priv fn Bevel.edge_verts(b: Bevel, s: Source, e: i32) -> Edge {
+    if e < b.edges_num { s.edge(e) } else { b.edges[(e - b.edges_num).to_u64()] }
+}
+
+@inline
+priv fn Bevel.position(b: Bevel, s: Source, v: i32) -> V3 {
+    if v < b.verts_num { s.position(v) } else { b.positions[(v - b.verts_num).to_u64()] }
+}
+
+priv fn Bevel.add_vert(mut b: Bevel, co: V3, example: i32) -> i32 {
+    b.positions.push(co)
+    b.vert_examples.push(example)
+    b.verts_num + b.positions.len().to_i32() - 1
+}
+
+/// Finds or adds an edge.
+priv fn Bevel.add_edge(mut b: Bevel, s: Source, v1: i32, v2: i32, example: i32) -> i32 {
+    let found = b.find_edge(s, v1, v2)
+    if found != -1 {
+        return found
+    }
+    if (b.edges.len() + 1) * 2 > b.edge_slots.len() {
+        b.edge_slots = Vec.filled(b.edge_slots.len() * 2, -1)
+        for i in 0..b.edges.len() {
+            let slot = b.edge_slot(b.edges[i])
+            b.edge_slots[slot] = i.to_i32()
+        }
+    }
+    let edge = ordered(v1, v2)
+    let slot = b.edge_slot(edge)
+    b.edge_slots[slot] = b.edges.len().to_i32()
+    b.edges.push(edge)
+    b.edge_examples.push(example)
+    b.edge_seams.push(-1)
+    b.edge_sharps.push(-1)
+    b.edge_kinds.push(EDGE_OTHER)
+    b.edges_num + b.edges.len().to_i32() - 1
+}
+
+/// Sets the example of an edge, if it is a new one.
+priv fn Bevel.set_edge_example(mut b: Bevel, e: i32, example: i32) {
+    if e >= b.edges_num {
+        b.edge_examples[(e - b.edges_num).to_u64()] = example
+    }
+}
+
+priv fn Bevel.set_edge_kind(mut b: Bevel, e: i32, kind: u8) {
+    if e >= b.edges_num {
+        b.edge_kinds[(e - b.edges_num).to_u64()] = kind
+    }
+}
+
+/// `faces` and `snaps` are for the corners of the new face, see `Bevel.corner_faces`.
+priv fn Bevel.add_face(mut b: Bevel, s: Source, verts: [i32], example: i32, kind: u8, faces: [i32], snaps: [i32]) {
+    for i in 0..verts.len() {
+        let next = verts[if i + 1 == verts.len() { 0 } else { i + 1 }]
+        let e = b.add_edge(s, verts[i], next, -1)
+        b.corner_verts.push(verts[i])
+        b.corner_edges.push(e)
+        b.corner_faces.push(faces[i])
+        b.corner_snaps.push(snaps[i])
+    }
+    b.face_offsets.push(b.corner_verts.len().to_i32())
+    b.face_examples.push(example)
+    b.face_kinds.push(kind)
+}
+
+// -----------------------------------------------------------------------------
+// UVs of the source mesh.
+
+@inline
+priv fn same_uv(a: V2, b: V2) -> bool { a.x == b.x && a.y == b.y }
+
+/// If the UVs of two faces are connected at an edge between them.
+priv fn Source.uvs_connect(s: Source, e: i32, f1: i32, f2: i32) -> bool {
+    if s.uvs.len() == 0 {
+        return true
+    }
+    let edge = s.edge(e)
+    let a1 = s.find_corner(f1, edge.a)
+    let b1 = s.find_corner(f1, edge.b)
+    let a2 = s.find_corner(f2, edge.a)
+    let b2 = s.find_corner(f2, edge.b)
+    if a1 == -1 || b1 == -1 || a2 == -1 || b2 == -1 {
+        return false
+    }
+    for layer in 0..s.uv_layers() {
+        let uvs = s.uvs[layer * s.corner_verts.len()..]
+        if !same_uv(uvs[a1.to_u64()], uvs[a2.to_u64()]) || !same_uv(uvs[b1.to_u64()], uvs[b2.to_u64()]) {
+            return false
+        }
+    }
+    true
+}
+
+/// If all faces around a vertex have the same UVs there.
+priv fn Source.uvs_connect_at_vert(s: Source, v: i32) -> bool {
+    let corners = s.corners_of_vert(v)
+    if corners.len() < 2 {
+        return true
+    }
+    for layer in 0..s.uv_layers() {
+        let uvs = s.uvs[layer * s.corner_verts.len()..]
+        for c in corners {
+            if !same_uv(uvs[c.to_u64()], uvs[corners[0].to_u64()]) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn swap_values(mut values: [i32], a: i32, b: i32) {
+    if a == b {
+        return
+    }
+    for i in 0..values.len() {
+        if values[i] == a {
+            values[i] = b
+        } else if values[i] == b {
+            values[i] = a
+        }
+    }
+}
+
+/// Finds the faces that have connected UVs.
+priv fn find_uv_islands(s: Source) -> Vec<i32> {
+    let faces_num = s.face_offsets.len() - 1
+    let islands: Vec<i32> = Vec.filled(faces_num, -1)
+    let stack: Vec<i32> = []
+    let num: i32 = 0
+    for start in 0..faces_num {
+        if islands[start] != -1 {
+            continue
+        }
+        islands[start] = num
+        stack.push(start.to_i32())
+        while (try stack.pop()).ok() is .Some(f) {
+            for e in group(s.face_offsets, s.corner_edges, f) {
+                for other in s.faces_of_edge(e) {
+                    if islands[other.to_u64()] == -1 && s.uvs_connect(e, f, other) {
+                        islands[other.to_u64()] = num
+                        stack.push(other)
+                    }
+                }
+            }
+        }
+        num += 1
+    }
+    if num <= 1 {
+        return islands
+    }
+
+    // The result often looks better if the first islands are the ones with the highest and the lowest face.
+    let top_z: f32 = -1e30
+    let top: i32 = -1
+    let bottom_z: f32 = 1e30
+    let bottom: i32 = -1
+    for f in 0..faces_num {
+        let min: f32 = 1e30
+        let max: f32 = -1e30
+        for v in s.verts_of_face(f.to_i32()) {
+            let z = s.position(v).z
+            min = if z < min { z } else { min }
+            max = if max < z { z } else { max }
+        }
+        let z = (min + max) * 0.5
+        if z > top_z {
+            top_z = z
+            top = islands[f]
+        }
+        if z < bottom_z {
+            bottom_z = z
+            bottom = islands[f]
+        }
+    }
+    let first = islands[0]
+    swap_values(mut islands, first, top)
+    if bottom != top {
+        if bottom == 0 {
+            // It was just swapped.
+            bottom = top
+        }
+        let second = islands[1]
+        swap_values(mut islands, second, bottom)
+    }
+    islands
+}
+
+// -----------------------------------------------------------------------------
+// The edges around a corner.
+
+@inline
+priv fn contains(values: [i32], x: i32) -> bool {
+    for value in values {
+        if value == x {
+            return true
+        }
+    }
+    false
+}
+
+priv fn Source.share_face(s: Source, e1: i32, e2: i32) -> bool {
+    let faces_2 = s.faces_of_edge(e2)
+    for f in s.faces_of_edge(e1) {
+        if contains(faces_2, f) {
+            return true
+        }
+    }
+    false
+}
+
+/// If an edge can still be added to the order. For edge bevel, edges without faces are left out.
+priv fn Source.can_add_edge(s: Source, order: [i32], e: i32) -> bool {
+    !contains(order, e) && (s.only_verts || s.faces_of_edge(e).len() > 0)
+}
+
+/// Finds the order for the usual case, where each two neighboring edges share just one face. The first edge is
+/// already in `order`. If it is another case, returns false.
+priv fn Source.find_simple_order(s: Source, v: i32, num: u64, mut order: Vec<i32>) -> bool {
+    if s.faces_of_edge(order[0]).len() == 0 {
+        return false
+    }
+    for i in 1..num {
+        let faces = s.faces_of_edge(order[i - 1])
+        let shared: i32 = 0
+        let first: i32 = -1
+        for e in s.edges_of_vert(v) {
+            if !s.can_add_edge(order, e) {
+                continue
+            }
+            for f in s.faces_of_edge(e) {
+                if contains(faces, f) {
+                    shared += 1
+                    if first == -1 {
+                        first = e
+                    }
+                }
+            }
+            if shared >= 3 {
+                break
+            }
+        }
+        if !(shared == 1 || (i == 1 && shared == 2)) {
+            return false
+        }
+        order.push(first)
+    }
+    true
+}
+
+/// Adds the longest path of edges that share faces, and prefers one that shares a face with the first edge in the
+/// end. This is for vertices with more than one face between some edges. It is a depth first search, which takes
+/// long for many of those, but more than one is rare.
+priv fn Source.extend_order(s: Source, v: i32, mut order: Vec<i32>) {
+    let start = order.len()
+    let e = order[start - 1]
+    let next: Vec<i32> = []
+    for e2 in s.edges_of_vert(v) {
+        if s.can_add_edge(order, e2) && s.share_face(e, e2) {
+            next.push(e2)
+        }
+    }
+    let best: Vec<i32> = []
+    for e2 in next {
+        order.push(e2)
+        s.extend_order(v, mut order)
+        let len = order.len() - start
+        // The end of the best path before is the last half of it, or the current one if there is none.
+        if len > best.len() || (len == best.len() && s.share_face(order[order.len() - 1], order[0])) {
+            best = order.view_of()[start..].to_vec()
+        }
+        order.truncate(start)
+    }
+    for e2 in best {
+        order.push(e2)
+    }
+}
+
+/// Finds an order for the edges around a vertex, so that neighbors share a face if possible.
+priv fn Source.find_order(s: Source, v: i32, num: u64, first: i32) -> Vec<i32> {
+    let order: Vec<i32> = [first]
+    if s.find_simple_order(v, num, mut order) {
+        return order
+    }
+    order.truncate(1)
+    loop {
+        s.extend_order(v, mut order)
+        if order.len() >= num {
+            return order
+        }
+        // There is a gap. Start again at an edge with one face, if there is one.
+        let next: i32 = -1
+        for e in s.edges_of_vert(v) {
+            if s.can_add_edge(order, e) {
+                if next == -1 {
+                    next = e
+                }
+                if s.faces_of_edge(e).len() == 1 {
+                    next = e
+                    break
+                }
+            }
+        }
+        order.push(next)
+    }
+}
+
+/// The face between two edges, or -1. Prefers one where the first edge starts at the vertex.
+priv fn Source.face_between(s: Source, v: i32, e1: i32, e2: i32) -> i32 {
+    let best: i32 = -1
+    let faces_2 = s.faces_of_edge(e2)
+    for f in s.faces_of_edge(e1) {
+        if !contains(faces_2, f) {
+            continue
+        }
+        let verts = s.verts_of_face(f)
+        let edges = group(s.face_offsets, s.corner_edges, f)
+        for i in 0..verts.len() {
+            if verts[i] == v {
+                if edges[i] == e1 {
+                    return f
+                }
+                if best == -1 {
+                    best = f
+                }
+            }
+        }
+    }
+    best
+}
+
+/// 1 if the edges are in counterclockwise order in a face, -1 if they are reversed, 0 if there is no face.
+priv fn Source.winding(s: Source, e1: i32, e2: i32, f: i32) -> i32 {
+    if f == -1 {
+        return 0
+    }
+    let edges = group(s.face_offsets, s.corner_edges, f)
+    let i1 = NIL
+    let i2 = NIL
+    for i in 0..edges.len() {
+        if edges[i] == e1 {
+            i1 = i
+        }
+        if edges[i] == e2 {
+            i2 = i
+        }
+    }
+    if i1 == NIL || i2 == NIL {
+        0
+    } else if (i2 + 1) % edges.len() == i1 {
+        1
+    } else {
+        -1
+    }
+}
+
+/// Collects the edges around a vertex. Returns false if there is nothing to bevel.
+priv fn Bevel.add_halves(mut b: Bevel, s: Source, v: i32) -> bool {
+    let selected: u64 = 0
+    let num: u64 = 0
+    let first: i32 = -1
+    for e in s.edges_of_vert(v) {
+        let faces = s.faces_of_edge(e).len()
+        if b.is_beveled(s, e) {
+            selected += 1
+            if first == -1 {
+                first = e
+            }
+        }
+        if faces == 1 {
+            first = e
+        }
+        if faces > 0 || s.only_verts {
+            num += 1
+        }
+    }
+    if (selected == 0 && !s.only_verts) || (num < 2 && s.only_verts) {
+        return false
+    }
+    if first == -1 {
+        first = s.edges_of_vert(v)[0]
+    }
+
+    let order = s.find_order(v, num, first)
+    let halves: Vec<Half> = Vec.filled(num, new_half())
+    for i in 0..num {
+        halves[i].e = order[i]
+        halves[i].is_beveled = b.is_beveled(s, order[i])
+        halves[i].is_reversed = s.edge(order[i]).b == v
+    }
+    for i in 0..num {
+        let next = (i + 1) % num
+        if halves[i].f_next == -1 && halves[next].f_prev == -1 {
+            let f = s.face_between(v, order[i], order[next])
+            halves[i].f_next = f
+            halves[next].f_prev = f
+        }
+    }
+    if num > 1 {
+        // The order must be counterclockwise, as seen from outside.
+        let sum: i32 = 0
+        for i in 0..num {
+            sum += s.winding(halves[i].e, halves[(i + 1) % num].e, halves[i].f_next)
+        }
+        if sum < 0 {
+            for i in 0..num / 2 {
+                let half = halves[i]
+                halves[i] = halves[num - i - 1]
+                halves[num - i - 1] = half
+            }
+            for i in 0..num {
+                let f = halves[i].f_prev
+                halves[i].f_prev = halves[i].f_next
+                halves[i].f_next = f
+            }
+        }
+    }
+
+    let start = b.halves.len()
+    for i in 0..num {
+        let half = halves[i]
+        let e = half.e.to_u64()
+        if half.is_beveled {
+            // The offsets are for looking from the start to the end of the edge, but halves look at the vertex.
+            let at_start = s.edges[e].a == v
+            half.offset_l = if at_start { s.offsets_1[e] } else { s.offsets_2[e] }
+            half.offset_r = if at_start { s.offsets_0[e] } else { s.offsets_3[e] }
+        } else if s.only_verts {
+            half.offset_l = s.offsets_0[v.to_u64()]
+        }
+        half.is_seam = half.f_prev == -1 || half.f_next == -1 || !s.uvs_connect(half.e, half.f_prev, half.f_next)
+        b.halves.push(half)
+    }
+    b.corner_of_vert[v.to_u64()] = b.corners.len().to_i32()
+    b.corners.push(
+        Corner {
+            v, selected_num: selected, halves: Ring { start, num }
+            bounds: Ring { start: b.bounds.len(), num: 0 }, kind: KIND_NONE, any_seam: false, grid: 0
+        }
+    )
+    true
+}
+
+/// Only edges with two faces can be beveled.
+@inline
+priv fn Bevel.is_beveled(b: Bevel, s: Source, e: i32) -> bool {
+    !s.only_verts && s.selection[e.to_u64()] != 0 && s.faces_of_edge(e).len() == 2
+}
+
+// -----------------------------------------------------------------------------
+// The bounds around a corner.
+
+/// The point at a distance from a vertex along an edge.
+priv fn slide(s: Source, e: i32, v: i32, distance: f32) -> V3 {
+    let co = s.position(v)
+    let dir = s.other_position(e, v).sub(co).direction()
+    let d = if distance > dir.length { dir.length - 50.0 * EPSILON_D } else { distance }
+    co.add(dir.v.scale(d))
+}
+
+/// If a point is outside of an edge, returns the closer end, otherwise -1.
+priv fn outside_end(s: Source, e: i32, co: V3) -> i32 {
+    let edge = s.edge(e)
+    let start = s.position(edge.a)
+    let u = s.position(edge.b).sub(start)
+    let length = u.length()
+    let t = u.divide(length).dot(co.sub(start))
+    if t <= -EPSILON_BIG * length {
+        edge.a
+    } else if t >= (1.0 + EPSILON_BIG) * length {
+        edge.b
+    } else {
+        -1
+    }
+}
+
+/// If a point in the plane of a face is between two of its edges, counterclockwise.
+priv fn is_between_edges(
+    s: Source, co: V3, v: i32, f: i32, e1: i32, e2: i32
+) -> bool needs { blender.libm.F32 } {
+    let center = s.position(v)
+    let dir1 = center.sub(s.other_position(e1, v)).normalized()
+    let dir2 = center.sub(s.other_position(e2, v)).normalized()
+    let dir = center.sub(co).normalized()
+    let angle = angle_between(dir1, dir2)
+    let angle_co = angle_between(dir1, dir)
+    let full: f32 = 6.28318530717958647692
+    if dir1.cross(dir2).dot(s.normal(f)) < 0.0 {
+        angle = full - angle
+    }
+    if dir1.cross(dir).dot(s.normal(f)) < 0.0 {
+        angle_co = full - angle_co
+    }
+    angle - angle_co > -EPSILON_ANG
+}
+
+/// The normal of a face, or of the vertex if there is no face.
+priv fn Source.normal_at(s: Source, f: i32, v: i32) -> V3 {
+    if f != -1 { s.normal(f) } else { s.vert_normals[v.to_u64()] }
+}
+
+/// The normal of the plane through two edges, on the side of a face.
+priv fn plane_normal(s: Source, dir1: V3, dir2: V3, f: i32, v: i32) -> V3 {
+    let n = dir1.cross(dir2).normalized()
+    if n.dot(s.normal_at(f, v)) < 0.0 { n.negate() } else { n }
+}
+
+/// The point where the right side of one edge meets the left side of another one.
+///
+/// `f` is the face between them. If there are other edges between them, then it is -1 and `between` is set.
+priv fn Bevel.meet_offsets(
+    b: Bevel, s: Source, c: Corner, i1: u64, i2: u64, f: i32, between: bool
+) -> V3 needs { blender.libm.F32 } {
+    let ring = c.halves
+    let h1 = b.halves[i1]
+    let h2 = b.halves[i2]
+    let v = c.v
+    let v_co = s.position(v)
+    // The first one goes to the vertex, the other one away from it.
+    let dir1 = v_co.sub(s.other_position(h1.e, v))
+    let dir2 = s.other_position(h2.e, v).sub(v_co)
+    let angle = angle_between(dir1.normalized(), dir2.normalized())
+    let max_offset = if h1.offset_r < h2.offset_l { h2.offset_l } else { h1.offset_r }
+
+    if angle < EPSILON_ANG {
+        // Parallel edges: go to the side, by the larger offset so that it is the same from the other side.
+        let normal = ZERO
+        if f != -1 {
+            normal = s.normal(f)
+        } else {
+            let faces: i32 = 0
+            let i = i1
+            while i != i2 {
+                if b.halves[i].f_next != -1 {
+                    normal = normal.add(s.normal(b.halves[i].f_next))
+                    faces += 1
+                }
+                i = ring.next(i)
+            }
+            normal = if faces == 0 { s.vert_normals[v.to_u64()] } else { normal.divide(faces.to_f32()) }
+        }
+        let side = dir1.add(dir2).cross(normal).normalized()
+        return v_co.add(side.scale(max_offset / blender.libm.F32.cos(angle / 2.0)))
+    }
+    if (angle - PI).abs() < EPSILON_ANG {
+        // The edges are on top of each other, and the face between them has no area.
+        return slide(s, h2.e, v, max_offset)
+    }
+
+    let normal1 = ZERO
+    let normal2 = ZERO
+    if f != -1 && angle < SMALL_ANG {
+        normal1 = s.normal(f)
+        normal2 = normal1
+    } else if !between {
+        // This is not the normal of the face, in case that isn't flat.
+        normal1 = plane_normal(s, dir2, dir1, f, v)
+        normal2 = normal1
+    } else {
+        let dir1_next = s.other_position(b.halves[ring.next(i1)].e, v).sub(v_co)
+        let dir2_prev = v_co.sub(s.other_position(b.halves[ring.prev(i2)].e, v))
+        normal1 = plane_normal(s, dir1_next, dir1, h1.f_next, v)
+        normal2 = plane_normal(s, dir2, dir2_prev, h2.f_prev, v)
+    }
+    let start1 = v_co.add(dir1.cross(normal1).normalized().scale(h1.offset_r))
+    let start2 = v_co.add(dir2.cross(normal2).normalized().scale(h2.offset_l))
+    let meet = meet_lines(start1, start1.add(dir1), start2, start2.add(dir2))
+    if meet.kind == 0 {
+        return start1
+    }
+    let co = meet.a
+    // Without an offset, the point must stay on the edge.
+    if h1.offset_r == 0.0 {
+        let end = outside_end(s, h1.e, co)
+        if end != -1 {
+            co = s.position(end)
+        }
+    }
+    if h2.offset_l == 0.0 {
+        let end = outside_end(s, h2.e, co)
+        if end != -1 {
+            co = s.position(end)
+        }
+    }
+    if between && h1.offset_r > 0.0 && h2.offset_l > 0.0 {
+        // Try to put the point on one of the faces between the edges.
+        if meet.kind == 2 {
+            co = co.midpoint(meet.b)
+        }
+        let i = i1
+        while i != i2 {
+            let next = ring.next(i)
+            let face = b.halves[i].f_next
+            if face != -1 {
+                let on_face = Plane.new(v_co, s.normal(face)).closest_normalized(co)
+                if is_between_edges(s, on_face, v, face, b.halves[i].e, b.halves[next].e) {
+                    return on_face
+                }
+            }
+            i = next
+        }
+    }
+    co
+}
+
+priv fn Bevel.add_bound(mut b: Bevel, c: u64, co: V3, first: u64, last: u64, beveled: u64) -> u64 {
+    b.bounds.push(
+        Bound {
+            v: -1, co, first, last, beveled
+            profile: Profile {
+                r: LINE_R, start: ZERO, middle: ZERO, end: ZERO, plane_no: ZERO, plane_co: ZERO, direction: ZERO
+                is_fixed: false
+            }
+            is_arc_start: false, is_patch_start: false, is_profile_start: false
+        }
+    )
+    b.corners[c].bounds.num += 1
+    b.bounds.len() - 1
+}
+
+/// Finds out if there is a seam at a corner.
+priv fn Bevel.find_seams(mut b: Bevel, c: u64) {
+    let corner = b.corners[c]
+    let any = false
+    for i in corner.bounds.start..corner.bounds.start + corner.bounds.num {
+        let h = b.bounds[i].first
+        while h != NIL {
+            any = any || b.halves[h].is_seam
+            if h == b.bounds[i].last {
+                break
+            }
+            h = corner.halves.next(h)
+        }
+    }
+    b.corners[c].any_seam = any
+}
+
+/// The bounds for vertex bevel: one on each edge.
+priv fn Bevel.bound_vert(mut b: Bevel, s: Source, c: u64) {
+    let corner = b.corners[c]
+    for h in corner.halves.start..corner.halves.start + corner.halves.num {
+        let bound = b.add_bound(c, slide(s, b.halves[h].e, corner.v, b.halves[h].offset_l), h, h, NIL)
+        b.halves[h].left = bound
+        b.halves[h].right = bound
+    }
+    b.find_seams(c)
+    if s.segments % 2 == 1 && !s.uvs_connect_at_vert(corner.v) {
+        b.corners[c].any_seam = true
+    }
+    b.corners[c].kind = if corner.halves.num == 2 {
+        KIND_NONE
+    } else if s.segments == 1 {
+        KIND_POLY
+    } else {
+        KIND_GRID
+    }
+}
+
+/// The point at the offset from the start of an edge, to the left or right in a plane.
+priv fn offset_in_plane(s: Source, half: Half, f: i32, left: bool) -> V3 {
+    let edge = s.edge(half.e)
+    let co = s.position(if half.is_reversed { edge.b } else { edge.a })
+    let dir = s.position(if half.is_reversed { edge.a } else { edge.b }).sub(co).normalized()
+    let normal = if f != -1 {
+        s.normal(f)
+    } else if dir.x.abs() < dir.y.abs() {
+        v3(1.0, 0.0, 0.0)
+    } else {
+        v3(0.0, 1.0, 0.0)
+    }
+    let side = (if left { dir.cross(normal) } else { normal.cross(dir) }).normalized()
+    co.add(side.scale(if left { half.offset_l } else { half.offset_r }))
+}
+
+/// The bounds if only one edge is beveled.
+priv fn Bevel.bound_end(mut b: Bevel, s: Source, c: u64, beveled: u64) needs { blender.libm.F32 } {
+    let corner = b.corners[c]
+    let ring = corner.halves
+    let half = b.halves[beveled]
+    if ring.num == 2 {
+        // End at a new vertex on the other edge.
+        let next = ring.next(beveled)
+        let f_left = if half.f_prev != -1 { half.f_prev } else { half.f_next }
+        let f_right = if half.f_next != -1 { half.f_next } else { half.f_prev }
+        let left = b.add_bound(c, offset_in_plane(s, half, f_left, true), beveled, beveled, beveled)
+        let right = b.add_bound(c, offset_in_plane(s, half, f_right, false), beveled, beveled, NIL)
+        let tip = b.add_bound(c, slide(s, b.halves[next].e, corner.v, half.offset_l), next, next, NIL)
+        b.halves[beveled].left = left
+        b.halves[beveled].right = right
+        b.halves[next].left = tip
+        b.halves[next].right = tip
+        b.find_seams(c)
+        return
+    }
+
+    // The edges on both sides have no offset, so the new vertices are on them. The other edges get one too.
+    let prev = ring.prev(beveled)
+    let next = ring.next(beveled)
+    let left_co = b.meet_offsets(s, corner, prev, beveled, half.f_prev, false)
+    let left = b.add_bound(c, left_co, prev, beveled, beveled)
+    b.halves[beveled].left = left
+    b.halves[prev].left = left
+    b.halves[prev].right = left
+    let right_co = b.meet_offsets(s, corner, beveled, next, b.halves[next].f_prev, false)
+    let right = b.add_bound(c, right_co, beveled, next, NIL)
+    b.halves[next].left = right
+    b.halves[next].right = right
+    b.halves[beveled].right = right
+    let distance = half.offset_l
+    if s.is_custom() || s.shape < 0.25 {
+        let sqrt2: f32 = 2.0
+        distance *= sqrt2.sqrt()
+    }
+    let h = ring.next(next)
+    while ring.next(h) != beveled {
+        let bound = b.add_bound(c, slide(s, b.halves[h].e, corner.v, distance), h, h, NIL)
+        b.halves[h].left = bound
+        b.halves[h].right = bound
+        h = ring.next(h)
+    }
+
+    // The profile must be in the plane of the two edges beside it.
+    corner = b.corners[c]
+    b.set_profile(s, corner, left)
+    let profile = b.bounds[left].profile
+    if !profile.direction.is_zero() {
+        let d1 = s.position(corner.v).sub(profile.start).normalized()
+        let d2 = s.position(corner.v).sub(profile.end).normalized()
+        let no = d1.cross(d2).direction()
+        let no2 = d1.cross(profile.direction).direction()
+        let no3 = d2.cross(profile.direction).direction()
+        if no.length > EPSILON_BIG && no2.length > EPSILON_BIG && no3.length > EPSILON_BIG
+            && no.v.dot(no2.v).abs() < 1.0 - EPSILON_BIG && no.v.dot(no3.v).abs() < 1.0 - EPSILON_BIG {
+            b.bounds[left].profile.plane_no = no.v
+        }
+        b.bounds[left].profile.is_fixed = true
+    }
+    b.find_seams(c)
+
+    let kind = KIND_POLY
+    if corner.bounds.num == 2 && ring.num == 3 {
+        kind = KIND_NONE
+    } else if corner.bounds.num == 3 {
+        kind = KIND_FAN
+        if s.is_custom() {
+            // One polygon is better if the other vertex is in the plane of the profile.
+            let side = b.bounds[b.halves[beveled].left].profile
+            let other = b.bounds[corner.bounds.next(b.halves[beveled].right)].co
+            if Plane.new(side.plane_co, side.plane_no).distance_squared(other) < EPSILON_BIG {
+                kind = KIND_POLY
+            }
+        }
+    }
+    b.corners[c].kind = kind
+}
+
+priv const ANGLE_SMALLER: i32 = -1
+priv const ANGLE_STRAIGHT: i32 = 0
+priv const ANGLE_LARGER: i32 = 1
+
+/// If the angle from one edge to another is smaller or larger than 180 degrees.
+priv fn Bevel.angle_kind(b: Bevel, s: Source, v: i32, i1: u64, i2: u64) -> i32 needs { blender.libm.F32 } {
+    let h1 = b.halves[i1]
+    let h2 = b.halves[i2]
+    let dir1 = s.position(v).sub(s.other_position(h1.e, v)).normalized()
+    let dir2 = s.position(v).sub(s.other_position(h2.e, v)).normalized()
+    if (dir1.dot(dir2).abs() - 1.0).abs() <= 1.0 - blender.libm.F32.cos(EPSILON_ANG) {
+        return ANGLE_STRAIGHT
+    }
+    let normal = s.normal_at(if h1.f_next != -1 { h1.f_next } else { h2.f_prev }, v)
+    if dir1.cross(dir2).normalized().dot(normal) < 0.0 { ANGLE_LARGER } else { ANGLE_SMALLER }
+}
+
+/// If the corner of the face after an edge has a miter.
+priv fn Bevel.has_miter(b: Bevel, s: Source, h: u64, v: i32) -> bool {
+    if b.no_miters {
+        return false
+    }
+    if b.all_miters {
+        return true
+    }
+    let f = b.halves[h].f_next
+    if f == -1 {
+        return false
+    }
+    let c = s.find_corner(f, v)
+    c != -1 && c.to_u64() < s.miter.len() && s.miter[c.to_u64()] != 0
+}
+
+/// The first beveled edge from `h` on, or `NIL`.
+priv fn Bevel.find_beveled(b: Bevel, ring: Ring, h: u64) -> u64 {
+    let i = h
+    for _ in 0..ring.num {
+        if b.halves[i].is_beveled {
+            return i
+        }
+        i = ring.next(i)
+    }
+    NIL
+}
+
+/// Makes the bounds around a corner.
+priv fn Bevel.bound_corner(mut b: Bevel, s: Source, c: u64) needs { blender.libm.F32 } {
+    let corner = b.corners[c]
+    let ring = corner.halves
+    if ring.num <= 1 {
+        return
+    }
+    if s.only_verts {
+        b.bound_vert(s, c)
+        return
+    }
+    let first = b.find_beveled(ring, ring.start + ring.num - 1)
+    if corner.selected_num == 1 {
+        b.bound_end(s, c, first)
+        return
+    }
+
+    // Each bound connects the right side of a beveled edge to the left side of the next one.
+    let outer_miter = NIL
+    let h = first
+    loop {
+        let next = b.find_beveled(ring, ring.next(h))
+        let is_between = ring.next(h) != next
+        let f = if is_between { -1 } else { b.halves[h].f_next }
+        let co = b.meet_offsets(s, corner, h, next, f, is_between)
+        let bound = b.add_bound(c, co, h, next, next)
+        b.halves[h].right = bound
+        b.halves[next].left = bound
+        let i = ring.next(h)
+        while i != next {
+            b.halves[i].left = bound
+            b.halves[i].right = bound
+            i = ring.next(i)
+        }
+
+        if b.has_miter(s, h, corner.v) {
+            let kind = b.angle_kind(s, corner.v, h, next)
+            if kind == ANGLE_LARGER && outer_miter == NIL {
+                // A patch with one more bound in the middle, which the edges between are connected to.
+                outer_miter = h
+                b.bounds[bound].is_patch_start = true
+                b.bounds[bound].beveled = NIL
+                b.bounds[bound].last = h
+                let middle = b.add_bound(c, co, NIL, NIL, NIL)
+                b.halves[next].left = b.add_bound(c, co, next, next, next)
+                if is_between {
+                    b.bounds[middle].first = ring.next(h)
+                    b.bounds[middle].last = ring.prev(next)
+                    let i = ring.next(h)
+                    while i != next {
+                        b.halves[i].left = middle
+                        b.halves[i].right = middle
+                        i = ring.next(i)
+                    }
+                }
+            } else if kind == ANGLE_SMALLER {
+                // An arc from this bound to a new one.
+                b.bounds[bound].is_arc_start = true
+                b.bounds[bound].beveled = NIL
+                b.bounds[bound].profile.middle = co
+                b.bounds[bound].last = if is_between { ring.prev(next) } else { h }
+                b.halves[next].left = b.add_bound(c, co, next, next, next)
+            }
+        }
+        h = next
+        if h == first {
+            break
+        }
+    }
+
+    if !b.no_miters {
+        b.spread_arc_miters(s, c, outer_miter)
+    }
+    if outer_miter != NIL {
+        b.spread_patch_miter(s, c, outer_miter)
+    }
+    b.find_seams(c)
+    b.corners[c].kind = if b.corners[c].bounds.num == 2 {
+        KIND_NONE
+    } else if s.segments == 1 {
+        KIND_POLY
+    } else {
+        KIND_GRID
+    }
+}
+
+/// Moves both ends of the patch to the planes through the bounds beside them.
+priv fn Bevel.spread_patch_miter(mut b: Bevel, s: Source, c: u64, h: u64) {
+    let corner = b.corners[c]
+    let ring = corner.bounds
+    let v_co = s.position(corner.v)
+    let start = b.halves[h].right
+    let end = if b.bounds[start].is_patch_start { ring.next(ring.next(start)) } else { ring.next(start) }
+    let co = b.bounds[start].co
+    if b.bounds[start].is_arc_start {
+        b.bounds[start].profile.middle = co
+    }
+    let distance = b.halves[h].offset_l / (s.segments.to_f32() / 2.0)
+    let dir = v_co.sub(s.other_position(b.halves[h].e, corner.v)).normalized()
+    let fallback = co.add(dir.scale(distance))
+    b.bounds[start].co = meet_plane(co, fallback, b.bounds[ring.prev(start)].co, dir, fallback)
+    dir = v_co.sub(s.other_position(b.halves[b.bounds[end].last].e, corner.v)).normalized()
+    fallback = co.add(dir.scale(distance))
+    b.bounds[end].co = meet_plane(co, fallback, b.bounds[ring.next(end)].co, dir, fallback)
+}
+
+/// Moves both ends of each arc along the edges beside it, by the spread.
+priv fn Bevel.spread_arc_miters(mut b: Bevel, s: Source, c: u64, outer_miter: u64) {
+    let corner = b.corners[c]
+    let ring = corner.bounds
+    let v_co = s.position(corner.v)
+    let i = ring.start
+    loop {
+        if b.bounds[i].is_arc_start {
+            let end = ring.next(i)
+            let h = b.bounds[i].first
+            if h != outer_miter {
+                let co = b.bounds[i].co
+                let f = b.halves[h].f_next
+                let face_corner = if f == -1 { -1 } else { s.find_corner(f, corner.v) }
+                let spread: f32 = 0.0
+                if face_corner != -1 && face_corner.to_u64() < s.spread.len() {
+                    spread = s.spread[face_corner.to_u64()]
+                }
+                let dir = s.other_position(b.halves[h].e, corner.v).sub(v_co).normalized()
+                b.bounds[i].co = co.add(dir.scale(spread))
+                dir = s.other_position(b.halves[b.bounds[end].last].e, corner.v).sub(v_co).normalized()
+                b.bounds[end].co = co.add(dir.scale(spread))
+            }
+            i = end
+        }
+        i = ring.next(i)
+        if i == ring.start {
+            return
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// The side that custom profiles start at.
+
+/// The half for an edge, or `NIL`.
+priv fn Bevel.find_half(b: Bevel, c: Corner, e: i32) -> u64 {
+    for i in c.halves.start..c.halves.start + c.halves.num {
+        if b.halves[i].e == e {
+            return i
+        }
+    }
+    NIL
+}
+
+/// A half, and the corner it is at.
+@derive(Copy)
+priv struct Step {
+    h: u64
+    c: u64
+}
+
+/// Goes on along a chain of beveled edges: to the other end of the edge, or across the corner. At a corner, it only
+/// goes to an edge in almost the same direction if there are several, and returns `NIL` if it isn't clear which one.
+priv fn Bevel.next_in_chain(b: Bevel, s: Source, at: Step, across: bool) -> Step needs { blender.libm.F32 } {
+    let half = b.halves[at.h]
+    let none = Step { h: NIL, c: at.c }
+    if !across {
+        let edge = s.edge(half.e)
+        let other = b.corner_of_vert[(if half.is_reversed { edge.a } else { edge.b }).to_u64()]
+        if other == -1 {
+            return none
+        }
+        let c = other.to_u64()
+        return Step { h: b.find_half(b.corners[c], half.e), c }
+    }
+    let corner = b.corners[at.c]
+    if corner.selected_num == 1 {
+        return none
+    }
+    if corner.selected_num == 2 {
+        return Step { h: b.find_beveled(corner.halves, corner.halves.next(at.h)), c: at.c }
+    }
+    let v_co = s.position(corner.v)
+    let dir = v_co.sub(s.other_position(half.e, corner.v)).normalized()
+    let best = NIL
+    let best_dot: f32 = 0.0
+    let second_dot: f32 = 0.0
+    let i = corner.halves.next(at.h)
+    while i != at.h {
+        if b.halves[i].is_beveled {
+            let d = s.other_position(b.halves[i].e, corner.v).sub(v_co).normalized().dot(dir)
+            if d > best_dot {
+                second_dot = best_dot
+                best_dot = d
+                best = i
+            } else if d > second_dot {
+                second_dot = d
+            }
+        }
+        i = corner.halves.next(i)
+    }
+    if best != NIL && (best_dot - second_dot).abs() <= 1.0 - blender.libm.F32.cos(SMALL_ANG) {
+        return none
+    }
+    Step { h: best, c: at.c }
+}
+
+/// Gives all profiles in the chain of a beveled edge the same direction.
+priv fn Bevel.orient_profiles(mut b: Bevel, s: Source, e: i32) needs { blender.libm.F32 } {
+    let edge = s.edge(e)
+    let corner = b.corner_of_vert[edge.a.to_u64()]
+    if corner == -1 {
+        corner = b.corner_of_vert[edge.b.to_u64()]
+    }
+    if corner == -1 {
+        return
+    }
+    let c = corner.to_u64()
+    let start = b.find_half(b.corners[c], e)
+    if start == NIL || !b.halves[start].is_beveled || b.halves[start].visited {
+        return
+    }
+    // Start on the higher side, which is still better than any side.
+    let left = b.halves[start].left
+    let right_is_higher = b.bounds[left].co.z < b.bounds[b.halves[start].right].co.z
+    b.bounds[left].is_profile_start = right_is_higher
+    b.halves[start].visited = true
+
+    for direction in 0..2 {
+        let across = direction == 0
+        let at = b.next_in_chain(s, Step { h: start, c }, across)
+        while at.h != NIL && !b.halves[at.h].visited {
+            // The side changes with each step.
+            let flip = if direction == 0 { across } else { !across }
+            b.bounds[b.halves[at.h].left].is_profile_start = flip != right_is_higher
+            b.halves[at.h].visited = true
+            across = !across
+            at = b.next_in_chain(s, at, across)
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Profiles.
+
+/// If two directions are parallel, also if they are opposite.
+priv fn is_parallel(a: V3, b: V3) -> bool needs { blender.libm.F32 } {
+    let angle = angle_between(a.normalized(), b.normalized())
+    angle.abs() < EPSILON_ANG || (angle - PI).abs() < EPSILON_ANG
+}
+
+priv fn Source.edge_direction(s: Source, e: i32) -> V3 {
+    let edge = s.edge(e)
+    s.position(edge.a).sub(s.position(edge.b))
+}
+
+/// Finds the shape of the profile after a bound.
+priv fn Bevel.set_profile(mut b: Bevel, s: Source, c: Corner, i: u64) needs { blender.libm.F32 } {
+    let bound = b.bounds[i]
+    let p = bound.profile
+    let start = bound.co
+    let end = b.bounds[c.bounds.next(i)].co
+    let is_line = false
+    if bound.beveled != NIL {
+        let half = b.halves[bound.beveled]
+        let edge = s.edge(half.e)
+        let dir = s.edge_direction(half.e)
+        p.r = b.r
+        p.direction = (if half.is_reversed { dir.negate() } else { dir }).normalized()
+        // The point on the edge that is closest to the line from start to end.
+        let meet = meet_lines(s.position(edge.a), s.position(edge.b), start, end)
+        p.middle = if meet.kind == 0 { s.position(edge.a) } else { meet.a }
+        let d1 = p.middle.sub(start).normalized()
+        let d2 = p.middle.sub(end).normalized()
+        p.plane_no = d1.cross(d2).normalized()
+        if is_parallel(d1, d2) {
+            // All three are on one line, so the bevel is flat there.
+            p.middle = s.position(c.v)
+            let prev = b.halves[c.halves.prev(bound.beveled)]
+            let next = b.halves[c.halves.next(bound.beveled)]
+            if prev.is_beveled && next.is_beveled && c.selected_num >= 3 {
+                let d3 = s.edge_direction(prev.e).normalized()
+                let d4 = s.edge_direction(next.e).normalized()
+                let lines = Meet { kind: 0, a: ZERO, b: ZERO }
+                if !is_parallel(d3, d4) {
+                    lines = meet_lines(start, start.add(d3), end, end.add(d4))
+                }
+                if lines.kind != 0 {
+                    p.middle = lines.a
+                } else {
+                    p.middle = start.midpoint(end)
+                    is_line = true
+                }
+            }
+            d1 = p.middle.sub(start).normalized()
+            d2 = p.middle.sub(end).normalized()
+            p.plane_no = d1.cross(d2).normalized()
+            if is_parallel(d1, d2) {
+                is_line = true
+            } else {
+                p.direction = p.plane_no
+            }
+        }
+        p.plane_co = start
+    } else if bound.is_arc_start {
+        // The middle is already set.
+        p.r = CIRCLE_R
+        p.plane_co = ZERO
+        p.plane_no = ZERO
+        p.direction = ZERO
+    } else if s.only_verts {
+        p.r = b.r
+        p.middle = s.position(c.v)
+        p.plane_co = ZERO
+        p.plane_no = ZERO
+        p.direction = ZERO
+    } else {
+        is_line = true
+    }
+    if is_line {
+        p.r = LINE_R
+        p.middle = start.midpoint(end)
+        p.plane_co = ZERO
+        p.plane_no = ZERO
+        p.direction = ZERO
+    }
+    p.start = start
+    p.end = end
+    b.bounds[i].profile = p
+}
+
+/// Appends the points of a profile. `map` is from the unit square, or `None` for a line.
+priv fn Profile.append_points(p: Profile, map: Option<M4>, is_reversed: bool, xs: [f64], ys: [f64], mut points: Vec<V3>) {
+    let n = xs.len() - 1
+    for k in 0..=n {
+        let co = p.start
+        if k == n {
+            co = p.end
+        } else if k > 0 {
+            if map is .Some(m) {
+                let x = if is_reversed { ys[n - k] } else { xs[k] }
+                let y = if is_reversed { xs[n - k] } else { ys[k] }
+                co = m.transform(v3(x.to_f32(), y.to_f32(), 0.0))
+            } else {
+                co = p.start.lerp(p.end, k.to_f32() / n.to_f32())
+            }
+        }
+        if !p.direction.is_zero() {
+            co = meet_plane(co, co.add(p.direction), p.plane_co, p.plane_no, co)
+        }
+        points.push(co)
+    }
+}
+
+/// Calculates the points of a profile.
+priv fn Bevel.add_arc(mut b: Bevel, p: Profile, is_custom: bool, is_reversed: bool) needs { blender.libm.F32 } {
+    let arc = Arc { start: p.start, end: p.end, points: b.points.len(), fine_points: b.points.len() }
+    if b.segments.num > 1 {
+        let map: Option<M4> = .None
+        if is_custom || p.r != LINE_R {
+            map = unit_square_map(p.start, p.middle, p.end)
+        }
+        p.append_points(map, is_reversed, b.spacing.xs, b.spacing.ys, mut b.points)
+        if b.segments.fine != b.segments.num {
+            arc.fine_points = b.points.len()
+            p.append_points(map, is_reversed, b.spacing.fine_xs, b.spacing.fine_ys, mut b.points)
+        }
+    }
+    b.arcs.push(arc)
+}
+
+/// Calculates all profiles around a corner.
+priv fn Bevel.add_arcs(mut b: Bevel, s: Source, c: Corner) needs { blender.libm.F32 } {
+    b.arcs.clear()
+    b.points.clear()
+    for i in c.bounds.start..c.bounds.start + c.bounds.num {
+        if !b.bounds[i].profile.is_fixed {
+            b.set_profile(s, c, i)
+        }
+        let bound = b.bounds[i]
+        let is_reversed = s.is_custom() && !bound.is_profile_start && !bound.is_arc_start && !bound.is_patch_start
+        b.add_arc(bound.profile, s.is_custom(), is_reversed)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Grids for special corners.
+
+/// 1 if the corner is like the corner of a cube, 0 if it doesn't have three edges but is still similar, else -1.
+priv fn Bevel.cube_test(b: Bevel, s: Source, c: Corner) -> i32 needs { blender.libm.F32 } {
+    if s.only_verts || s.is_custom() {
+        return -1
+    }
+    if c.bounds.num != 3 {
+        return 0
+    }
+    let quarter: f32 = 0.78539816339744830962
+    let half: f32 = 1.57079632679489661923
+    let offset = b.halves[c.halves.start].offset_l
+    let flat: u64 = 0
+    let total: f32 = 0.0
+    for i in c.halves.start..c.halves.start + c.halves.num {
+        let h = b.halves[i]
+        let angle: f32 = 0.0
+        if h.f_prev >= 0 && h.f_next >= 0 {
+            let n1 = s.normal(h.f_prev)
+            let n2 = s.normal(h.f_next)
+            angle = angle_between(n1, n2)
+            // Concave edges count as negative.
+            if n1.cross(n2).dot(s.position(c.v).sub(b.face_centers[h.f_prev.to_u64()])) < 0.0 {
+                angle = -angle
+            }
+        }
+        if angle.abs() <= quarter {
+            flat += 1
+        } else if angle.abs() >= 3.0 * quarter {
+            return -1
+        }
+        if h.is_beveled && (h.offset_l - offset).abs() > EPSILON_D {
+            return -1
+        }
+        total += angle
+    }
+    if flat + 3 != c.halves.num {
+        return -1
+    }
+    let difference = (total.abs() - 3.0 * half).abs()
+    if (b.r == SQUARE_R && difference > PI / 16.0) || difference > quarter {
+        return -1
+    }
+    if c.halves.num != 3 || c.selected_num != 3 { 0 } else { 1 }
+}
+
+/// Makes the grid for the corner of a cube, where the points are on a superellipsoid.
+priv fn Bevel.make_cube_corner(mut b: Bevel) needs { blender.libm.F32, blender.libm.F64 } {
+    if b.r == SQUARE_R {
+        b.cube_corner = cube_corner_square(b.segments.num).co
+        return
+    }
+    // This needs its own profiles, so put the ones of the corner aside.
+    let arcs = std.mem.take(mut b.arcs)
+    let points = std.mem.take(mut b.points)
+    for i in 0..3 {
+        let start = on_axis(i, 1.0)
+        let end = on_axis((i + 1) % 3, 1.0)
+        let normal = start.cross(end).normalized()
+        let p = Profile {
+            r: b.r, start, middle: start.add(end), end, plane_no: normal, plane_co: start, direction: normal
+            is_fixed: false
+        }
+        b.add_arc(p, false, false)
+    }
+    let center: f32 = 0.57735026918962576450
+    if b.segments.num > 2 {
+        if b.r > 1.5 {
+            center *= 1.4
+        } else if b.r < 0.75 {
+            center *= 0.6
+        }
+    }
+    let g = grid_from_center(v3(center, center, center), b.segments, b.points, b.arcs, false)
+    for i in 0..g.co.len() {
+        g.co[i] = snap_to_superellipsoid(g.co[i], b.r, false)
+    }
+    b.cube_corner = g.co.clone()
+    b.arcs = move arcs
+    b.points = move points
+}
+
+/// The grid for most corners.
+priv fn Bevel.smooth_grid(
+    mut b: Bevel, s: Source, c: Corner
+) -> Grid needs { blender.libm.F32, blender.libm.F64 } {
+    let v_co = s.position(c.v)
+    if c.bounds.num == 3 && b.r != SQUARE_IN_R && b.cube_test(s, c) != -1 {
+        if b.cube_corner.len() == 0 {
+            b.make_cube_corner()
+        }
+        let start = c.bounds.start
+        let m = unit_cube_map(b.bounds[start].co, b.bounds[start + 1].co, b.bounds[start + 2].co, v_co)
+        let g = Grid { shape: Shape { n: 3, seg: s.segments }, co: b.cube_corner.clone() }
+        for i in 0..g.co.len() {
+            g.co[i] = m.transform(g.co[i])
+        }
+        return g
+    }
+    let center = ZERO
+    for i in c.bounds.start..c.bounds.start + c.bounds.num {
+        center = center.add(b.bounds[i].co)
+    }
+    center = center.divide(c.bounds.num.to_f32())
+    let to_vert = v_co.sub(center)
+    if to_vert.dot(to_vert) > EPSILON_SQ {
+        center = center.add(to_vert.scale(b.spacing.fullness))
+    }
+    // At least one subdivision is needed, because the center may be too far out.
+    grid_from_center(center, b.segments, b.points, b.arcs, true)
+}
+
+/// Finds a pipe: two edges on one line, with other beveled edges and only faces along them. Returns the bound
+/// before the first one, where the next bound is not for the pipe. Or `NIL` if there is no pipe.
+priv fn Bevel.find_pipe(b: Bevel, s: Source, c: Corner) -> u64 needs { blender.libm.F32 } {
+    if c.bounds.num < 3 || c.bounds.num > 4 || c.selected_num < 3 || c.selected_num > 4 {
+        return NIL
+    }
+    let v_co = s.position(c.v)
+    for i1 in c.bounds.start..c.bounds.start + c.bounds.num {
+        let i2 = c.bounds.next(i1)
+        let h1 = b.bounds[i1].beveled
+        let h3 = b.bounds[c.bounds.next(i2)].beveled
+        if h1 == NIL || b.bounds[i2].beveled == NIL || h3 == NIL {
+            continue
+        }
+        let dir1 = v_co.sub(s.other_position(b.halves[h1].e, c.v)).normalized()
+        let dir3 = s.other_position(b.halves[h3].e, c.v).sub(v_co).normalized()
+        if angle_between(dir1, dir3) < EPSILON_ANG {
+            for h in c.halves.start..c.halves.start + c.halves.num {
+                let f = b.halves[h].f_next
+                if f >= 0 && dir1.dot(s.normal(f)).abs() > EPSILON_BIG {
+                    return NIL
+                }
+            }
+            return i1
+        }
+    }
+    NIL
+}
+
+/// Moves a point to the closest one on the profile of a pipe, in the plane across it.
+priv fn Bevel.snap_to_pipe(
+    b: Bevel, s: Source, v: i32, pipe: Bound, midline: bool, co: V3
+) -> V3 needs { blender.libm.F32, Host } {
+    let p = pipe.profile
+    let d = p.start.sub(p.end)
+    if !(d.x.abs() > EPSILON_D) && !(d.y.abs() > EPSILON_D) && !(d.z.abs() > EPSILON_D) {
+        return p.start
+    }
+    let along = s.position(v).sub(s.other_position(b.halves[pipe.beveled].e, v))
+    let plane = Plane.new(co, along)
+    let start = plane.closest(p.start)
+    let end = plane.closest(p.end)
+    if unit_square_map(start, plane.closest(p.middle), end) is .Some(m) {
+        let inverse = M4 { v: [0.0; 16] }
+        if Host.invert(s.invert, m, mut inverse) {
+            return m.transform(snap_to_superellipsoid(inverse.transform(co), p.r, midline))
+        }
+    }
+    closest_on_segment(co, start, end)
+}
+
+/// The grid for a pipe: the usual one, but with the points moved to the profile of the pipe.
+priv fn Bevel.pipe_grid(
+    mut b: Bevel, s: Source, c: Corner, pipe: u64
+) -> Grid needs { blender.libm.F32, blender.libm.F64, Host } {
+    let g = b.smooth_grid(s, c)
+    let bound = b.bounds[pipe]
+    let n = c.bounds.num
+    let seg = s.segments
+    let half = seg / 2
+    let pipe1 = pipe - c.bounds.start
+    let pipe2 = c.bounds.next(c.bounds.next(pipe)) - c.bounds.start
+    for i in 0..n {
+        let on_pipe = i == pipe1 || i == pipe2
+        for j in 1..=half {
+            for k in 0..=half {
+                if !g.shape.is_canonical(i, j, k) {
+                    continue
+                }
+                if !s.is_custom() {
+                    // For square profiles, the middle must be on the corner and not on one of the sides.
+                    let midline = seg % 2 == 0 && k == half && ((i == 0 && j == half) || on_pipe)
+                    g.set(i, j, k, b.snap_to_pipe(s, c.v, bound, midline, g.at(i, j, k)))
+                    continue
+                }
+                // Copy the shape of the custom profile to each ring.
+                let co = if on_pipe && n == 3 && i == pipe1 {
+                    // The triangle between both ends.
+                    let ring = if j < k { k } else { j }
+                    let f = if k < j { k.to_f32() } else { 2.0 * ring.to_f32() - j.to_f32() }
+                    g.at(i, ring, 0).lerp(g.at(i, 0, ring), f / (2.0 * ring.to_f32()))
+                } else if on_pipe {
+                    let other = g.at(if i == pipe1 { pipe2 } else { pipe1 }, 0, seg - k)
+                    g.at(i, 0, k).lerp(other, j.to_f32() / seg.to_f32())
+                } else {
+                    g.at(i, j, 0).lerp(g.at(i, j, seg), k.to_f32() / seg.to_f32())
+                }
+                g.set(i, j, k, co)
+            }
+        }
+    }
+    g
+}
+
+/// The line on each edge between two sides of a corner, from the outside to the vertex. Only the outer points are
+/// set here.
+priv fn Bevel.center_lines(
+    b: Bevel, s: Source, c: Corner, stride: u64, mut lines: [V3]
+) needs { blender.libm.F32 } {
+    let ring = c.bounds
+    let n = ring.num
+    let v_co = s.position(c.v)
+    let is_set: Vec<bool> = Vec.filled(n, false)
+    let i: u64 = 0
+    while i < n {
+        let bound = b.bounds[ring.start + i]
+        let next = b.bounds[ring.next(ring.start + i)]
+        if bound.is_patch_start {
+            let after = b.bounds[ring.next(ring.next(ring.start + i))]
+            lines[stride * i] = bound.co.midpoint(next.co)
+            is_set[i] = true
+            lines[stride * (i + 1)] = next.co.midpoint(after.co)
+            is_set[i + 1] = true
+            i += 3
+            continue
+        }
+        if bound.is_arc_start {
+            lines[stride * i] = bound.profile.middle
+            is_set[i] = true
+            i += 2
+            continue
+        }
+        if bound.first != NIL && bound.last != NIL
+            && b.angle_kind(s, c.v, bound.first, bound.last) == ANGLE_SMALLER {
+            // Where lines through the bound, parallel to each edge, meet the other one. On each edge, use the
+            // closest point from both sides.
+            let end1 = s.other_position(b.halves[bound.first].e, c.v)
+            let end2 = s.other_position(b.halves[bound.last].e, c.v)
+            let on_1 = meet_lines(v_co, end1, bound.co, bound.co.add(v_co.sub(end2)))
+            let on_2 = meet_lines(v_co, end2, bound.co, bound.co.add(v_co.sub(end1)))
+            if on_2.kind != 0 {
+                let before = lines[stride * i]
+                let keep = is_set[i] && before.distance_squared(v_co) <= on_2.a.distance_squared(v_co)
+                lines[stride * i] = if keep { before } else { on_2.a }
+                is_set[i] = true
+            }
+            if on_1.kind != 0 {
+                let prev = if i == 0 { n - 1 } else { i - 1 }
+                let before = lines[stride * prev]
+                let keep = is_set[prev] && before.distance_squared(v_co) <= on_1.a.distance_squared(v_co)
+                lines[stride * prev] = if keep { before } else { on_1.a }
+                is_set[prev] = true
+            }
+        }
+        i += 1
+    }
+
+    for i in 0..n {
+        if is_set[i] {
+            continue
+        }
+        let bound = b.bounds[ring.start + i]
+        let next = b.bounds[ring.next(ring.start + i)]
+        let co = bound.co.midpoint(next.co)
+        if next.first != NIL {
+            let end = s.other_position(b.halves[next.first].e, c.v)
+            let after_arc = b.bounds[ring.prev(ring.start + i)].is_arc_start
+            if after_arc && next.is_arc_start {
+                let meet = meet_lines(v_co, end, bound.co, next.co)
+                if meet.kind != 0 {
+                    co = meet.a
+                }
+            } else {
+                co = closest_on_segment(if after_arc { bound.co } else { next.co }, v_co, end)
+            }
+        }
+        lines[stride * i] = co
+    }
+}
+
+/// The grid for a square profile with an even number of segments, and 3 or more beveled edges. It has lines that
+/// are parallel to the edges, and the points are where those meet.
+priv fn Bevel.square_grid(b: Bevel, s: Source, c: Corner) -> Grid needs { blender.libm.F32 } {
+    let ring = c.bounds
+    let n = ring.num
+    let half = s.segments / 2
+    let step = 1.0 / half.to_f32()
+    let v_co = s.position(c.v)
+    let stride = half + 1
+    let lines: Vec<V3> = Vec.filled(stride * n, ZERO)
+    b.center_lines(s, c, stride, mut lines)
+    for i in 0..n {
+        for j in 1..=half {
+            lines[stride * i + j] = lines[stride * i].lerp(v_co, j.to_f32() * step)
+        }
+    }
+
+    let g = Grid.new(n, s.segments)
+    for i in 0..n {
+        let co = b.bounds[ring.start + i].co
+        let prev_line = stride * (if i == 0 { n - 1 } else { i - 1 })
+        for j in 0..half {
+            g.set(i, j, 0, co.lerp(lines[prev_line], j.to_f32() * step))
+        }
+        for k in 1..=half {
+            g.set(i, 0, k, co.lerp(lines[stride * i], k.to_f32() * step))
+        }
+    }
+    g.set(0, half, half, v_co)
+    g.copy_equivalent()
+
+    for i in 0..n {
+        let line = stride * i
+        let prev_line = stride * (if i == 0 { n - 1 } else { i - 1 })
+        for j in 1..half {
+            for k in 1..=half {
+                let meet = meet_lines(g.at(i, 0, k), lines[prev_line + k], g.at(i, j, 0), lines[line + j])
+                let co = if meet.kind == 0 {
+                    g.at(i, 0, k).lerp(lines[prev_line + k], j.to_f32() * step)
+                } else if meet.kind == 1 {
+                    meet.a
+                } else {
+                    meet.a.midpoint(meet.b)
+                }
+                g.set(i, j, k, co)
+            }
+        }
+    }
+    g.copy_equivalent()
+    g
+}
+
+// -----------------------------------------------------------------------------
+// Faces to take attributes from.
+
+/// If a new face would have almost no area in the UVs of a face, because all of it is at the edges.
+priv fn Bevel.is_flat_in_face(b: Bevel, s: Source, c: Corner, f: i32) -> bool {
+    let axes = Axes.new(s.normal(f))
+    let edges = s.edges_at_corner(f, c.v)
+    let inside = b.bounds_in_face(s, c, f)
+    let a = s.edge(edges.a)
+    let d = s.edge(edges.b)
+    let polygon: Vec<V2> = Vec.with_capacity(c.bounds.num)
+    for i in c.bounds.start..c.bounds.start + c.bounds.num {
+        let co = b.bounds[i].co
+        if !inside.contains(i) {
+            let on_1 = closest_on_segment(co, s.position(a.a), s.position(a.b))
+            let on_2 = closest_on_segment(co, s.position(d.a), s.position(d.b))
+            co = if co.distance_squared(on_1) <= co.distance_squared(on_2) { on_1 } else { on_2 }
+        }
+        polygon.push(axes.project(co))
+    }
+    polygon_area(polygon) < 1e-4
+}
+
+/// The two edges of a face at a vertex, or -1.
+priv fn Source.edges_at_corner(s: Source, f: i32, v: i32) -> Edge {
+    let r = Edge { a: -1, b: -1 }
+    for e in group(s.face_offsets, s.corner_edges, f) {
+        let edge = s.edge(e)
+        if edge.a == v || edge.b == v {
+            if r.a < 0 {
+                r.a = e
+            } else if r.b < 0 {
+                r.b = e
+            }
+        }
+    }
+    r
+}
+
+/// Up to 3 bounds. The others are `NIL`.
+@derive(Copy)
+priv struct Bounds3 {
+    a: u64
+    b: u64
+    c: u64
+}
+
+@inline
+priv fn Bounds3.contains(r: Bounds3, i: u64) -> bool { i == r.a || i == r.b || i == r.c }
+
+/// The bounds of a corner that are inside of a face. There can't be more than 3.
+priv fn Bevel.bounds_in_face(b: Bevel, s: Source, c: Corner, f: i32) -> Bounds3 {
+    let r = Bounds3 { a: NIL, b: NIL, c: NIL }
+    let axes = Axes.new(s.normal(f))
+    let polygon: Vec<V2> = []
+    for v in s.verts_of_face(f) {
+        polygon.push(axes.project(s.position(v)))
+    }
+    for i in c.bounds.start..c.bounds.start + c.bounds.num {
+        if is_inside_polygon(axes.project(b.bounds[i].co), polygon) {
+            if r.a == NIL {
+                r.a = i
+            } else if r.b == NIL {
+                r.b = i
+            } else {
+                r.c = i
+                break
+            }
+        }
+    }
+    r
+}
+
+/// The value of a face for one of the rules in `choose_face`. Smaller is better.
+priv fn Bevel.face_score(b: Bevel, s: Source, f: i32, rule: u64) -> f32 {
+    let i = f.to_u64()
+    if rule == 0 {
+        if b.uv_islands.len() == 0 { 0.0 } else { b.uv_islands[i].to_f32() }
+    } else if rule == 1 {
+        if s.materials.len() == 0 { 0.0 } else { s.materials[i].to_f32() }
+    } else if rule == 2 {
+        b.face_centers[i].z
+    } else if rule == 3 {
+        b.face_centers[i].x
+    } else {
+        b.face_centers[i].y
+    }
+}
+
+/// Chooses one of several faces, so that neighboring new faces choose the same one: by UV island, then material,
+/// then the position of the center.
+priv fn Bevel.choose_face(b: Bevel, s: Source, faces: [i32]) -> i32 {
+    let best: i32 = -1
+    let num: u64 = 0
+    for f in faces {
+        if f < 0 {
+            continue
+        }
+        num += 1
+        if best == -1 {
+            best = f
+            continue
+        }
+        for rule in 0..5 {
+            let score = b.face_score(s, f, rule)
+            let best_score = b.face_score(s, best, rule)
+            if score < best_score {
+                best = f
+                break
+            }
+            if score > best_score {
+                break
+            }
+        }
+    }
+    // C++ skips the comparison for a single face, and then takes the first one even if there is none.
+    if num == 1 { faces[0] } else { best }
+}
+
+/// The source face for new faces around a bound, or -1.
+priv fn Bevel.face_for_bound(b: Bevel, c: Corner, i: u64) -> i32 {
+    let bound = b.bounds[i]
+    if bound.beveled != NIL {
+        return b.halves[bound.beveled].f_prev
+    }
+    if bound.first != NIL {
+        let first = b.halves[bound.first]
+        return if first.f_prev >= 0 {
+            first.f_prev
+        } else if first.f_next >= 0 {
+            first.f_next
+        } else {
+            b.halves[bound.last].f_prev
+        }
+    }
+    let prev = b.bounds[c.bounds.prev(i)]
+    if prev.last == NIL {
+        return -1
+    }
+    let f = b.halves[prev.last].f_next
+    let next = b.bounds[c.bounds.next(i)]
+    if f < 0 && next.first != NIL { b.halves[next.first].f_prev } else { f }
+}
+
+/// The source face for the polygon in the center of a corner, or -1.
+priv fn Bevel.face_for_center(b: Bevel, s: Source, c: Corner) -> i32 {
+    let faces: Vec<i32> = []
+    let any: i32 = -1
+    for i in c.halves.start..c.halves.start + c.halves.num {
+        let h = b.halves[i]
+        if !h.is_beveled && c.selected_num != 1 {
+            continue
+        }
+        let pair: [i32; 2] = [h.f_prev, h.f_next]
+        let f = b.choose_face(s, pair)
+        if f < 0 {
+            continue
+        }
+        if any < 0 {
+            any = f
+        }
+        if !contains(faces, f) && !(s.uvs.len() > 0 && b.is_flat_in_face(s, c, f)) {
+            faces.push(f)
+        }
+    }
+    if faces.len() == 0 { any } else { b.choose_face(s, faces) }
+}
+
+/// The one of two edges that is closer to a point.
+priv fn closer_edge(s: Source, co: V3, edges: Edge) -> i32 {
+    let a = s.edge(edges.a)
+    let b = s.edge(edges.b)
+    let distance_a = segment_distance_squared(co, s.position(a.a), s.position(a.b))
+    let distance_b = segment_distance_squared(co, s.position(b.a), s.position(b.b))
+    if distance_a <= distance_b { edges.a } else { edges.b }
+}
+
+// -----------------------------------------------------------------------------
+// Faces in a corner.
+
+@inline
+priv fn Bevel.grid_at(b: Bevel, c: Corner, i: u64, j: u64, k: u64) -> u64 {
+    c.grid + Shape { n: c.bounds.num, seg: b.segments.num }.at(i, j, k)
+}
+
+@inline
+priv fn Bevel.grid_vert(b: Bevel, c: Corner, i: u64, j: u64, k: u64) -> i32 { b.grid[b.grid_at(c, i, j, k)].v }
+
+/// The vertices around a corner, with the source face and the edge to snap to for each.
+priv struct Outline {
+    verts: Vec<i32>
+    faces: Vec<i32>
+    snaps: Vec<i32>
+}
+
+/// Collects the vertices around a corner. `f` is the source face for the whole polygon. It is only used for each
+/// corner if there is a seam. The points on profiles only snap for `snap_profiles`.
+priv fn Bevel.outline(b: Bevel, s: Source, c: Corner, f: i32, snap_profiles: bool) -> Outline {
+    let r = Outline { verts: [], faces: [], snaps: [] }
+    let use_face = f >= 0 && c.any_seam
+    let edges = Edge { a: -1, b: -1 }
+    let inside = Bounds3 { a: NIL, b: NIL, c: NIL }
+    if use_face {
+        edges = s.edges_at_corner(f, c.v)
+        inside = b.bounds_in_face(s, c, f)
+    }
+    let can_snap = edges.a >= 0 && edges.b >= 0
+    let seg = b.segments.num
+    for i in 0..c.bounds.num {
+        let bound = c.bounds.start + i
+        let points = if b.bounds[bound].beveled != NIL { seg } else { 1 }
+        for k in 0..points {
+            let v = b.grid_vert(c, i, 0, k)
+            let snap: i32 = -1
+            if can_snap {
+                let snaps = if k == 0 { !inside.contains(bound) } else { snap_profiles && k >= seg / 2 }
+                if snaps {
+                    snap = closer_edge(s, b.position(s, v), edges)
+                }
+            }
+            r.verts.push(v)
+            r.faces.push(if use_face { f } else { b.face_for_bound(c, bound) })
+            r.snaps.push(snap)
+        }
+    }
+    r
+}
+
+priv fn Bevel.fill_polygon(mut b: Bevel, s: Source, c: Corner) {
+    let f = b.face_for_center(s, c)
+    let r = b.outline(s, c, f, true)
+    if r.verts.len() >= 3 {
+        b.add_face(s, r.verts, f, FACE_VERT, r.faces, r.snaps)
+    }
+}
+
+priv fn Bevel.fill_fan(mut b: Bevel, s: Source, c: Corner) {
+    let f = if c.any_seam { b.face_for_center(s, c) } else { -1 }
+    let r = b.outline(s, c, f, false)
+    if r.verts.len() < 3 {
+        return
+    }
+    let tip = r.verts.len() - 1
+    for i in 0..tip - 1 {
+        let verts: [i32; 3] = [r.verts[tip], r.verts[i], r.verts[i + 1]]
+        let faces: [i32; 3] = [r.faces[tip], r.faces[i], r.faces[i + 1]]
+        let snaps: [i32; 3] = [r.snaps[tip], r.snaps[i], r.snaps[i + 1]]
+        b.add_face(s, verts, if f >= 0 { f } else { faces[1] }, FACE_VERT, faces, snaps)
+    }
+}
+
+/// For vertex bevel with only two edges, which has no faces.
+priv fn Bevel.fill_two_edges(mut b: Bevel, s: Source, c: Corner) needs { blender.libm.F32 } {
+    let seg = s.segments
+    if seg > 1 {
+        let p = b.bounds[c.bounds.start].profile
+        p.r = b.r
+        p.start = b.bounds[c.bounds.start].co
+        p.end = b.bounds[c.bounds.start + 1].co
+        p.middle = s.position(c.v)
+        p.plane_co = ZERO
+        p.plane_no = ZERO
+        p.direction = ZERO
+        b.arcs.clear()
+        b.points.clear()
+        b.add_arc(p, s.is_custom(), false)
+        for k in 1..seg {
+            let co = b.points[b.arcs[0].points + k]
+            let point = GridVert { v: b.add_vert(co, c.v), co }
+            let at = b.grid_at(c, 0, 0, k)
+            let opposite = b.grid_at(c, 1, 0, seg - k)
+            b.grid[at] = point
+            b.grid[opposite] = point
+        }
+    }
+    for k in 0..seg {
+        let v1 = b.grid_vert(c, 0, 0, k)
+        let v2 = b.grid_vert(c, 0, 0, k + 1)
+        if v1 >= 0 && v2 >= 0 {
+            b.add_edge(s, v1, v2, -1)
+        }
+    }
+}
+
+/// Which edges the points of a grid with an odd number of segments snap to. That is only for points near the center
+/// line between two sides, where one of them belongs to another UV island.
+priv struct Snapper {
+    n: u64
+    seg: u64
+    /// The source face for each side, and for the center.
+    faces: Vec<i32>
+    center_face: i32
+    /// If the face of a side is chosen over the one of the next side.
+    beats_next: Vec<bool>
+}
+
+/// For the point in the center on side `i`. `e_prev` and `e_next` are the beveled edges beside it.
+priv fn Snapper.at_center(p: Snapper, i: u64, e_prev: i32, e_next: i32) -> i32 {
+    let prev = (i + p.n - 1) % p.n
+    let next = (i + 1) % p.n
+    if p.beats_next[prev] && p.faces[prev] == p.center_face {
+        e_prev
+    } else if !p.beats_next[i] && p.faces[next] == p.center_face {
+        e_next
+    } else {
+        -1
+    }
+}
+
+/// `edges` are the beveled edges of the side before, this side and the next side, or -1 if they aren't a seam.
+priv fn Snapper.at(p: Snapper, i: u64, j: u64, k: u64, edges: [i32; 3]) -> i32 {
+    let half = p.seg / 2
+    let prev = (i + p.n - 1) % p.n
+    if j < half {
+        if (k == half && !p.beats_next[i]) || (k == half + 1 && p.beats_next[i]) { edges[1] } else { -1 }
+    } else if k < half {
+        if p.beats_next[prev] { edges[0] } else { -1 }
+    } else if k == half {
+        p.at_center(i, edges[0], edges[1])
+    } else {
+        p.at_center((i + 1) % p.n, edges[1], edges[2])
+    }
+}
+
+/// The edge that belongs to a bound, or `NIL`.
+priv fn Bevel.half_for_bound(b: Bevel, s: Source, i: u64) -> u64 {
+    if s.only_verts { b.bounds[i].first } else { b.bounds[i].beveled }
+}
+
+priv fn Bevel.fill_grid(mut b: Bevel, s: Source, c: Corner) {
+    let n = c.bounds.num
+    let seg = s.segments
+    let half = seg / 2
+    let odd = seg % 2
+    let is_odd_edge = odd == 1 && !s.only_verts
+    let p = Snapper { n, seg, faces: [], center_face: -1, beats_next: [] }
+    for i in 0..n {
+        p.faces.push(b.face_for_bound(c, c.bounds.start + i))
+    }
+    if is_odd_edge {
+        p.center_face = b.face_for_center(s, c)
+        for i in 0..n {
+            let pair: [i32; 2] = [p.faces[i], p.faces[(i + 1) % n]]
+            p.beats_next.push(b.choose_face(s, pair) == pair[0])
+        }
+    }
+    let center_snaps: Vec<i32> = Vec.filled(n, -1)
+
+    for i in 0..n {
+        let bound = c.bounds.start + i
+        let f = p.faces[i]
+        let f_next = p.faces[(i + 1) % n]
+        let h: [u64; 3] = [
+            b.half_for_bound(s, c.bounds.prev(bound)), b.half_for_bound(s, bound)
+            b.half_for_bound(s, c.bounds.next(bound))
+        ]
+        let edges: [i32; 3] = [-1, -1, -1]
+        let seam_edges: [i32; 3] = [-1, -1, -1]
+        for side in 0..3 {
+            if h[side] != NIL {
+                edges[side] = b.halves[h[side]].e
+                if b.halves[h[side]].is_seam {
+                    seam_edges[side] = edges[side]
+                }
+            }
+        }
+        // Edges that aren't beveled count as a seam here.
+        let is_seam = h[1] == NIL || b.halves[h[1]].is_seam
+
+        for j in 0..half {
+            for k in 0..half + odd {
+                let verts: [i32; 4] = [
+                    b.grid_vert(c, i, j, k), b.grid_vert(c, i, j, k + 1)
+                    b.grid_vert(c, i, j + 1, k + 1), b.grid_vert(c, i, j + 1, k)
+                ]
+                let example = f
+                let faces: [i32; 4] = [-1, -1, -1, -1]
+                let snaps: [i32; 4] = [-1, -1, -1, -1]
+                if s.only_verts {
+                    example = f_next
+                    if j < k {
+                        if k == half && j == half - 1 {
+                            snaps[2] = edges[2]
+                            snaps[3] = edges[1]
+                        }
+                    } else if j == k {
+                        snaps[0] = edges[1]
+                        snaps[2] = edges[1]
+                        if h[1] == NIL || !b.halves[h[1]].is_seam {
+                            faces[3] = f
+                        }
+                    }
+                } else if odd == 1 {
+                    snaps = [
+                        p.at(i, j, k, seam_edges), p.at(i, j, k + 1, seam_edges)
+                        p.at(i, j + 1, k + 1, seam_edges), p.at(i, j + 1, k, seam_edges)
+                    ]
+                    if k == half {
+                        if is_seam {
+                            example = if p.beats_next[i] { f } else { f_next }
+                        } else {
+                            // The left half is in one face, and the right half in the other.
+                            faces[1] = f_next
+                            faces[2] = f_next
+                        }
+                        if j == half - 1 {
+                            center_snaps[i] = snaps[3]
+                        }
+                    }
+                } else {
+                    if k == half - 1 {
+                        snaps[1] = edges[1]
+                    }
+                    if j == half - 1 && h[0] != NIL {
+                        snaps[3] = edges[0]
+                    }
+                    snaps[2] = if snaps[1] >= 0 { snaps[1] } else { snaps[3] }
+                }
+                b.add_face(s, verts, example, FACE_VERT, faces, snaps)
+            }
+        }
+    }
+
+    if odd == 1 && n >= 3 {
+        let r = Outline { verts: [], faces: [], snaps: center_snaps.clone() }
+        for i in 0..n {
+            r.verts.push(b.grid_vert(c, i, half, half))
+            r.faces.push(if s.only_verts { -1 } else if c.any_seam { p.center_face } else { p.faces[i] })
+        }
+        b.add_face(s, r.verts, p.center_face, FACE_VERT, r.faces, r.snaps)
+    }
+
+    for i in 0..n {
+        for j in 0..half {
+            let e = b.find_edge(s, b.grid_vert(c, i, j, half), b.grid_vert(c, i, j + 1, half))
+            b.set_edge_kind(e, EDGE_MIDDLE)
+        }
+    }
+}
+
+/// Makes the profiles smoother where two beveled edges meet and nothing else, by using a plane for both.
+priv fn Bevel.weld_profiles(mut b: Bevel, s: Source, c: Corner, i1: u64, i2: u64) needs { blender.libm.F32 } {
+    b.set_profile(s, c, i1)
+    b.set_profile(s, c, i2)
+    let p1 = b.bounds[i1].profile
+    let p2 = b.bounds[i2].profile
+    if p1.direction.is_zero() || p2.direction.is_zero() {
+        return
+    }
+    let d1 = s.position(c.v).sub(b.bounds[i1].co)
+    let d2 = s.position(c.v).sub(b.bounds[i2].co)
+    let no = d1.cross(d2).direction()
+    let no2 = d1.cross(p1.direction).direction()
+    let no3 = d2.cross(p2.direction).direction()
+    if no.length != 0.0 && (no2.length != 0.0 || no3.length != 0.0) {
+        if (no.v.dot(no2.v).abs() - 1.0).abs() > EPSILON_D {
+            b.bounds[i1].profile.plane_no = no.v
+        }
+        if (no.v.dot(no3.v).abs() - 1.0).abs() > EPSILON_D {
+            b.bounds[i2].profile.plane_no = no.v
+        }
+    }
+    b.bounds[i1].profile.is_fixed = true
+    b.bounds[i2].profile.is_fixed = true
+}
+
+/// Makes the vertices and faces of a corner.
+priv fn Bevel.build_corner(
+    mut b: Bevel, s: Source, index: u64
+) needs { blender.libm.F32, blender.libm.F64, Host } {
+    let c = b.corners[index]
+    c.grid = b.grid.len()
+    b.corners[index].grid = c.grid
+    let n = c.bounds.num
+    let seg = s.segments
+    let shape = Shape { n, seg }
+    for _ in 0..shape.size() {
+        b.grid.push(GridVert { v: -1, co: ZERO })
+    }
+    for i in 0..n {
+        let co = b.bounds[c.bounds.start + i].co
+        let v = b.add_vert(co, c.v)
+        b.bounds[c.bounds.start + i].v = v
+        let first = b.grid_at(c, i, 0, 0)
+        let last = b.grid_at(c, (i + n - 1) % n, 0, seg)
+        b.grid[first] = GridVert { v, co }
+        b.grid[last] = GridVert { v, co }
+    }
+
+    let is_weld = c.selected_num == 2 && n == 2
+    if is_weld {
+        b.weld_profiles(s, c, c.bounds.start, c.bounds.start + 1)
+    }
+    b.add_arcs(s, c)
+
+    if is_weld {
+        // Use the average of both profiles, except if one is a line and the other one isn't.
+        let line1 = b.bounds[c.bounds.start].profile.r == LINE_R
+        let line2 = b.bounds[c.bounds.start + 1].profile.r == LINE_R
+        for k in 1..seg {
+            let co1 = b.points[b.arcs[0].points + k]
+            let co2 = b.points[b.arcs[1].points + seg - k]
+            let co = if line1 && !line2 {
+                co2
+            } else if line2 && !line1 {
+                co1
+            } else {
+                co1.add(co2).scale(0.5)
+            }
+            let point = GridVert { v: b.add_vert(co, c.v), co }
+            let at = b.grid_at(c, 0, 0, k)
+            let opposite = b.grid_at(c, 1, 0, seg - k)
+            b.grid[at] = point
+            b.grid[opposite] = point
+        }
+        return
+    }
+    if c.kind != KIND_GRID {
+        for i in 0..n {
+            if b.bounds[c.bounds.start + i].beveled != NIL {
+                for k in 1..seg {
+                    let co = b.points[b.arcs[i].points + k]
+                    let at = b.grid_at(c, i, 0, k)
+                    b.grid[at] = GridVert { v: b.add_vert(co, c.v), co }
+                }
+            } else if n == 2 {
+                // Nothing is beveled on this side, so use the other one.
+                for k in 1..seg {
+                    let at = b.grid_at(c, i, 0, k)
+                    b.grid[at] = b.grid[b.grid_at(c, 1 - i, 0, seg - k)]
+                }
+            }
+        }
+        if c.kind == KIND_POLY {
+            b.fill_polygon(s, c)
+        } else if c.kind == KIND_FAN {
+            b.fill_fan(s, c)
+        } else if n == 2 && s.only_verts {
+            b.fill_two_edges(s, c)
+        }
+        return
+    }
+
+    let pipe = b.find_pipe(s, c)
+    let g = if b.r == SQUARE_R && c.selected_num >= 3 && seg % 2 == 0 && !s.is_custom() {
+        b.square_grid(s, c)
+    } else if pipe != NIL {
+        b.pipe_grid(s, c, pipe)
+    } else {
+        b.smooth_grid(s, c)
+    }
+    for i in 0..n {
+        for j in 0..=seg / 2 {
+            for k in 0..=seg {
+                if (j == 0 && (k == 0 || k == seg)) || !shape.is_canonical(i, j, k) {
+                    continue
+                }
+                let co = g.at(i, j, k)
+                let v = b.add_vert(co, c.v)
+                b.grid[c.grid + shape.at(i, j, k)] = GridVert { v, co }
+            }
+        }
+    }
+    for i in 0..n {
+        for j in 0..=seg / 2 {
+            for k in 0..=seg {
+                if !shape.is_canonical(i, j, k) {
+                    b.grid[c.grid + shape.at(i, j, k)] = b.grid[c.grid + shape.canonical(i, j, k)]
+                }
+            }
+        }
+    }
+    b.fill_grid(s, c)
+}
+
+// -----------------------------------------------------------------------------
+// Faces along beveled edges.
+
+/// If two of four edges are beveled, and they are opposite of each other.
+priv fn Bevel.is_weld_cross(b: Bevel, c: Corner) -> bool {
+    c.halves.num == 4 && c.selected_num == 2
+        && b.halves[c.halves.start].is_beveled == b.halves[c.halves.start + 2].is_beveled
+}
+
+priv fn Bevel.build_edge(mut b: Bevel, s: Source, e: i32) {
+    let edge = s.edge(e)
+    let c1 = b.corner_of_vert[edge.a.to_u64()]
+    let c2 = b.corner_of_vert[edge.b.to_u64()]
+    if c1 == -1 || c2 == -1 {
+        return
+    }
+    let corner1 = b.corners[c1.to_u64()]
+    let corner2 = b.corners[c2.to_u64()]
+    let h1 = b.find_half(corner1, e)
+    let h2 = b.find_half(corner2, e)
+    if h1 == NIL || h2 == NIL {
+        return
+    }
+    let half = b.halves[h1]
+    let side1 = half.left - corner1.bounds.start
+    let side2 = b.halves[h2].left - corner2.bounds.start
+    let seg = s.segments
+    let mid = seg / 2
+    let odd = seg % 2 == 1
+    // The left part of the strip belongs to one face, and the right part to the other. With an odd number of
+    // segments, the face in the middle belongs to both. If that is a seam, it must choose one, and the face next to
+    // it on the other side must end at the seam.
+    let f1 = half.f_prev
+    let f2 = half.f_next
+    let chosen: i32 = -1
+    let beside_middle = NIL
+    if odd && half.is_seam {
+        let pair: [i32; 2] = [f1, f2]
+        chosen = b.choose_face(s, pair)
+        if seg > 1 {
+            beside_middle = if chosen == f1 { mid + 2 } else { mid }
+        }
+    }
+
+    let first1 = b.grid_vert(corner1, side1, 0, 0)
+    let first2 = b.grid_vert(corner2, side2, 0, seg)
+    let prev1 = first1
+    let prev2 = first2
+    for k in 1..=seg {
+        let next1 = b.grid_vert(corner1, side1, 0, k)
+        let next2 = b.grid_vert(corner2, side2, 0, seg - k)
+        let example = if k <= mid { f1 } else { f2 }
+        let faces: [i32; 4] = [-1, -1, -1, -1]
+        // If the left or the right side of this face snaps to the edge.
+        let snap_left = false
+        let snap_right = false
+        if odd && k == mid + 1 {
+            if half.is_seam {
+                example = chosen
+                faces = [chosen, chosen, chosen, chosen]
+                snap_right = chosen == f1
+                snap_left = chosen != f1
+            } else {
+                example = f1
+                faces = [f1, f1, f2, f2]
+            }
+        } else if (odd && k == beside_middle) || (!odd && (k == mid || k == mid + 1)) {
+            snap_right = k == mid
+            snap_left = k != mid
+            example = if snap_right { f1 } else { f2 }
+        }
+        let left = if snap_left { e } else { -1 }
+        let right = if snap_right { e } else { -1 }
+        let verts: [i32; 4] = [prev1, prev2, next2, next1]
+        let snaps: [i32; 4] = [left, left, right, right]
+        b.add_face(s, verts, example, FACE_EDGE, faces, snaps)
+        if seg >= 2 && k == mid {
+            b.set_edge_kind(b.find_edge(s, next1, next2), EDGE_MIDDLE)
+        }
+        prev1 = next1
+        prev2 = next2
+    }
+
+    let outer1 = b.find_edge(s, first1, first2)
+    b.set_edge_example(outer1, e)
+    b.set_edge_kind(outer1, EDGE_OUTER)
+    let outer2 = b.find_edge(s, prev2, prev1)
+    b.set_edge_example(outer2, e)
+    b.set_edge_kind(outer2, EDGE_OUTER)
+
+    if b.is_weld_cross(corner1) {
+        b.copy_weld_cross(s, corner1, side1, h1)
+    }
+    if b.is_weld_cross(corner2) {
+        b.copy_weld_cross(s, corner2, side2, h2)
+    }
+}
+
+/// Lets the attributes of the edge across a beveled one continue on the profile.
+priv fn Bevel.copy_weld_cross(mut b: Bevel, s: Source, c: Corner, side: u64, h: u64) {
+    let example = b.halves[c.halves.prev(h)].e
+    for k in 0..s.segments {
+        let e = b.find_edge(s, b.grid_vert(c, side, 0, k), b.grid_vert(c, side, 0, k + 1))
+        b.set_edge_example(e, example)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Faces around the bevel.
+
+/// The number of steps from one edge to another around a corner.
+@inline
+priv fn Ring.distance(r: Ring, from: u64, to: u64) -> u64 { if to >= from { to - from } else { to + r.num - from } }
+
+/// A face to build, with the vertex and the edge that each corner had before.
+priv struct Rebuild {
+    verts: Vec<i32>
+    orig_verts: Vec<i32>
+    orig_edges: Vec<i32>
+}
+
+priv fn Rebuild.push(mut r: Rebuild, v: i32, orig_vert: i32, orig_edge: i32) {
+    r.verts.push(v)
+    r.orig_verts.push(orig_vert)
+    r.orig_edges.push(orig_edge)
+}
+
+/// Replaces a corner of a face by the vertices around a beveled corner. `e` is the edge after it, `e_prev` before.
+priv fn Bevel.replace_corner(b: Bevel, c: Corner, f: i32, e: i32, e_prev: i32, mut r: Rebuild) {
+    let h = b.find_half(c, e)
+    let h_prev = b.find_half(c, e_prev)
+    let ring = c.halves
+    let is_ccw = if ring.prev(h) == h_prev {
+        // With two edges both directions are possible, so look at the face.
+        ring.prev(h_prev) != h || b.halves[h].f_next != f
+    } else if ring.prev(h_prev) == h {
+        false
+    } else {
+        ring.distance(h_prev, h) < ring.distance(h, h_prev)
+    }
+    let seg = b.segments.num
+    let i = if is_ccw { b.halves[h_prev].right } else { b.halves[h_prev].left }
+    let end = if is_ccw { b.halves[h].left } else { b.halves[h].right }
+    r.push(b.bounds[i].v, c.v, e)
+    while i != end {
+        if !is_ccw {
+            i = c.bounds.prev(i)
+        }
+        let side = i - c.bounds.start
+        for step in 1..=seg {
+            let v = b.grid_vert(c, side, 0, if is_ccw { step } else { seg - step })
+            if v >= 0 {
+                r.push(v, c.v, e)
+            }
+        }
+        if is_ccw {
+            i = c.bounds.next(i)
+        }
+    }
+}
+
+priv fn Bevel.rebuild_face(mut b: Bevel, s: Source, f: i32, mut r: Rebuild) {
+    r.verts.clear()
+    r.orig_verts.clear()
+    r.orig_edges.clear()
+    let verts = s.verts_of_face(f)
+    let edges = group(s.face_offsets, s.corner_edges, f)
+    for i in 0..verts.len() {
+        let c = b.corner_of_vert[verts[i].to_u64()]
+        if c == -1 {
+            r.push(verts[i], verts[i], edges[i])
+        } else {
+            let e_prev = edges[if i == 0 { edges.len() - 1 } else { i - 1 }]
+            b.replace_corner(b.corners[c.to_u64()], f, edges[i], e_prev, mut r)
+        }
+    }
+
+    let n = r.verts.len()
+    // Between two original vertices, the new edge copies the original one. On a profile, it copies the beveled edge.
+    let examples: Vec<i32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let next = if i + 1 == n { 0 } else { i + 1 }
+        if r.orig_verts[i] == r.orig_verts[next] {
+            examples.push(r.orig_edges[i])
+            continue
+        }
+        let e = b.find_edge(s, r.orig_verts[i], r.orig_verts[next])
+        let example = if e < b.edges_num { e } else { -1 }
+        examples.push(example)
+        if example >= 0 {
+            b.add_edge(s, r.verts[i], r.verts[next], example)
+        }
+    }
+    let none: Vec<i32> = Vec.filled(n, -1)
+    b.add_face(s, r.verts, f, FACE_OTHER, none, none)
+    let start = b.corner_edges.len() - n
+    for i in 0..n {
+        if examples[i] >= 0 {
+            b.set_edge_example(b.corner_edges[start + i], examples[i])
+        }
+    }
+
+    // On a profile, a seam or sharp edge only continues if it did so before.
+    let prev = r.orig_edges[n - 1]
+    for i in 0..n {
+        let e = r.orig_edges[i]
+        let new_edge = b.corner_edges[start + i] - b.edges_num
+        if i + 1 < n && e == r.orig_edges[i + 1] {
+            if new_edge >= 0 {
+                if s.has_flag(s.seams, e) && !s.has_flag(s.seams, prev) {
+                    b.edge_seams[new_edge.to_u64()] = 0
+                }
+                if s.has_flag(s.sharps, e) && !s.has_flag(s.sharps, prev) {
+                    b.edge_sharps[new_edge.to_u64()] = 0
+                }
+            }
+        } else {
+            prev = e
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Values for new corners.
+
+/// The source face of a new corner, or -1.
+@inline
+priv fn Bevel.source_face(b: Bevel, face: u64, corner: u64) -> i32 {
+    if b.corner_faces[corner] >= 0 { b.corner_faces[corner] } else { b.face_examples[face] }
+}
+
+/// Finds the weights of the corners in the source face for each new corner.
+priv fn Bevel.find_weights(mut b: Bevel, s: Source) {
+    b.weight_offsets = Vec.with_capacity(b.corner_verts.len() + 1)
+    b.weight_offsets.push(0)
+    let polygon: Vec<V2> = []
+    let axes = Axes { x: ZERO, y: ZERO }
+    let polygon_face: i32 = -1
+    for face in 0..b.face_examples.len() {
+        for corner in b.face_offsets[face].to_u64()..b.face_offsets[face + 1].to_u64() {
+            let f = b.source_face(face, corner)
+            if f >= 0 {
+                if f != polygon_face {
+                    axes = Axes.new(s.normal(f))
+                    polygon.clear()
+                    for v in s.verts_of_face(f) {
+                        polygon.push(axes.project(s.position(v)))
+                    }
+                    polygon_face = f
+                }
+                let co = b.position(s, b.corner_verts[corner])
+                let snap = b.corner_snaps[corner]
+                if snap >= 0 {
+                    let edge = b.edge_verts(s, snap)
+                    co = closest_on_segment(co, b.position(s, edge.a), b.position(s, edge.b))
+                }
+                let start = b.weights.len()
+                let end = start + polygon.len()
+                for i in 0..polygon.len() {
+                    b.weights.push(0.0)
+                    b.weight_corners.push(s.face_offsets[f.to_u64()] + i.to_i32())
+                }
+                polygon_weights(polygon, axes.project(co), mut b.weights[start..end])
+            }
+            b.weight_offsets.push(b.weights.len().to_i32())
+        }
+    }
+}
+
+priv fn Bevel.fill_uvs(mut b: Bevel, s: Source) {
+    let corners_num = b.corner_verts.len()
+    for layer in 0..s.uv_layers() {
+        let uvs = s.uvs[layer * s.corner_verts.len()..]
+        for corner in 0..corners_num {
+            let uv = V2 { x: 0.0, y: 0.0 }
+            for i in b.weight_offsets[corner].to_u64()..b.weight_offsets[corner + 1].to_u64() {
+                let src = uvs[b.weight_corners[i].to_u64()]
+                uv.x += b.weights[i] * src.x
+                uv.y += b.weights[i] * src.y
+            }
+            b.uvs.push(uv)
+        }
+    }
+}
+
+/// Puts the corners of a source vertex into groups with the same UV, and stores the group of each.
+priv fn group_uvs(uvs: [V2], corners: [i32], mut groups: Vec<i32>) {
+    let limit: f32 = 0.0001
+    let num: i32 = 0
+    groups.clear()
+    for i in 0..corners.len() {
+        // The first group that has any corner close to this one.
+        let uv = uvs[corners[i].to_u64()]
+        let found: i32 = num
+        for j in 0..i {
+            let other = uvs[corners[j].to_u64()]
+            if groups[j] < found && (uv.x - other.x).abs() <= limit && (uv.y - other.y).abs() <= limit {
+                found = groups[j]
+            }
+        }
+        if found == num {
+            num += 1
+        }
+        groups.push(found)
+    }
+}
+
+/// Averages the UVs of new corners at the same new vertex, if they come from connected UVs.
+///
+/// C++ also averages the UVs of the source corners, but doesn't use the result.
+priv fn Bevel.merge_uvs(mut b: Bevel, s: Source) {
+    // The new corners at each new vertex, in order.
+    let verts_num = b.positions.len()
+    let offsets: Vec<u64> = Vec.filled(verts_num + 2, 0)
+    for v in b.corner_verts {
+        if v >= b.verts_num {
+            offsets[(v - b.verts_num).to_u64() + 2] += 1
+        }
+    }
+    for v in 0..verts_num {
+        offsets[v + 2] += offsets[v + 1]
+    }
+    let corners: Vec<u64> = Vec.filled(offsets[verts_num + 1], 0)
+    for corner in 0..b.corner_verts.len() {
+        let v = b.corner_verts[corner]
+        if v >= b.verts_num {
+            let at = (v - b.verts_num).to_u64() + 1
+            corners[offsets[at]] = corner
+            offsets[at] += 1
+        }
+    }
+    let face_of_corner: Vec<i32> = Vec.with_capacity(b.corner_verts.len())
+    for face in 0..b.face_examples.len() {
+        for _ in b.face_offsets[face]..b.face_offsets[face + 1] {
+            face_of_corner.push(b.face_examples[face])
+        }
+    }
+
+    let groups: Vec<i32> = []
+    let group_of_corner: Vec<i32> = []
+    for layer in 0..s.uv_layers() {
+        let uvs = s.uvs[layer * s.corner_verts.len()..]
+        let layer_start = layer * b.corner_verts.len()
+        let grouped_vert: i32 = -1
+        for v in 0..verts_num {
+            let here = corners[offsets[v]..offsets[v + 1]]
+            if here.len() <= 1 {
+                continue
+            }
+            let orig_vert = b.vert_examples[v]
+            let orig_corners = s.corners_of_vert(orig_vert)
+            if orig_vert != grouped_vert {
+                group_uvs(uvs, orig_corners, mut groups)
+                grouped_vert = orig_vert
+            }
+            // The group of each new corner is the one of its source face at the original vertex.
+            group_of_corner.clear()
+            for corner in here {
+                let f = face_of_corner[corner]
+                let found: i32 = -1
+                for i in 0..orig_corners.len() {
+                    if f >= 0 && s.face_of_corner(orig_corners[i]) == f {
+                        found = groups[i]
+                    }
+                }
+                group_of_corner.push(found)
+            }
+            for i in 0..here.len() {
+                let g = group_of_corner[i]
+                if g == -1 {
+                    continue
+                }
+                let sum = V2 { x: 0.0, y: 0.0 }
+                let num: i32 = 0
+                for j in i..here.len() {
+                    if group_of_corner[j] == g {
+                        let uv = b.uvs[layer_start + here[j]]
+                        sum.x += uv.x
+                        sum.y += uv.y
+                        num += 1
+                    }
+                }
+                for j in i..here.len() {
+                    if group_of_corner[j] == g {
+                        if num > 1 {
+                            b.uvs[layer_start + here[j]] = V2 { x: sum.x / num.to_f32(), y: sum.y / num.to_f32() }
+                        }
+                        group_of_corner[j] = -1
+                    }
+                }
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Everything together.
+
+priv fn any_positive(values: [f32]) -> bool {
+    for value in values {
+        if !(value <= 0.0) {
+            return true
+        }
+    }
+    false
+}
+
+/// `face_center_calc`
+priv fn face_center(s: Source, f: i32) -> V3 {
+    let verts = s.verts_of_face(f)
+    let sum = ZERO
+    if verts.len() <= 4 {
+        sum = s.position(verts[0])
+        for i in 1..verts.len() {
+            sum = sum.add(s.position(verts[i]))
+        }
+        return sum.divide(verts.len().to_f32())
+    }
+    let weight = 1.0 / verts.len().to_f32()
+    for v in verts {
+        sum = sum.add(s.position(v).scale(weight))
+    }
+    sum
+}
+
+/// Bevels the mesh. Returns `None` if nothing changes.
+priv fn bevel(s: Source) -> Option<Bevel> needs { blender.libm.F32, blender.libm.F64, Host } {
+    if !any_positive(s.offsets_0) && !any_positive(s.offsets_1) && !any_positive(s.offsets_2)
+        && !any_positive(s.offsets_3) {
+        return .None
+    }
+    let affected: Vec<i32> = []
+    if s.only_verts {
+        for v in 0..s.selection.len() {
+            if s.selection[v] != 0 {
+                affected.push(v.to_i32())
+            }
+        }
+    } else {
+        let is_affected: Vec<bool> = Vec.filled(s.positions.len(), false)
+        for e in 0..s.selection.len() {
+            if s.selection[e] != 0 && s.faces_of_edge(e.to_i32()).len() == 2 {
+                is_affected[s.edges[e].a.to_u64()] = true
+                is_affected[s.edges[e].b.to_u64()] = true
+            }
+        }
+        for v in 0..is_affected.len() {
+            if is_affected[v] {
+                affected.push(v.to_i32())
+            }
+        }
+    }
+    if affected.len() == 0 {
+        return .None
+    }
+
+    let faces_num = if s.face_offsets.len() == 0 { 0 } else { s.face_offsets.len() - 1 }
+    let r = exponent_from_shape(s.shape)
+    let spacing = Spacing.new(s.segments, s.shape, r, s.custom_profile)
+    let any_miter = false
+    let all_miters = s.miter.len() > 0
+    for miter in s.miter {
+        any_miter = any_miter || miter != 0
+        all_miters = all_miters && miter != 0
+    }
+    let b = Bevel {
+        verts_num: s.positions.len().to_i32()
+        edges_num: s.edges.len().to_i32()
+        faces_num: faces_num.to_i32()
+        corners_num: s.corner_verts.len().to_i32()
+        positions: [], vert_examples: []
+        edges: [], edge_examples: [], edge_seams: [], edge_sharps: [], edge_kinds: []
+        face_offsets: [0], face_examples: [], face_kinds: []
+        corner_verts: [], corner_edges: [], corner_faces: [], corner_snaps: []
+        edge_slots: Vec.filled(64, -1)
+        dead_verts: Vec.filled(s.positions.len(), 0)
+        dead_edges: Vec.filled(s.edges.len(), 0)
+        dead_faces: Vec.filled(faces_num, 0)
+        corners: Vec.with_capacity(affected.len())
+        corner_of_vert: Vec.filled(s.positions.len(), -1)
+        halves: [], bounds: [], grid: []
+        r
+        segments: Segments { num: s.segments, fine: spacing.fine, is_custom: s.is_custom() }
+        spacing: move spacing
+        arcs: [], points: [], cube_corner: []
+        all_miters
+        no_miters: !any_miter
+        face_centers: Vec.filled(faces_num, ZERO)
+        uv_islands: []
+        weight_offsets: [], weight_corners: [], weights: [], uvs: []
+    }
+    for v in affected {
+        for c in s.corners_of_vert(v) {
+            let f = s.face_of_corner(c).to_u64()
+            // This marks faces that are built again. All faces around the bevel are.
+            if b.dead_faces[f] == 0 {
+                b.dead_faces[f] = 1
+                b.face_centers[f] = face_center(s, f.to_i32())
+            }
+        }
+    }
+    if s.segments % 2 == 1 && s.uvs.len() > 0 {
+        b.uv_islands = find_uv_islands(s)
+    }
+
+    for v in affected {
+        if b.add_halves(s, v) {
+            b.bound_corner(s, b.corners.len() - 1)
+        }
+    }
+    if s.is_custom() && !s.only_verts {
+        for e in 0..s.selection.len() {
+            if b.is_beveled(s, e.to_i32()) {
+                b.orient_profiles(s, e.to_i32())
+            }
+        }
+    }
+    for c in 0..b.corners.len() {
+        b.build_corner(s, c)
+    }
+    if !s.only_verts {
+        for e in 0..s.selection.len() {
+            if b.is_beveled(s, e.to_i32()) {
+                b.build_edge(s, e.to_i32())
+            }
+        }
+    }
+    let rebuild = Rebuild { verts: [], orig_verts: [], orig_edges: [] }
+    for v in affected {
+        for c in s.corners_of_vert(v) {
+            let f = s.face_of_corner(c)
+            if b.dead_faces[f.to_u64()] == 1 {
+                b.dead_faces[f.to_u64()] = 2
+                b.rebuild_face(s, f, mut rebuild)
+            }
+        }
+    }
+    for v in affected {
+        b.dead_verts[v.to_u64()] = 1
+        for e in s.edges_of_vert(v) {
+            b.dead_edges[e.to_u64()] = 1
+        }
+    }
+    b.find_weights(s)
+    if s.uvs.len() > 0 {
+        b.fill_uvs(s)
+        b.merge_uvs(s)
+    }
+    .Some(b)
+}
+
+/// Fills in the index in the result for each source element that stays, and returns how many there are.
+priv fn index_survivors(dead: [u8], mut indices: Vec<i32>) -> i32 {
+    let num: i32 = 0
+    for flag in dead {
+        indices.push(num)
+        if flag == 0 {
+            num += 1
+        }
+    }
+    num
+}
+
+/// Fills in the topology of the result: first the source elements that stay, then the new ones.
+priv fn Bevel.write_mesh(
+    b: Bevel, s: Source, mut positions: [V3], mut edges: [Edge], mut face_offsets: [i32]
+    mut corner_verts: [i32], mut corner_edges: [i32]
+) {
+    let vert_indices: Vec<i32> = Vec.with_capacity(b.dead_verts.len())
+    let edge_indices: Vec<i32> = Vec.with_capacity(b.dead_edges.len())
+    let verts_num = index_survivors(b.dead_verts, mut vert_indices)
+    let edges_num = index_survivors(b.dead_edges, mut edge_indices)
+    for v in 0..b.dead_verts.len() {
+        if b.dead_verts[v] == 0 {
+            positions[vert_indices[v].to_u64()] = s.positions[v]
+        }
+    }
+    for i in 0..b.positions.len() {
+        positions[verts_num.to_u64() + i] = b.positions[i]
+    }
+    for e in 0..b.dead_edges.len() {
+        if b.dead_edges[e] == 0 {
+            let edge = s.edges[e]
+            edges[edge_indices[e].to_u64()] = Edge {
+                a: vert_indices[edge.a.to_u64()], b: vert_indices[edge.b.to_u64()]
+            }
+        }
+    }
+    for i in 0..b.edges.len() {
+        let edge = b.edges[i]
+        edges[edges_num.to_u64() + i] = Edge {
+            a: result_index(edge.a, vert_indices, verts_num), b: result_index(edge.b, vert_indices, verts_num)
+        }
+    }
+    let face: u64 = 0
+    let corner: u64 = 0
+    for f in 0..b.dead_faces.len() {
+        if b.dead_faces[f] == 0 {
+            face_offsets[face] = corner.to_i32()
+            face += 1
+            for c in s.face_offsets[f].to_u64()..s.face_offsets[f + 1].to_u64() {
+                corner_verts[corner] = vert_indices[s.corner_verts[c].to_u64()]
+                corner_edges[corner] = edge_indices[s.corner_edges[c].to_u64()]
+                corner += 1
+            }
+        }
+    }
+    if face_offsets.len() == 0 {
+        return
+    }
+    for i in 0..b.face_offsets.len() {
+        face_offsets[face + i] = corner.to_i32() + b.face_offsets[i]
+    }
+    for i in 0..b.corner_verts.len() {
+        corner_verts[corner + i] = result_index(b.corner_verts[i], vert_indices, verts_num)
+        corner_edges[corner + i] = result_index(b.corner_edges[i], edge_indices, edges_num)
+    }
+}
+
+/// The index in the result for any index. `indices` is for the source elements, and `num` is how many stay.
+@inline
+priv fn result_index(i: i32, indices: [i32], num: i32) -> i32 {
+    if i.to_u64() < indices.len() { indices[i.to_u64()] } else { num + i - indices.len().to_i32() }
+}
+
+// -----------------------------------------------------------------------------
+// Exports.
+
+/// How many new elements there are.
+@repr(C)
+@derive(Copy)
+pub struct Sizes {
+    pub verts: i32
+    pub edges: i32
+    pub faces: i32
+    pub corners: i32
+    pub weights: i32
+}
+
+/// Bevels the mesh and returns a handle for the functions below, or 0 if nothing changes. Every other call needs
+/// the same source mesh.
+@export("bld_mesh_bevel_new")
+pub fn export_new(
+    positions: [V3], edges: [Edge], face_offsets: [i32], corner_verts: [i32], corner_edges: [i32]
+    vert_normals: [V3], face_normals: [V3], vert_edge_offsets: [i32], vert_edges: [i32]
+    edge_face_offsets: [i32], edge_faces: [i32], vert_corner_offsets: [i32], vert_corners: [i32]
+    face_bits: [u64], face_ranks: [i32], seams: [u8], sharps: [u8], materials: [i32], uvs: [V2]
+    selection: [u8], offsets_0: [f32], offsets_1: [f32], offsets_2: [f32], offsets_3: [f32]
+    miter: [u8], spread: [f32], custom_profile: [V2], segments: i32, shape: f32, only_verts: bool, invert: u64
+) -> u64 {
+    let s = Source {
+        positions, edges, face_offsets, corner_verts, corner_edges, vert_normals, face_normals
+        vert_edge_offsets, vert_edges, edge_face_offsets, edge_faces, vert_corner_offsets, vert_corners
+        face_bits, face_ranks, seams, sharps, materials, uvs, selection, offsets_0, offsets_1, offsets_2, offsets_3
+        miter, spread, custom_profile, segments: segments.to_u64(), shape, only_verts, invert
+    }
+    let result: Option<Bevel> = .None
+    provide { std.Unsafe } {
+        provide { blender.libm.F32, blender.libm.F64, Host } { result = bevel(s) }
+    }
+    match move result {
+        .Some(b) => std.hot.try_box_new_shared(move b).ok() ?? 0
+        .None => 0
+    }
+}
+
+@export("bld_mesh_bevel_free")
+pub fn export_free(handle: u64) -> bool { std.hot.try_box_drop<Bevel>(handle) }
+
+@export("bld_mesh_bevel_sizes")
+pub fn export_sizes(handle: u64) -> Sizes {
+    std.hot.try_with_box<Bevel, Sizes>(handle) { b =>
+        Sizes {
+            verts: b.positions.len().to_i32(), edges: b.edges.len().to_i32()
+            faces: b.face_examples.len().to_i32(), corners: b.corner_verts.len().to_i32()
+            weights: b.weights.len().to_i32()
+        }
+    } ?? Sizes { verts: 0, edges: 0, faces: 0, corners: 0, weights: 0 }
+}
+
+/// Finds the source elements that stay.
+@export("bld_mesh_bevel_survivors")
+pub fn export_survivors(handle: u64, mut verts: [u8], mut edges: [u8], mut faces: [u8]) {
+    let _ = std.hot.try_with_box<Bevel, ()>(handle) { b =>
+        for i in 0..verts.len() {
+            verts[i] = if b.dead_verts[i] == 0 { 1 } else { 0 }
+        }
+        for i in 0..edges.len() {
+            edges[i] = if b.dead_edges[i] == 0 { 1 } else { 0 }
+        }
+        for i in 0..faces.len() {
+            faces[i] = if b.dead_faces[i] == 0 { 1 } else { 0 }
+        }
+    }
+}
+
+@export("bld_mesh_bevel_mesh")
+pub fn export_mesh(
+    handle: u64, src_positions: [V3], src_edges: [Edge], src_face_offsets: [i32], src_corner_verts: [i32]
+    src_corner_edges: [i32], mut positions: [V3], mut edges: [Edge], mut face_offsets: [i32]
+    mut corner_verts: [i32], mut corner_edges: [i32]
+) {
+    let s = Source {
+        positions: src_positions, edges: src_edges, face_offsets: src_face_offsets
+        corner_verts: src_corner_verts, corner_edges: src_corner_edges
+        vert_normals: [], face_normals: [], vert_edge_offsets: [], vert_edges: [], edge_face_offsets: []
+        edge_faces: [], vert_corner_offsets: [], vert_corners: [], face_bits: [], face_ranks: [], seams: []
+        sharps: [], materials: [], uvs: [], selection: [], offsets_0: [], offsets_1: [], offsets_2: []
+        offsets_3: [], miter: [], spread: [], custom_profile: [], segments: 0, shape: 0.0, only_verts: false
+        invert: 0
+    }
+    let .Some(b) = std.hot.try_box_take<Bevel>(handle) else { return }
+    b.write_mesh(s, mut positions, mut edges, mut face_offsets, mut corner_verts, mut corner_edges)
+    let _ = std.hot.try_box_put(handle, move b)
+}
+
+/// The attributes of new elements: where to copy them from, and what is different.
+@export("bld_mesh_bevel_examples")
+pub fn export_examples(
+    handle: u64, mut verts: [i32], mut edges: [i32], mut faces: [i32], mut edge_seams: [i8], mut edge_sharps: [i8]
+    mut edge_kinds: [u8], mut face_kinds: [u8]
+) {
+    let _ = std.hot.try_with_box<Bevel, ()>(handle) { b =>
+        for i in 0..verts.len() {
+            verts[i] = b.vert_examples[i]
+        }
+        for i in 0..edges.len() {
+            edges[i] = b.edge_examples[i]
+            edge_seams[i] = b.edge_seams[i]
+            edge_sharps[i] = b.edge_sharps[i]
+            edge_kinds[i] = b.edge_kinds[i]
+        }
+        for i in 0..faces.len() {
+            faces[i] = b.face_examples[i]
+            face_kinds[i] = b.face_kinds[i]
+        }
+    }
+}
+
+/// The source corners that each new corner is mixed from. If there are none, it gets the default value.
+@export("bld_mesh_bevel_weights")
+pub fn export_weights(handle: u64, mut offsets: [i32], mut corners: [i32], mut weights: [f32]) {
+    let _ = std.hot.try_with_box<Bevel, ()>(handle) { b =>
+        for i in 0..offsets.len() {
+            offsets[i] = b.weight_offsets[i]
+        }
+        for i in 0..weights.len() {
+            corners[i] = b.weight_corners[i]
+            weights[i] = b.weights[i]
+        }
+    }
+}
+
+/// The UVs of new corners in one layer.
+@export("bld_mesh_bevel_uvs")
+pub fn export_uvs(handle: u64, layer: u64, mut uvs: [V2]) {
+    let _ = std.hot.try_with_box<Bevel, ()>(handle) { b =>
+        for i in 0..uvs.len() {
+            uvs[i] = b.uvs[layer * uvs.len() + i]
+        }
+    }
+}

@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include "BLI_generic_pointer.hh"
 #include "BLI_index_range.hh"
 #include "BLI_span.hh"
 #include "BLI_task.hh"
@@ -16,8 +17,14 @@
 
 namespace blender::compositor {
 
+/* A single value is an array of one pixel. */
 inline Span<float> blood_pixels(const Result &result)
 {
+  if (result.is_single_value()) {
+    const GPointer value = result.single_value();
+    return Span<float>(static_cast<const float *>(value.get()),
+                       value.type()->size / int64_t(sizeof(float)));
+  }
   const GSpan data = result.cpu_data();
   return Span<float>(static_cast<const float *>(data.data()),
                      data.size_in_bytes() / int64_t(sizeof(float)));

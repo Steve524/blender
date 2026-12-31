@@ -1,0 +1,41 @@
+// SPDX-FileCopyrightText: 2024-2025 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/sequencer/intern/modifiers/MOD_curves.cc@9f52326373f1c0472f69b577d85abb4c0830f0b1
+
+namespace blender.seq.curves
+
+pub fn apply(
+    m: blender.curve_mapping.Mapping,
+    tables: [f32],
+    v: blender.seq.modifier.View,
+    mask_bytes: [blender.seq.B4],
+    mask_floats: [blender.seq.F4],
+    mut bytes: [blender.seq.B4],
+    mut floats: [blender.seq.F4]
+) {
+    for y in 0..blender.seq.modifier.rows(v, bytes, floats) {
+        for x in 0..v.width {
+            let i = y * v.width + x
+            let old = blender.seq.modifier.load(bytes, floats, i)
+            let c = m.evaluate_color(tables, [old.r, old.g, old.b])
+            let new = blender.seq.F4 { r: c[0], g: c[1], b: c[2], a: old.a }
+            let result = v.blend(mask_bytes, mask_floats, x, y, old, new)
+            blender.seq.modifier.store(mut bytes, mut floats, i, result)
+        }
+    }
+}
+
+@export("bld_seq_curves_apply")
+pub fn export_apply(
+    m: blender.curve_mapping.Mapping,
+    tables: [f32],
+    v: blender.seq.modifier.View,
+    mask_bytes: [blender.seq.B4],
+    mask_floats: [blender.seq.F4],
+    mut bytes: [blender.seq.B4],
+    mut floats: [blender.seq.F4]
+) {
+    apply(m, tables, v, mask_bytes, mask_floats, mut bytes, mut floats)
+}

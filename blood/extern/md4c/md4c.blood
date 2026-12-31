@@ -1,0 +1,3436 @@
+// SPDX-FileCopyrightText: 2016-2024 Martin Mitáš
+//
+// SPDX-License-Identifier: MIT
+
+// port-of: extern/md4c/md4c.c@b4fdbefc7285eeb79ba72c16636f9ca05aa552c3
+// port-uses: extern/md4c/md4c.h@8d6be1cb4631528e7c387ca2e49ce42d1ef87477
+
+/// Parses Markdown. The result goes to functions of the C side: blocks like paragraphs and lists,
+/// spans like links and emphasis, and text.
+///
+/// First the lines are grouped into blocks, which also finds the reference definitions. Then the
+/// marks in the text of each block are matched. Positions are byte offsets in the document.
+namespace blender.md4c
+
+/// The C side. All of them get `ctx`, and can return something else than zero to stop.
+pub extern service Out {
+    /// A block starts or ends.
+    @indirect fn block(fp: u64, ctx: u64, enter: bool, type: i32, detail: Detail) -> i32;
+    /// A code block, with the text after the fence and the first word of that.
+    @indirect fn code_block(
+        fp: u64,
+        ctx: u64,
+        enter: bool,
+        fence: u8,
+        info: [u8],
+        info_types: [i32],
+        info_offsets: [u32],
+        lang: [u8],
+        lang_types: [i32],
+        lang_offsets: [u32]
+    ) -> i32;
+    @indirect fn span(fp: u64, ctx: u64, enter: bool, type: i32) -> i32;
+    /// A link or image.
+    @indirect fn link(
+        fp: u64,
+        ctx: u64,
+        enter: bool,
+        type: i32,
+        is_autolink: bool,
+        dest: [u8],
+        dest_types: [i32],
+        dest_offsets: [u32],
+        title: [u8],
+        title_types: [i32],
+        title_offsets: [u32]
+    ) -> i32;
+    @indirect fn wiki_link(fp: u64, ctx: u64, enter: bool, target: [u8], types: [i32], offsets: [u32]) -> i32;
+    @indirect fn text(fp: u64, ctx: u64, type: i32, text: [u8]) -> i32;
+    @indirect fn log(fp: u64, ctx: u64, message: [u8]);
+}
+
+/// The addresses of the functions of `Out`.
+@repr(C)
+@derive(Copy)
+pub struct Callbacks {
+    ctx: u64
+    block: u64
+    code_block: u64
+    span: u64
+    link: u64
+    wiki_link: u64
+    text: u64
+    log: u64
+}
+
+/// The numbers that a block has, by its type. See the `MD_BLOCK_*_DETAIL` types.
+@repr(C)
+@derive(Copy)
+pub struct Detail {
+    /// The level of a header, the start of a list, the columns of a table, the alignment of a cell, or
+    /// the offset of the mark of a task.
+    number: u32
+    /// The rows of a table without its header.
+    rows: u32
+    is_tight: bool
+    is_task: bool
+    /// The character of a list or task.
+    mark: u8
+}
+
+const NO_DETAIL: Detail = Detail { number: 0, rows: 0, is_tight: false, is_task: false, mark: 0 }
+
+/// The C side wants to stop.
+@derive(Copy)
+struct Aborted {
+    code: i32
+}
+
+// `MD_BLOCKTYPE`.
+const BLOCK_DOC: i32 = 0
+const BLOCK_QUOTE: i32 = 1
+const BLOCK_UL: i32 = 2
+const BLOCK_OL: i32 = 3
+const BLOCK_LI: i32 = 4
+const BLOCK_HR: i32 = 5
+const BLOCK_H: i32 = 6
+const BLOCK_CODE: i32 = 7
+const BLOCK_HTML: i32 = 8
+const BLOCK_P: i32 = 9
+const BLOCK_TABLE: i32 = 10
+const BLOCK_THEAD: i32 = 11
+const BLOCK_TBODY: i32 = 12
+const BLOCK_TR: i32 = 13
+const BLOCK_TH: i32 = 14
+const BLOCK_TD: i32 = 15
+
+// `MD_SPANTYPE`.
+const SPAN_EM: i32 = 0
+const SPAN_STRONG: i32 = 1
+const SPAN_A: i32 = 2
+const SPAN_IMG: i32 = 3
+const SPAN_CODE: i32 = 4
+const SPAN_DEL: i32 = 5
+const SPAN_LATEX: i32 = 6
+const SPAN_LATEX_DISPLAY: i32 = 7
+const SPAN_U: i32 = 9
+
+// `MD_TEXTTYPE`.
+const TEXT_NORMAL: i32 = 0
+const TEXT_NULL: i32 = 1
+const TEXT_BR: i32 = 2
+const TEXT_SOFT_BR: i32 = 3
+const TEXT_ENTITY: i32 = 4
+const TEXT_CODE: i32 = 5
+const TEXT_HTML: i32 = 6
+const TEXT_LATEX: i32 = 7
+
+// `MD_FLAG_*`.
+const FLAG_COLLAPSE_WHITESPACE: u32 = 0x0001
+const FLAG_PERMISSIVE_HEADERS: u32 = 0x0002
+const FLAG_URL_AUTOLINKS: u32 = 0x0004
+const FLAG_EMAIL_AUTOLINKS: u32 = 0x0008
+const FLAG_NO_INDENTED_CODE: u32 = 0x0010
+const FLAG_NO_HTML_BLOCKS: u32 = 0x0020
+const FLAG_NO_HTML_SPANS: u32 = 0x0040
+const FLAG_TABLES: u32 = 0x0100
+const FLAG_STRIKETHROUGH: u32 = 0x0200
+const FLAG_WWW_AUTOLINKS: u32 = 0x0400
+const FLAG_TASK_LISTS: u32 = 0x0800
+const FLAG_LATEX: u32 = 0x1000
+const FLAG_WIKI_LINKS: u32 = 0x2000
+const FLAG_UNDERLINE: u32 = 0x4000
+const FLAG_HARD_BREAKS: u32 = 0x8000
+const FLAG_AUTOLINKS: u32 = 0x040c
+
+/// Longer code marks are not one, as looking for the end of many different ones is slow.
+const CODE_MARK_MAX: u64 = 32
+/// More columns are not a table. Rows are filled up to that many, so the result could get very large.
+const COLUMNS_MAX: u32 = 128
+
+// ---------------------------------------------------------------------------
+// Characters.
+
+@inline(always)
+priv fn at(text: [u8], i: u64) -> u8 { if i < text.len() { text[i] } else { 0 } }
+
+@inline(always)
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' }
+
+@inline(always)
+priv fn is_newline(c: u8) -> bool { c == '\r' || c == '\n' }
+
+@inline(always)
+priv fn is_space(c: u8) -> bool { is_blank(c) || c == 11 || c == 12 }
+
+@inline(always)
+priv fn is_control(c: u8) -> bool { c <= 31 || c == 127 }
+
+@inline(always)
+priv fn is_punct(c: u8) -> bool { (c >= 33 && c <= 47) || (c >= 58 && c <= 64) || (c >= 91 && c <= 96) || (c >= 123 && c <= 126) }
+
+@inline(always)
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+@inline(always)
+priv fn is_letter(c: u8) -> bool { (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') }
+
+@inline(always)
+priv fn is_alnum(c: u8) -> bool { is_letter(c) || is_digit(c) }
+
+@inline(always)
+priv fn is_hex(c: u8) -> bool { is_digit(c) || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f') }
+
+/// Whether `c` is one of `set`.
+@inline
+priv fn is_any(c: u8, set: [u8]) -> bool {
+    for s in set {
+        if c == s {
+            return c != 0
+        }
+    }
+    false
+}
+
+/// Whether the text continues with `word`.
+@inline
+priv fn has(text: [u8], i: u64, word: [u8]) -> bool {
+    if i + word.len() > text.len() {
+        return false
+    }
+    for k in 0..word.len() {
+        if text[i + k] != word[k] {
+            return false
+        }
+    }
+    true
+}
+
+/// Like `has`, for a word in lower case that can be in any case in the text.
+priv fn has_ignore_case(text: [u8], i: u64, word: [u8]) -> bool {
+    if i + word.len() > text.len() {
+        return false
+    }
+    for k in 0..word.len() {
+        if blender.text.to_lower(text[i + k]) != word[k] {
+            return false
+        }
+    }
+    true
+}
+
+@inline(always)
+priv fn is_space_at(text: [u8], i: u64) -> bool { blender.md4c_unicode.is_whitespace(blender.md4c_unicode.decode(text, i).code) }
+
+@inline(always)
+priv fn is_punct_at(text: [u8], i: u64) -> bool { blender.md4c_unicode.is_punctuation(blender.md4c_unicode.decode(text, i).code) }
+
+@inline(always)
+priv fn is_space_before(text: [u8], i: u64) -> bool { blender.md4c_unicode.is_whitespace(blender.md4c_unicode.decode_before(text, i)) }
+
+@inline(always)
+priv fn is_punct_before(text: [u8], i: u64) -> bool { blender.md4c_unicode.is_punctuation(blender.md4c_unicode.decode_before(text, i)) }
+
+/// How far it is to the end of the line.
+priv fn line_len(text: [u8]) -> u64 {
+    let i: u64 = 0
+    while i + 4 <= text.len() {
+        if is_newline(text[i]) || is_newline(text[i + 1]) || is_newline(text[i + 2]) || is_newline(text[i + 3]) {
+            break
+        }
+        i += 4
+    }
+    while i < text.len() && !is_newline(text[i]) {
+        i += 1
+    }
+    i
+}
+
+priv fn skip_blank(text: [u8], from: u64) -> u64 {
+    let i = from
+    while i < text.len() && is_blank(text[i]) {
+        i += 1
+    }
+    i
+}
+
+priv fn skip_space(text: [u8], from: u64) -> u64 {
+    let i = from
+    while i < text.len() && is_space(text[i]) {
+        i += 1
+    }
+    i
+}
+
+/// Skips copies of the character `c`.
+priv fn skip_char(text: [u8], from: u64, c: u8) -> u64 {
+    let i = from
+    while i < text.len() && text[i] == c {
+        i += 1
+    }
+    i
+}
+
+@inline(always)
+priv fn is_line_end(text: [u8], i: u64) -> bool { i >= text.len() || is_newline(text[i]) }
+
+// ---------------------------------------------------------------------------
+// Lines.
+
+/// A line of a block, without what belongs to the lists and quotes that it is in.
+@derive(Copy)
+priv struct Line {
+    start: u64
+    end: u64
+    /// Spaces before it, for code and HTML.
+    indent: u64
+}
+
+/// The index of the line at `i`. In a gap between lines it can be the next one.
+priv fn find_line(lines: [Line], i: u64) -> u64 {
+    let low: i64 = 0
+    let high = lines.len().to_i64() - 1
+    while low <= high {
+        let middle = (low + high) / 2
+        let k = middle.to_u64()
+        if i < lines[k].start {
+            if high == 0 || lines[high.to_u64() - 1].end < i {
+                return k
+            }
+            high = middle - 1
+        } else if i > lines[k].end {
+            low = middle + 1
+        } else {
+            return k
+        }
+    }
+    lines.len() - 1
+}
+
+/// Copies the text from `start` to `end`, with `separator` between the lines. The first line has the
+/// start.
+priv fn merge_lines(text: [u8], start: u64, end: u64, lines: [Line], separator: u8) -> Vec<u8> {
+    let result: Vec<u8> = []
+    let line: u64 = 0
+    let i = start
+    while true {
+        let stop = std.num.min(lines[line].end, end)
+        while i < stop {
+            result.push(text[i])
+            i += 1
+        }
+        if i >= end {
+            break
+        }
+        result.push(separator)
+        line += 1
+        i = lines[line].start
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------
+// HTML and entities.
+
+// What can follow in a tag: nothing, white-space, a name, a `=`, a value, or more of a value with no
+// quotes, single quotes or double quotes.
+const TAG_CLOSER: i32 = -1
+const TAG_NEED_SPACE: i32 = 0
+const TAG_NAME: i32 = 1
+const TAG_EQUALS: i32 = 2
+const TAG_VALUE: i32 = 3
+const TAG_UNQUOTED: i32 = 41
+const TAG_SINGLE: i32 = 42
+const TAG_DOUBLE: i32 = 43
+
+/// The end of the tag at `start`, or none. Without lines it has to be on a single line.
+priv fn html_tag(text: [u8], lines: [Line], start: u64, max_end: u64) -> Option<u64> {
+    let line: u64 = 0
+    let line_end = if lines.len() > 0 { lines[0].end } else { text.len() }
+    let i = start + 1
+    if i >= line_end {
+        return .None
+    }
+    let state = TAG_NEED_SPACE
+    if at(text, i) == '/' {
+        state = TAG_CLOSER
+        i += 1
+    }
+    if i >= line_end || !is_letter(at(text, i)) {
+        return .None
+    }
+    i += 1
+    while i < line_end && (is_alnum(at(text, i)) || at(text, i) == '-') {
+        i += 1
+    }
+    while true {
+        while i < line_end && !is_newline(at(text, i)) {
+            let c = at(text, i)
+            if state > 40 {
+                if state == TAG_UNQUOTED && (is_blank(c) || is_any(c, b"\"'=<>`")) {
+                    // Look at it again as what follows the value.
+                    state = TAG_NEED_SPACE
+                    continue
+                }
+                if (state == TAG_SINGLE && c == '\'') || (state == TAG_DOUBLE && c == '"') {
+                    state = TAG_NEED_SPACE
+                }
+                i += 1
+            } else if is_space(c) {
+                if state == TAG_NEED_SPACE {
+                    state = TAG_NAME
+                }
+                i += 1
+            } else if state <= 2 && (c == '>' || (c == '/' && i + 1 < line_end && at(text, i + 1) == '>')) {
+                if c == '/' {
+                    i += 1
+                }
+                return if i >= max_end { .None } else { .Some(i + 1) }
+            } else if (state == TAG_NAME || state == TAG_EQUALS) && (is_letter(c) || c == '_' || c == ':') {
+                i += 1
+                while i < line_end && (is_alnum(at(text, i)) || is_any(at(text, i), b"_.:-")) {
+                    i += 1
+                }
+                state = TAG_EQUALS
+            } else if state == TAG_EQUALS && c == '=' {
+                i += 1
+                state = TAG_VALUE
+            } else if state == TAG_VALUE {
+                if c == '"' {
+                    state = TAG_DOUBLE
+                } else if c == '\'' {
+                    state = TAG_SINGLE
+                } else if !is_any(c, b"\"'=<>`") {
+                    state = TAG_UNQUOTED
+                } else {
+                    return .None
+                }
+                i += 1
+            } else {
+                return .None
+            }
+        }
+        line += 1
+        if line >= lines.len() {
+            return .None
+        }
+        i = lines[line].start
+        line_end = lines[line].end
+        if state == TAG_NEED_SPACE || state == TAG_UNQUOTED {
+            state = TAG_NAME
+        }
+        if i >= max_end {
+            return .None
+        }
+    }
+    .None
+}
+
+/// Looks for the end of a comment and the like. `horizon` is how far that was tried before, so many
+/// of them without an end are not slow.
+priv fn html_closer(text: [u8], word: [u8], lines: [Line], start: u64, max_end: u64, mut horizon: u64) -> Option<u64> {
+    let i = start
+    if i < horizon && horizon >= max_end.wrapping_sub(word.len()) {
+        return .None
+    }
+    let line: u64 = 0
+    while true {
+        while i + word.len() <= lines[line].end && i + word.len() <= max_end {
+            if has(text, i, word) {
+                return .Some(i + word.len())
+            }
+            i += 1
+        }
+        line += 1
+        if i >= max_end || line >= lines.len() {
+            horizon = i
+            return .None
+        }
+        i = lines[line].start
+    }
+    .None
+}
+
+/// How far the document was scanned for the ends of comments, `<?`, `<!X` and `<![CDATA[`.
+@derive(Copy)
+priv struct Horizons {
+    comment: u64
+    instruction: u64
+    declaration: u64
+    cdata: u64
+}
+
+/// The end of any HTML at `start`.
+priv fn html_any(text: [u8], lines: [Line], start: u64, max_end: u64, mut h: Horizons) -> Option<u64> {
+    let tag = html_tag(text, lines, start, max_end)
+    if tag.is_some() {
+        return tag
+    }
+    let line_end = lines[0].end
+    if start + 4 < line_end && has(text, start, b"<!--") {
+        // Also accepts "<!-->" and "<!--->".
+        let end = html_closer(text, b"-->", lines, start + 2, max_end, mut h.comment)
+        if end.is_some() {
+            return end
+        }
+    }
+    if start + 2 < line_end && at(text, start + 1) == '?' {
+        let end = html_closer(text, b"?>", lines, start + 2, max_end, mut h.instruction)
+        if end.is_some() {
+            return end
+        }
+    }
+    if start + 2 < line_end && at(text, start + 1) == '!' && is_letter(at(text, start + 2)) {
+        let i = start + 3
+        while i < line_end && is_letter(at(text, i)) {
+            i += 1
+        }
+        let end = html_closer(text, b">", lines, i, max_end, mut h.declaration)
+        if end.is_some() {
+            return end
+        }
+    }
+    if start + 9 < line_end && has(text, start, b"<![CDATA[") {
+        return html_closer(text, b"]]>", lines, start + 9, max_end, mut h.cdata)
+    }
+    .None
+}
+
+/// The end of the entity at `start`, like `&amp;`, `&#65;` or `&#x41;`.
+priv fn entity(text: [u8], start: u64, max_end: u64) -> Option<u64> {
+    let i = start + 1
+    let ok = false
+    if i + 1 < max_end && at(text, i) == '#' {
+        let is_x = i + 2 < max_end && (at(text, i + 1) == 'x' || at(text, i + 1) == 'X')
+        i += if is_x { 2 } else { 1 }
+        let first = i
+        while i < max_end && (if is_x { is_hex(at(text, i)) } else { is_digit(at(text, i)) }) && i - first <= 8 {
+            i += 1
+        }
+        ok = i > first && i - first <= (if is_x { 6 } else { 7 })
+    } else if i < max_end && is_letter(at(text, i)) {
+        let first = i
+        while i < max_end && is_alnum(at(text, i)) && i - first <= 48 {
+            i += 1
+        }
+        ok = i - first >= 2 && i - first <= 48
+    }
+    if ok && i < max_end && at(text, i) == ';' { .Some(i + 1) } else { .None }
+}
+
+/// Text of a link and the like, with its escapes removed. Its parts are text, zeros or entities.
+priv struct Attribute {
+    /// Not used when the text has nothing special.
+    text: Vec<u8>
+    is_plain: bool
+    types: Vec<i32>
+    /// Where the parts start, and the end.
+    offsets: Vec<u32>
+    /// The same for text with nothing special, which is one part. So the lists are not needed.
+    plain_types: [i32; 1]
+    plain_offsets: [u32; 2]
+}
+
+priv fn attribute(raw: [u8], use_escapes: bool) -> Attribute {
+    let is_plain = for c in raw {
+        if c == '\\' || c == '&' || c == 0 {
+            break false
+        }
+    } else {
+        true
+    }
+    let r = Attribute { text: [], is_plain, types: [], offsets: [], plain_types: [TEXT_NORMAL], plain_offsets: [0, raw.len().to_u32()] }
+    if is_plain {
+        return r
+    }
+    let last = -1
+    let i: u64 = 0
+    while i < raw.len() {
+        let end = i + 1
+        let type = TEXT_NORMAL
+        if raw[i] == 0 {
+            type = TEXT_NULL
+        } else if raw[i] == '&' {
+            if entity(raw, i, raw.len()) is .Some(e) {
+                type = TEXT_ENTITY
+                end = e
+            }
+        }
+        if type != TEXT_NORMAL || last != TEXT_NORMAL {
+            r.types.push(type)
+            r.offsets.push(r.text.len().to_u32())
+            last = type
+        }
+        if type == TEXT_NORMAL && use_escapes && raw[i] == '\\' && i + 1 < raw.len() && (is_punct(raw[i + 1]) || is_newline(raw[i + 1])) {
+            i += 1
+            end = i + 1
+        }
+        while i < end {
+            r.text.push(raw[i])
+            i += 1
+        }
+    }
+    r.offsets.push(r.text.len().to_u32())
+    r
+}
+
+// ---------------------------------------------------------------------------
+// Links.
+
+/// Text that is a part of the document, or in a list of strings when it has several lines.
+@derive(Copy)
+priv struct TextRef {
+    start: u64
+    size: u64
+    storage: Storage
+}
+
+@derive(Copy)
+priv enum Storage {
+    Document
+    References
+    Inline
+}
+
+const NO_TEXT: TextRef = TextRef { start: 0, size: 0, storage: .Document }
+
+/// A line like `[label]: destination "title"`.
+@derive(Copy)
+priv struct Reference {
+    label: TextRef
+    title: TextRef
+    dest_start: u64
+    dest_end: u64
+    hash: u32
+}
+
+/// The references of the document.
+priv struct References {
+    list: Vec<Reference>
+    /// Labels and titles with several lines.
+    strings: Vec<Vec<u8>>
+    /// The references by their hash. Built when all of them are known.
+    buckets: Vec<Vec<u32>>
+    /// How much text the references may still add. A long one that is used often could make the result
+    /// very large.
+    max_output: u64
+}
+
+/// What a link has.
+@derive(Copy)
+priv struct Target {
+    dest_start: u64
+    dest_end: u64
+    title: TextRef
+}
+
+priv fn skip_label_space(label: [u8], from: u64) -> u64 {
+    let i = from
+    while i < label.len() {
+        let d = blender.md4c_unicode.decode(label, i)
+        if !blender.md4c_unicode.is_whitespace(d.code) && !is_newline(label[i]) {
+            break
+        }
+        i += d.size
+    }
+    i
+}
+
+@overflow(wrap)
+priv fn hash_code(hash: u32, code: u32) -> u32 {
+    let h = hash
+    for k in 0..4 {
+        h = (h ^ ((code >> (k * 8).to_u32()) & 0xff)) * 16777619
+    }
+    h
+}
+
+/// Hash of a label, where case and the kind of white-space don't matter.
+priv fn hash_label(label: [u8]) -> u32 {
+    let hash: u32 = 2166136261
+    let i = skip_label_space(label, 0)
+    while i < label.len() {
+        let d = blender.md4c_unicode.decode(label, i)
+        if blender.md4c_unicode.is_whitespace(d.code) || is_newline(label[i]) {
+            hash = hash_code(hash, ' ')
+            i = skip_label_space(label, i)
+        } else {
+            let f = blender.md4c_unicode.fold(d.code)
+            for k in 0..f.len {
+                hash = hash_code(hash, f.codes[k])
+            }
+            i += d.size
+        }
+    }
+    hash
+}
+
+/// Reads the next character of a label. White-space, and the end, is a single space.
+priv fn next_label_char(label: [u8], mut i: u64) -> blender.md4c_unicode.Folded {
+    if i < label.len() {
+        let d = blender.md4c_unicode.decode(label, i)
+        i += d.size
+        if !blender.md4c_unicode.is_whitespace(d.code) {
+            return blender.md4c_unicode.fold(d.code)
+        }
+    }
+    i = skip_label_space(label, i)
+    blender.md4c_unicode.Folded { codes: [' ', 0, 0], len: 1 }
+}
+
+priv fn is_same_label(a: [u8], b: [u8]) -> bool {
+    let ai = skip_label_space(a, 0)
+    let bi = skip_label_space(b, 0)
+    let af = blender.md4c_unicode.Folded { codes: [0, 0, 0], len: 0 }
+    let bf = af
+    let ak: u64 = 0
+    let bk: u64 = 0
+    while ai < a.len() || ak < af.len || bi < b.len() || bk < bf.len {
+        if ak >= af.len {
+            ak = 0
+            af = next_label_char(a, mut ai)
+        }
+        if bk >= bf.len {
+            bk = 0
+            bf = next_label_char(b, mut bi)
+        }
+        if af.codes[ak] != bf.codes[bk] {
+            return false
+        }
+        ak += 1
+        bk += 1
+    }
+    true
+}
+
+priv fn reference_text(text: [u8], r: References, t: TextRef) -> [u8] from { text, r } {
+    if t.storage is .References {
+        return r.strings[t.start].view_of()
+    }
+    text[t.start..t.start + t.size]
+}
+
+/// Sorts the references into buckets, without a second one with the same label if that is easy to
+/// tell.
+priv fn build_buckets(text: [u8], mut r: References) {
+    let count = r.list.len() * 5 / 4
+    for _ in 0..count {
+        r.buckets.push([])
+    }
+    for k in 0..r.list.len() {
+        let hash = hash_label(reference_text(text, r, r.list[k].label))
+        r.list[k].hash = hash
+        let b = hash.to_u64() % count
+        if r.buckets[b].len() == 1 {
+            let old = r.buckets[b][0].to_u64()
+            if is_same_label(reference_text(text, r, r.list[k].label), reference_text(text, r, r.list[old].label)) {
+                continue
+            }
+        }
+        r.buckets[b].push(k.to_u32())
+    }
+}
+
+/// Finds the first reference with a label.
+priv fn find_reference(text: [u8], r: References, label: [u8]) -> Option<u64> {
+    if r.buckets.len() == 0 {
+        return .None
+    }
+    let hash = hash_label(label)
+    let b = hash.to_u64() % r.buckets.len()
+    // The hash is not compared when there is only one. That makes a difference for labels that end
+    // with a space, which have another hash.
+    let is_single = r.buckets[b].len() == 1
+    for k in 0..r.buckets[b].len() {
+        let i = r.buckets[b][k].to_u64()
+        if (is_single || r.list[i].hash == hash) && is_same_label(reference_text(text, r, r.list[i].label), label) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// A part of the text that was found, which can be on several lines.
+@derive(Copy)
+priv struct Found {
+    /// After it, with its brackets.
+    end: u64
+    first_line: u64
+    last_line: u64
+    /// Without its brackets.
+    start: u64
+    stop: u64
+}
+
+/// The label in brackets at `start`.
+priv fn link_label(text: [u8], lines: [Line], start: u64) -> Option<Found> {
+    if at(text, start) != '[' {
+        return .None
+    }
+    let r = Found { end: 0, first_line: 0, last_line: 0, start: 0, stop: 0 }
+    let i = start + 1
+    let len: u64 = 0
+    for line in 0..lines.len() {
+        if line > 0 {
+            i = lines[line].start
+        }
+        while i < lines[line].end {
+            let c = at(text, i)
+            let size: u64 = 1
+            let is_content = true
+            if c == '\\' && i + 1 < text.len() && (is_punct(text[i + 1]) || is_newline(text[i + 1])) {
+                size = 2
+            } else if c == '[' {
+                return .None
+            } else if c == ']' {
+                if r.start >= r.stop {
+                    return .None
+                }
+                r.end = i + 1
+                r.last_line = line
+                return .Some(r)
+            } else {
+                let d = blender.md4c_unicode.decode(text, i)
+                size = d.size
+                is_content = !blender.md4c_unicode.is_whitespace(d.code)
+            }
+            if is_content {
+                if r.stop == 0 {
+                    r.start = i
+                    r.first_line = line
+                }
+                r.stop = i + size
+            }
+            i += size
+            len += 1
+            if len > 999 {
+                return .None
+            }
+        }
+        len += 1
+    }
+    .None
+}
+
+/// The destination of a link at `start`: text in angle brackets, or without spaces.
+priv fn link_destination(text: [u8], start: u64, max_end: u64) -> Option<Found> {
+    let i = start
+    if at(text, start) == '<' {
+        i += 1
+        while i < max_end {
+            let c = at(text, i)
+            if c == '\\' && i + 1 < max_end && is_punct(at(text, i + 1)) {
+                i += 2
+                continue
+            }
+            if is_newline(c) || c == '<' {
+                return .None
+            }
+            if c == '>' {
+                return if start >= max_end { .None } else { .Some(Found { end: i + 1, first_line: 0, last_line: 0, start: start + 1, stop: i }) }
+            }
+            i += 1
+        }
+        return .None
+    }
+    let level: u64 = 0
+    while i < max_end {
+        let c = at(text, i)
+        if c == '\\' && i + 1 < max_end && is_punct(at(text, i + 1)) {
+            i += 2
+            continue
+        }
+        if is_space(c) || is_control(c) {
+            break
+        }
+        if c == '(' {
+            level += 1
+            if level > 32 {
+                return .None
+            }
+        } else if c == ')' {
+            if level == 0 {
+                break
+            }
+            level -= 1
+        }
+        i += 1
+    }
+    if level != 0 || i == start { .None } else { .Some(Found { end: i, first_line: 0, last_line: 0, start: start, stop: i }) }
+}
+
+/// The title of a link after `start`, in quotes or brackets, and with white-space before it.
+priv fn link_title(text: [u8], lines: [Line], start: u64) -> Option<Found> {
+    let i = start
+    let line: u64 = 0
+    while i < lines[0].end && is_space(at(text, i)) {
+        i += 1
+    }
+    if i >= lines[0].end {
+        line = 1
+        if line >= lines.len() {
+            return .None
+        }
+        i = lines[line].start
+    }
+    if i == start {
+        return .None
+    }
+    let first_line = line
+    let closer: u8 = match at(text, i) {
+        '"' => '"'
+        '\'' => '\''
+        '(' => ')'
+        _ => return .None
+    }
+    i += 1
+    let first = i
+    while line < lines.len() {
+        // What is between the lines belongs to it as well.
+        while i < lines[line].end {
+            let c = at(text, i)
+            if c == '\\' && i + 1 < text.len() && (is_punct(text[i + 1]) || is_newline(text[i + 1])) {
+                i += 1
+            } else if c == closer {
+                return .Some(Found { end: i + 1, first_line, last_line: line, start: first, stop: i })
+            } else if closer == ')' && c == '(' {
+                return .None
+            }
+            i += 1
+        }
+        line += 1
+    }
+    .None
+}
+
+/// Keeps text that may be on several lines.
+priv fn store(text: [u8], f: Found, lines: [Line], separator: u8, storage: Storage, mut strings: Vec<Vec<u8>>) -> TextRef {
+    if f.first_line == f.last_line {
+        return TextRef { start: f.start, size: f.stop - f.start, storage: .Document }
+    }
+    let merged = merge_lines(text, f.start, f.stop, lines[f.first_line..], separator)
+    let size = merged.len()
+    strings.push(move merged)
+    TextRef { start: strings.len() - 1, size, storage }
+}
+
+/// Reads the reference definition at the start of a paragraph. Returns the number of its lines, or
+/// zero when it is not one.
+priv fn read_reference(text: [u8], lines: [Line], mut r: References) -> u64 {
+    let label = link_label(text, lines, lines[0].start) ?? return 0
+    let line = label.last_line
+    let i = label.end
+    if i >= lines[line].end || at(text, i) != ':' {
+        return 0
+    }
+    i += 1
+    while i < lines[line].end && is_space(at(text, i)) {
+        i += 1
+    }
+    if i >= lines[line].end {
+        line += 1
+        if line >= lines.len() {
+            return 0
+        }
+        i = lines[line].start
+    }
+    let dest = link_destination(text, i, lines[line].end) ?? return 0
+    i = dest.end
+
+    let title = Found { end: 0, first_line: 0, last_line: 0, start: i, stop: i }
+    if link_title(text, lines[line..], i) is .Some(t) {
+        // Nothing else can be on the line. Like in C, this goes on after the title even when there is
+        // more, so it is only refused when the title is on the same line as the link.
+        i = t.end
+        if i >= lines[line + t.last_line].end {
+            title = t
+            title.first_line += line
+            title.last_line += line
+            line = title.last_line
+        } else {
+            title.start = i
+            title.stop = i
+        }
+    }
+    if i < lines[line].end {
+        return 0
+    }
+    let label_ref = store(text, label, lines, ' ', .References, mut r.strings)
+    let title_ref = store(text, title, lines, '\n', .References, mut r.strings)
+    r.list.push(Reference { label: label_ref, title: title_ref, dest_start: dest.start, dest_end: dest.stop, hash: 0 })
+    line + 1
+}
+
+/// Finds the reference for the label in the brackets from `start` to `end`.
+priv fn link_reference(f: Callbacks, text: [u8], lines: [Line], start: u64, end: u64, mut r: References) -> Option<Target> needs { Out } {
+    if r.max_output == 0 {
+        return .None
+    }
+    let first = start + (if at(text, start) == '!' { 2 } else { 1 })
+    let stop = end - 1
+    let line = find_line(lines, first)
+    let index: Option<u64> = .None
+    if stop > lines[line].end {
+        let label = merge_lines(text, first, stop, lines[line..], ' ')
+        index = find_reference(text, r, label.view_of())
+    } else {
+        index = find_reference(text, r, text[first..stop])
+    }
+    let d = r.list[index?]
+    let size = d.label.size + d.title.size + d.dest_end - d.dest_start
+    if size >= r.max_output {
+        Out.log(f.log, f.ctx, b"Too many link reference definition instantiations.")
+        r.max_output = 0
+        return .None
+    }
+    r.max_output -= size
+    .Some(Target { dest_start: d.dest_start, dest_end: d.dest_end, title: d.title })
+}
+
+/// Reads the `(destination "title")` of a link. `end` gets the end of it.
+priv fn inline_target(text: [u8], lines: [Line], start: u64, mut end: u64, mut strings: Vec<Vec<u8>>) -> Option<Target> {
+    let line = find_line(lines, start)
+    let i = start + 1
+    while i < lines[line].end && is_space(at(text, i)) {
+        i += 1
+    }
+    if i >= lines[line].end && is_line_end(text, i) {
+        line += 1
+        if line >= lines.len() {
+            return .None
+        }
+        i = lines[line].start
+    }
+    if at(text, i) == ')' {
+        end = i + 1
+        return .Some(Target { dest_start: i, dest_end: i, title: NO_TEXT })
+    }
+    let dest = link_destination(text, i, lines[line].end) ?? return .None
+    i = dest.end
+    let title = Found { end: 0, first_line: 0, last_line: 0, start: i, stop: i }
+    if link_title(text, lines[line..], i) is .Some(t) {
+        title = t
+        title.first_line += line
+        title.last_line += line
+        line = title.last_line
+        i = t.end
+    }
+    while i < lines[line].end && is_space(at(text, i)) {
+        i += 1
+    }
+    if i >= lines[line].end {
+        line += 1
+        if line >= lines.len() {
+            return .None
+        }
+        i = lines[line].start
+    }
+    if at(text, i) != ')' {
+        return .None
+    }
+    end = i + 1
+    let title_ref = if title.start >= title.stop { NO_TEXT } else { store(text, title, lines, '\n', .Inline, mut strings) }
+    .Some(Target { dest_start: dest.start, dest_end: dest.stop, title: title_ref })
+}
+
+// ---------------------------------------------------------------------------
+// Marks.
+
+/// A character or a few that may start or end a span.
+///
+/// `D` is a dummy. They are after brackets, where the destination and title are stored, and after each
+/// `*`, as those can be split. After autolinks they have the limits of the line. The last mark is a 127.
+@derive(Copy)
+priv struct Mark {
+    start: u64
+    end: u64
+    /// The other mark of the span, or what is next in a list.
+    prev: i32
+    next: i32
+    char: u8
+    flags: u32
+}
+
+const MAY_OPEN: u32 = 0x01
+const MAY_CLOSE: u32 = 0x02
+const OPENS: u32 = 0x04
+const CLOSES: u32 = 0x08
+const RESOLVED: u32 = 0x10
+// For emphasis: can be both, and how many characters it had, modulo 3. "The rule of 3".
+const EMPH_BOTH: u32 = 0x20
+const EMPH_MOD_0: u32 = 0x40
+const EMPH_MOD_1: u32 = 0x80
+const EMPH_MOD_2: u32 = 0xc0
+const EMPH_MOD: u32 = 0xc0
+// For `<` and `>` of autolinks.
+const AUTOLINK: u32 = 0x20
+const AUTOLINK_EMAIL: u32 = 0x40
+/// For the end of other autolinks.
+const AUTOLINK_VALID: u32 = 0x20
+/// For brackets.
+const HAS_NESTED: u32 = 0x20
+
+// Indices in `openers`: marks that may start a span and have no end yet. First there are 6 for `*`: the
+// ones that can only open, by their length modulo 3, and then the ones that can be both.
+const OPENERS_UNDERSCORE: u64 = 6
+const OPENERS_TILDE_1: u64 = 12
+const OPENERS_TILDE_2: u64 = 13
+const OPENERS_BRACKET: u64 = 14
+const OPENERS_DOLLAR: u64 = 15
+
+/// The marks of a block.
+priv struct Inline {
+    flags: u32
+    marks: Vec<Mark>
+    /// Which characters can be a mark.
+    is_mark: [bool; 256]
+    /// The last mark of each list, or -1.
+    openers: [i32; 16]
+    /// Pairs of brackets that may be a link.
+    first_link: i32
+    last_link: i32
+    /// The `|` of a table row.
+    first_cell: i32
+    last_cell: i32
+    cells_num: u64
+    horizons: Horizons
+    /// Titles with several lines.
+    strings: Vec<Vec<u8>>
+}
+
+priv fn new_inline(flags: u32) -> Inline {
+    let is_mark: [bool; 256] = [false; 256]
+    for c in b"\\*_`&;<>[!]\x00" {
+        is_mark[c.to_u64()] = true
+    }
+    is_mark['~'] = (flags & FLAG_STRIKETHROUGH) != 0
+    is_mark['$'] = (flags & FLAG_LATEX) != 0
+    is_mark['@'] = (flags & FLAG_EMAIL_AUTOLINKS) != 0
+    is_mark[':'] = (flags & FLAG_URL_AUTOLINKS) != 0
+    is_mark['.'] = (flags & FLAG_WWW_AUTOLINKS) != 0
+    is_mark['|'] = (flags & (FLAG_TABLES | FLAG_WIKI_LINKS)) != 0
+    if (flags & FLAG_COLLAPSE_WHITESPACE) != 0 {
+        for c in b" \t\x0b\x0c" {
+            is_mark[c.to_u64()] = true
+        }
+    }
+    Inline {
+        flags
+        marks: []
+        is_mark
+        openers: [-1; 16]
+        first_link: -1
+        last_link: -1
+        first_cell: -1
+        last_cell: -1
+        cells_num: 0
+        horizons: Horizons { comment: 0, instruction: 0, declaration: 0, cdata: 0 }
+        strings: []
+    }
+}
+
+@inline
+priv fn add_mark(mut c: Inline, char: u8, start: u64, end: u64, flags: u32) {
+    c.marks.push(Mark { start, end, prev: -1, next: -1, char, flags })
+}
+
+priv fn push_opener(mut c: Inline, list: u64, mark: u64) {
+    c.marks[mark].next = c.openers[list]
+    c.openers[list] = mark.to_i32()
+}
+
+/// Makes a span of two marks.
+priv fn resolve(mut c: Inline, opener: u64, closer: u64) {
+    c.marks[opener].next = closer.to_i32()
+    c.marks[closer].prev = opener.to_i32()
+    c.marks[opener].flags = c.marks[opener].flags | OPENS | RESOLVED
+    c.marks[closer].flags = c.marks[closer].flags | CLOSES | RESOLVED
+}
+
+/// Forgets openers from `mark` on, which are inside of a span that was found.
+priv fn pop_openers(mut c: Inline, mark: u64) {
+    for k in 0..16 {
+        while c.openers[k] >= mark.to_i32() {
+            c.openers[k] = c.marks[c.openers[k].to_u64()].next
+        }
+    }
+}
+
+priv fn disable_marks(mut c: Inline, first: u64, end: u64) {
+    for k in first..end {
+        c.marks[k].char = 'D'
+        c.marks[k].flags = c.marks[k].flags & ~RESOLVED
+    }
+}
+
+/// A span of code from its first `` ` `` on.
+@derive(Copy)
+priv struct CodeSpan {
+    is_code: bool
+    /// The end of the marks at the start, and a space that is dropped.
+    opener_end: u64
+    closer_start: u64
+    closer_end: u64
+}
+
+/// `last_closers` has where the last marks of each length were seen, and `reached_end` whether all of
+/// the block was looked at. So many of them without an end are not slow.
+priv fn code_span(text: [u8], lines: [Line], start: u64, mut last_closers: [u64; 32], mut reached_end: bool) -> CodeSpan {
+    let line_end = lines[0].end
+    let opener_end = start
+    while opener_end < line_end && at(text, opener_end) == '`' {
+        opener_end += 1
+    }
+    let space_after = opener_end < line_end && at(text, opener_end) == ' '
+    let newline_after = opener_end == line_end
+    let r = CodeSpan { is_code: false, opener_end, closer_start: 0, closer_end: 0 }
+    let len = opener_end - start
+    if len > CODE_MARK_MAX || last_closers[len - 1] >= lines[lines.len() - 1].end || (reached_end && last_closers[len - 1] < opener_end) {
+        return r
+    }
+
+    let line: u64 = 0
+    let only_space = true
+    let closer = opener_end
+    let end = opener_end
+    while true {
+        while closer < line_end && at(text, closer) != '`' {
+            if at(text, closer) != ' ' {
+                only_space = false
+            }
+            closer += 1
+        }
+        end = closer
+        while end < line_end && at(text, end) == '`' {
+            end += 1
+        }
+        let n = end - closer
+        if n == len {
+            break
+        }
+        if n > 0 {
+            only_space = false
+            if n < CODE_MARK_MAX && closer > last_closers[n - 1] {
+                last_closers[n - 1] = closer
+            }
+        }
+        if end >= line_end {
+            line += 1
+            if line >= lines.len() {
+                reached_end = true
+                return r
+            }
+            line_end = lines[line].end
+            closer = lines[line].start
+        } else {
+            closer = end
+        }
+    }
+    let space_before = closer > lines[line].start && at(text, closer - 1) == ' '
+    let newline_before = closer == lines[line].start
+
+    // One space or newline at both ends is not a part of it, unless there is nothing else.
+    if !only_space && (space_after || newline_after) && (space_before || newline_before) {
+        opener_end = if space_after { opener_end + 1 } else { lines[1].start }
+        closer = if space_before { closer - 1 } else { skip_blank(text, lines[line - 1].end) }
+    }
+    CodeSpan { is_code: true, opener_end, closer_start: closer, closer_end: end }
+}
+
+/// The end of a link like `<https://example.com>` at `start`.
+priv fn autolink_uri(text: [u8], start: u64, max_end: u64) -> Option<u64> {
+    let i = start + 1
+    if i >= max_end || at(text, i) > 127 {
+        return .None
+    }
+    i += 1
+    while true {
+        if i >= max_end || i - start > 32 {
+            return .None
+        }
+        let c = at(text, i)
+        if c == ':' && i - start >= 3 {
+            break
+        }
+        if !is_alnum(c) && c != '+' && c != '-' && c != '.' {
+            return .None
+        }
+        i += 1
+    }
+    while i < max_end && at(text, i) != '>' {
+        let c = at(text, i)
+        if is_space(c) || is_control(c) || c == '<' {
+            return .None
+        }
+        i += 1
+    }
+    if i >= max_end { .None } else { .Some(i + 1) }
+}
+
+/// The end of a link like `<someone@example.com>` at `start`.
+priv fn autolink_email(text: [u8], start: u64, max_end: u64) -> Option<u64> {
+    let i = start + 1
+    while i < max_end && (is_alnum(at(text, i)) || is_any(at(text, i), b".!#$%&'*+/=?^_`{|}~-")) {
+        i += 1
+    }
+    if i <= start + 1 || i >= max_end || at(text, i) != '@' {
+        return .None
+    }
+    i += 1
+    let label_len: u64 = 0
+    while i < max_end {
+        let c = at(text, i)
+        if is_alnum(c) || (c == '-' && label_len > 0) {
+            label_len += 1
+        } else if c == '.' && label_len > 0 && at(text, i - 1) != '-' {
+            label_len = 0
+        } else {
+            break
+        }
+        if label_len > 63 {
+            return .None
+        }
+        i += 1
+    }
+    if label_len == 0 || i >= max_end || at(text, i) != '>' || at(text, i - 1) == '-' { .None } else { .Some(i + 1) }
+}
+
+const SCHEMES: [[u8]; 3] = [b"http", b"https", b"ftp"]
+
+/// How many characters at the start can't be a mark.
+priv fn count_plain(text: [u8], is_mark: [bool; 256]) -> u64 {
+    let i: u64 = 0
+    while i + 4 <= text.len() {
+        if is_mark[text[i].to_u64()] || is_mark[text[i + 1].to_u64()] || is_mark[text[i + 2].to_u64()] || is_mark[text[i + 3].to_u64()] {
+            break
+        }
+        i += 4
+    }
+    while i < text.len() && !is_mark[text[i].to_u64()] {
+        i += 1
+    }
+    i
+}
+
+/// Finds all characters of a block that could be special.
+priv fn collect_marks(text: [u8], lines: [Line], in_table: bool, mut c: Inline) {
+    let last_closers: [u64; 32] = [0; 32]
+    let reached_end = false
+    let block_end = lines[lines.len() - 1].end
+    let k: u64 = 0
+    while k < lines.len() {
+        let i = lines[k].start
+        while true {
+            let end = lines[k].end
+            if i < end {
+                i += count_plain(text[i..end], c.is_mark)
+            }
+            if i >= end {
+                break
+            }
+            let ch = at(text, i)
+            if ch == '\\' && i + 1 < text.len() && (is_punct(text[i + 1]) || is_newline(text[i + 1])) {
+                // A line break at the end of the block is just a backslash.
+                if !is_newline(text[i + 1]) || k + 1 < lines.len() {
+                    add_mark(mut c, ch, i, i + 2, RESOLVED)
+                }
+                i += 2
+                continue
+            }
+            if ch == '*' || ch == '_' {
+                i = collect_emphasis(text, lines[k], i, ch, mut c)
+                continue
+            }
+            if ch == '`' {
+                let s = code_span(text, lines[k..], i, mut last_closers, mut reached_end)
+                if !s.is_code {
+                    i = s.opener_end
+                    continue
+                }
+                add_mark(mut c, '`', i, s.opener_end, MAY_OPEN)
+                add_mark(mut c, '`', s.closer_start, s.closer_end, MAY_CLOSE)
+                let n = c.marks.len()
+                resolve(mut c, n - 2, n - 1)
+                i = s.closer_end
+                if i > end {
+                    k = find_line(lines, i)
+                }
+                continue
+            }
+            if ch == '&' {
+                add_mark(mut c, ch, i, i + 1, MAY_OPEN)
+                i += 1
+                continue
+            }
+            if ch == ';' {
+                // Only when there is a `&` before it.
+                if c.marks.len() > 0 && c.marks[c.marks.len() - 1].char == '&' {
+                    add_mark(mut c, ch, i, i + 1, MAY_CLOSE)
+                }
+                i += 1
+                continue
+            }
+            if ch == '<' {
+                let n = c.marks.len().to_i32()
+                if (c.flags & FLAG_NO_HTML_SPANS) == 0 {
+                    if html_any(text, lines[k..], i, block_end, mut c.horizons) is .Some(html_end) {
+                        c.marks.push(Mark { start: i, end: i, prev: -1, next: n + 1, char: '<', flags: OPENS | RESOLVED })
+                        c.marks.push(Mark { start: html_end, end: html_end, prev: n, next: -1, char: '>', flags: CLOSES | RESOLVED })
+                        i = html_end
+                        if i > end {
+                            k = find_line(lines, i)
+                        }
+                        continue
+                    }
+                }
+                let flags = RESOLVED | AUTOLINK
+                let link_end = autolink_uri(text, i, block_end)
+                if link_end.is_none() {
+                    link_end = autolink_email(text, i, block_end)
+                    flags |= AUTOLINK_EMAIL
+                }
+                if link_end is .Some(e) {
+                    c.marks.push(Mark { start: i, end: i + 1, prev: -1, next: n + 1, char: '<', flags: OPENS | flags })
+                    c.marks.push(Mark { start: e - 1, end: e, prev: n, next: -1, char: '>', flags: CLOSES | flags })
+                    i = e
+                } else {
+                    i += 1
+                }
+                continue
+            }
+            if ch == '[' || (ch == '!' && i + 1 < end && at(text, i + 1) == '[') {
+                let next = if ch == '[' { i + 1 } else { i + 2 }
+                add_mark(mut c, ch, i, next, MAY_OPEN)
+                i = next
+                add_mark(mut c, 'D', i, i, 0)
+                add_mark(mut c, 'D', i, i, 0)
+                continue
+            }
+            if ch == ']' {
+                add_mark(mut c, ch, i, i + 1, MAY_CLOSE)
+                i += 1
+                continue
+            }
+            let start = lines[k].start
+            if ch == '@' {
+                if start + 1 <= i && is_alnum(at(text, i - 1)) && i + 3 < end && is_alnum(at(text, i + 1)) {
+                    add_mark(mut c, ch, i, i + 1, MAY_OPEN)
+                    add_mark(mut c, 'D', start, end, 0)
+                }
+                i += 1
+                continue
+            }
+            if ch == ':' {
+                for scheme in SCHEMES {
+                    let n = scheme.len()
+                    if start + n <= i && has(text, i - n, scheme) && i + 3 < end && has(text, i + 1, b"//") {
+                        add_mark(mut c, ch, i - n, i + 3, MAY_OPEN)
+                        add_mark(mut c, 'D', start, end, 0)
+                        i += 3
+                        break
+                    }
+                }
+                i += 1
+                continue
+            }
+            if ch == '.' {
+                if start + 3 <= i && has(text, i - 3, b"www") && (i - 3 == start || is_space_before(text, i - 3) || is_punct_before(text, i - 3)) {
+                    add_mark(mut c, ch, i - 3, i + 1, MAY_OPEN)
+                    add_mark(mut c, 'D', start, end, 0)
+                }
+                i += 1
+                continue
+            }
+            if ch == '|' && (in_table || (c.flags & FLAG_WIKI_LINKS) != 0) {
+                add_mark(mut c, ch, i, i + 1, 0)
+                i += 1
+                continue
+            }
+            if ch == '$' || ch == '~' {
+                let next = i + 1
+                while next < end && at(text, next) == ch {
+                    next += 1
+                }
+                if next - i <= 2 {
+                    let flags = MAY_OPEN | MAY_CLOSE
+                    if i > start && !is_space_before(text, i) && !is_punct_before(text, i) {
+                        flags &= ~MAY_OPEN
+                    }
+                    if next < end && !is_space_at(text, next) && !is_punct_at(text, next) {
+                        flags &= ~MAY_CLOSE
+                    }
+                    if flags != 0 {
+                        add_mark(mut c, ch, i, next, flags)
+                    }
+                }
+                i = next
+                continue
+            }
+            if is_space(ch) {
+                let next = i + 1
+                while next < end && is_space(at(text, next)) {
+                    next += 1
+                }
+                if next - i > 1 || ch != ' ' {
+                    add_mark(mut c, ch, i, next, RESOLVED)
+                }
+                i = next
+                continue
+            }
+            if ch == 0 {
+                add_mark(mut c, ch, i, i + 1, RESOLVED)
+            }
+            i += 1
+        }
+        k += 1
+    }
+    add_mark(mut c, 127, text.len(), text.len(), RESOLVED)
+}
+
+/// Adds the marks for a run of `*` or `_`. Returns the end of it.
+priv fn collect_emphasis(text: [u8], line: Line, start: u64, ch: u8, mut c: Inline) -> u64 {
+    let end = start + 1
+    while end < line.end && at(text, end) == ch {
+        end += 1
+    }
+    // What is on both sides: 0 for white-space, 1 for punctuation, 2 for anything else.
+    let left: i32 = if start == line.start || is_space_before(text, start) {
+        0
+    } else if is_punct_before(text, start) {
+        1
+    } else {
+        2
+    }
+    let right: i32 = if end == line.end || is_space_at(text, end) {
+        0
+    } else if is_punct_at(text, end) {
+        1
+    } else {
+        2
+    }
+    // An underscore in a word is not emphasis.
+    if (ch == '_' && left == 2 && right == 2) || (left == 0 && right == 0) {
+        return end
+    }
+    let flags: u32 = 0
+    if left > 0 && left >= right {
+        flags |= MAY_CLOSE
+    }
+    if right > 0 && right >= left {
+        flags |= MAY_OPEN
+    }
+    if flags == MAY_OPEN | MAY_CLOSE {
+        flags |= EMPH_BOTH
+    }
+    flags |= match (end - start) % 3 {
+        0 => EMPH_MOD_0
+        1 => EMPH_MOD_1
+        _ => EMPH_MOD_2
+    }
+    add_mark(mut c, ch, start, end, flags)
+    // For splitting it.
+    for i in start + 1..end {
+        add_mark(mut c, 'D', i, i, 0)
+    }
+    end
+}
+
+// ---------------------------------------------------------------------------
+// Matching marks.
+
+/// Makes a list of pairs of brackets, by their end. So links in links are looked at first.
+priv fn analyze_bracket(mut c: Inline, mark: u64) {
+    let top = c.openers[OPENERS_BRACKET]
+    if (c.marks[mark].flags & MAY_OPEN) != 0 {
+        if top >= 0 {
+            c.marks[top.to_u64()].flags = c.marks[top.to_u64()].flags | HAS_NESTED
+        }
+        push_opener(mut c, OPENERS_BRACKET, mark)
+        return
+    }
+    if top < 0 {
+        return
+    }
+    let opener = top.to_u64()
+    c.openers[OPENERS_BRACKET] = c.marks[opener].next
+    c.marks[opener].next = mark.to_i32()
+    c.marks[mark].prev = top
+    // The next pair is stored as `prev`.
+    if c.last_link >= 0 {
+        c.marks[c.last_link.to_u64()].prev = top
+    } else {
+        c.first_link = top
+    }
+    c.last_link = top
+    c.marks[opener].prev = -1
+}
+
+/// Whether two pairs of brackets are `[[` and `]]`. If so, resolves the wiki link.
+priv fn resolve_wiki_link(text: [u8], opener: u64, closer: u64, outer: u64, mut c: Inline) -> bool {
+    let a = c.marks[opener]
+    let b = c.marks[closer]
+    let x = c.marks[outer]
+    let y = c.marks[x.next.to_u64()]
+    if a.end - a.start != 1 || x.char != '[' || x.start + 1 != a.start || x.end - x.start != 1 || y.char != ']' || y.start != b.start + 1 || y.end - y.start != 1 {
+        return false
+    }
+    // Look for the `|` before the label.
+    let delimiter: Option<u64> = .None
+    let k = opener + 1
+    while k < closer {
+        let m = c.marks[k]
+        if m.char == '|' {
+            delimiter = .Some(k)
+            break
+        }
+        if m.char != 'D' {
+            if m.start > a.end + 100 {
+                break
+            }
+            if (m.flags & OPENS) != 0 {
+                k = m.next.to_u64()
+            }
+        }
+        k += 1
+    }
+    let dest_end = if delimiter is .Some(d) { c.marks[d].start } else { b.start }
+    if dest_end == a.end || dest_end.wrapping_sub(a.end) > 100 {
+        return false
+    }
+    for i in a.end..dest_end {
+        if is_newline(at(text, i)) {
+            return false
+        }
+    }
+    pop_openers(mut c, opener)
+    if delimiter is .Some(d) {
+        if c.marks[d].end < b.start {
+            c.marks[d].flags = c.marks[d].flags | RESOLVED
+            c.marks[opener].end = c.marks[d].start
+        } else {
+            // The label is empty.
+            disable_marks(mut c, opener + 1, closer)
+            c.marks[closer].start = c.marks[d].start
+        }
+    }
+    c.marks[opener].start = x.start
+    c.marks[closer].end = y.end
+    resolve(mut c, opener, closer)
+    if delimiter is .Some(d) {
+        analyze_contents(text, d + 1, closer, mut c)
+    }
+    true
+}
+
+/// Finds out which pairs of brackets are links.
+priv fn resolve_links(f: Callbacks, text: [u8], lines: [Line], mut c: Inline, mut r: References) needs { Out } {
+    let link_start: u64 = 0
+    let link_end: u64 = 0
+    let image_start: u64 = 0
+    let image_end: u64 = 0
+    let index = c.first_link
+    while index >= 0 {
+        let opener = index.to_u64()
+        let closer = c.marks[opener].next.to_u64()
+        let a = c.marks[opener]
+        let b = c.marks[closer]
+        let next = a.prev
+        // Links can't be in links, but they can be in images.
+        if (a.start < link_start && b.end < link_end) || (a.start < image_start && b.end < image_end) || (a.start < link_end && a.char == '[') {
+            index = next
+            continue
+        }
+        if (c.flags & FLAG_WIKI_LINKS) != 0 && next >= 0 {
+            let outer = next.to_u64()
+            let after = c.marks[outer].prev
+            if resolve_wiki_link(text, opener, closer, outer, mut c) {
+                link_start = c.marks[opener].start
+                link_end = c.marks[closer].end
+                index = after
+                continue
+            }
+        }
+
+        let target: Option<Target> = .None
+        let is_simple = (a.flags & HAS_NESTED) == 0
+        if next >= 0 && c.marks[next.to_u64()].start == b.end {
+            // Two pairs like `[text][label]`, or `[label][]`.
+            let x = c.marks[next.to_u64()]
+            let y = c.marks[x.next.to_u64()]
+            if y.start > b.end + 1 {
+                if (x.flags & HAS_NESTED) == 0 {
+                    target = link_reference(f, text, lines, x.start, y.end, mut r)
+                }
+            } else if is_simple {
+                target = link_reference(f, text, lines, a.start, b.end, mut r)
+            }
+            if target.is_some() {
+                c.marks[closer].end = y.end
+                next = x.prev
+            }
+        } else {
+            if at(text, b.end) == '(' {
+                let end: u64 = 0
+                target = inline_target(text, lines, b.end, mut end, mut c.strings)
+                if target.is_some() {
+                    // Something that is resolved already, like code, can't be only partly in it.
+                    let k = closer + 1
+                    while k < c.marks.len() && c.marks[k].start < end {
+                        let m = c.marks[k]
+                        if (m.flags & (OPENS | RESOLVED)) == OPENS | RESOLVED {
+                            if c.marks[m.next.to_u64()].start >= end {
+                                target = .None
+                                break
+                            }
+                            k = m.next.to_u64()
+                        }
+                        k += 1
+                    }
+                    if target.is_some() {
+                        c.marks[closer].end = end
+                        disable_marks(mut c, closer + 1, k)
+                    }
+                }
+            }
+            if target.is_none() && is_simple {
+                target = link_reference(f, text, lines, a.start, b.end, mut r)
+            }
+        }
+
+        if target is .Some(t) {
+            c.marks[opener].flags = c.marks[opener].flags | OPENS | RESOLVED
+            c.marks[closer].flags = c.marks[closer].flags | CLOSES | RESOLVED
+            // The two dummies have what the link has.
+            c.marks[opener + 1].start = t.dest_start
+            c.marks[opener + 1].end = t.dest_end
+            c.marks[opener + 2].start = t.title.start
+            c.marks[opener + 2].end = t.title.size
+            c.marks[opener + 2].prev = match t.title.storage {
+                .Document => 0
+                .References => 1
+                .Inline => 2
+            }
+            if a.char == '[' {
+                link_start = a.start
+                link_end = c.marks[closer].end
+            } else {
+                image_start = a.start
+                image_end = c.marks[closer].end
+            }
+            analyze_contents(text, opener + 1, closer, mut c)
+            if (c.flags & FLAG_AUTOLINKS) != 0 {
+                drop_nested_autolink(mut c, opener, closer)
+            }
+        }
+        index = next
+    }
+}
+
+/// When all of the text of a link is an autolink, only the outer one counts.
+priv fn drop_nested_autolink(mut c: Inline, opener: u64, closer: u64) {
+    let first = opener + 1
+    while c.marks[first].char == 'D' && first < closer {
+        first += 1
+    }
+    let last = closer - 1
+    // C has the first one here as well.
+    while c.marks[first].char == 'D' && last > opener {
+        last -= 1
+    }
+    let m = c.marks[first]
+    if (m.flags & RESOLVED) != 0 && m.start == c.marks[opener].end && is_any(m.char, b"@:.") && m.next == last.to_i32() && c.marks[last].end == c.marks[closer].start {
+        disable_marks(mut c, first, first + 1)
+        disable_marks(mut c, last, last + 1)
+    }
+}
+
+priv fn analyze_entity(text: [u8], mut c: Inline, mark: u64) {
+    // The `;` has to be the next mark, as an entity has no other ones.
+    if mark + 1 >= c.marks.len() || c.marks[mark + 1].char != ';' {
+        return
+    }
+    let end = c.marks[mark + 1].end
+    if entity(text, c.marks[mark].start, end).is_some() {
+        resolve(mut c, mark, mark + 1)
+        c.marks[mark].end = end
+    }
+}
+
+priv fn analyze_cell(mut c: Inline, mark: u64) {
+    c.marks[mark].flags = c.marks[mark].flags | RESOLVED
+    c.marks[mark].next = -1
+    if c.first_cell < 0 {
+        c.first_cell = mark.to_i32()
+    } else {
+        c.marks[c.last_cell.to_u64()].next = mark.to_i32()
+    }
+    c.last_cell = mark.to_i32()
+    c.cells_num += 1
+}
+
+/// The list of openers for emphasis.
+priv fn emphasis_list(char: u8, flags: u32) -> u64 {
+    let list: u64 = if char == '*' { 0 } else { OPENERS_UNDERSCORE }
+    if (flags & EMPH_BOTH) != 0 {
+        list += 3
+    }
+    list + (match flags & EMPH_MOD {
+        EMPH_MOD_0 => 0
+        EMPH_MOD_1 => 1
+        _ => 2
+    })
+}
+
+/// Takes `n` characters from the end of a mark, for another one. Returns that one.
+priv fn split_emphasis(mut c: Inline, mark: u64, n: u64) -> u64 {
+    let m = c.marks[mark]
+    let split = mark + (m.end - m.start - n)
+    c.marks[split] = m
+    c.marks[mark].end = m.end - n
+    c.marks[split].start = m.end - n
+    split
+}
+
+priv fn analyze_emphasis(mut c: Inline, mark: u64) {
+    let m = c.marks[mark]
+    if (m.flags & MAY_CLOSE) != 0 {
+        // "The rule of 3": when one of them can be both, the lengths can't add up to a multiple of 3,
+        // unless both are one.
+        let mod = m.flags & EMPH_MOD
+        let both = (m.flags & EMPH_BOTH) != 0
+        let opener: Option<u64> = .None
+        let opener_end: u64 = 0
+        for k in 0..6 {
+            let other = match k % 3 {
+                0 => EMPH_MOD_0
+                1 => EMPH_MOD_1
+                _ => EMPH_MOD_2
+            }
+            let other_both = k < 3
+            let is_limited = other_both || both
+            if is_limited && ((other == EMPH_MOD_1 && mod == EMPH_MOD_2) || (other == EMPH_MOD_2 && mod == EMPH_MOD_1)) {
+                continue
+            }
+            let top = c.openers[emphasis_list(m.char, other | (if other_both { EMPH_BOTH } else { 0 }))]
+            if top >= 0 && (opener.is_none() || c.marks[top.to_u64()].end > opener_end) {
+                opener = .Some(top.to_u64())
+                opener_end = c.marks[top.to_u64()].end
+            }
+        }
+        if opener is .Some(found) {
+            let start = found
+            let a = c.marks[found]
+            let opener_size = a.end - a.start
+            let closer_size = m.end - m.start
+            if opener_size > closer_size {
+                start = split_emphasis(mut c, found, closer_size)
+                push_opener(mut c, emphasis_list(a.char, a.flags), start)
+            } else if opener_size < closer_size {
+                let _ = split_emphasis(mut c, mark, closer_size - opener_size)
+            }
+            pop_openers(mut c, start)
+            resolve(mut c, start, mark)
+            return
+        }
+    }
+    if (m.flags & MAY_OPEN) != 0 {
+        push_opener(mut c, emphasis_list(m.char, m.flags), mark)
+    }
+}
+
+priv fn analyze_tilde(mut c: Inline, mark: u64) {
+    let m = c.marks[mark]
+    let list = if m.end - m.start == 1 { OPENERS_TILDE_1 } else { OPENERS_TILDE_2 }
+    let top = c.openers[list]
+    if (m.flags & MAY_CLOSE) != 0 && top >= 0 {
+        pop_openers(mut c, top.to_u64())
+        resolve(mut c, top.to_u64(), mark)
+    } else if (m.flags & MAY_OPEN) != 0 {
+        push_opener(mut c, list, mark)
+    }
+}
+
+priv fn analyze_dollar(mut c: Inline, mark: u64) {
+    let m = c.marks[mark]
+    let top = c.openers[OPENERS_DOLLAR]
+    if (m.flags & MAY_CLOSE) != 0 && top >= 0 {
+        let opener = top.to_u64()
+        if c.marks[opener].end - c.marks[opener].start == m.end - m.start {
+            // Nothing in an equation is a mark.
+            pop_openers(mut c, opener)
+            disable_marks(mut c, opener + 1, mark)
+            resolve(mut c, opener, mark)
+            c.openers[OPENERS_DOLLAR] = -1
+            return
+        }
+    }
+    if (m.flags & MAY_OPEN) != 0 {
+        push_opener(mut c, OPENERS_DOLLAR, mark)
+    }
+}
+
+/// Finds a resolved mark at `i`, from `cursor` to the left.
+priv fn resolved_left(c: Inline, i: u64, mut cursor: i64) -> Option<u64> {
+    while cursor >= 0 {
+        let m = c.marks[cursor.to_u64()]
+        if m.char != 'D' && m.start <= i {
+            if i < m.end && (m.flags & RESOLVED) != 0 {
+                return .Some(cursor.to_u64())
+            }
+            if m.end <= i {
+                break
+            }
+        }
+        cursor -= 1
+    }
+    .None
+}
+
+/// Finds a resolved mark at `i`, from `cursor` to the right.
+priv fn resolved_right(c: Inline, i: u64, mut cursor: u64) -> Option<u64> {
+    while cursor < c.marks.len() {
+        let m = c.marks[cursor]
+        if m.char != 'D' && m.end > i {
+            if m.start <= i && (m.flags & RESOLVED) != 0 {
+                return .Some(cursor)
+            }
+            if m.start > i {
+                break
+            }
+        }
+        cursor += 1
+    }
+    .None
+}
+
+/// A part of an address: the domain, path, query or fragment.
+@derive(Copy)
+priv struct UrlPart {
+    /// Starts it. Zero when it starts without one.
+    start: u8
+    /// Between its components.
+    delimiter: u8
+    inside: [u8]
+    anywhere: [u8]
+    min_components: i32
+    optional_end: u8
+}
+
+/// Finds out how long an address without brackets is.
+priv fn analyze_autolink(text: [u8], mut c: Inline, mark: u64) {
+    let parts = [
+        UrlPart { start: 0, delimiter: '.', inside: b".-_", anywhere: b"", min_components: 2, optional_end: 0 },
+        UrlPart { start: '/', delimiter: '/', inside: b"/._", anywhere: b"+-", min_components: 0, optional_end: '/' },
+        UrlPart { start: '?', delimiter: '&', inside: b"&.-+_=()", anywhere: b"", min_components: 1, optional_end: 0 },
+        UrlPart { start: '#', delimiter: 0, inside: b".-+_", anywhere: b"", min_components: 1, optional_end: 0 }
+    ]
+    let m = c.marks[mark]
+    let line_start = c.marks[mark + 1].start
+    let line_end = c.marks[mark + 1].end
+    let start = m.start
+    let end = m.end
+    let left_cursor = mark.to_i64()
+    let right_cursor = mark
+
+    // The user name of a mail address is before the mark.
+    if m.char == '@' {
+        while start > line_start {
+            let ok = is_alnum(at(text, start - 1))
+            if !ok && start >= line_start + 2 && is_alnum(at(text, start - 2)) && is_any(at(text, start - 1), b".-_+") {
+                ok = resolved_left(c, start - 1, mut left_cursor).is_none() && is_alnum(at(text, start))
+            }
+            if !ok {
+                break
+            }
+            start -= 1
+        }
+        if start == m.start {
+            return
+        }
+    }
+
+    // White-space, some punctuation or the start of a span has to be before it.
+    if start != line_start && !is_space_before(text, start) && !is_any(at(text, start - 1), b"({[") {
+        if !is_any(at(text, start - 1), b"*_~") {
+            return
+        }
+        let left = resolved_left(c, start - 1, mut left_cursor) ?? return
+        if (c.marks[left].flags & OPENS) == 0 {
+            return
+        }
+    }
+
+    for k in 0..4 {
+        let components: i32 = 0
+        let open_brackets: i32 = 0
+        let component_len: i32 = 0
+        let first = parts[k].start
+        let delimiter = parts[k].delimiter
+        let inside = parts[k].inside
+        let anywhere = parts[k].anywhere
+        if first != 0 {
+            if end >= line_end || at(text, end) != first {
+                continue
+            }
+            if parts[k].min_components > 0 && (end + 1 >= line_end || !is_alnum(at(text, end + 1))) {
+                continue
+            }
+            end += 1
+        }
+        while end < line_end {
+            let ch = at(text, end)
+            let next = if end + 1 < line_end { at(text, end + 1) } else { 0 }
+            if is_alnum(ch) || is_any(ch, anywhere) {
+                if components == 0 {
+                    components = 1
+                }
+                component_len += 1
+            } else if component_len > 0 && ch == delimiter && end + 1 < line_end && (is_alnum(next) || is_any(next, anywhere)) {
+                components += 1
+                component_len = 0
+            } else {
+                if !is_any(ch, inside) || resolved_right(c, end, mut right_cursor).is_some() {
+                    break
+                }
+                let before = if end > line_start { at(text, end - 1) } else { 0 }
+                if !((is_alnum(before) || before == ')' || ch == '(') && (is_alnum(next) || next == '(' || ch == ')')) {
+                    break
+                }
+                if ch == '(' {
+                    open_brackets += 1
+                } else if ch == ')' {
+                    if open_brackets <= 0 {
+                        break
+                    }
+                    open_brackets -= 1
+                }
+                component_len += 1
+            }
+            end += 1
+        }
+        if end < line_end && parts[k].optional_end != 0 && at(text, end) == parts[k].optional_end {
+            end += 1
+        }
+        if components < parts[k].min_components || open_brackets != 0 {
+            return
+        }
+        if m.char == '@' {
+            break
+        }
+    }
+
+    // White-space, some punctuation or the end of a span has to be after it.
+    if end != line_end && !is_space_at(text, end) && !is_any(at(text, end), b")}].!?,;") {
+        let right = resolved_right(c, end, mut right_cursor) ?? return
+        if (c.marks[right].flags & CLOSES) == 0 {
+            return
+        }
+    }
+    c.marks[mark].start = start
+    c.marks[mark].end = start
+    c.marks[mark + 1].start = end
+    c.marks[mark + 1].end = end
+    c.marks[mark + 1].char = m.char
+    resolve(mut c, mark, mark + 1)
+}
+
+/// Looks at the marks of some characters, except in spans that are resolved. With `enter_emphasis`
+/// also in emphasis.
+priv fn analyze_marks(text: [u8], first: u64, end: u64, chars: [u8], enter_emphasis: bool, mut c: Inline) {
+    let i = first
+    let last_end: u64 = 0
+    while i < end {
+        let m = c.marks[i]
+        if (m.flags & RESOLVED) != 0 {
+            if (m.flags & OPENS) != 0 && !(enter_emphasis && is_any(m.char, b"*_~")) {
+                i = m.next.to_u64()
+            }
+            i += 1
+            continue
+        }
+        if !is_any(m.char, chars) || m.start < last_end {
+            i += 1
+            continue
+        }
+        match m.char {
+            '[' | '!' | ']' => analyze_bracket(mut c, i)
+            '&' => analyze_entity(text, mut c, i)
+            '|' => analyze_cell(mut c, i)
+            '_' | '*' => analyze_emphasis(mut c, i)
+            '~' => analyze_tilde(mut c, i)
+            '$' => analyze_dollar(mut c, i)
+            _ => analyze_autolink(text, mut c, i)
+        }
+        let done = c.marks[i]
+        if (done.flags & RESOLVED) != 0 {
+            last_end = if (done.flags & OPENS) != 0 { c.marks[done.next.to_u64()].end } else { done.end }
+        }
+        i += 1
+    }
+}
+
+/// Looks at everything that can be in a link.
+priv fn analyze_contents(text: [u8], first: u64, end: u64, mut c: Inline) {
+    analyze_marks(text, first, end, b"&", false, mut c)
+    analyze_marks(text, first, end, b"*_~$", false, mut c)
+    if (c.flags & FLAG_AUTOLINKS) != 0 {
+        analyze_marks(text, first, end, b"@:.", true, mut c)
+    }
+    c.openers = [-1; 16]
+}
+
+priv fn analyze_inlines(f: Callbacks, text: [u8], lines: [Line], in_table: bool, mut c: Inline, mut r: References) needs { Out } {
+    c.marks.clear()
+    collect_marks(text, lines, in_table, mut c)
+    analyze_marks(text, 0, c.marks.len(), b"[]!", false, mut c)
+    resolve_links(f, text, lines, mut c, mut r)
+    c.openers[OPENERS_BRACKET] = -1
+    c.first_link = -1
+    c.last_link = -1
+    if in_table {
+        c.cells_num = 0
+        analyze_marks(text, 0, c.marks.len(), b"|", false, mut c)
+    } else {
+        analyze_contents(text, 0, c.marks.len(), mut c)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Output.
+
+@cold
+priv fn aborted(f: Callbacks, message: [u8], code: i32) needs { Out } fails { Aborted } {
+    Out.log(f.log, f.ctx, message)
+    fail Aborted { code }
+}
+
+priv fn put_block(f: Callbacks, enter: bool, type: i32, detail: Detail) needs { Out } fails { Aborted } {
+    let code = Out.block(f.block, f.ctx, enter, type, detail)
+    if code != 0 {
+        aborted(f, if enter { b"Aborted from enter_block() callback." } else { b"Aborted from leave_block() callback." }, code)?
+    }
+}
+
+priv fn span_result(f: Callbacks, enter: bool, code: i32) needs { Out } fails { Aborted } {
+    if code != 0 {
+        aborted(f, if enter { b"Aborted from enter_span() callback." } else { b"Aborted from leave_span() callback." }, code)?
+    }
+}
+
+priv fn put_span(f: Callbacks, enter: bool, type: i32) needs { Out } fails { Aborted } {
+    span_result(f, enter, Out.span(f.span, f.ctx, enter, type))?
+}
+
+priv fn put_text(f: Callbacks, type: i32, text: [u8]) needs { Out } fails { Aborted } {
+    if text.len() == 0 {
+        return
+    }
+    let code = Out.text(f.text, f.ctx, type, text)
+    if code != 0 {
+        aborted(f, b"Aborted from text() callback.", code)?
+    }
+}
+
+/// Text that can have zeros, which are sent on their own. Like in C, the text after a zero still
+/// starts with it.
+priv fn put_text_with_zeros(f: Callbacks, type: i32, text: [u8]) needs { Out } fails { Aborted } {
+    let start: u64 = 0
+    for i in 0..text.len() {
+        if text[i] == 0 {
+            put_text(f, type, text[start..i])?
+            put_text(f, TEXT_NULL, b"\x00")?
+            start = i
+        }
+    }
+    put_text(f, type, text[start..])?
+}
+
+priv fn attribute_types(a: Attribute) -> [i32] from { a } { if a.is_plain { a.plain_types[..] } else { a.types.view_of() } }
+
+priv fn attribute_offsets(a: Attribute) -> [u32] from { a } { if a.is_plain { a.plain_offsets[..] } else { a.offsets.view_of() } }
+
+priv fn attribute_text(a: Attribute, raw: [u8]) -> [u8] from { a, raw } { if a.is_plain { raw } else { a.text.view_of() } }
+
+priv fn put_link(f: Callbacks, enter: bool, type: i32, dest: [u8], is_autolink: bool, title: [u8]) needs { Out } fails { Aborted } {
+    let d = attribute(dest, !is_autolink)
+    let t = attribute(title, true)
+    let code = Out.link(
+        f.link,
+        f.ctx,
+        enter,
+        type,
+        is_autolink,
+        attribute_text(d, dest),
+        attribute_types(d),
+        attribute_offsets(d),
+        attribute_text(t, title),
+        attribute_types(t),
+        attribute_offsets(t)
+    )
+    span_result(f, enter, code)?
+}
+
+priv fn put_wiki_link(f: Callbacks, enter: bool, target: [u8]) needs { Out } fails { Aborted } {
+    let t = attribute(target, true)
+    let code = Out.wiki_link(f.wiki_link, f.ctx, enter, attribute_text(t, target), attribute_types(t), attribute_offsets(t))
+    span_result(f, enter, code)?
+}
+
+/// Sends the text and spans of a block.
+priv fn put_inlines(f: Callbacks, text: [u8], lines: [Line], mut c: Inline, r: References) needs { Out } fails { Aborted } {
+    let k: u64 = 0
+    let i = lines[0].start
+    let end = lines[lines.len() - 1].end
+    let hard_break = false
+    let type = TEXT_NORMAL
+    // There is always a resolved mark: the last one, which is never reached.
+    let mark: u64 = 0
+    while (c.marks[mark].flags & RESOLVED) == 0 {
+        mark += 1
+    }
+    while true {
+        let m = c.marks[mark]
+        let stop = std.num.min(lines[k].end, m.start)
+        if stop > i {
+            put_text(f, type, text[i..stop])?
+            i = stop
+        }
+        if i >= m.start {
+            let opens = (m.flags & OPENS) != 0
+            match m.char {
+                '\\' => {
+                    if is_newline(at(text, m.start + 1)) {
+                        hard_break = true
+                    } else {
+                        put_text(f, type, text[m.start + 1..m.start + 2])?
+                    }
+                }
+                ' ' => put_text(f, type, b" ")?
+                '`' => {
+                    put_span(f, opens, SPAN_CODE)?
+                    type = if opens { TEXT_CODE } else { TEXT_NORMAL }
+                }
+                '_' | '*' => put_emphasis(f, m.char == '_' && (c.flags & FLAG_UNDERLINE) != 0, opens, m.end - i)?
+                '~' => put_span(f, opens, SPAN_DEL)?
+                '$' => {
+                    put_span(f, opens, if (m.end - i) % 2 == 1 { SPAN_LATEX } else { SPAN_LATEX_DISPLAY })?
+                    type = if opens { TEXT_LATEX } else { TEXT_NORMAL }
+                }
+                '[' | '!' | ']' => {
+                    put_bracket(f, text, c, mark, r)?
+                    if m.char == ']' {
+                        while m.end > lines[k].end {
+                            k += 1
+                        }
+                    }
+                }
+                '<' | '>' | '@' | ':' | '.' => {
+                    if (m.char == '<' || m.char == '>') && (m.flags & AUTOLINK) == 0 {
+                        type = if opens { TEXT_HTML } else { TEXT_NORMAL }
+                    } else {
+                        put_autolink(f, text, mut c, mark)?
+                    }
+                }
+                '&' => put_text(f, TEXT_ENTITY, text[m.start..m.end])?
+                0 => put_text(f, TEXT_NULL, b"\x00")?
+                127 => return
+                _ => {}
+            }
+            i = m.end
+            mark += 1
+            while (c.marks[mark].flags & RESOLVED) == 0 || c.marks[mark].start < i {
+                mark += 1
+            }
+        }
+        if i < lines[k].end {
+            continue
+        }
+        // The end of the line.
+        if i >= end {
+            break
+        }
+        if type == TEXT_CODE || type == TEXT_LATEX {
+            let next = skip_blank(text, i)
+            put_text(f, type, text[i..next])?
+            i = next
+            // The newline is a space, unless it is the one that is dropped at the end.
+            if i == lines[k].end {
+                put_text(f, type, b" ")?
+            }
+        } else if type == TEXT_HTML {
+            let next = i
+            while next < end && is_blank(at(text, next)) {
+                next += 1
+            }
+            put_text(f, TEXT_HTML, text[i..next])?
+            put_text(f, TEXT_HTML, b"\n")?
+        } else {
+            let is_hard = hard_break || (c.flags & FLAG_HARD_BREAKS) != 0
+            if !is_hard {
+                i = skip_blank(text, i)
+                is_hard = i >= lines[k].end + 2 && at(text, i - 2) == ' ' && at(text, i - 1) == ' ' && is_newline(at(text, i))
+            }
+            put_text(f, if is_hard { TEXT_BR } else { TEXT_SOFT_BR }, b"\n")?
+        }
+        k += 1
+        i = std.num.max(i, lines[k].start)
+        hard_break = false
+    }
+}
+
+/// Emphasis with `n` characters: pairs of them are strong.
+priv fn put_emphasis(f: Callbacks, is_underline: bool, enter: bool, n: u64) needs { Out } fails { Aborted } {
+    if is_underline {
+        for _ in 0..n {
+            put_span(f, enter, SPAN_U)?
+        }
+        return
+    }
+    if enter && n % 2 == 1 {
+        put_span(f, true, SPAN_EM)?
+    }
+    for _ in 0..n / 2 {
+        put_span(f, enter, SPAN_STRONG)?
+    }
+    if !enter && n % 2 == 1 {
+        put_span(f, false, SPAN_EM)?
+    }
+}
+
+/// The start or end of a link, image or wiki link.
+priv fn put_bracket(f: Callbacks, text: [u8], c: Inline, mark: u64, r: References) needs { Out } fails { Aborted } {
+    let m = c.marks[mark]
+    let enter = m.char != ']'
+    let opener = if enter { mark } else { m.prev.to_u64() }
+    let a = c.marks[opener]
+    let b = c.marks[a.next.to_u64()]
+    if a.char == '[' && b.char == ']' && a.end - a.start >= 2 && b.end - b.start >= 2 {
+        // With a label, the target is a part of the mark.
+        let target = if a.end - a.start > 2 { text[a.start + 2..a.end] } else { text[a.end..b.start] }
+        put_wiki_link(f, enter, target)?
+        return
+    }
+    let type = if a.char == '!' { SPAN_IMG } else { SPAN_A }
+    let dest = text[c.marks[opener + 1].start..c.marks[opener + 1].end]
+    let t = c.marks[opener + 2]
+    if t.prev == 0 {
+        put_link(f, enter, type, dest, false, text[t.start..t.start + t.end])?
+    } else if t.prev == 1 {
+        put_link(f, enter, type, dest, false, r.strings[t.start].view_of())?
+    } else {
+        put_link(f, enter, type, dest, false, c.strings[t.start].view_of())?
+    }
+}
+
+priv fn put_autolink(f: Callbacks, text: [u8], mut c: Inline, mark: u64) needs { Out } fails { Aborted } {
+    let enter = (c.marks[mark].flags & OPENS) != 0
+    let opener = if enter { mark } else { c.marks[mark].prev.to_u64() }
+    let a = c.marks[opener]
+    let closer = a.next.to_u64()
+    // The end only counts when the start was used. That can be missing when it is in another span.
+    if enter {
+        c.marks[closer].flags = c.marks[closer].flags | AUTOLINK_VALID
+    }
+    if (c.marks[closer].flags & AUTOLINK_VALID) == 0 {
+        return
+    }
+    let dest = text[a.end..c.marks[closer].start]
+    if a.char == '@' || a.char == '.' || (a.char == '<' && (a.flags & AUTOLINK_EMAIL) != 0) {
+        let full: Vec<u8> = []
+        full.push_bytes(if a.char == '.' { b"http://" } else { b"mailto:" })
+        full.push_bytes(dest)
+        put_link(f, enter, SPAN_A, full.view_of(), true, b"")?
+    } else {
+        put_link(f, enter, SPAN_A, dest, true, b"")?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Blocks.
+
+/// A block, or the start or end of a container: a list, its items, or a quote.
+@derive(Copy)
+priv struct Block {
+    type: i32
+    flags: u32
+    /// The level of a header, the columns of a table, whether code has a fence, or the character of a
+    /// list or task.
+    data: u32
+    /// Where its lines are.
+    first_line: u64
+    lines_num: u64
+    /// The start of a list, or the offset of the mark of a task.
+    number: u64
+}
+
+const CONTAINER_OPENER: u32 = 0x01
+const CONTAINER_CLOSER: u32 = 0x02
+const CONTAINER: u32 = 0x03
+const LOOSE_LIST: u32 = 0x04
+const SETEXT_HEADER: u32 = 0x08
+
+/// A list item or quote that the current line is in.
+@derive(Copy)
+priv struct Container {
+    /// The character of a list, or `>`.
+    char: u8
+    is_task: bool
+    start: u64
+    mark_indent: u64
+    contents_indent: u64
+    /// The block that starts the list.
+    block: u64
+    task_mark: u64
+}
+
+const NO_CONTAINER: Container = Container { char: 0, is_task: false, start: 0, mark_indent: 0, contents_indent: 0, block: 0, task_mark: 0 }
+
+/// The blocks that were found so far.
+priv struct Document {
+    flags: u32
+    blocks: Vec<Block>
+    lines: Vec<Line>
+    /// Whether the last block can still get lines.
+    has_current: bool
+    containers: Vec<Container>
+    /// How much more indent makes a line code.
+    code_indent: u64
+    /// The length of the fence of the current code.
+    fence_len: u64
+    /// Which condition ends the current HTML. Zero when there is none.
+    html_type: i32
+    /// The last line was blank and in a list. More text makes the list loose.
+    is_loosening: bool
+    /// The last list item starts with two blank lines, so what follows is not in it.
+    has_blank_item: bool
+}
+
+priv fn put_normal_block(f: Callbacks, text: [u8], lines: [Line], mut c: Inline, mut r: References) needs { Out } fails { Aborted } {
+    c.strings.clear()
+    analyze_inlines(f, text, lines, false, mut c, mut r)
+    put_inlines(f, text, lines, mut c, r)?
+}
+
+/// Code or HTML.
+priv fn put_verbatim(f: Callbacks, text: [u8], type: i32, lines: [Line]) needs { Out } fails { Aborted } {
+    let spaces = b"                "
+    for line in lines {
+        let indent = line.indent
+        while indent > spaces.len() {
+            put_text(f, type, spaces)?
+            indent -= spaces.len()
+        }
+        put_text(f, type, spaces[..indent])?
+        put_text_with_zeros(f, type, text[line.start..std.num.max(line.start, line.end)])?
+        put_text(f, type, b"\n")?
+    }
+}
+
+priv fn put_code_block(f: Callbacks, text: [u8], is_fenced: bool, all_lines: [Line]) needs { Out } fails { Aborted } {
+    if !is_fenced {
+        put_block(f, true, BLOCK_CODE, NO_DETAIL)?
+        // Without blank lines at the start and end.
+        let first: u64 = 0
+        let end = all_lines.len()
+        while first < end && all_lines[first].start == all_lines[first].end {
+            first += 1
+        }
+        while end > first && all_lines[end - 1].start == all_lines[end - 1].end {
+            end -= 1
+        }
+        put_verbatim(f, text, TEXT_CODE, all_lines[first..end])?
+        put_block(f, false, BLOCK_CODE, NO_DETAIL)?
+        return
+    }
+    // The first line has the fence, and what is after it.
+    let fence = at(text, all_lines[0].start)
+    let start = skip_char(text, skip_char(text, all_lines[0].start, fence), ' ')
+    let end = all_lines[0].end
+    while end > start && at(text, end - 1) == ' ' {
+        end -= 1
+    }
+    let raw_info = if end > start { text[start..end] } else { b"" }
+    let lang_end: u64 = 0
+    while lang_end < raw_info.len() && !is_space(raw_info[lang_end]) {
+        lang_end += 1
+    }
+    let raw_lang = raw_info[..lang_end]
+    let info = attribute(raw_info, true)
+    let lang = attribute(raw_lang, true)
+    for enter in [true, false] {
+        let code = Out.code_block(
+            f.code_block,
+            f.ctx,
+            enter,
+            fence,
+            attribute_text(info, raw_info),
+            attribute_types(info),
+            attribute_offsets(info),
+            attribute_text(lang, raw_lang),
+            attribute_types(lang),
+            attribute_offsets(lang)
+        )
+        if code != 0 {
+            aborted(f, if enter { b"Aborted from enter_block() callback." } else { b"Aborted from leave_block() callback." }, code)?
+        }
+        if enter {
+            put_verbatim(f, text, TEXT_CODE, all_lines[1..])?
+        }
+    }
+}
+
+priv fn put_cell(f: Callbacks, text: [u8], type: i32, align: u32, start: u64, end: u64, mut c: Inline, mut r: References) needs { Out } fails { Aborted } {
+    let line = Line { start, end, indent: 0 }
+    while line.start < line.end && is_space(at(text, line.start)) {
+        line.start += 1
+    }
+    while line.end > line.start && is_space(at(text, line.end - 1)) {
+        line.end -= 1
+    }
+    let detail = NO_DETAIL
+    detail.number = align
+    put_block(f, true, type, detail)?
+    put_normal_block(f, text, [line], mut c, mut r)?
+    put_block(f, false, type, detail)?
+}
+
+priv fn put_row(f: Callbacks, text: [u8], type: i32, line: Line, aligns: [u32], mut c: Inline, mut r: References) needs { Out } fails { Aborted } {
+    analyze_inlines(f, text, [line], true, mut c, mut r)
+    // The marks are used again for the cells.
+    let starts: Vec<u64> = [line.start]
+    let mark = c.first_cell
+    while mark >= 0 {
+        starts.push(c.marks[mark.to_u64()].end)
+        mark = c.marks[mark.to_u64()].next
+    }
+    starts.push(line.end + 1)
+    c.first_cell = -1
+    c.last_cell = -1
+
+    put_block(f, true, BLOCK_TR, NO_DETAIL)?
+    let column: u64 = 0
+    for k in 0..starts.len() - 1 {
+        if column >= aligns.len() {
+            break
+        }
+        // Without the first and last one, when those have no width.
+        if starts[k] < starts[k + 1] - 1 {
+            put_cell(f, text, type, aligns[column], starts[k], starts[k + 1] - 1, mut c, mut r)?
+            column += 1
+        }
+    }
+    while column < aligns.len() {
+        put_cell(f, text, type, aligns[column], 0, 0, mut c, mut r)?
+        column += 1
+    }
+    put_block(f, false, BLOCK_TR, NO_DETAIL)?
+}
+
+priv fn put_table(f: Callbacks, text: [u8], columns: u64, lines: [Line], mut c: Inline, mut r: References) needs { Out } fails { Aborted } {
+    // The alignment is in the second line, as `:--`, `--:` or `:-:`.
+    let aligns: Vec<u32> = []
+    let i = lines[1].start
+    let end = lines[1].end
+    for _ in 0..columns {
+        while i < text.len() && text[i] != '-' {
+            i += 1
+        }
+        let left = i > lines[1].start && at(text, i - 1) == ':'
+        while i < end && at(text, i) == '-' {
+            i += 1
+        }
+        let right = i < end && at(text, i) == ':'
+        aligns.push(if left && right { 2 } else if left { 1 } else if right { 3 } else { 0 })
+    }
+    put_block(f, true, BLOCK_THEAD, NO_DETAIL)?
+    put_row(f, text, BLOCK_TH, lines[0], aligns.view_of(), mut c, mut r)?
+    put_block(f, false, BLOCK_THEAD, NO_DETAIL)?
+    if lines.len() > 2 {
+        put_block(f, true, BLOCK_TBODY, NO_DETAIL)?
+        for line in lines[2..] {
+            put_row(f, text, BLOCK_TD, line, aligns.view_of(), mut c, mut r)?
+        }
+        put_block(f, false, BLOCK_TBODY, NO_DETAIL)?
+    }
+}
+
+priv fn put_leaf(f: Callbacks, text: [u8], b: Block, lines: [Line], is_tight: bool, mut c: Inline, mut r: References) needs { Out } fails { Aborted } {
+    if b.type == BLOCK_CODE {
+        put_code_block(f, text, b.data != 0, lines)?
+        return
+    }
+    let detail = NO_DETAIL
+    if b.type == BLOCK_H || b.type == BLOCK_TABLE {
+        detail.number = b.data
+    }
+    if b.type == BLOCK_TABLE {
+        detail.rows = (lines.len() - 2).to_u32()
+    }
+    // Paragraphs in tight lists are only text.
+    let is_shown = !is_tight || b.type != BLOCK_P
+    if is_shown {
+        put_block(f, true, b.type, detail)?
+    }
+    if b.type == BLOCK_HTML {
+        put_verbatim(f, text, TEXT_HTML, lines)?
+    } else if b.type == BLOCK_TABLE {
+        put_table(f, text, b.data.to_u64(), lines, mut c, mut r)?
+    } else if b.type != BLOCK_HR {
+        put_normal_block(f, text, lines, mut c, mut r)?
+    }
+    if is_shown {
+        put_block(f, false, b.type, detail)?
+    }
+}
+
+priv fn put_all_blocks(f: Callbacks, text: [u8], d: Document, mut r: References) needs { Out } fails { Aborted } {
+    let c = new_inline(d.flags)
+    // Whether the containers are loose lists. Quotes are.
+    let loose: Vec<bool> = []
+    for b in d.blocks.view_of() {
+        if (b.flags & CONTAINER) == 0 {
+            let is_tight = loose.len() > 0 && !loose[loose.len() - 1]
+            put_leaf(f, text, b, d.lines.view_of()[b.first_line..b.first_line + b.lines_num], is_tight, mut c, mut r)?
+            continue
+        }
+        let is_list = b.type == BLOCK_UL || b.type == BLOCK_OL
+        let is_loose = (b.flags & LOOSE_LIST) != 0
+        let detail = NO_DETAIL
+        if b.type != BLOCK_QUOTE {
+            detail.number = b.number.to_u32()
+            detail.mark = (b.data & 0xff).to_u8()
+            detail.is_tight = !is_loose
+            detail.is_task = b.data != 0
+        }
+        if (b.flags & CONTAINER_CLOSER) != 0 {
+            put_block(f, false, b.type, detail)?
+            if is_list || b.type == BLOCK_QUOTE {
+                loose.truncate(loose.len() - 1)
+            }
+        }
+        if (b.flags & CONTAINER_OPENER) != 0 {
+            put_block(f, true, b.type, detail)?
+            if is_list || b.type == BLOCK_QUOTE {
+                loose.push(is_loose || !is_list)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Grouping lines into blocks.
+
+@derive(Copy, Eq)
+priv enum LineType {
+    Blank
+    Rule
+    AtxHeader
+    SetextUnderline
+    IndentedCode
+    FencedCode
+    Html
+    Text
+    Table
+    TableUnderline
+}
+
+/// What a line is.
+@derive(Copy)
+priv struct LineInfo {
+    type: LineType
+    data: u32
+    /// It never continues the block before it.
+    is_new_block: bool
+    start: u64
+    end: u64
+    indent: u64
+}
+
+const BLANK_LINE: LineInfo = LineInfo { type: .Blank, data: 0, is_new_block: false, start: 0, end: 0, indent: 0 }
+
+/// Takes the reference definitions from the start of the current block. Drops the block when nothing
+/// is left.
+priv fn take_references(text: [u8], mut d: Document, mut r: References) {
+    let b = d.blocks.len() - 1
+    let first = d.blocks[b].first_line
+    let n: u64 = 0
+    while n < d.blocks[b].lines_num {
+        let count = read_reference(text, d.lines.view_of()[first + n..], mut r)
+        if count == 0 {
+            break
+        }
+        n += count
+    }
+    if n == 0 {
+        return
+    }
+    let left = d.blocks[b].lines_num - n
+    for k in 0..left {
+        d.lines[first + k] = d.lines[first + n + k]
+    }
+    d.lines.truncate(first + left)
+    d.blocks[b].lines_num = left
+    if left == 0 {
+        d.blocks.truncate(b)
+        d.has_current = false
+    }
+}
+
+priv fn end_block(text: [u8], mut d: Document, mut r: References) {
+    if !d.has_current {
+        return
+    }
+    let b = d.blocks.len() - 1
+    let is_setext = d.blocks[b].type == BLOCK_H && (d.blocks[b].flags & SETEXT_HEADER) != 0
+    if (d.blocks[b].type == BLOCK_P || is_setext) && at(text, d.lines[d.blocks[b].first_line].start) == '[' {
+        take_references(text, mut d, mut r)
+        if !d.has_current {
+            return
+        }
+    }
+    if is_setext {
+        if d.blocks[b].lines_num == 1 {
+            // Only the underline is left, so that starts a paragraph.
+            d.blocks[b].type = BLOCK_P
+            return
+        }
+        d.blocks[b].lines_num -= 1
+        d.lines.truncate(d.lines.len() - 1)
+    }
+    d.has_current = false
+}
+
+priv fn start_block(mut d: Document, line: LineInfo) {
+    let type = match line.type {
+        .Rule => BLOCK_HR
+        .AtxHeader => BLOCK_H
+        .FencedCode | .IndentedCode => BLOCK_CODE
+        .Html => BLOCK_HTML
+        _ => BLOCK_P
+    }
+    d.blocks.push(Block { type, flags: 0, data: line.data & 0xffff, first_line: d.lines.len(), lines_num: 0, number: 0 })
+    d.has_current = true
+}
+
+priv fn add_line(mut d: Document, line: LineInfo) {
+    d.lines.push(Line { start: line.start, end: line.end, indent: line.indent })
+    d.blocks[d.blocks.len() - 1].lines_num += 1
+}
+
+priv fn add_container(text: [u8], mut d: Document, mut r: References, type: i32, number: u64, data: u8, flags: u32) {
+    end_block(text, mut d, mut r)
+    d.blocks.push(Block { type, flags, data: data.to_u32(), first_line: d.lines.len(), lines_num: 0, number })
+}
+
+priv fn task_char(text: [u8], c: Container) -> u8 { if c.is_task { at(text, c.task_mark) } else { 0 } }
+
+priv fn list_type(char: u8) -> i32 { if char == '.' || char == ')' { BLOCK_OL } else { BLOCK_UL } }
+
+/// Starts the last `count` containers.
+priv fn enter_containers(text: [u8], mut d: Document, mut r: References, count: u64) {
+    for k in d.containers.len() - count..d.containers.len() {
+        let c = d.containers[k]
+        if c.char == '>' {
+            add_container(text, mut d, mut r, BLOCK_QUOTE, 0, 0, CONTAINER_OPENER)
+            continue
+        }
+        end_block(text, mut d, mut r)
+        d.containers[k].block = d.blocks.len()
+        add_container(text, mut d, mut r, list_type(c.char), c.start, c.char, CONTAINER_OPENER)
+        add_container(text, mut d, mut r, BLOCK_LI, c.task_mark, task_char(text, c), CONTAINER_OPENER)
+    }
+}
+
+/// Ends the containers from `keep` on.
+priv fn leave_containers(text: [u8], mut d: Document, mut r: References, keep: u64) {
+    while d.containers.len() > keep {
+        let c = d.containers[d.containers.len() - 1]
+        if c.char == '>' {
+            add_container(text, mut d, mut r, BLOCK_QUOTE, 0, 0, CONTAINER_CLOSER)
+        } else {
+            add_container(text, mut d, mut r, BLOCK_LI, c.task_mark, task_char(text, c), CONTAINER_CLOSER)
+            add_container(text, mut d, mut r, list_type(c.char), 0, c.char, CONTAINER_CLOSER)
+        }
+        d.containers.truncate(d.containers.len() - 1)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What a line is.
+
+/// The end of a line of at least three `-`, `_` or `*`. Otherwise `killer` gets where it stops being
+/// one, so the same is not tried again.
+priv fn rule_line(text: [u8], start: u64, mut killer: u64) -> Option<u64> {
+    let c = at(text, start)
+    let i = start + 1
+    let n: u64 = 1
+    while i < text.len() && (text[i] == c || is_blank(text[i])) {
+        if text[i] == c {
+            n += 1
+        }
+        i += 1
+    }
+    if n < 3 || !is_line_end(text, i) {
+        killer = i
+        return .None
+    }
+    .Some(i)
+}
+
+/// The end of a line of `=` or `-` only.
+priv fn setext_underline(text: [u8], start: u64) -> Option<u64> {
+    let i = skip_blank(text, skip_char(text, start, at(text, start)))
+    if is_line_end(text, i) { .Some(i) } else { .None }
+}
+
+/// The end of the second line of a table, like `|---|:-:|`.
+priv fn table_underline(f: Callbacks, text: [u8], start: u64, mut columns: u32) -> Option<u64> needs { Out } {
+    let i = start
+    let has_pipe = false
+    columns = 0
+    if at(text, i) == '|' {
+        has_pipe = true
+        i = skip_space(text, i + 1)
+    }
+    while true {
+        if at(text, i) == ':' {
+            i += 1
+        }
+        if at(text, i) != '-' {
+            return .None
+        }
+        i = skip_char(text, i, '-')
+        if at(text, i) == ':' {
+            i += 1
+        }
+        columns += 1
+        if columns > COLUMNS_MAX {
+            Out.log(f.log, f.ctx, b"Suppressing table (column_count >128)")
+            return .None
+        }
+        i = skip_space(text, i)
+        let is_delimited = at(text, i) == '|'
+        if is_delimited {
+            has_pipe = true
+            i = skip_space(text, i + 1)
+        }
+        if is_line_end(text, i) {
+            break
+        }
+        if !is_delimited {
+            return .None
+        }
+    }
+    if has_pipe { .Some(i) } else { .None }
+}
+
+/// The end of the line that starts code with a fence. `len` gets the length of the fence.
+priv fn opening_fence(text: [u8], start: u64, mut len: u64) -> Option<u64> {
+    let c = at(text, start)
+    let i = skip_char(text, start, c)
+    if i - start < 3 {
+        return .None
+    }
+    len = i - start
+    while !is_line_end(text, i) {
+        // Otherwise it could be a span of code.
+        if c == '`' && text[i] == '`' {
+            return .None
+        }
+        i += 1
+    }
+    .Some(i)
+}
+
+/// Whether the line ends the code. `end` gets how far it was looked at.
+priv fn closing_fence(text: [u8], c: u8, len: u64, start: u64, mut end: u64) -> bool {
+    let i = skip_char(text, start, c)
+    if i - start < len {
+        end = i
+        return false
+    }
+    i = skip_blank(text, i)
+    end = i
+    is_line_end(text, i)
+}
+
+/// Tags whose content is HTML until they end.
+const RAW_TAGS: [[u8]; 4] = [b"pre", b"script", b"style", b"textarea"]
+
+/// Tags that start a block.
+const BLOCK_TAGS: [[u8]; 62] = [
+    b"address", b"article", b"aside", b"base", b"basefont", b"blockquote", b"body", b"caption", b"center"
+    b"col", b"colgroup", b"dd", b"details", b"dialog", b"dir", b"div", b"dl", b"dt", b"fieldset"
+    b"figcaption", b"figure", b"footer", b"form", b"frame", b"frameset", b"h1", b"h2", b"h3", b"h4", b"h5"
+    b"h6", b"head", b"header", b"hr", b"html", b"iframe", b"legend", b"li", b"link", b"main", b"menu"
+    b"menuitem", b"nav", b"noframes", b"ol", b"optgroup", b"option", b"p", b"param", b"search", b"section"
+    b"summary", b"table", b"tbody", b"td", b"tfoot", b"th", b"thead", b"title", b"tr", b"track", b"ul"
+]
+
+/// Which of the 7 conditions of CommonMark starts a block of HTML at `start`, or zero.
+priv fn html_block_start(text: [u8], start: u64) -> i32 {
+    let i = start + 1
+    for tag in RAW_TAGS {
+        if has_ignore_case(text, i, tag) {
+            return 1
+        }
+    }
+    if i + 3 < text.len() && has(text, i, b"!--") {
+        return 2
+    }
+    if at(text, i) == '?' {
+        return 3
+    }
+    if at(text, i) == '!' {
+        if i + 1 < text.len() && text[i + 1] <= 127 {
+            return 4
+        }
+    }
+    if i + 1 < text.len() && (is_letter(text[i]) || (text[i] == '/' && is_letter(text[i + 1]))) {
+        let name = if text[i] == '/' { i + 1 } else { i }
+        for tag in BLOCK_TAGS {
+            if has_ignore_case(text, name, tag) {
+                let k = name + tag.len()
+                if is_line_end(text, k) || is_blank(text[k]) || text[k] == '>' || (text[k] == '/' && at(text, k + 1) == '>') {
+                    return 6
+                }
+                // Like in C, longer tags are not tried. So `<header>` is not one, because of `head`.
+                break
+            }
+        }
+        i = name
+    }
+    if i + 1 < text.len() {
+        if html_tag(text, [], start, text.len()) is .Some(end) {
+            if is_line_end(text, skip_space(text, end)) {
+                return 7
+            }
+        }
+    }
+    0
+}
+
+/// Whether `word` is in the line. `end` gets the end of it, or of the line.
+priv fn line_has(text: [u8], start: u64, word: [u8], mut end: u64) -> bool {
+    let i = start
+    while i + word.len() < text.len() && !is_newline(text[i]) {
+        if has(text, i, word) {
+            end = i + word.len()
+            return true
+        }
+        i += 1
+    }
+    end = i
+    false
+}
+
+/// Whether the line ends HTML that started with the condition `type`.
+priv fn html_block_end(text: [u8], type: i32, start: u64, mut end: u64) -> bool {
+    match type {
+        1 => {
+            let i = start
+            while i + 1 < text.len() && !is_newline(text[i]) {
+                if text[i] == '<' && text[i + 1] == '/' {
+                    for tag in RAW_TAGS {
+                        if at(text, i + 2 + tag.len()) == '>' && has_ignore_case(text, i + 2, tag) {
+                            end = i + 3 + tag.len()
+                            return true
+                        }
+                    }
+                }
+                i += 1
+            }
+            end = i
+            false
+        }
+        2 => line_has(text, start, b"-->", mut end)
+        3 => line_has(text, start, b"?>", mut end)
+        4 => line_has(text, start, b">", mut end)
+        5 => line_has(text, start, b"]]>", mut end)
+        // A blank line.
+        _ => is_line_end(text, start)
+    }
+}
+
+/// The end of a `>`, or the mark of a list item. `c` gets what it is.
+priv fn container_mark(text: [u8], code_indent: u64, indent: u64, start: u64, mut c: Container) -> Option<u64> {
+    if start >= text.len() || indent >= code_indent {
+        return .None
+    }
+    let ch = text[start]
+    let i = start
+    if ch == '>' {
+        c.char = ch
+        c.is_task = false
+        c.mark_indent = indent
+        c.contents_indent = indent + 1
+        return .Some(i + 1)
+    }
+    if (ch == '-' || ch == '+' || ch == '*') && (is_line_end(text, i + 1) || is_blank(text[i + 1])) {
+        c.char = ch
+        c.is_task = false
+        c.mark_indent = indent
+        c.contents_indent = indent + 1
+        return .Some(i + 1)
+    }
+    c.start = 0
+    while i < start + 9 && is_digit(at(text, i)) {
+        c.start = c.start * 10 + (text[i] - '0').to_u64()
+        i += 1
+    }
+    if i > start && (at(text, i) == '.' || at(text, i) == ')') && (is_line_end(text, i + 1) || is_blank(text[i + 1])) {
+        c.char = text[i]
+        c.is_task = false
+        c.mark_indent = indent
+        c.contents_indent = indent + i - start + 1
+        return .Some(i + 1)
+    }
+    .None
+}
+
+/// Skips blanks and returns how wide they are. Tabs go to multiples of 4 from the start of the line.
+priv fn read_indent(text: [u8], total: u64, mut i: u64) -> u64 {
+    let indent = total
+    while i < text.len() && is_blank(text[i]) {
+        indent = if text[i] == '\t' { (indent + 4) & ~3u64 } else { indent + 1 }
+        i += 1
+    }
+    indent - total
+}
+
+/// Whether the last block is a list item that has just started.
+///
+/// C looks at the last 8 bytes of its buffer, which are a line when the last block has some. So then
+/// it depends on the offset of that line, and this does the same.
+priv fn is_last_item(d: Document) -> bool {
+    if d.has_current || (d.blocks.len() < 2 && d.lines.len() == 0) {
+        return false
+    }
+    let b = d.blocks[d.blocks.len() - 1]
+    if b.lines_num == 0 {
+        return b.type == BLOCK_LI
+    }
+    let line = d.lines[d.lines.len() - 1]
+    let word = if b.type == BLOCK_CODE || b.type == BLOCK_HTML { line.end } else { line.start }
+    (word & 0xff) == BLOCK_LI.to_u64()
+}
+
+/// After the mark of a list item: how much the text has to be indented to be in it.
+priv fn set_contents_indent(text: [u8], code_indent: u64, i: u64, mut c: Container, mut indent: u64) {
+    if is_line_end(text, i) {
+        c.contents_indent += 1
+    } else if indent <= code_indent {
+        c.contents_indent += indent
+        indent = 0
+    } else {
+        // Code starts after the first space.
+        c.contents_indent += 1
+        indent -= 1
+    }
+}
+
+/// Finds out what the line at `start` is, and starts and ends containers. `last` is the line that
+/// started the current block. Returns the start of the next line.
+priv fn analyze_line(f: Callbacks, text: [u8], start: u64, last: LineInfo, mut line: LineInfo, mut d: Document, mut r: References) -> u64 needs { Out } {
+    let pivot = last
+    let i = start
+    let total: u64 = 0
+    // The containers that the line is in: ones it was in before, a new item of a list, and new ones.
+    let parents: u64 = 0
+    let brothers: u64 = 0
+    let children: u64 = 0
+    let c = NO_CONTAINER
+    let was_loosening = d.is_loosening
+    let killer: u64 = 0
+
+    line.indent = read_indent(text, total, mut i)
+    total += line.indent
+    line.start = i
+    line.is_new_block = false
+
+    while parents < d.containers.len() {
+        let char = d.containers[parents].char
+        let contents_indent = d.containers[parents].contents_indent
+        if char == '>' && line.indent < d.code_indent && at(text, i) == '>' {
+            i += 1
+            total += 1
+            line.indent = read_indent(text, total, mut i)
+            total += line.indent
+            // The first space after it belongs to it.
+            if line.indent > 0 {
+                line.indent -= 1
+            }
+            line.start = i
+        } else if char != '>' && line.indent >= contents_indent {
+            line.indent -= contents_indent
+        } else {
+            break
+        }
+        parents += 1
+    }
+    if is_line_end(text, i) {
+        // Blank lines don't need to be indented to be in a list.
+        while parents < d.containers.len() && d.containers[parents].char != '>' {
+            parents += 1
+        }
+    }
+
+    while true {
+        let is_inside = parents == d.containers.len()
+        let is_new = brothers + children > 0
+        if pivot.type is .FencedCode {
+            line.start = i
+            if line.indent < d.code_indent && closing_fence(text, at(text, pivot.start), d.fence_len, i, mut i) {
+                line.type = .Blank
+                d.is_loosening = false
+                break
+            }
+            if is_inside {
+                line.indent = if line.indent > pivot.indent { line.indent - pivot.indent } else { 0 }
+                line.type = .FencedCode
+                break
+            }
+        }
+        if pivot.type is .Html && d.html_type > 0 {
+            if !is_inside {
+                d.html_type = 0
+            } else {
+                let type = d.html_type
+                if html_block_end(text, type, i, mut i) {
+                    d.html_type = 0
+                    if type >= 6 {
+                        line.type = .Blank
+                        line.indent = 0
+                        break
+                    }
+                }
+                line.type = .Html
+                break
+            }
+        }
+        let in_list = parents > 0 && d.containers[parents - 1].char != '>' && !is_new
+        if is_line_end(text, i) {
+            if pivot.type is .IndentedCode && is_inside {
+                line.type = .IndentedCode
+                line.indent = if line.indent > d.code_indent { line.indent - d.code_indent } else { 0 }
+                d.is_loosening = false
+            } else {
+                line.type = .Blank
+                d.is_loosening = in_list
+                if in_list && is_last_item(d) {
+                    d.has_blank_item = true
+                }
+            }
+            break
+        }
+        if d.has_blank_item {
+            if in_list && is_inside && is_last_item(d) {
+                parents -= 1
+                line.indent = total
+                if parents > 0 {
+                    line.indent -= std.num.min(line.indent, d.containers[parents - 1].contents_indent)
+                }
+                is_inside = false
+            }
+            d.has_blank_item = false
+        }
+        d.is_loosening = false
+
+        let ch = text[i]
+        let is_code = line.indent >= d.code_indent
+        let after_text = pivot.type is .Text
+        if !is_code && after_text && (ch == '=' || ch == '-') && is_inside {
+            if setext_underline(text, i) is .Some(end) {
+                line.data = if ch == '=' { 1 } else { 2 }
+                line.type = .SetextUnderline
+                i = end
+                break
+            }
+        }
+        if !is_code && i >= killer && (ch == '-' || ch == '_' || ch == '*') {
+            if rule_line(text, i, mut killer) is .Some(end) {
+                line.type = .Rule
+                i = end
+                break
+            }
+        }
+
+        // Another item of the same list.
+        if !is_inside && !is_new {
+            if container_mark(text, d.code_indent, line.indent, i, mut c) is .Some(end) {
+                let p = d.containers[parents]
+                if c.char != '>' && c.char == p.char && c.mark_indent <= p.contents_indent {
+                    pivot = BLANK_LINE
+                    i = end
+                    total += c.contents_indent - c.mark_indent
+                    line.indent = read_indent(text, total, mut i)
+                    total += line.indent
+                    line.start = i
+                    set_contents_indent(text, d.code_indent, i, mut c, mut line.indent)
+                    d.containers[parents].mark_indent = c.mark_indent
+                    d.containers[parents].contents_indent = c.contents_indent
+                    brothers += 1
+                    continue
+                }
+            }
+        }
+
+        // Code can't interrupt a paragraph.
+        if is_code && !after_text {
+            line.type = .IndentedCode
+            line.indent -= d.code_indent
+            line.data = 0
+            break
+        }
+
+        // A new list or quote.
+        if !is_code {
+            if container_mark(text, d.code_indent, line.indent, i, mut c) is .Some(end) {
+                i = end
+                // Only some of them can interrupt a paragraph: not ones without text, and lists with
+                // numbers have to start with one.
+                let is_text = after_text && is_inside && ((is_line_end(text, i) && c.char != '>') || ((c.char == '.' || c.char == ')') && c.start != 1))
+                if !is_text {
+                    total += c.contents_indent - c.mark_indent
+                    line.indent = read_indent(text, total, mut i)
+                    total += line.indent
+                    line.start = i
+                    line.data = c.char.to_u32()
+                    set_contents_indent(text, d.code_indent, i, mut c, mut line.indent)
+                    if !is_new {
+                        pivot = BLANK_LINE
+                    }
+                    if children == 0 {
+                        leave_containers(text, mut d, mut r, parents + brothers)
+                    }
+                    children += 1
+                    d.containers.push(c)
+                    continue
+                }
+                if i >= text.len() {
+                    // Nothing else fits, so this is text.
+                    line.type = .Text
+                    break
+                }
+                ch = text[i]
+            }
+        }
+
+        if pivot.type is .Table && is_inside {
+            line.type = .Table
+            break
+        }
+        if !is_code && ch == '#' {
+            let k = i
+            while at(text, k) == '#' && k - i < 7 {
+                k += 1
+            }
+            let level = k - i
+            if level <= 6 && ((d.flags & FLAG_PERMISSIVE_HEADERS) != 0 || is_line_end(text, k) || is_blank(text[k])) {
+                i = skip_blank(text, k)
+                line.start = i
+                line.type = .AtxHeader
+                line.data = level.to_u32()
+                break
+            }
+        }
+        if !is_code && (ch == '`' || ch == '~') {
+            if opening_fence(text, i, mut d.fence_len) is .Some(end) {
+                i = end
+                line.type = .FencedCode
+                line.data = 1
+                line.is_new_block = true
+                break
+            }
+        }
+        if ch == '<' && (d.flags & FLAG_NO_HTML_BLOCKS) == 0 {
+            d.html_type = html_block_start(text, i)
+            if d.html_type == 7 && pivot.type is .Text {
+                // This one can't interrupt a paragraph.
+                d.html_type = 0
+            }
+            if d.html_type > 0 {
+                if html_block_end(text, d.html_type, i, mut i) {
+                    d.html_type = 0
+                }
+                line.is_new_block = true
+                line.type = .Html
+                break
+            }
+        }
+        if (d.flags & FLAG_TABLES) != 0 && pivot.type is .Text && (ch == '|' || ch == '-' || ch == ':') && parents == d.containers.len() && d.has_current && d.blocks[d.blocks.len() - 1].lines_num == 1 {
+            let columns: u32 = 0
+            if table_underline(f, text, i, mut columns) is .Some(end) {
+                i = end
+                line.data = columns
+                line.type = .TableUnderline
+                break
+            }
+        }
+
+        line.type = .Text
+        if pivot.type is .Text && brothers + children == 0 {
+            // A paragraph continues without the marks of its containers.
+            parents = d.containers.len()
+        }
+        if (d.flags & FLAG_TASK_LISTS) != 0 && brothers + children > 0 && d.containers[d.containers.len() - 1].char != '>' {
+            let k = i
+            while k < i + 3 && is_blank(at(text, k)) {
+                k += 1
+            }
+            if k + 2 < text.len() && text[k] == '[' && is_any(text[k + 1], b"xX ") && text[k + 2] == ']' && (k + 3 == text.len() || is_blank(text[k + 3]) || is_newline(text[k + 3])) {
+                if children > 0 {
+                    d.containers[d.containers.len() - 1].is_task = true
+                    d.containers[d.containers.len() - 1].task_mark = k + 1
+                } else {
+                    c.is_task = true
+                    c.task_mark = k + 1
+                }
+                i = skip_space(text, k + 3)
+                line.start = i
+            }
+        }
+        break
+    }
+
+    i += line_len(text[i..])
+    line.end = i
+    if line.type is .AtxHeader {
+        // Drop the `#` at the end.
+        let k = line.end
+        while k > line.start && is_blank(text[k - 1]) {
+            k -= 1
+        }
+        while k > line.start && text[k - 1] == '#' {
+            k -= 1
+        }
+        if k == line.start || is_blank(text[k - 1]) || (d.flags & FLAG_PERMISSIVE_HEADERS) != 0 {
+            line.end = k
+        }
+    }
+    if !(line.type is .IndentedCode || line.type is .FencedCode || line.type is .Html) {
+        while line.end > line.start && is_blank(text[line.end - 1]) {
+            line.end -= 1
+        }
+    }
+    if at(text, i) == '\r' {
+        i += 1
+    }
+    if at(text, i) == '\n' {
+        i += 1
+    }
+
+    if was_loosening && !(line.type is .Blank) && parents + brothers > 0 {
+        let p = d.containers[parents + brothers - 1]
+        if p.char != '>' {
+            d.blocks[p.block].flags = d.blocks[p.block].flags | LOOSE_LIST
+        }
+    }
+    if children == 0 && parents + brothers < d.containers.len() {
+        leave_containers(text, mut d, mut r, parents + brothers)
+    }
+    if brothers > 0 {
+        let p = d.containers[parents]
+        add_container(text, mut d, mut r, BLOCK_LI, p.task_mark, task_char(text, p), CONTAINER_CLOSER)
+        add_container(text, mut d, mut r, BLOCK_LI, c.task_mark, task_char(text, c), CONTAINER_OPENER)
+        d.containers[parents].is_task = c.is_task
+        d.containers[parents].task_mark = c.task_mark
+    }
+    if children > 0 {
+        enter_containers(text, mut d, mut r, children)
+    }
+    i
+}
+
+/// Adds a line to the blocks. `pivot` is the line that started the current block.
+priv fn process_line(text: [u8], line: LineInfo, mut pivot: LineInfo, mut d: Document, mut r: References) {
+    match line.type {
+        .Blank => {
+            end_block(text, mut d, mut r)
+            pivot = BLANK_LINE
+            return
+        }
+        .Rule | .AtxHeader => {
+            end_block(text, mut d, mut r)
+            start_block(mut d, line)
+            add_line(mut d, line)
+            end_block(text, mut d, mut r)
+            pivot = BLANK_LINE
+            return
+        }
+        .SetextUnderline => {
+            let b = d.blocks.len() - 1
+            d.blocks[b].type = BLOCK_H
+            d.blocks[b].data = line.data
+            d.blocks[b].flags = d.blocks[b].flags | SETEXT_HEADER
+            add_line(mut d, line)
+            end_block(text, mut d, mut r)
+            pivot = BLANK_LINE
+            if d.has_current {
+                // All of the text was reference definitions.
+                pivot = line
+                pivot.type = .Text
+            }
+            return
+        }
+        .TableUnderline => {
+            let b = d.blocks.len() - 1
+            d.blocks[b].type = BLOCK_TABLE
+            d.blocks[b].data = line.data
+            pivot.type = .Table
+            add_line(mut d, line)
+            return
+        }
+        _ => {}
+    }
+    if line.is_new_block || line.type != pivot.type {
+        end_block(text, mut d, mut r)
+    }
+    if !d.has_current {
+        start_block(mut d, line)
+        pivot = line
+    }
+    add_line(mut d, line)
+}
+
+priv fn parse_all(text: [u8], flags: u32, f: Callbacks) needs { Out } fails { Aborted } {
+    let d = Document {
+        flags
+        blocks: []
+        lines: []
+        has_current: false
+        containers: []
+        code_indent: if (flags & FLAG_NO_INDENTED_CODE) != 0 { 0xffffffff } else { 4 }
+        fence_len: 0
+        html_type: 0
+        is_loosening: false
+        has_blank_item: false
+    }
+    let r = References { list: [], strings: [], buckets: [], max_output: 16 * std.num.min(text.len(), 65536) }
+    put_block(f, true, BLOCK_DOC, NO_DETAIL)?
+    let pivot = BLANK_LINE
+    let line = BLANK_LINE
+    let i: u64 = 0
+    while i < text.len() {
+        i = analyze_line(f, text, i, pivot, mut line, mut d, mut r)
+        process_line(text, line, mut pivot, mut d, mut r)
+    }
+    end_block(text, mut d, mut r)
+    build_buckets(text, mut r)
+    leave_containers(text, mut d, mut r, 0)
+    put_all_blocks(f, text, d, mut r)?
+    put_block(f, false, BLOCK_DOC, NO_DETAIL)?
+}
+
+/// Parses a document. Returns zero, or what a callback returned to stop.
+@export("bld_md4c_parse")
+pub fn parse(text: [u8], flags: u32, f: Callbacks) -> i32 {
+    provide { std.Unsafe } {
+        provide { Out } {
+            return try {
+                parse_all(text, flags, f)?
+                0
+            } catch { Aborted { code } => code }
+        }
+    }
+}

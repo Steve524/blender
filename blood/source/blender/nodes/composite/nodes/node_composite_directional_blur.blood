@@ -1,0 +1,60 @@
+// SPDX-FileCopyrightText: 2006 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/nodes/composite/nodes/node_composite_directional_blur.cc@4d79c34a2f03261d648a7d082b341e52a64d9dce
+
+namespace blender.nodes.composite.directional_blur
+
+@repr(C)
+@derive(Copy)
+pub struct Motion {
+    pub size: blender.nodes.composite.Size
+    pub steps: i32
+    /// The point that stays in place, in pixels.
+    pub origin: [f32; 2]
+    // How much each step moves, turns and scales the image.
+    pub translation: [f32; 2]
+    pub sine: f32
+    pub cosine: f32
+    pub scale: f32
+}
+
+/// Averages copies of the image, each moved a bit further.
+pub fn blur(input: [f32], o: Motion, first_row: i32, mut rows: [f32]) {
+    let width = o.size.width.to_f32()
+    let height = o.size.height.to_f32()
+    for row in 0..o.size.row_count(rows, 4) {
+        let py = (first_row + row).to_f32() + 0.5 - o.origin[1]
+        for x in 0..o.size.width {
+            let px = x.to_f32() + 0.5 - o.origin[0]
+            let sine: f32 = 0.0
+            let cosine: f32 = 1.0
+            let scale: f32 = 1.0
+            let tx: f32 = 0.0
+            let ty: f32 = 0.0
+            let sum = blender.nodes.composite.zero()
+            for _ in 0..o.steps {
+                let qx = px / scale - tx
+                let qy = py / scale - ty
+                let u = cosine * qx + sine * qy + o.origin[0]
+                let v = -sine * qx + cosine * qy + o.origin[1]
+                let c = blender.nodes.composite.sample_zero(input, o.size, u / width, v / height)
+                sum = blender.nodes.composite.add(sum, c)
+                scale += o.scale
+                tx += o.translation[0]
+                ty += o.translation[1]
+                let next = sine * o.cosine + cosine * o.sine
+                cosine = cosine * o.cosine - sine * o.sine
+                sine = next
+            }
+            let result = blender.nodes.composite.divide(sum, o.steps.to_f32())
+            blender.nodes.composite.store(mut rows, o.size.index(x, row), result)
+        }
+    }
+}
+
+@export("bld_node_directional_blur")
+pub fn export_blur(input: [f32], o: Motion, first_row: i32, mut rows: [f32]) {
+    blur(input, o, first_row, mut rows)
+}

@@ -1,0 +1,143 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/io/wavefront_obj/exporter/obj_export_file_writer.cc@e8664a3f825a4728dbbcc7411cf753afb0bf9098
+// port-uses: source/blender/io/wavefront_obj/exporter/obj_export_io.hh@883b60e12e990ed9af1f718b201d3ae94ba705d6
+
+/// Writes the vertices, UVs, normals and faces of OBJ files. C++ gets them from the meshes, and
+/// writes the few other lines.
+namespace blender.io.obj_writer
+
+/// More than any line of `write_rows` needs: 6 numbers of up to 47 characters.
+const LINE_MAX: u64 = 320
+
+priv fn write_numbers(mut line: std.bytes.Bytes, values: [f32], places: u64) {
+    for x in values {
+        line.push_byte(' ')
+        blender.io.numbers.write_f32_fixed(mut line, x, places)
+    }
+}
+
+/// Copies the text to `out` and returns its length, which is less than the size of `out`.
+priv fn finish(mut out: [u8], text: std.bytes.Bytes) -> u64 { std.slice.copy_bytes(mut out, text.view_of()) }
+
+/// Writes vertices from `at` on until `out` is full. Each one is moved with `matrix`, a `float4x4`.
+/// `colors` has 3 numbers for each vertex, or is empty.
+@export("bld_obj_writer_vertices")
+pub fn write_vertices(positions: [f32], colors: [f32], matrix: [f32], mut at: u64, mut out: [u8]) -> u64 {
+    let text = std.bytes.Bytes.with_capacity(out.len())
+    let i = at * 3
+    let m: [f32; 16] = [0.0; 16]
+    let _ = std.slice.copy_from(mut m, matrix[0..16])
+    while i < positions.len() && text.len() + LINE_MAX <= out.len() {
+        let x = positions[i]
+        let y = positions[i + 1]
+        let z = positions[i + 2]
+        text.push_byte('v')
+        write_numbers(mut text, [
+            x * m[0] + y * m[4] + z * m[8] + m[12],
+            x * m[1] + y * m[5] + z * m[9] + m[13],
+            x * m[2] + y * m[6] + z * m[10] + m[14]
+        ], 6)
+        if colors.len() > 0 {
+            write_numbers(mut text, colors[i..i + 3], 4)
+        }
+        text.push_byte('\n')
+        i += 3
+    }
+    at = i / 3
+    finish(mut out, text)
+}
+
+@export("bld_obj_writer_uvs")
+pub fn write_uvs(uvs: [f32], mut at: u64, mut out: [u8]) -> u64 {
+    let text = std.bytes.Bytes.with_capacity(out.len())
+    let i = at * 2
+    while i < uvs.len() && text.len() + LINE_MAX <= out.len() {
+        text.push_bytes(b"vt")
+        write_numbers(mut text, uvs[i..i + 2], 6)
+        text.push_byte('\n')
+        i += 2
+    }
+    at = i / 2
+    finish(mut out, text)
+}
+
+@export("bld_obj_writer_normals")
+pub fn write_normals(normals: [f32], mut at: u64, mut out: [u8]) -> u64 {
+    let text = std.bytes.Bytes.with_capacity(out.len())
+    let i = at * 3
+    while i < normals.len() && text.len() + LINE_MAX <= out.len() {
+        text.push_bytes(b"vn")
+        write_numbers(mut text, normals[i..i + 3], 4)
+        text.push_byte('\n')
+        i += 3
+    }
+    at = i / 3
+    finish(mut out, text)
+}
+
+priv fn write_index(mut out: [u8], mut at: u64, before: u8, index: i32) {
+    out[at] = before
+    at += 1
+    if index < 0 {
+        out[at] = '-'
+        at += 1
+    }
+    let digits: [u8; 10] = [0; 10]
+    let first: u64 = 10
+    let rest = index.to_i64().abs().to_u64()
+    while true {
+        first -= 1
+        digits[first] = (rest % 10).to_u8() + '0'
+        rest = rest / 10
+        if rest == 0 {
+            break
+        }
+    }
+    for k in first..10 {
+        out[at] = digits[k]
+        at += 1
+    }
+}
+
+/// Writes one face and returns the length. The UVs and normals can be empty. The offsets are added
+/// to the indices. A flipped face has the same first vertex, and then goes backwards. `out` has
+/// space for 36 bytes for each vertex, and 2 more.
+@export("bld_obj_writer_face")
+@overflow(wrap)
+pub fn write_face(
+    verts: [i32],
+    uvs: [i32],
+    normals: [i32],
+    vert_offset: i32,
+    uv_offset: i32,
+    normal_offset: i32,
+    flip: bool,
+    mut out: [u8]
+) -> u64 {
+    out[0] = 'f'
+    let at: u64 = 1
+    for k in 0..verts.len() {
+        let i = if flip && k > 0 { verts.len() - k } else { k }
+        write_index(mut out, mut at, ' ', verts[i] + vert_offset)
+        if uvs.len() > 0 {
+            write_index(mut out, mut at, '/', uvs[i] + uv_offset)
+        } else if normals.len() > 0 {
+            out[at] = '/'
+            at += 1
+        }
+        if normals.len() > 0 {
+            write_index(mut out, mut at, '/', normals[i] + normal_offset)
+        }
+    }
+    out[at] = '\n'
+    at + 1
+}
+
+test "face" {
+    let out: [u8; 128] = [0; 128]
+    let n = write_face([0, 1, 2], [], [5, 5, 5], 1, 1, 1, true, mut out)
+    assert out[0..n].eq(b"f 1//6 3//6 2//6\n")
+}

@@ -1,0 +1,37 @@
+// SPDX-FileCopyrightText: 2024 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/editors/sculpt_paint/mesh/brushes/pinch.cc@203652a21573bcb1f6400c999c3e504794e69166
+// port-uses: source/blender/editors/sculpt_paint/mesh/sculpt.cc@09097240a2bfeed3c45fbc1997541c9067569cf2
+
+/// Pulls towards the stroke.
+namespace blender.sculpt_pinch
+
+@repr(C)
+@derive(Copy)
+pub struct Settings {
+    location: blender.geom.V3
+    view_normal: blender.geom.V3
+    /// Across the stroke, and away from the surface.
+    stroke_x: blender.geom.V3
+    stroke_z: blender.geom.V3
+    strength: f32
+    use_tube: bool
+}
+
+@export("bld_pinch_translations")
+pub fn export_translations(s: Settings, limits: blender.sculpt.Limits, positions: [blender.geom.V3], factors: [f32], mut translations: [blender.geom.V3]) {
+    for i in 0..translations.len() {
+        // Nothing moves along the stroke.
+        let d = s.location.sub(positions[i])
+        translations[i] = s.stroke_x.scale(d.dot(s.stroke_x)).add(s.stroke_z.scale(d.dot(s.stroke_z)))
+    }
+    if s.use_tube {
+        blender.sculpt.project_all(mut translations, s.view_normal)
+    }
+    for i in 0..translations.len() {
+        translations[i] = translations[i].scale(factors[i] * s.strength)
+    }
+    blender.sculpt.limit(limits, positions, mut translations)
+}

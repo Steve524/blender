@@ -1,0 +1,19 @@
+// SPDX-FileCopyrightText: 2024 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/editors/sculpt_paint/mesh/brushes/clay_thumb.cc@a8b8af99dda4a68e37dabe0b31800bbe9c4a8b2f
+// port-uses: source/blender/editors/sculpt_paint/mesh/sculpt.cc@09097240a2bfeed3c45fbc1997541c9067569cf2
+
+/// Pushes vertices onto a tilted plane.
+namespace blender.sculpt_clay_thumb
+
+/// The plane goes through all points where `dot(normal, p) + w` is zero.
+@export("bld_clay_thumb_translations")
+pub fn export_translations(normal: blender.geom.V3, w: f32, strength: f32, limits: blender.sculpt.Limits, positions: [blender.geom.V3], factors: [f32], mut translations: [blender.geom.V3]) {
+    for i in 0..translations.len() {
+        let p = positions[i]
+        translations[i] = blender.sculpt.project(p, normal, w).sub(p).scale(factors[i] * strength)
+    }
+    blender.sculpt.limit(limits, positions, mut translations)
+}

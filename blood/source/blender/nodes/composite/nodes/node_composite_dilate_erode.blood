@@ -1,0 +1,146 @@
+// SPDX-FileCopyrightText: 2006 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/nodes/composite/nodes/node_composite_dilate_erode.cc@d564b0972fa4017875ce04b09036f492441c80b1
+// port-uses: source/blender/compositor/algorithms/COM_algorithm_jump_flooding.hh@64060e6201141359da3a1547f644ffbd5be5d9b2
+
+namespace blender.nodes.composite.dilate_erode
+
+/// The larger value to dilate, and the smaller one to erode.
+@inline(always)
+priv fn choose(a: f32, b: f32, dilate: bool) -> f32 {
+    if dilate { blender.nodes.composite.max(a, b) } else { blender.nodes.composite.min(a, b) }
+}
+
+/// Dilates or erodes the rows of an image, and writes them as the columns of the output. The filter has
+/// `length` pixels, but the time doesn't depend on that. This is from:
+///
+///   Van Herk, Marcel. "A fast algorithm for local minimum and maximum filters on rectangular and octagonal
+///   kernels." Pattern Recognition Letters 13.7 (1992): 517-521.
+///
+/// Rows are cut into tiles with the length of the filter. `prefixes` has the result from the center of a
+/// tile to each pixel after it, and `suffixes` the one from each pixel before the center. A filter always
+/// covers one of each.
+@inline(always)
+priv fn step_rows(
+    input: [f32],
+    size: blender.nodes.composite.Size,
+    dilate: bool,
+    first_row: i32,
+    row_count: i32,
+    mut prefixes: [f32],
+    mut suffixes: [f32],
+    mut output: [f32]
+) {
+    let width = size.width.to_i64()
+    let height = size.height.to_u64()
+    let length = prefixes.len().to_i64()
+    let limit: f32 = if dilate { -3.4028234663852886e38 } else { 3.4028234663852886e38 }
+    for y in first_row.to_u64()..(first_row + row_count).to_u64() {
+        let line = input[y * size.width.to_u64()..(y + 1) * size.width.to_u64()]
+        let start: i64 = 0
+        while start < width {
+            let center = start + length / 2
+            let prefix = limit
+            let suffix = limit
+            for i in 0..length {
+                let after = center + i
+                prefix = choose(prefix, if after < width { line[after.to_u64()] } else { limit }, dilate)
+                prefixes[i.to_u64()] = prefix
+                let before = center - i
+                let is_inside = before >= 0 && before < width
+                suffix = choose(suffix, if is_inside { line[before.to_u64()] } else { limit }, dilate)
+                suffixes[(length - 1 - i).to_u64()] = suffix
+            }
+            let end = if start + length < width { start + length } else { width }
+            for x in start..end {
+                let i = (x - start).to_u64()
+                output[x.to_u64() * height + y] = choose(prefixes[i], suffixes[i], dilate)
+            }
+            start += length
+        }
+    }
+}
+
+/// Marks the pixels in and outside of the mask, for `jump_flooding`. The values are pairs: the position
+/// of the pixel, or -1 for the others.
+pub fn find_seeds(mask: [f32], width: u64, first_row: u64, mut masked: [i32], mut unmasked: [i32]) {
+    for i in 0..masked.len() / 2 {
+        let x = (i % width).to_i32()
+        let y = (first_row + i / width).to_i32()
+        let is_masked = mask[first_row * width + i] > 0.5
+        masked[i * 2] = if is_masked { x } else { -1 }
+        masked[i * 2 + 1] = if is_masked { y } else { -1 }
+        unmasked[i * 2] = if is_masked { -1 } else { x }
+        unmasked[i * 2 + 1] = if is_masked { -1 } else { y }
+    }
+}
+
+/// Moves the border of the mask by a distance, and makes it smooth. `masked` and `unmasked` have the
+/// position of the closest pixel of that kind.
+pub fn distance_threshold(
+    mask: [f32],
+    masked: [i32],
+    unmasked: [i32],
+    width: u64,
+    offset: i32,
+    falloff: f32,
+    first_row: u64,
+    mut rows: [f32]
+) {
+    for i in 0..rows.len() {
+        let at = first_row * width + i
+        let is_masked = mask[at] > 0.5
+        let closest_x = if is_masked { unmasked[at * 2] } else { masked[at * 2] }
+        let closest_y = if is_masked { unmasked[at * 2 + 1] } else { masked[at * 2 + 1] }
+        let dx = (i % width).to_f32() - closest_x.to_f32()
+        let dy = (first_row + i / width).to_f32() - closest_y.to_f32()
+        let distance = (dx * dx + dy * dy).sqrt()
+        let signed = if is_masked { distance } else { -distance }
+        rows[i] = blender.nodes.composite.clamp((signed + offset.to_f32()) / falloff, 0.0, 1.0)
+    }
+}
+
+@export("bld_node_dilate_erode_step_rows")
+pub fn export_step_rows(
+    input: [f32],
+    size: blender.nodes.composite.Size,
+    dilate: bool,
+    first_row: i32,
+    row_count: i32,
+    mut prefixes: [f32],
+    mut suffixes: [f32],
+    mut output: [f32]
+) {
+    if dilate {
+        step_rows(input, size, true, first_row, row_count, mut prefixes, mut suffixes, mut output)
+    } else {
+        step_rows(input, size, false, first_row, row_count, mut prefixes, mut suffixes, mut output)
+    }
+}
+
+@export("bld_node_dilate_erode_find_seeds")
+pub fn export_find_seeds(
+    mask: [f32],
+    width: u64,
+    first_row: u64,
+    mut masked: [i32],
+    mut unmasked: [i32]
+) {
+    find_seeds(mask, width, first_row, mut masked, mut unmasked)
+}
+
+@export("bld_node_dilate_erode_distance_threshold")
+pub fn export_distance_threshold(
+    mask: [f32],
+    masked: [i32],
+    unmasked: [i32],
+    width: u64,
+    offset: i32,
+    falloff: f32,
+    first_row: u64,
+    mut rows: [f32]
+) {
+    distance_threshold(mask, masked, unmasked, width, offset, falloff, first_row, mut rows)
+}

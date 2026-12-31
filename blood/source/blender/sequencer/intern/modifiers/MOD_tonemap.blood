@@ -1,0 +1,193 @@
+// SPDX-FileCopyrightText: 2024-2025 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/sequencer/intern/modifiers/MOD_tonemap.cc@195e75033a4898d4e8804aa1f7184176c030e3e1
+
+// The shim converts the colors to scene linear before this, and back after it.
+
+namespace blender.seq.tonemap
+
+/// Sums over the pixels of an image, to find its brightness.
+@repr(C)
+@derive(Copy)
+pub struct Luminance {
+    pub count: i64
+    pub sum: f64
+    pub log_sum: f64
+    pub color_sum: [f32; 3]
+    pub least: f32
+    pub most: f32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Options {
+    pub is_photoreceptor: bool
+    /// How much each channel adds to the luminance.
+    pub luma: [f32; 3]
+    /// The averages of the image.
+    pub scale: f32
+    pub auto_key: f32
+    pub average: f32
+    pub average_color: [f32; 3]
+    // Settings for the simple method.
+    pub inverse_gamma: f32
+    pub offset: f32
+    // Settings for the photoreceptor method.
+    pub intensity: f32
+    pub contrast: f32
+    pub adaptation: f32
+    pub correction: f32
+}
+
+pub fn measure(pixels: [blender.seq.F4], luma: [f32], mut total: Luminance) needs { blender.libm.F32 } {
+    let sum = total.sum
+    let log_sum = total.log_sum
+    let r = total.color_sum[0]
+    let g = total.color_sum[1]
+    let b = total.color_sum[2]
+    let least = total.least
+    let most = total.most
+    let weights = [luma[0], luma[1], luma[2]]
+    for c in pixels {
+        let l = c.r * weights[0] + c.g * weights[1] + c.b * weights[2]
+        sum += l.to_f64()
+        r += c.r
+        g += c.g
+        b += c.b
+        log_sum += blender.libm.F32.log((if l < 0.0 { 0.0 } else { l }) + 1e-5).to_f64()
+        most = if most < l { l } else { most }
+        least = if l < least { l } else { least }
+    }
+    total.count += pixels.len().to_i64()
+    total.sum = sum
+    total.log_sum = log_sum
+    total.color_sum = [r, g, b]
+    total.least = least
+    total.most = most
+}
+
+@inline(always)
+priv fn not_zero(x: f32) -> f32 { if x == 0.0 { 1.0 } else { x } }
+
+@inline(always)
+priv fn raised(x: f32, power: f32) -> f32 needs { blender.libm.F32 } {
+    blender.libm.F32.pow(if x < 0.0 { 0.0 } else { x }, power)
+}
+
+/// The simple method. All channels go through the same steps together, which fits vectors.
+@inline(always)
+priv fn simple(c: blender.seq.F4, scale: f32, offset: f32, power: f32) -> blender.seq.F4 needs { blender.libm.F32 } {
+    let r = c.r * scale
+    let g = c.g * scale
+    let b = c.b * scale
+    r /= not_zero(r + offset)
+    g /= not_zero(g + offset)
+    b /= not_zero(b + offset)
+    if power == 0.0 {
+        return blender.seq.F4 { r: r, g: g, b: b, a: c.a }
+    }
+    blender.seq.F4 { r: raised(r, power), g: raised(g, power), b: raised(b, power), a: c.a }
+}
+
+/// The settings of the photoreceptor method, prepared for the pixels.
+@derive(Copy)
+priv struct Receptor {
+    intensity: f32
+    power: f32
+    correction: f32
+    adaptation: f32
+    /// The global adaptation of each channel.
+    global: [f32; 3]
+}
+
+@inline(always)
+priv fn Receptor.channel(p: Receptor, value: f32, l: f32, k: u64) -> f32 needs { blender.libm.F32 } {
+    let local = value + p.correction * (l - value)
+    let adapted = local + p.adaptation * (p.global[k] - local)
+    let d = value + blender.libm.F32.pow(p.intensity * adapted, p.power)
+    value / (if d < 1.0e-30 { 1.0e-30 } else { d })
+}
+
+/// Changes scene linear pixels.
+pub fn apply(
+    o: Options,
+    v: blender.seq.modifier.View,
+    mask_bytes: [blender.seq.B4],
+    mask_floats: [blender.seq.F4],
+    mut pixels: [blender.seq.F4]
+) needs { blender.libm.F32 } {
+    let correction = 1.0 - o.correction
+    let receptor = Receptor {
+        intensity: blender.libm.F32.exp(-o.intensity),
+        power: if o.contrast > 0.0 { o.contrast } else { 0.3 + 0.7 * blender.libm.F32.pow(o.auto_key, 1.4) },
+        correction: correction,
+        adaptation: 1.0 - o.adaptation,
+        global: [
+            o.average_color[0] + correction * (o.average - o.average_color[0]),
+            o.average_color[1] + correction * (o.average - o.average_color[1]),
+            o.average_color[2] + correction * (o.average - o.average_color[2])
+        ]
+    }
+    if v.width == 0 {
+        return
+    }
+    let is_photoreceptor = o.is_photoreceptor
+    let luma = o.luma
+    let scale = o.scale
+    let offset = o.offset
+    let power = o.inverse_gamma
+    for y in 0..pixels.len() / v.width {
+        for x in 0..v.width {
+            let i = y * v.width + x
+            let old = pixels[i]
+            let new = if is_photoreceptor {
+                let l = old.r * luma[0] + old.g * luma[1] + old.b * luma[2]
+                blender.seq.F4 {
+                    r: receptor.channel(old.r, l, 0),
+                    g: receptor.channel(old.g, l, 1),
+                    b: receptor.channel(old.b, l, 2),
+                    a: old.a
+                }
+            } else {
+                simple(old, scale, offset, power)
+            }
+            pixels[i] = v.blend(mask_bytes, mask_floats, x, y, old, new)
+        }
+    }
+}
+
+@export("bld_seq_tonemap_from_bytes")
+pub fn export_from_bytes(bytes: [blender.seq.B4], mut pixels: [blender.seq.F4]) {
+    for i in 0..bytes.len() {
+        pixels[i] = bytes[i].to_premul()
+    }
+}
+
+@export("bld_seq_tonemap_to_bytes")
+pub fn export_to_bytes(pixels: [blender.seq.F4], mut bytes: [blender.seq.B4]) {
+    for i in 0..pixels.len() {
+        bytes[i] = pixels[i].to_straight()
+    }
+}
+
+@export("bld_seq_tonemap_measure")
+pub fn export_measure(pixels: [blender.seq.F4], luma: [f32], mut total: Luminance) {
+    provide { std.Unsafe } {
+        provide { blender.libm.F32 } { measure(pixels, luma, mut total) }
+    }
+}
+
+@export("bld_seq_tonemap_apply")
+pub fn export_apply(
+    o: Options,
+    v: blender.seq.modifier.View,
+    mask_bytes: [blender.seq.B4],
+    mask_floats: [blender.seq.F4],
+    mut pixels: [blender.seq.F4]
+) {
+    provide { std.Unsafe } {
+        provide { blender.libm.F32 } { apply(o, v, mask_bytes, mask_floats, mut pixels) }
+    }
+}

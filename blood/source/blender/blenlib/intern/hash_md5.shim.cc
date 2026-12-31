@@ -18,7 +18,7 @@ int BLI_hash_md5_stream(FILE *stream, void *resblock)
   constexpr size_t block_size = 4096; /* Must be a multiple of 64. */
   uint8_t buffer[block_size];
   uint64_t total = 0;
-  blender_hash_md5_Ctx ctx;
+  blender_hash_md5_Ctx ctx = {};
   bld_hash_md5_stream_begin(&ctx);
 
   while (true) {

@@ -1,0 +1,187 @@
+// SPDX-FileCopyrightText: 2016 Blender Foundation. All rights reserved.
+//
+// SPDX-License-Identifier: BSD-3-Clause
+
+// port-of: extern/curve_fit_nd/intern/curve_fit_corners_detect.c@a5bb0915d8472eb622c6c4bb5d0a4e5280693cc6
+// port-uses: extern/curve_fit_nd/curve_fit_nd.h@477a4ef9a61c11a9cdbb362314dc2f7720c46772
+
+/// Finds the corners in a line.
+namespace blender.curve_fit_corners
+
+/// The cosine of the angle between `a - b` and `b - c`.
+@inline(always)
+fn cos_angle<P: blender.curve_fit.Point + std.Copy + std.Storable>(a: P, b: P, c: P) -> f64 {
+    let d0 = a.sub(b)
+    let d1 = b.sub(c)
+    let _ = blender.curve_fit.normalize(mut d0)
+    let _ = blender.curve_fit.normalize(mut d1)
+    blender.curve_fit.max(-1.0, blender.curve_fit.min(1.0, blender.curve_fit.dot(d0, d1)))
+}
+
+/// Where the line from `l1` to `l2` leaves a sphere. When `l1` is inside the sphere and `l2` is
+/// outside, that is always between the two.
+fn isect_line_sphere<P: blender.curve_fit.Point + std.Copy + std.Storable>(l1: P, l2: P, center: P, r: f64) -> Option<P> {
+    let dir = l2.sub(l1)
+    let a = blender.curve_fit.len_squared(dir)
+    let b = 2.0 * blender.curve_fit.dot(dir, l1.sub(center))
+    let c = blender.curve_fit.len_squared(center) + blender.curve_fit.len_squared(l1) - (2.0 * blender.curve_fit.dot(center, l1)) - r * r
+    let i = b * b - 4.0 * a * c
+    if a == 0.0 || !(i >= 0.0) {
+        return .None
+    }
+    let mu = if i == 0.0 { -b / (2.0 * a) } else { (-b + i.sqrt()) / (2.0 * a) }
+    .Some(dir.scale(mu).add(l1))
+}
+
+/// The points before and after `i` where the line crosses a sphere around it. None if that takes over
+/// `samples_max` points.
+fn corner_measure<P: blender.curve_fit.Point + std.Copy + std.Storable>(points: [P], i: u64, radius: f64, samples_max: u32) -> Option<(P, P)> {
+    let p = points[i]
+    let radius_sq = radius * radius
+    let limit = samples_max.to_u64()
+
+    let prev = i - 1
+    let sample: u64 = 0
+    loop {
+        if sample > limit {
+            return .None
+        }
+        if !(blender.curve_fit.dist_squared(p, points[prev]) < radius_sq) {
+            break
+        }
+        if prev == 0 {
+            return .None
+        }
+        prev -= 1
+        sample += 1
+    }
+
+    let next = i + 1
+    sample = 0
+    loop {
+        if next == points.len() || sample > limit {
+            return .None
+        }
+        if !(blender.curve_fit.dist_squared(p, points[next]) < radius_sq) {
+            break
+        }
+        next += 1
+        sample += 1
+    }
+
+    // The other end of both lines is the first point that was tested, like in C.
+    let .Some(a) = isect_line_sphere(points[prev], points[i], p, radius) else { return .None }
+    let .Some(b) = isect_line_sphere(points[next], points[i], p, radius) else { return .None }
+    .Some((a, b))
+}
+
+@derive(Copy)
+struct Settings {
+    radius_mid: f64
+    radius_max: f64
+    angle: f64
+    angle_cos: f64
+    samples_max: u32
+}
+
+/// How much sharper than its surroundings a corner is, zero if it is no corner.
+fn corner_angle<P: blender.curve_fit.Point + std.Copy + std.Storable>(points: [P], i: u64, s: Settings) -> f64 needs { blender.libm.F64 } {
+    if i == 0 || i + 1 == points.len() {
+        return 0.0
+    }
+    let p = points[i]
+    if cos_angle(points[i - 1], p, points[i + 1]) > s.angle_cos {
+        return 0.0
+    }
+    let .Some(mid) = corner_measure(points, i, s.radius_mid, s.samples_max) else { return 0.0 }
+    let mid_cos = cos_angle(mid.0, p, mid.1)
+    if !(mid_cos < s.angle_cos) {
+        return 0.0
+    }
+    let .Some(far) = corner_measure(points, i, s.radius_max, s.samples_max) else { return 0.0 }
+    let diff = blender.libm.F64.acos(mid_cos) - blender.libm.F64.acos(cos_angle(far.0, p, far.1)) / 2.0
+    if diff > s.angle { diff } else { 0.0 }
+}
+
+/// Fills in the indices of the corners, with the first and last point. Returns how many there are,
+/// zero if there are no corners in between.
+fn detect<P: blender.curve_fit.Point + std.Copy + std.Storable>(points: [P], radius_min: f64, s: Settings, mut corners: [u32]) -> u64 needs { blender.libm.F64 } {
+    let len = points.len()
+    let angles = Vec.with_capacity<f64>(len)
+    let found: u64 = 0
+    for i in 0..len {
+        let angle = corner_angle(points, i, s)
+        angles.push(angle)
+        if angle != 0.0 {
+            found += 1
+        }
+    }
+    if found == 0 {
+        return 0
+    }
+
+    // Of corners that are close together, only the sharpest stays.
+    let radius_min_sq = radius_min * radius_min
+    let start: u64 = 0
+    while start < len {
+        if angles[start] == 0.0 {
+            start += 1
+            continue
+        }
+        let best = start
+        let next = start + 1
+        while next < len && angles[next] != 0.0
+            && !(blender.curve_fit.dist_squared(points[next - 1], points[next]) > radius_min_sq) {
+            if angles[best] < angles[next] {
+                best = next
+            }
+            next += 1
+        }
+        for i in start..next {
+            if i != best {
+                angles[i] = 0.0
+            }
+        }
+        start = next
+    }
+
+    corners[0] = 0
+    let count: u64 = 1
+    for i in 0..len {
+        if angles[i] != 0.0 {
+            corners[count] = i.to_u32()
+            count += 1
+        }
+    }
+    corners[count] = (len - 1).to_u32()
+    count + 1
+}
+
+fn detect_flat<P: blender.curve_fit.Point + std.Copy + std.Storable>(points: [f64], len: u64, radius_min: f64, s: Settings, mut corners: [u32]) -> u64 needs { blender.libm.F64 } {
+    let loaded = blender.curve_fit.load_all<P>(points, len)
+    detect<P>(loaded, radius_min, s, mut corners)
+}
+
+/// `corners` must have space for every point.
+@export("bld_curve_fit_corners_detect")
+pub fn export_detect(points: [f64], dims: u32, radius_min: f64, radius_max: f64, samples_max: u32, angle_threshold: f64, mut corners: [u32]) -> u64 {
+    let len = points.len() / dims.to_u64()
+    provide { std.Unsafe } {
+        provide { blender.libm.F64 } {
+            // The difference in angle between two radii tells a corner from a sharp turn.
+            let s = Settings {
+                radius_mid: (radius_min + radius_max) / 2.0
+                radius_max
+                angle: angle_threshold
+                angle_cos: blender.libm.F64.cos(angle_threshold)
+                samples_max
+            }
+            match dims {
+                2 => detect_flat<blender.curve_fit.P2>(points, len, radius_min, s, mut corners),
+                3 => detect_flat<blender.curve_fit.P3>(points, len, radius_min, s, mut corners),
+                4 => detect_flat<blender.curve_fit.P4>(points, len, radius_min, s, mut corners),
+                _ => 0,
+            }
+        }
+    }
+}

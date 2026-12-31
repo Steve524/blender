@@ -1,0 +1,176 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/geometry/intern/mesh_primitive_grid.cc@29ce99bcb63eaf2d496130c2f84d50f8ee2fe8f6
+
+// Vertices are stored in columns along Y. First come the edges along Y, column by column, then the edges
+// along X, row by row. Faces are stored in columns too.
+//
+// Each function fills whole columns (or rows) from `start` on, as many as fit in its output. So the C++ side
+// can split the work over threads.
+
+namespace blender.mesh_primitive_grid
+
+@repr(C)
+@derive(Copy)
+pub struct Float2 {
+    pub x: f32
+    pub y: f32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Float3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Edge {
+    pub a: i32
+    pub b: i32
+}
+
+@export("bld_mesh_primitive_grid_positions")
+@overflow(wrap)
+pub fn positions(verts_x: i32, verts_y: i32, size_x: f32, size_y: f32, start: i32, mut positions: [Float3]) {
+    let edges_x = verts_x - 1
+    let edges_y = verts_y - 1
+    let dx = if edges_x == 0 { 0.0 } else { size_x / edges_x.to_f32() }
+    let dy = if edges_y == 0 { 0.0 } else { size_y / edges_y.to_f32() }
+    let x_shift = edges_x.to_f32() / 2.0
+    let y_shift = edges_y.to_f32() / 2.0
+    let x = start
+    let y: i32 = 0
+    let x_pos = (x.to_f32() - x_shift) * dx
+    for i in 0..positions.len() {
+        if y == verts_y {
+            y = 0
+            x += 1
+            x_pos = (x.to_f32() - x_shift) * dx
+        }
+        positions[i] = Float3 { x: x_pos, y: (y.to_f32() - y_shift) * dy, z: 0.0 }
+        y += 1
+    }
+}
+
+/// `edges` has `verts_y - 1` edges for each column.
+@export("bld_mesh_primitive_grid_y_edges")
+@overflow(wrap)
+pub fn y_edges(verts_y: i32, start: i32, mut edges: [Edge]) {
+    let vert = start * verts_y
+    let y: i32 = 0
+    for i in 0..edges.len() {
+        if y == verts_y - 1 {
+            // Skip the last vertex of the column.
+            y = 0
+            vert += 1
+        }
+        edges[i] = Edge { a: vert, b: vert + 1 }
+        vert += 1
+        y += 1
+    }
+}
+
+/// `edges` has `verts_x - 1` edges for each row.
+@export("bld_mesh_primitive_grid_x_edges")
+@overflow(wrap)
+pub fn x_edges(verts_x: i32, verts_y: i32, start: i32, mut edges: [Edge]) {
+    let row = start
+    let vert = row
+    let x: i32 = 0
+    for i in 0..edges.len() {
+        if x == verts_x - 1 {
+            x = 0
+            row += 1
+            vert = row
+        }
+        edges[i] = Edge { a: vert, b: vert + verts_y }
+        vert += verts_y
+        x += 1
+    }
+}
+
+/// The corners of one face.
+@repr(C)
+@derive(Copy)
+pub struct Quad {
+    pub a: i32
+    pub b: i32
+    pub c: i32
+    pub d: i32
+}
+
+@export("bld_mesh_primitive_grid_corners")
+@overflow(wrap)
+pub fn corners(verts_x: i32, verts_y: i32, start: i32, mut corner_verts: [Quad], mut corner_edges: [Quad]) {
+    let edges_x = verts_x - 1
+    let edges_y = verts_y - 1
+    let x_edges_start = verts_x * edges_y
+    let faces = corner_verts.len()
+    if corner_edges.len() != faces {
+        return
+    }
+    let x = start
+    let y: i32 = 0
+    let vert = x * verts_y
+    let x_edge = x_edges_start + x
+    let y_edge = edges_y * x
+    for i in 0..faces {
+        if y == edges_y {
+            y = 0
+            x += 1
+            vert = x * verts_y
+            x_edge = x_edges_start + x
+        }
+        corner_verts[i] = Quad { a: vert, b: vert + verts_y, c: vert + verts_y + 1, d: vert + 1 }
+        corner_edges[i] = Quad { a: x_edge, b: y_edge + edges_y, c: x_edge + edges_x, d: y_edge }
+        vert += 1
+        x_edge += edges_x
+        y_edge += 1
+        y += 1
+    }
+}
+
+/// The UVs of one face.
+@repr(C)
+@derive(Copy)
+pub struct QuadUVs {
+    pub a: Float2
+    pub b: Float2
+    pub c: Float2
+    pub d: Float2
+}
+
+@export("bld_mesh_primitive_grid_uvs")
+@overflow(wrap)
+pub fn uvs(verts_x: i32, verts_y: i32, size_x: f32, size_y: f32, start: i32, mut uvs: [QuadUVs]) {
+    let edges_x = verts_x - 1
+    let edges_y = verts_y - 1
+    let u_scale = if size_x == 0.0 { 0.0 } else { 1.0 / edges_x.to_f32() }
+    let v_scale = if size_y == 0.0 { 0.0 } else { 1.0 / edges_y.to_f32() }
+    let x = start
+    let y: i32 = 0
+    let u = x.to_f32() * u_scale
+    let u_next = (x + 1).to_f32() * u_scale
+    for i in 0..uvs.len() {
+        if y == edges_y {
+            y = 0
+            x += 1
+            u = x.to_f32() * u_scale
+            u_next = (x + 1).to_f32() * u_scale
+        }
+        let v = y.to_f32() * v_scale
+        let v_next = (y + 1).to_f32() * v_scale
+        uvs[i] = QuadUVs {
+            a: Float2 { x: u, y: v }
+            b: Float2 { x: u_next, y: v }
+            c: Float2 { x: u_next, y: v_next }
+            d: Float2 { x: u, y: v_next }
+        }
+        y += 1
+    }
+}

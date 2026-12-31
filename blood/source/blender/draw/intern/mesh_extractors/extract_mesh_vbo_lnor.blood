@@ -1,0 +1,77 @@
+// SPDX-FileCopyrightText: 2021 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/draw/intern/mesh_extractors/extract_mesh_vbo_lnor.cc@039f49d8e860779f786717c0a8fd4e9e806020cf
+
+/// Normals of face corners, when they come from both faces and vertices.
+namespace blender.extract_lnor
+
+// The slices only have the corners and faces that are filled in, except for `vert_normals`.
+//
+// Vertex normals are packed already. Each is used by several corners, so that is faster than packing
+// them here.
+
+@export("bld_extract_mesh_vbo_lnor_10")
+pub fn export_10(
+    face_offsets: [i32],
+    corner_verts: [i32],
+    sharp_faces: [u8],
+    face_normals: [blender.geom.V3],
+    vert_normals: [u32],
+    mut out: [u32]
+) {
+    if sharp_faces.is_empty() {
+        for corner in 0..out.len() {
+            out[corner] = vert_normals[corner_verts[corner].to_u64()]
+        }
+        return
+    }
+    let at: u64 = 0
+    for face in 0..sharp_faces.len() {
+        let end = at + (face_offsets[face + 1] - face_offsets[face]).to_u64()
+        if sharp_faces[face] != 0 {
+            let value = blender.gpu_normals.pack_10(face_normals[face])
+            for corner in at..end {
+                out[corner] = value
+            }
+        } else {
+            for corner in at..end {
+                out[corner] = vert_normals[corner_verts[corner].to_u64()]
+            }
+        }
+        at = end
+    }
+}
+
+@export("bld_extract_mesh_vbo_lnor_16")
+pub fn export_16(
+    face_offsets: [i32],
+    corner_verts: [i32],
+    sharp_faces: [u8],
+    face_normals: [blender.geom.V3],
+    vert_normals: [u64],
+    mut out: [u64]
+) {
+    if sharp_faces.is_empty() {
+        for corner in 0..out.len() {
+            out[corner] = vert_normals[corner_verts[corner].to_u64()]
+        }
+        return
+    }
+    let at: u64 = 0
+    for face in 0..sharp_faces.len() {
+        let end = at + (face_offsets[face + 1] - face_offsets[face]).to_u64()
+        if sharp_faces[face] != 0 {
+            let value = blender.gpu_normals.pack_16(face_normals[face])
+            for corner in at..end {
+                out[corner] = value
+            }
+        } else {
+            for corner in at..end {
+                out[corner] = vert_normals[corner_verts[corner].to_u64()]
+            }
+        }
+        at = end
+    }
+}

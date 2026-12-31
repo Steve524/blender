@@ -1,0 +1,617 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/geometry/intern/mesh_merge_verts.cc@2da9f4cf732bf15fb8d6717e1efa1cb5136f0c16
+// port-uses: source/blender/blenlib/BLI_ordered_edge.hh@12baf5ed320d578262fc2048c05b4724557a577b
+
+// Merging vertices makes edges collapse or become duplicates, and faces lose corners, fall apart into several
+// faces, or disappear. This file works out what happens to each edge, face and corner.
+//
+// The C++ side owns the meshes, attributes and index masks, finds duplicates by hashing, and splits the work over
+// threads. Functions that work on a part of an `IndexMask` take it as `base + mask[i]`.
+//
+// `vert_target` has the vertex that each vertex merges into, which is itself if it stays. `affected` is set for
+// the vertices that merge, and for the ones they merge into. Everything else can be skipped.
+
+namespace blender.mesh_merge_verts
+
+/// The element was not computed, or is not affected.
+const OUT_OF_CONTEXT: i32 = -1
+/// The edge or face is removed.
+const ELEM_COLLAPSED: i32 = -2
+
+@repr(C)
+@derive(Copy)
+pub struct Float3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Edge {
+    pub a: i32
+    pub b: i32
+}
+
+/// A face that is affected by the merge.
+@repr(C)
+@derive(Copy)
+pub struct WeldFace {
+    /// `OUT_OF_CONTEXT` if the face stays, `ELEM_COLLAPSED` if it is removed. C++ also marks duplicates here.
+    pub face_dst: i32
+    /// The index in the source mesh.
+    pub face_src: i32
+    /// The first and last corner. The ones between them are linked by `corner_next`.
+    pub corner_start: i32
+    pub corner_end: i32
+    /// The number of corners that are left.
+    pub corners_num: i32
+}
+
+/// The number of faces and corners removed by merging.
+@repr(C)
+@derive(Copy)
+pub struct Removed {
+    pub faces: i32
+    pub corners: i32
+}
+
+// -----------------------------------------------------------------------------
+// Vertices.
+
+/// Looks at the vertices from `start` up to `end`. Several threads may set the same value in `affected`.
+@export("bld_mesh_merge_verts_find_affected")
+pub fn find_affected(vert_target: [i32], start: u64, end: u64, mut affected: [u8]) {
+    for vert in start..end {
+        let target = vert_target[vert].to_u64()
+        if target != vert {
+            affected[vert] = 1
+            affected[target] = 1
+        }
+    }
+}
+
+/// Lets each vertex that has no target yet stay.
+@export("bld_mesh_merge_verts_keep_unmerged")
+pub fn keep_unmerged(mut vert_target: [i32]) {
+    for vert in 0..vert_target.len() {
+        if vert_target[vert] == OUT_OF_CONTEXT {
+            vert_target[vert] = vert.to_i32()
+        }
+    }
+}
+
+/// Finds what each element becomes in the result. Values for elements that stay are already set. `start` is the
+/// first element to look at, and `end` is after the last one.
+///
+/// Threads work on different parts, and only read values of elements that stay.
+@export("bld_mesh_merge_verts_follow_targets")
+pub fn follow_targets(targets: [i32], start: u64, end: u64, mut src_to_dst: [i32]) {
+    for i in start..end {
+        let target = targets[i]
+        if target != i.to_i32() {
+            // Collapsed elements have no target. Any value will do, it is never read.
+            src_to_dst[i] = if target >= 0 { src_to_dst[target.to_u64()] } else { 0 }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Edges.
+
+/// Finds the edges that collapse because both ends merge into one vertex. The other affected edges are the "weld
+/// edges", which may still turn out to be duplicates. Returns the number of collapsed edges.
+///
+/// `edges`, `edge_target` and `is_weld` are all for the same part of the edges, from `start` on.
+@export("bld_mesh_merge_verts_classify_edges")
+@overflow(wrap)
+pub fn classify_edges(
+    start: i32, edges: [Edge], vert_target: [i32], affected: [u8], mut edge_target: [i32], mut is_weld: [u8]
+) -> i32 {
+    let collapsed: i32 = 0
+    for i in 0..edges.len() {
+        let a = edges[i].a.to_u64()
+        let b = edges[i].b.to_u64()
+        edge_target[i] = start + i.to_i32()
+        is_weld[i] = 0
+        if affected[a] != 0 || affected[b] != 0 {
+            if vert_target[a] == vert_target[b] {
+                edge_target[i] = ELEM_COLLAPSED
+                collapsed += 1
+            } else {
+                is_weld[i] = 1
+            }
+        }
+    }
+    collapsed
+}
+
+/// Fills in the vertices of the edges in the mask after merging, with the lower one first.
+@export("bld_mesh_merge_verts_merged_edges")
+pub fn merged_edges(base: i64, mask: [i16], edges: [Edge], vert_target: [i32], mut merged: [Edge]) {
+    for i in mask {
+        let edge = (base + i.to_i64()).to_u64()
+        let a = vert_target[edges[edge].a.to_u64()]
+        let b = vert_target[edges[edge].b.to_u64()]
+        merged[edge] = if a < b { Edge { a, b } } else { Edge { a: b, b: a } }
+    }
+}
+
+/// Fills in the vertices of the edges in the result.
+@export("bld_mesh_merge_verts_result_edges")
+pub fn result_edges(dst_to_src: [i32], src_edges: [Edge], vert_src_to_dst: [i32], mut dst_edges: [Edge]) {
+    for i in 0..dst_edges.len() {
+        let edge = src_edges[dst_to_src[i].to_u64()]
+        dst_edges[i] = Edge { a: vert_src_to_dst[edge.a.to_u64()], b: vert_src_to_dst[edge.b.to_u64()] }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Faces.
+
+/// Finds the affected faces, for the faces between the offsets.
+///
+/// Returns an upper limit for the number of new faces, which are made when a face has the same vertex more than
+/// once after merging. The real number is only known after `split_face`.
+@export("bld_mesh_merge_verts_classify_faces")
+@overflow(wrap)
+pub fn classify_faces(face_offsets: [i32], corner_verts: [i32], affected: [u8], mut is_affected: [u8]) -> i32 {
+    let new_faces: i32 = 0
+    for i in 0..is_affected.len() {
+        let verts = corner_verts[face_offsets[i].to_u64()..face_offsets[i + 1].to_u64()]
+        let size = verts.len()
+        // A corner changes when its vertex merges, or the next one.
+        let changed: i32 = 0
+        let any = false
+        if size <= 5 {
+            for vert in verts {
+                if affected[vert.to_u64()] != 0 {
+                    any = true
+                    break
+                }
+            }
+        } else {
+            let prev = affected[verts[size - 1].to_u64()] != 0
+            for vert in verts {
+                let current = affected[vert.to_u64()] != 0
+                any = any || current
+                if prev || current {
+                    changed += 1
+                }
+                prev = current
+            }
+        }
+        is_affected[i] = if any { 1 } else { 0 }
+        if changed > 1 {
+            let max_parts = (size / 3).to_i32()
+            new_faces += (if max_parts < changed { max_parts } else { changed }) - 1
+        }
+    }
+    new_faces
+}
+
+/// Sets up the affected faces in the mask, with all of their corners. The first one is weld face number `pos`.
+@export("bld_mesh_merge_verts_init_weld_faces")
+@overflow(wrap)
+pub fn init_weld_faces(
+    base: i64, mask: [i16], pos: i32, face_offsets: [i32], mut weld_faces: [WeldFace], mut corner_next: [i32]
+    mut face_to_weld_face: [i32]
+) {
+    for i in 0..mask.len() {
+        let face = (base + mask[i].to_i64()).to_u64()
+        let start = face_offsets[face]
+        let last = face_offsets[face + 1] - 1
+        for corner in start..last {
+            corner_next[corner.to_u64()] = corner + 1
+        }
+        corner_next[last.to_u64()] = start
+        weld_faces[i] = WeldFace {
+            face_dst: OUT_OF_CONTEXT
+            face_src: face.to_i32()
+            corner_start: start
+            corner_end: last
+            corners_num: last - start + 1
+        }
+        face_to_weld_face[face] = pos + i.to_i32()
+    }
+}
+
+/// Removes the corners of collapsed edges from a face, by linking the corners around them. Returns the number of
+/// corners that are left, or zero if the whole face collapses.
+@overflow(wrap)
+priv fn collapse_face(
+    corner_edges: [i32], edge_target: [i32], mut face: WeldFace, mut corner_next: [i32], mut removed: Removed
+) -> i32 {
+    let size = face.corner_end - face.corner_start + 1
+    let end = face.corner_end
+    let prev: i32 = -1
+    for corner in face.corner_start..=end {
+        if edge_target[corner_edges[corner.to_u64()].to_u64()] == ELEM_COLLAPSED {
+            if size == 3 {
+                face.face_dst = ELEM_COLLAPSED
+                removed.faces += 1
+                removed.corners += 3
+                return 0
+            }
+            removed.corners += 1
+            size -= 1
+        } else {
+            if prev == -1 {
+                face.corner_start = corner
+            } else {
+                corner_next[prev.to_u64()] = corner
+            }
+            prev = corner
+        }
+    }
+    corner_next[prev.to_u64()] = face.corner_start
+    face.corner_end = prev
+    face.corners_num = size
+    size
+}
+
+/// Splits a face that has the same vertex more than once after merging. New faces go after the first `faces_num`.
+@overflow(wrap)
+priv fn split_face(
+    face_i: u64, face_size: i32, corner_verts: [i32], vert_target: [i32], affected: [u8], mut faces: [WeldFace]
+    mut faces_num: u64, mut corner_next: [i32], mut removed: Removed
+) {
+    if face_size < 3 {
+        return
+    }
+    let size = face_size
+    let removed_corners: i32 = 0
+    let corner_end = faces[face_i].corner_end
+    let a_prev = corner_end
+    let a = faces[face_i].corner_start
+    loop {
+        let vert = vert_target[corner_verts[a.to_u64()].to_u64()]
+        if affected[vert.to_u64()] == 0 {
+            // Only look at vertices that merge.
+            a_prev = a
+            a = corner_next[a.to_u64()]
+            if a == corner_end {
+                break
+            }
+            continue
+        }
+
+        // Look for another corner `b` with the same vertex. The corners from `a` up to `b` can become one face,
+        // and the corners from `b` up to `a` another one.
+        let dist_a: i32 = 1
+        let b_prev = a
+        let b = corner_next[a.to_u64()]
+        loop {
+            if vert_target[corner_verts[b.to_u64()].to_u64()] != vert {
+                dist_a += 1
+            } else {
+                let dist_b = size - dist_a
+                if dist_a == 2 && dist_b == 2 {
+                    // All corners collapse.
+                    faces[face_i].face_dst = ELEM_COLLAPSED
+                    removed.faces += 1
+                    removed.corners += removed_corners + 4
+                    return
+                }
+                if dist_a != 1 && dist_b != 1 {
+                    corner_next[a_prev.to_u64()] = b
+                    corner_next[b_prev.to_u64()] = a
+                    if faces[face_i].corner_start == a {
+                        faces[face_i].corner_start = b
+                    }
+                    if dist_a == 2 {
+                        removed_corners += 2
+                    } else if dist_b == 2 {
+                        removed_corners += 2
+                        faces[face_i].corner_start = a
+                        faces[face_i].corner_end = b_prev
+                        corner_end = b_prev
+                        size = dist_a
+                        break
+                    } else {
+                        let new_i = faces_num
+                        faces_num += 1
+                        faces[new_i] = WeldFace {
+                            face_dst: OUT_OF_CONTEXT
+                            face_src: faces[face_i].face_src
+                            corner_start: a
+                            corner_end: b_prev
+                            corners_num: dist_a
+                        }
+                        split_face(
+                            new_i, dist_a, corner_verts, vert_target, affected, mut faces, mut faces_num
+                            mut corner_next, mut removed
+                        )
+                    }
+                    a = b
+                    size = dist_b
+                    dist_a = 1
+                }
+            }
+            b_prev = b
+            b = corner_next[b.to_u64()]
+            if b_prev == corner_end {
+                break
+            }
+        }
+
+        a_prev = a
+        if a == corner_end {
+            break
+        }
+        a = corner_next[a.to_u64()]
+        if a == corner_end {
+            break
+        }
+    }
+    removed.corners += removed_corners
+    faces[face_i].corners_num = size
+}
+
+/// Faces with fewer corners can't be split into two faces with at least 3 corners.
+const MIN_SPLIT_FACE_SIZE: i32 = 6
+
+/// Removes the corners of collapsed edges from the faces, and cleans up the ones that are too small to split.
+@export("bld_mesh_merge_verts_collapse_faces")
+pub fn collapse_faces(
+    corner_verts: [i32], corner_edges: [i32], edge_target: [i32], vert_target: [i32], affected: [u8]
+    mut faces: [WeldFace], mut corner_next: [i32]
+) -> Removed {
+    let removed = Removed { faces: 0, corners: 0 }
+    let faces_num = faces.len()
+    for i in 0..faces.len() {
+        let size = collapse_face(corner_edges, edge_target, mut faces[i], mut corner_next, mut removed)
+        if size > 0 && size < MIN_SPLIT_FACE_SIZE {
+            split_face(
+                i, size, corner_verts, vert_target, affected, mut faces, mut faces_num, mut corner_next
+                mut removed
+            )
+        }
+    }
+    removed
+}
+
+/// Splits the larger faces, after `collapse_faces`. New faces are added after the first `faces_num`. This is not
+/// threaded, so the order of the new faces is always the same. Returns the number of new faces.
+@export("bld_mesh_merge_verts_split_faces")
+pub fn split_faces(
+    corner_verts: [i32], vert_target: [i32], affected: [u8], faces_num: u64, mut faces: [WeldFace]
+    mut corner_next: [i32], mut removed: Removed
+) -> i32 {
+    let total = faces_num
+    for i in 0..faces_num {
+        let face = faces[i]
+        if face.face_dst == OUT_OF_CONTEXT && face.corners_num >= MIN_SPLIT_FACE_SIZE {
+            split_face(
+                i, face.corners_num, corner_verts, vert_target, affected, mut faces, mut total, mut corner_next
+                mut removed
+            )
+        }
+    }
+    (total - faces_num).to_i32()
+}
+
+/// Fills in the vertices after merging of the weld faces in the mask. `face_offsets` is for all weld faces.
+@export("bld_mesh_merge_verts_weld_face_verts")
+pub fn weld_face_verts(
+    base: i64, mask: [i16], faces: [WeldFace], corner_next: [i32], corner_verts: [i32], vert_target: [i32]
+    face_offsets: [i32], mut face_verts: [i32]
+) {
+    for i in mask {
+        let face_i = (base + i.to_i64()).to_u64()
+        let start = faces[face_i].corner_start
+        let corner = start
+        let at = face_offsets[face_i].to_u64()
+        loop {
+            face_verts[at] = vert_target[corner_verts[corner.to_u64()].to_u64()]
+            at += 1
+            corner = corner_next[corner.to_u64()]
+            if corner == start {
+                break
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Corners.
+//
+// A corner in the result is mixed from all corners of the source face that have the same vertex after merging.
+
+/// The next corner from `corner` on with this vertex, or `end`.
+@inline
+priv fn next_in_group(corner_verts: [i32], vert_target: [i32], vert: i32, corner: i32, end: i32) -> i32 {
+    let c = corner
+    while c < end && vert_target[corner_verts[c.to_u64()].to_u64()] != vert {
+        c += 1
+    }
+    c
+}
+
+/// Counts the corners of each weld face that are mixed from more than one source corner, and those source corners.
+@export("bld_mesh_merge_verts_count_mixed_corners")
+pub fn count_mixed_corners(
+    faces: [WeldFace], corner_next: [i32], src_face_offsets: [i32], corner_verts: [i32], vert_target: [i32]
+    affected: [u8], mut mixed_num: [i32], mut sources_num: [i32]
+) {
+    for i in 0..faces.len() {
+        let face = faces[i]
+        mixed_num[i] = 0
+        sources_num[i] = 0
+        if face.face_dst != OUT_OF_CONTEXT {
+            continue
+        }
+        let src_start = src_face_offsets[face.face_src.to_u64()]
+        let src_end = src_face_offsets[face.face_src.to_u64() + 1]
+        let corner = face.corner_start
+        loop {
+            let vert = vert_target[corner_verts[corner.to_u64()].to_u64()]
+            if affected[vert.to_u64()] != 0 {
+                let num: i32 = 0
+                let c = next_in_group(corner_verts, vert_target, vert, src_start, src_end)
+                while c < src_end {
+                    num += 1
+                    c = next_in_group(corner_verts, vert_target, vert, c + 1, src_end)
+                }
+                if num > 1 {
+                    mixed_num[i] += 1
+                    sources_num[i] += num
+                }
+            }
+            corner = corner_next[corner.to_u64()]
+            if corner == face.corner_start {
+                break
+            }
+        }
+    }
+}
+
+/// Fills in the corners of the faces in the mask.
+///
+/// If `is_new` is set, the mask has weld faces that were made by splitting. If not, it has source faces.
+/// `dst_face_offsets` starts at the first face in the mask. The offsets of the mixed corners are for all weld faces.
+///
+/// `mixed_dst` gets the corners in the result that are mixed, and `mixed_starts` where each one's sources start
+/// in `mixed_sources`.
+@export("bld_mesh_merge_verts_fill_corners")
+pub fn fill_corners(
+    base: i64, mask: [i16], is_new: bool, dst_face_offsets: [i32], src_face_offsets: [i32]
+    corner_verts: [i32], corner_edges: [i32], face_to_weld_face: [i32], faces: [WeldFace], corner_next: [i32]
+    vert_target: [i32], affected: [u8], edge_target: [i32], vert_src_to_dst: [i32], edge_src_to_dst: [i32]
+    mixed_offsets_by_face: [i32], source_offsets_by_face: [i32]
+    mut dst_corner_verts: [i32], mut dst_corner_edges: [i32], mut dst_to_src: [i32]
+    mut mixed_dst: [i32], mut mixed_starts: [i32], mut mixed_sources: [i32]
+) {
+    for i in 0..mask.len() {
+        let index = (base + mask[i].to_i64()).to_u64()
+        let dst = dst_face_offsets[i].to_u64()
+        let weld_i = if is_new { index.to_i32() } else { face_to_weld_face[index] }
+        if weld_i == OUT_OF_CONTEXT {
+            let start = src_face_offsets[index].to_u64()
+            let end = src_face_offsets[index + 1].to_u64()
+            for corner in start..end {
+                dst_corner_verts[dst] = vert_src_to_dst[corner_verts[corner].to_u64()]
+                dst_corner_edges[dst] = edge_src_to_dst[corner_edges[corner].to_u64()]
+                dst_to_src[dst] = corner.to_i32()
+                dst += 1
+            }
+            continue
+        }
+
+        let face = faces[weld_i.to_u64()]
+        let src_start = src_face_offsets[face.face_src.to_u64()]
+        let src_end = src_face_offsets[face.face_src.to_u64() + 1]
+        let mixed = mixed_offsets_by_face[weld_i.to_u64()].to_u64()
+        let source = source_offsets_by_face[weld_i.to_u64()].to_u64()
+        let corner = face.corner_start
+        loop {
+            let vert = vert_target[corner_verts[corner.to_u64()].to_u64()]
+            let edge = edge_target[corner_edges[corner.to_u64()].to_u64()]
+            dst_corner_verts[dst] = vert_src_to_dst[vert.to_u64()]
+            dst_corner_edges[dst] = edge_src_to_dst[edge.to_u64()]
+            if affected[vert.to_u64()] == 0 {
+                dst_to_src[dst] = corner
+            } else {
+                let first = next_in_group(corner_verts, vert_target, vert, src_start, src_end)
+                dst_to_src[dst] = first
+                let c = next_in_group(corner_verts, vert_target, vert, first + 1, src_end)
+                if c < src_end {
+                    mixed_dst[mixed] = dst.to_i32()
+                    mixed_starts[mixed] = source.to_i32()
+                    mixed += 1
+                    mixed_sources[source] = first
+                    source += 1
+                    while c < src_end {
+                        mixed_sources[source] = c
+                        source += 1
+                        c = next_in_group(corner_verts, vert_target, vert, c + 1, src_end)
+                    }
+                }
+            }
+            dst += 1
+            corner = corner_next[corner.to_u64()]
+            if corner == face.corner_start {
+                break
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Merging along edges.
+
+/// The average position of the vertices that merged into one so far.
+@repr(C)
+@derive(Copy)
+pub struct Cluster {
+    pub co: Float3
+    pub merged_verts: i32
+}
+
+@export("bld_mesh_merge_verts_init_clusters")
+pub fn init_clusters(positions: [Float3], mut clusters: [Cluster], mut vert_target: [i32]) {
+    for i in 0..positions.len() {
+        clusters[i] = Cluster { co: positions[i], merged_verts: 0 }
+        vert_target[i] = i.to_i32()
+    }
+}
+
+/// The end of a chain of merged vertices.
+@inline
+priv fn chain_end(vert_target: [i32], vert: i32) -> i32 {
+    let v = vert
+    while v != vert_target[v.to_u64()] {
+        v = vert_target[v.to_u64()]
+    }
+    v
+}
+
+/// Merges the ends of each edge in the mask that is not longer than the distance. This is not threaded, because
+/// each merge moves a vertex. If `selection` is empty, all vertices are selected. Returns the number of merges.
+@export("bld_mesh_merge_verts_merge_short_edges")
+pub fn merge_short_edges(
+    base: i64, mask: [i16], edges: [Edge], selection: [u8], merge_distance: f32, mut clusters: [Cluster]
+    mut vert_target: [i32]
+) -> i32 {
+    let distance_sq = merge_distance * merge_distance
+    let merges: i32 = 0
+    for i in mask {
+        let edge = edges[(base + i.to_i64()).to_u64()]
+        let a = chain_end(vert_target, edge.a).to_u64()
+        let b = chain_end(vert_target, edge.b).to_u64()
+        if a == b {
+            continue
+        }
+        if selection.len() > 0 && (selection[a] == 0 || selection[b] == 0) {
+            continue
+        }
+        let low = if a < b { a } else { b }
+        let high = if a < b { b } else { a }
+        let p = clusters[low].co
+        let q = clusters[high].co
+        let dir = Float3 { x: q.x - p.x, y: q.y - p.y, z: q.z - p.z }
+        if dir.x * dir.x + dir.y * dir.y + dir.z * dir.z <= distance_sq {
+            let low_num = clusters[low].merged_verts
+            let high_num = clusters[high].merged_verts
+            let influence = (high_num + 1).to_f32() / (low_num + high_num + 2).to_f32()
+            clusters[low] = Cluster {
+                co: Float3 { x: p.x + dir.x * influence, y: p.y + dir.y * influence, z: p.z + dir.z * influence }
+                merged_verts: low_num + high_num + 1
+            }
+            vert_target[high] = low.to_i32()
+            merges += 1
+        }
+    }
+    merges
+}
+
+/// Points each vertex straight to the end of its chain.
+@export("bld_mesh_merge_verts_collapse_chains")
+pub fn collapse_chains(mut vert_target: [i32]) {
+    for i in 0..vert_target.len() {
+        vert_target[i] = chain_end(vert_target, i.to_i32())
+    }
+}

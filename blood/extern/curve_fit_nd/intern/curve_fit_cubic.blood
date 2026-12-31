@@ -1,0 +1,751 @@
+// SPDX-FileCopyrightText: 2016 DWANGO Co., Ltd. All rights reserved.
+//
+// SPDX-License-Identifier: BSD-3-Clause
+
+// port-of: extern/curve_fit_nd/intern/curve_fit_cubic.c@0cd7eb912a3c8beeffaf101238de75c76dd66855
+// port-uses: extern/curve_fit_nd/curve_fit_nd.h@477a4ef9a61c11a9cdbb362314dc2f7720c46772
+// port-uses: extern/curve_fit_nd/intern/curve_fit_intern.h@11bef011a6ae1bb2208c69fc66f7c06f8d0cd32d
+
+/// Fits cubic Bezier curves to a line, see `curve_fit_nd.h`.
+namespace blender.curve_fit_cubic
+
+pub const SPLIT_POINT_INVALID: u32 = 0xffffffff
+
+/// `CURVE_FIT_CALC_HIGH_QUALITY`
+const CALC_HIGH_QUALITY: u32 = 1
+
+const MAX: f64 = 1.7976931348623157e308
+const EPSILON: f64 = 2.2204460492503131e-16
+const HALF_PI: f64 = 1.5707963267948966
+
+/// Two points, with their handles in between.
+@derive(Copy)
+pub struct Cubic<P> {
+    p0: P
+    p1: P
+    p2: P
+    p3: P
+    /// How many points further the end is.
+    span: u32
+}
+
+@derive(Copy)
+pub struct Fit<P> {
+    cubic: Cubic<P>
+    error_sq: f64
+    /// The point that is furthest from the curve.
+    split: u64
+    ok: bool
+}
+
+/// Buffers that are used again for every fit.
+pub struct Scratch {
+    u: Vec<f64>
+    u_prime: Vec<f64>
+}
+
+pub fn Scratch.new(len: u64) -> Scratch {
+    Scratch { u: Vec.filled<f64>(len, 0.0), u_prime: Vec.filled<f64>(len, 0.0) }
+}
+
+// Evaluation.
+
+@inline(always)
+fn eval<P: blender.curve_fit.Point + std.Copy + std.Storable>(c: Cubic<P>, t: f64) -> P {
+    let s = 1.0 - t
+    let p01 = c.p0.scale(s).add(c.p1.scale(t))
+    let p12 = c.p1.scale(s).add(c.p2.scale(t))
+    let p23 = c.p2.scale(s).add(c.p3.scale(t))
+    p01.scale(s).add(p12.scale(t)).scale(s).add(p12.scale(s).add(p23.scale(t)).scale(t))
+}
+
+/// The highest squared distance between the points and the curve, and the point it is at.
+fn calc_error<P: blender.curve_fit.Point + std.Copy + std.Storable>(c: Cubic<P>, points: [P], u: [f64]) -> (f64, u64) {
+    let error_max_sq: f64 = 0.0
+    let index: u64 = 0
+    for i in 1..points.len() - 1 {
+        let error_sq = blender.curve_fit.dist_squared(points[i], eval(c, u[i]))
+        if error_sq >= error_max_sq {
+            error_max_sq = error_sq
+            index = i
+        }
+    }
+    (error_max_sq, index)
+}
+
+/// Like `calc_error`, but stops when over the limit.
+fn calc_error_simple<P: blender.curve_fit.Point + std.Copy + std.Storable>(c: Cubic<P>, points: [P], u: [f64], limit_sq: f64) -> f64 {
+    let error_max_sq: f64 = 0.0
+    for i in 1..points.len() - 1 {
+        let error_sq = blender.curve_fit.dist_squared(points[i], eval(c, u[i]))
+        if error_sq >= limit_sq {
+            return limit_sq
+        }
+        if error_sq >= error_max_sq {
+            error_max_sq = error_sq
+        }
+    }
+    error_max_sq
+}
+
+/// A center that compensates for point spacing.
+fn center_weighted<P: blender.curve_fit.Point + std.Copy + std.Storable>(points: [P]) -> P {
+    let len = points.len()
+    let curr = points[len - 1]
+    let w_prev = blender.curve_fit.dist(points[len - 2], curr)
+    let center = blender.curve_fit.Point.zero<P>()
+    let total: f64 = 0.0
+    for next in points {
+        let w_next = blender.curve_fit.dist(curr, next)
+        let w = w_prev + w_next
+        total += w
+        center = center.add(curr.scale(w))
+        w_prev = w_next
+        curr = next
+    }
+    if total != 0.0 { center.scale(1.0 / total) } else { center }
+}
+
+// Fallbacks for when there is no usable least-squares solution.
+
+/// Puts both ends on a circle that fits their tangents. Returns how much longer the way around that
+/// circle is than the direct line.
+fn circumference_factor<P: blender.curve_fit.Point + std.Copy + std.Storable>(tan_l: P, tan_r: P) -> f64 needs { blender.libm.F64 } {
+    let dot = blender.curve_fit.dot(tan_l, tan_r)
+    let len_tangent = if dot < 0.0 { blender.curve_fit.dist(tan_l, tan_r) } else { blender.curve_fit.len(tan_l.add(tan_r)) }
+    if !(len_tangent > EPSILON) {
+        // Exactly aligned, like two opposite sides of a circle.
+        return HALF_PI
+    }
+    blender.libm.F64.acos(blender.curve_fit.max(-dot.abs(), -1.0)) / len_tangent
+}
+
+/// The length of the handles relative to the distance between two points on a circle, times 0.75.
+fn circle_tangent_factor<P: blender.curve_fit.Point + std.Copy + std.Storable>(tan_l: P, tan_r: P) -> f64 needs { blender.libm.F64 } {
+    let dot = blender.curve_fit.dot(tan_l, tan_r)
+    if dot > 1.0 - 1e-8 {
+        // No angle difference, the length won't make any difference.
+        return (1.0 / 3.0) * 0.75
+    }
+    if dot < -1.0 + 1e-8 {
+        // A half circle.
+        return 0.5
+    }
+    let angle = blender.libm.F64.acos(dot) / 2.0
+    let s = blender.libm.F64.sin(angle)
+    let c = blender.libm.F64.cos(angle)
+    ((1.0 - c) / (s * 2.0)) / s
+}
+
+/// A best guess for the length of the handles.
+fn cubic_scale<P: blender.curve_fit.Point + std.Copy + std.Storable>(p0: P, p3: P, tan_l: P, tan_r: P, coords_length: f64) -> f64 needs { blender.libm.F64 } {
+    let direct = blender.curve_fit.dist(p0, p3)
+    // Right as it is when the curve is a circle.
+    let circle_handle = direct * (circle_tangent_factor(tan_l, tan_r) / 0.75)
+    let circle = direct * circumference_factor(tan_l, tan_r)
+    let scale = ((coords_length / circle - 1.0) * 1.75) + 1.0
+    let result = circle_handle * scale
+    if result.is_finite() { result } else { direct / 3.0 }
+}
+
+@inline(always)
+fn from_handles<P: blender.curve_fit.Point + std.Copy + std.Storable>(points: [P], tan_l: P, tan_r: P, alpha_l: f64, alpha_r: f64) -> Cubic<P> {
+    let p0 = points[0]
+    let p3 = points[points.len() - 1]
+    Cubic<P> { p0, p1: p0.sub(tan_l.scale(alpha_l)), p2: p3.add(tan_r.scale(alpha_r)), p3, span: (points.len() - 1).to_u32() }
+}
+
+/// Handles of a third of the distance.
+fn from_points_fallback<P: blender.curve_fit.Point + std.Copy + std.Storable>(points: [P], tan_l: P, tan_r: P) -> Cubic<P> {
+    let alpha = blender.curve_fit.dist(points[0], points[points.len() - 1]) / 3.0
+    from_handles(points, tan_l, tan_r, alpha, alpha)
+}
+
+/// Uses how far the points are from the direct line between the ends. Can perfectly undo a
+/// subdivision when the curve has symmetrical handles and doesn't change direction.
+fn from_points_offset_fallback<P: blender.curve_fit.Point + std.Copy + std.Storable>(points: [P], tan_l: P, tan_r: P) -> Cubic<P> {
+    let p0 = points[0]
+    let dir = points[points.len() - 1].sub(p0)
+    let dir_dist = blender.curve_fit.normalize(mut dir)
+    let a0 = blender.curve_fit.project_plane(tan_l, dir)
+    let a1 = blender.curve_fit.project_plane(tan_r, dir)
+    // Only for better accuracy, not essential.
+    let _ = blender.curve_fit.normalize(mut a0)
+    let _ = blender.curve_fit.normalize(mut a1)
+    a1 = a1.scale(-1.0)
+
+    let dist0: f64 = 0.0
+    let dist1: f64 = 0.0
+    for i in 1..points.len() - 1 {
+        let d = p0.sub(points[i])
+        dist0 = blender.curve_fit.max(dist0, blender.curve_fit.dot(a0.scale(blender.curve_fit.dot(d, a0)), a0))
+        dist1 = blender.curve_fit.max(dist1, blender.curve_fit.dot(a1.scale(blender.curve_fit.dot(d, a1)), a1))
+    }
+
+    // `dist / 0.75` is the length to use when the tangents are perpendicular to the direct line.
+    // This may divide by zero, the check of the limits accounts for that. The limits are a rough
+    // approximation, wrong values are close to infinite.
+    let alpha_l = (dist0 / 0.75) / blender.curve_fit.dot(tan_l, a0).abs()
+    let alpha_r = (dist1 / 0.75) / blender.curve_fit.dot(tan_r, a1).abs()
+    if !(alpha_l > 0.0) || alpha_l > dist0 + dir_dist {
+        alpha_l = dir_dist / 3.0
+    }
+    if !(alpha_r > 0.0) || alpha_r > dist1 + dir_dist {
+        alpha_r = dir_dist / 3.0
+    }
+    from_handles(points, tan_l, tan_r, alpha_l, alpha_r)
+}
+
+// Least-squares.
+
+/// Moves `p` to at most the square root of `max_sq` from `center`.
+@inline(always)
+fn clamp_dist<P: blender.curve_fit.Point + std.Copy + std.Storable>(p: P, center: P, dist_sq: f64, max_sq: f64) -> P {
+    if dist_sq > max_sq { p.sub(center).scale(max_sq.sqrt() / dist_sq.sqrt()).add(center) } else { p }
+}
+
+/// Finds the control points with the least-squares method.
+fn from_points<P: blender.curve_fit.Point + std.Copy + std.Storable>(points: [P], coords_length: f64, u: [f64], tan_l: P, tan_r: P) -> Cubic<P> needs { blender.libm.F64 } {
+    let p0 = points[0]
+    let p3 = points[points.len() - 1]
+
+    let x0: f64 = 0.0
+    let x1: f64 = 0.0
+    let c00: f64 = 0.0
+    let c01: f64 = 0.0
+    let c11: f64 = 0.0
+    for i in 0..points.len() {
+        // The Bernstein polynomials.
+        let t = u[i]
+        let s = 1.0 - t
+        let us3 = 3.0 * t * s
+        let a0 = tan_l.scale(us3 * s)
+        let a1 = tan_r.scale(us3 * t)
+        let b0_plus_b1 = s * s * (1.0 + 2.0 * t)
+        let b2_plus_b3 = t * t * (3.0 - 2.0 * t)
+        let tmp = points[i].sub(p0.scale(b0_plus_b1)).add(p3.scale(b2_plus_b3))
+        x0 = a0.fold(x0, tmp)
+        x1 = a1.fold(x1, tmp)
+        c00 = a0.fold(c00, a0)
+        c01 = a0.fold(c01, a1)
+        c11 = a1.fold(c11, a1)
+    }
+    let det_c0_c1 = c00 * c11 - c01 * c01
+    let det_c_0x = x1 * c00 - x0 * c01
+    let det_x_c1 = x0 * c11 - x1 * c01
+    if -1e-8 < det_c0_c1 && det_c0_c1 < 1e-8 {
+        det_c0_c1 = c00 * c11 * 10e-12
+    }
+    // May divide by zero, the check below catches NaN.
+    let alpha_l = det_x_c1 / det_c0_c1
+    let alpha_r = det_c_0x / det_c0_c1
+    if !(alpha_l >= 0.0) || !(alpha_r >= 0.0) {
+        let alpha = cubic_scale(p0, p3, tan_l, tan_r, coords_length)
+        return from_handles(points, tan_l, tan_r, alpha, alpha)
+    }
+    let cubic = from_handles(points, tan_l, tan_r, alpha_l, alpha_r)
+
+    // Keep the handles within three times the radius of the points.
+    let center = center_weighted(points)
+    let dist_sq_max: f64 = 0.0
+    for p in points {
+        dist_sq_max = blender.curve_fit.max(dist_sq_max, blender.curve_fit.len_squared(p.sub(center).scale(3.0)))
+    }
+    let p1_dist_sq = blender.curve_fit.dist_squared(center, cubic.p1)
+    let p2_dist_sq = blender.curve_fit.dist_squared(center, cubic.p2)
+    if p1_dist_sq > dist_sq_max || p2_dist_sq > dist_sq_max {
+        let alpha = cubic_scale(p0, p3, tan_l, tan_r, coords_length)
+        cubic = from_handles(points, tan_l, tan_r, alpha, alpha)
+        p1_dist_sq = blender.curve_fit.dist_squared(center, cubic.p1)
+        p2_dist_sq = blender.curve_fit.dist_squared(center, cubic.p2)
+    }
+    cubic.p1 = clamp_dist(cubic.p1, center, p1_dist_sq, dist_sq_max)
+    cubic.p2 = clamp_dist(cubic.p2, center, p2_dist_sq, dist_sq_max)
+    cubic
+}
+
+// Parameters.
+
+/// Per point, the distance to the one before it.
+pub fn length_cache<P: blender.curve_fit.Point + std.Copy + std.Storable>(points: [P]) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(points.len())
+    out.push(0.0)
+    for i in 1..points.len() {
+        out.push(blender.curve_fit.dist(points[i], points[i - 1]))
+    }
+    out
+}
+
+/// Fills in how far along the line each point is, from zero to one. Returns the length of the line.
+fn parameterize(lengths: [f64], mut u: [f64]) -> f64 {
+    let total: f64 = 0.0
+    u[0] = 0.0
+    for i in 1..u.len() {
+        total = total + lengths[i]
+        u[i] = total
+    }
+    let inv = 1.0 / total
+    for i in 1..u.len() {
+        u[i] *= inv
+    }
+    total
+}
+
+/// One step of Newton-Raphson towards the place on the curve that is closest to `p`. May be NaN.
+@inline(always)
+fn find_root<P: blender.curve_fit.Point + std.Copy + std.Storable>(c: Cubic<P>, p: P, t: f64) -> f64 {
+    let s = 1.0 - t
+    let d01 = c.p1.sub(c.p0)
+    let d12 = c.p2.sub(c.p1)
+    let d23 = c.p3.sub(c.p2)
+    let p01 = c.p0.add(d01.scale(t))
+    let p12 = c.p1.add(d12.scale(t))
+    let p23 = c.p2.add(d23.scale(t))
+    let p012 = p01.scale(s).add(p12.scale(t))
+    let p123 = p12.scale(s).add(p23.scale(t))
+    let offset = p012.scale(s).add(p123.scale(t)).sub(p)
+    // First and second derivative.
+    let speed = d01.scale(s * s).add(d12.scale(2.0 * s * t)).add(d23.scale(t * t)).scale(3.0)
+    let accel = d12.sub(d01).scale(s).add(d23.sub(d12).scale(t)).scale(6.0)
+    t - blender.curve_fit.dot(offset, speed) / (blender.curve_fit.len_squared(speed) + blender.curve_fit.dot(offset, accel))
+}
+
+/// Sorts numbers that are mostly in order already.
+fn sort(mut a: [f64]) {
+    // Moves left before giving up on this way of sorting.
+    let budget = a.len() * 8
+    for i in 1..a.len() {
+        let v = a[i]
+        let j = i
+        while j > 0 && a[j - 1] > v {
+            a[j] = a[j - 1]
+            j -= 1
+        }
+        a[j] = v
+        if i - j > budget {
+            heap_sort(mut a)
+            return
+        }
+        budget -= i - j
+    }
+}
+
+fn sift_down(mut a: [f64], start: u64, end: u64) {
+    let i = start
+    while i * 2 + 1 < end {
+        let child = i * 2 + 1
+        if child + 1 < end && a[child] < a[child + 1] {
+            child += 1
+        }
+        if !(a[i] < a[child]) {
+            return
+        }
+        let t = a[i]
+        a[i] = a[child]
+        a[child] = t
+        i = child
+    }
+}
+
+fn heap_sort(mut a: [f64]) {
+    let len = a.len()
+    for n in 0..len / 2 {
+        sift_down(mut a, len / 2 - 1 - n, len)
+    }
+    for n in 1..len {
+        let end = len - n
+        let t = a[0]
+        a[0] = a[end]
+        a[end] = t
+        sift_down(mut a, 0, end)
+    }
+}
+
+/// Tries to find better parameters. False if there are none.
+fn reparameterize<P: blender.curve_fit.Point + std.Copy + std.Storable>(c: Cubic<P>, points: [P], u: [f64], mut u_prime: [f64]) -> bool {
+    for i in 0..points.len() {
+        let root = find_root(c, points[i], u[i])
+        if !root.is_finite() {
+            return false
+        }
+        u_prime[i] = root
+    }
+    sort(mut u_prime)
+    !(u_prime[0] < 0.0 || u_prime[u_prime.len() - 1] > 1.0)
+}
+
+// Fitting.
+
+/// Fits one curve. `lengths` is from `length_cache`.
+pub fn fit<P: blender.curve_fit.Point + std.Copy + std.Storable>(points: [P], lengths: [f64], tan_l: P, tan_r: P, threshold_sq: f64, mut scratch: Scratch) -> Fit<P> needs { blender.libm.F64 } {
+    let len = points.len()
+    if len == 2 {
+        return Fit<P> { cubic: from_points_fallback(points, tan_l, tan_r), error_sq: 0.0, split: 0, ok: true }
+    }
+    let coords_length = parameterize(lengths, mut scratch.u[0..len])
+    let best = from_points(points, coords_length, scratch.u[0..len], tan_l, tan_r)
+    let first = calc_error(best, points, scratch.u[0..len])
+    let error_sq = first.0
+    let split = first.1
+
+    if !(error_sq < threshold_sq) {
+        // Where to split comes from this curve even if it is worse. The one above may have spikes that
+        // give a lopsided maximum distance.
+        let attempt = from_points_fallback(points, tan_l, tan_r)
+        let attempt_error = calc_error(attempt, points, scratch.u[0..len])
+        split = attempt_error.1
+        if error_sq > attempt_error.0 {
+            error_sq = attempt_error.0
+            best = attempt
+        }
+    }
+    if !(error_sq < threshold_sq) {
+        let attempt = from_points_offset_fallback(points, tan_l, tan_r)
+        let attempt_error = calc_error_simple(attempt, points, scratch.u[0..len], error_sq)
+        if error_sq > attempt_error {
+            error_sq = attempt_error
+            best = attempt
+        }
+    }
+    if error_sq < threshold_sq {
+        return Fit<P> { cubic: best, error_sq, split, ok: true }
+    }
+
+    // Try some other parameters.
+    let cubic = best
+    for iteration in 0..4 {
+        let flip = iteration % 2 == 1
+        let ok = if flip {
+            reparameterize(cubic, points, scratch.u_prime[0..len], mut scratch.u[0..len])
+        } else {
+            reparameterize(cubic, points, scratch.u[0..len], mut scratch.u_prime[0..len])
+        }
+        if !ok {
+            break
+        }
+        let u = if flip { scratch.u[0..len] } else { scratch.u_prime[0..len] }
+        cubic = from_points(points, coords_length, u, tan_l, tan_r)
+        let attempt_error = calc_error(cubic, points, u)
+        if error_sq > attempt_error.0 {
+            error_sq = attempt_error.0
+            split = attempt_error.1
+            best = cubic
+        }
+        if error_sq < threshold_sq {
+            return Fit<P> { cubic: best, error_sq, split, ok: true }
+        }
+    }
+    Fit<P> { cubic: best, error_sq, split, ok: false }
+}
+
+/// The tangent at a point, from the points next to it.
+fn split_tangent<P: blender.curve_fit.Point + std.Copy + std.Storable>(points: [P], lengths: [f64], split: u64) -> P {
+    let p = points[split]
+    let a = points[split - 1]
+    let b = points[split + 1]
+    if a.equals(b) {
+        a = points[if split > 1 { split - 2 } else { 0 }]
+    }
+    let len_a = lengths[split]
+    let len_b = lengths[split + 1]
+    let tan_a = if len_a > 0.0 { a.sub(p).scale(1.0 / len_a) } else { blender.curve_fit.Point.zero<P>() }
+    let tan_b = if len_b > 0.0 { p.sub(b).scale(1.0 / len_b) } else { blender.curve_fit.Point.zero<P>() }
+    let center = tan_a.add(tan_b)
+    let _ = blender.curve_fit.normalize(mut center)
+    center
+}
+
+/// The error of the worst half after splitting.
+fn split_error<P: blender.curve_fit.Point + std.Copy + std.Storable>(points: [P], lengths: [f64], tan_l: P, tan_r: P, split: u64, mut scratch: Scratch) -> f64 needs { blender.libm.F64 } {
+    if split < 1 || split >= points.len() - 1 {
+        return MAX
+    }
+    let center = split_tangent(points, lengths, split)
+    let l = fit(points[0..split + 1], lengths[0..split + 1], tan_l, center, MAX, mut scratch).error_sq
+    let r = fit(points[split..points.len()], lengths[split..points.len()], center, tan_r, MAX, mut scratch).error_sq
+    if l > r { l } else { r }
+}
+
+@derive(Copy)
+struct Settings {
+    threshold_sq: f64
+    calc_flag: u32
+}
+
+fn fit_recursive<P: blender.curve_fit.Point + std.Copy + std.Storable>(points: [P], lengths: [f64], tan_l: P, tan_r: P, s: Settings, mut scratch: Scratch, mut out: Vec<Cubic<P>>) needs { blender.libm.F64 } {
+    let threshold_sq = if s.calc_flag & CALC_HIGH_QUALITY != 0 { EPSILON } else { s.threshold_sq }
+    let result = fit(points, lengths, tan_l, tan_r, threshold_sq, mut scratch)
+    if result.ok || result.error_sq < s.threshold_sq {
+        out.push(result.cubic)
+        return
+    }
+
+    // Split at the point that is furthest from the curve, or from the direct line.
+    let len = points.len()
+    let split = result.split
+    let other = find_max_distance(points, 0, (len - 1).to_u32())
+    if other != SPLIT_POINT_INVALID && other.to_u64() != split {
+        let error = split_error(points, lengths, tan_l, tan_r, split, mut scratch)
+        if split_error(points, lengths, tan_l, tan_r, other.to_u64(), mut scratch) < error {
+            split = other.to_u64()
+        }
+    }
+    let center = split_tangent(points, lengths, split)
+    fit_recursive(points[0..split + 1], lengths[0..split + 1], tan_l, center, s, mut scratch, mut out)
+    fit_recursive(points[split..len], lengths[split..len], center, tan_r, s, mut scratch, mut out)
+}
+
+// Split points. These go from point `l` to `r`, past the end of the points if needed.
+
+/// Finds the biggest value where the sign changes.
+@derive(Copy)
+struct SignChange {
+    signed: f64
+    size_sq: f64
+    index: u32
+    best_sq: f64
+    best: u32
+}
+
+fn SignChange.new(index: u32) -> SignChange {
+    SignChange { signed: 0.0, size_sq: 0.0, index, best_sq: -MAX, best: SPLIT_POINT_INVALID }
+}
+
+@inline(always)
+fn SignChange.next(mut c: SignChange, signed: f64, size_sq: f64, index: u32) {
+    if c.signed * signed < 0.0 {
+        if size_sq > c.best_sq {
+            c.best_sq = size_sq
+            c.best = index
+        }
+        if c.size_sq > c.best_sq {
+            c.best_sq = c.size_sq
+            c.best = c.index
+        }
+    }
+    c.signed = signed
+    c.size_sq = size_sq
+    c.index = index
+}
+
+/// Where the points cross the line between both ends. The sides are relative to the first point that
+/// is not on that line.
+pub fn find_sign_change<P: blender.curve_fit.Point + std.Copy + std.Storable>(points: [P], l: u32, r: u32) -> u32 {
+    let len = points.len().to_u32()
+    let first = points[l.to_u64()]
+    let line = first.sub(points[r.to_u64()])
+    let _ = blender.curve_fit.normalize(mut line)
+    let reference = blender.curve_fit.Point.zero<P>()
+    let have_reference = false
+    let change = SignChange.new(l)
+    let i = l
+    loop {
+        i += 1
+        if i >= len {
+            i = 0
+        }
+        if i == r {
+            return change.best
+        }
+        let d = blender.curve_fit.project_plane(points[i.to_u64()].sub(first), line)
+        let dist_sq = blender.curve_fit.len_squared(d)
+        if !have_reference && dist_sq > 1e-12 {
+            reference = d.scale(1.0 / dist_sq.sqrt())
+            have_reference = true
+        }
+        let signed = if have_reference { blender.curve_fit.dot(d, reference) } else { 0.0 }
+        change.next(signed, dist_sq, i)
+    }
+}
+
+/// The point that is furthest from the line between both ends.
+pub fn find_max_distance<P: blender.curve_fit.Point + std.Copy + std.Storable>(points: [P], l: u32, r: u32) -> u32 {
+    let len = points.len().to_u32()
+    let first = points[l.to_u64()]
+    let line = first.sub(points[r.to_u64()])
+    let _ = blender.curve_fit.normalize(mut line)
+    let best_sq = -MAX
+    let best = SPLIT_POINT_INVALID
+    let i = l
+    loop {
+        i += 1
+        if i >= len {
+            i = 0
+        }
+        if i == r {
+            return best
+        }
+        let dist_sq = blender.curve_fit.len_squared(blender.curve_fit.project_plane(points[i.to_u64()].sub(first), line))
+        if dist_sq > best_sq {
+            best_sq = dist_sq
+            best = i
+        }
+    }
+}
+
+/// The point that is furthest in the direction of `axis`.
+pub fn find_max_on_axis<P: blender.curve_fit.Point + std.Copy + std.Storable>(points: [P], l: u32, r: u32, axis: P) -> u32 {
+    let len = points.len().to_u32()
+    let best_proj = -MAX
+    let best = SPLIT_POINT_INVALID
+    let i = l
+    loop {
+        i += 1
+        if i >= len {
+            i = 0
+        }
+        if i == r {
+            return best
+        }
+        let proj = blender.curve_fit.dot(axis, points[i.to_u64()])
+        if proj > best_proj {
+            best_proj = proj
+            best = i
+        }
+    }
+}
+
+/// Where the line changes from bending one way to bending the other. None close to the ends.
+pub fn find_inflection<P: blender.curve_fit.Point + std.Copy + std.Storable>(points: [P], l: u32, r: u32) -> u32 {
+    let len = points.len().to_u32()
+    let span = if l <= r { r - l + 1 } else { r + len - l + 1 }
+    if span < 4 {
+        return SPLIT_POINT_INVALID
+    }
+    let reference = blender.curve_fit.Point.zero<P>()
+    let have_reference = false
+    let prev = l
+    let i = if l + 1 >= len { 0 } else { l + 1 }
+    let change = SignChange.new(i)
+    while i != r {
+        let next = if i + 1 >= len { 0 } else { i + 1 }
+        // The second derivative.
+        let accel = points[next.to_u64()].sub(points[i.to_u64()].scale(2.0)).add(points[prev.to_u64()])
+        let accel_sq = blender.curve_fit.len_squared(accel)
+        if !have_reference && accel_sq > 1e-12 {
+            reference = accel.scale(1.0 / accel_sq.sqrt())
+            have_reference = true
+        }
+        let signed = if have_reference { blender.curve_fit.dot(accel, reference) } else { 0.0 }
+        change.next(signed, accel_sq, i)
+        prev = i
+        i = next
+    }
+    let best = change.best
+    if best == SPLIT_POINT_INVALID {
+        return best
+    }
+    let from_l = if best >= l { best - l } else { best + len - l }
+    let from_r = if r >= best { r - best } else { r + len - best }
+    if from_l < 3 || from_r < 3 { SPLIT_POINT_INVALID } else { best }
+}
+
+// Exports.
+
+fn write_knot<P: blender.curve_fit.Point + std.Copy + std.Storable>(mut out: [f64], knot: u64, handle_l: P, p: P, handle_r: P) {
+    handle_l.store(mut out, knot * 3)
+    p.store(mut out, knot * 3 + 1)
+    handle_r.store(mut out, knot * 3 + 2)
+}
+
+fn to_points<P: blender.curve_fit.Point + std.Copy + std.Storable>(points: [f64], len: u64, threshold_sq: f64, calc_flag: u32, corners: [u32], mut r_cubics: [f64], mut r_orig_index: [u32], mut r_corners: [u32]) -> u64 needs { blender.libm.F64 } {
+    let loaded = blender.curve_fit.load_all<P>(points, len)
+    let s = Settings { threshold_sq, calc_flag }
+    let scratch = Scratch.new(len)
+    let cubics = Vec.with_capacity<Cubic<P>>(16)
+    if !r_corners.is_empty() {
+        r_corners[0] = corners[0]
+    }
+    for i in 1..corners.len() {
+        let start = corners[i - 1].to_u64()
+        let end = corners[i].to_u64()
+        if end > start {
+            let part = loaded[start..end + 1]
+            let tan_l = part[0].sub(part[1])
+            let tan_r = part[part.len() - 2].sub(part[part.len() - 1])
+            let _ = blender.curve_fit.normalize(mut tan_l)
+            let _ = blender.curve_fit.normalize(mut tan_r)
+            fit_recursive(part, length_cache(part), tan_l, tan_r, s, mut scratch, mut cubics)
+        } else if len == 1 {
+            let p = loaded[0]
+            cubics.push(Cubic<P> { p0: p, p1: p, p2: p, p3: p, span: 0 })
+        } else {
+            // The corners have to go up.
+            assert end == start
+        }
+        if !r_corners.is_empty() {
+            r_corners[i] = cubics.len().to_u32()
+        }
+    }
+
+    // The outer handles of both ends mirror the inner ones.
+    let count = cubics.len()
+    let first = cubics[0]
+    let last = cubics[count - 1]
+    write_knot(mut r_cubics, 0, first.p0.add(first.p0.sub(first.p1)), first.p0, first.p1)
+    for i in 1..count {
+        write_knot(mut r_cubics, i, cubics[i - 1].p2, cubics[i - 1].p3, cubics[i].p1)
+    }
+    write_knot(mut r_cubics, count, last.p2, last.p3, last.p3.add(last.p3.sub(last.p2)))
+
+    if !r_orig_index.is_empty() {
+        let index: u32 = corners[corners.len() - 1]
+        for n in 0..count {
+            r_orig_index[count - n] = index
+            index -= cubics[count - 1 - n].span
+        }
+        r_orig_index[0] = index
+    }
+    count + 1
+}
+
+/// Fits curves to a flat array of points, split at the `corners`. The results need space for a knot
+/// per point, and for at least two. `r_orig_index` and `r_corners` are optional. Returns how many
+/// knots there are.
+@export("bld_curve_fit_cubic")
+pub fn export_cubic(points: [f64], dims: u32, threshold: f64, calc_flag: u32, corners: [u32], mut r_cubics: [f64], mut r_orig_index: [u32], mut r_corners: [u32]) -> u64 {
+    let len = points.len() / dims.to_u64()
+    let threshold_sq = threshold * threshold
+    provide { std.Unsafe } {
+        provide { blender.libm.F64 } {
+            match dims {
+                2 => to_points<blender.curve_fit.P2>(points, len, threshold_sq, calc_flag, corners, mut r_cubics, mut r_orig_index, mut r_corners),
+                3 => to_points<blender.curve_fit.P3>(points, len, threshold_sq, calc_flag, corners, mut r_cubics, mut r_orig_index, mut r_corners),
+                4 => to_points<blender.curve_fit.P4>(points, len, threshold_sq, calc_flag, corners, mut r_cubics, mut r_orig_index, mut r_corners),
+                _ => 0,
+            }
+        }
+    }
+}
+
+fn single<P: blender.curve_fit.Point + std.Copy + std.Storable>(points: [f64], len: u64, lengths: [f64], threshold_sq: f64, tan_l: [f64], tan_r: [f64], mut handle_l: [f64], mut handle_r: [f64], mut error_sq: f64) -> u32 needs { blender.libm.F64 } {
+    let loaded = blender.curve_fit.load_all<P>(points, len)
+    let scratch = Scratch.new(len)
+    let l = blender.curve_fit.Point.load<P>(tan_l, 0)
+    let r = blender.curve_fit.Point.load<P>(tan_r, 0)
+    let result = if lengths.is_empty() {
+        fit(loaded, length_cache<P>(loaded), l, r, threshold_sq, mut scratch)
+    } else {
+        fit(loaded, lengths, l, r, threshold_sq, mut scratch)
+    }
+    result.cubic.p1.store(mut handle_l, 0)
+    result.cubic.p2.store(mut handle_r, 0)
+    error_sq = result.error_sq
+    result.split.to_u32()
+}
+
+/// Fits a single curve. `lengths` is optional. Returns the point that is furthest from it.
+@export("bld_curve_fit_cubic_single")
+pub fn export_single(points: [f64], dims: u32, lengths: [f64], threshold_sq: f64, tan_l: [f64], tan_r: [f64], mut handle_l: [f64], mut handle_r: [f64], mut error_sq: f64) -> u32 {
+    let len = points.len() / dims.to_u64()
+    provide { std.Unsafe } {
+        provide { blender.libm.F64 } {
+            match dims {
+                2 => single<blender.curve_fit.P2>(points, len, lengths, threshold_sq, tan_l, tan_r, mut handle_l, mut handle_r, mut error_sq),
+                3 => single<blender.curve_fit.P3>(points, len, lengths, threshold_sq, tan_l, tan_r, mut handle_l, mut handle_r, mut error_sq),
+                4 => single<blender.curve_fit.P4>(points, len, lengths, threshold_sq, tan_l, tan_r, mut handle_l, mut handle_r, mut error_sq),
+                _ => 0,
+            }
+        }
+    }
+}
