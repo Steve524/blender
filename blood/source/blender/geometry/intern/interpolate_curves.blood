@@ -1,0 +1,653 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/geometry/intern/interpolate_curves.cc@f6145b9ed1ceda6fe343eb550aa67e46a4d7416e
+// port-uses: source/blender/blenkernel/intern/curve_catmull_rom.cc@2caf990fed2ecb4f040e9605204012cd8c7ffa1b
+// port-uses: source/blender/blenkernel/BKE_attribute_math.hh@5f009162507d9972fd880bca0674c10095906c83
+
+// Finding the samples, sampling positions and handles, and mixing. Finding and creating attributes,
+// evaluating them on curves, attributes that aren't made of floats, and the threading are in the
+// C++ shim.
+
+namespace blender.interpolate_curves
+
+// ---------------------------------------------------------------------------------------------
+// Padded samples
+
+/// Where each point is among the samples. There is one more value, for the end of the last segment.
+///
+/// `reverse` reads the points from the end.
+priv fn samples_by_point(
+    positions: [[f32; 3]],
+    cyclic: bool,
+    reverse: bool,
+    samples: i32
+) -> Vec<f32> {
+    let n = positions.len()
+    let result = Vec.filled<f32>(n + 1, 0.0)
+    let along: f32 = 0.0
+    for i in 1..n {
+        let a = point_at(positions, reverse, i - 1)
+        let b = point_at(positions, reverse, i)
+        along += blender.curve_math.distance(a, b)
+        result[i] = along
+    }
+    if cyclic {
+        along += blender.curve_math.distance(point_at(positions, reverse, n - 1), point_at(positions, reverse, 0))
+    }
+    result[n] = along
+
+    // Without any length, space the points evenly.
+    if along <= 1.0e-4 {
+        for i in 0..n + 1 {
+            result[i] = i.to_i32().to_f32()
+        }
+    }
+    let factor = blender.curve_math.safe_divide(samples.to_f32(), result[n])
+    for i in 0..n + 1 {
+        result[i] = result[i] * factor
+    }
+    result
+}
+
+@inline
+priv fn point_at(positions: [[f32; 3]], reverse: bool, i: u64) -> [f32; 3] {
+    if reverse { positions[positions.len() - 1 - i] } else { positions[i] }
+}
+
+/// Every point gets a sample. The other samples are distributed equally over all segments.
+priv fn sample_with_points(
+    positions: [[f32; 3]],
+    cyclic: bool,
+    reverse: bool,
+    mut indices: [i32],
+    mut factors: [f32]
+) {
+    let n = positions.len()
+    let count = indices.len()
+    let by_point = samples_by_point(positions, cyclic, reverse, (count - n).to_i32())
+    let start = 0i64
+    for point in 0..n {
+        let extra = blender.curve_math.to_int(by_point[point + 1].round()).to_i64() -
+            blender.curve_math.to_int(by_point[point].round()).to_i64()
+        // The last segment also gets the samples that are left because of rounding.
+        let end = if point + 1 == n { count.to_i64() } else { start + 1 + extra }
+        let size = (end - start).to_f32()
+        for i in start..end {
+            if i >= 0 && i < count.to_i64() {
+                indices[i.to_u64()] = point.to_i32()
+                factors[i.to_u64()] = (i - start).to_f32() / size
+            }
+        }
+        start = end
+    }
+}
+
+/// There are fewer samples than points, so space them evenly.
+priv fn sample_evenly(
+    positions: [[f32; 3]],
+    cyclic: bool,
+    reverse: bool,
+    mut indices: [i32],
+    mut factors: [f32]
+) {
+    let n = positions.len()
+    let count = indices.len()
+    let segments = if cyclic { count } else { count - 1 }
+    let by_point = samples_by_point(positions, cyclic, reverse, segments.to_i32())
+    for point in 0..n {
+        let start = by_point[point]
+        let end = by_point[point + 1]
+        let from = blender.curve_math.to_int(start.ceil()).to_i64()
+        let to = blender.curve_math.to_int(end.ceil()).to_i64()
+        for i in from..to {
+            if i >= 0 && i < count.to_i64() {
+                indices[i.to_u64()] = point.to_i32()
+                factors[i.to_u64()] = blender.curve_math.safe_divide(i.to_f32() - start, end - start)
+            }
+        }
+    }
+    if !cyclic {
+        indices[count - 1] = n.to_i32() - 1
+        factors[count - 1] = 0.0
+    }
+}
+
+/// Turns samples of a reversed curve into samples of the curve itself, in the same order.
+priv fn reverse_samples(points: i32, mut indices: [i32], mut factors: [f32]) {
+    let new_indices = Vec.with_capacity<i32>(indices.len())
+    let new_factors = Vec.with_capacity<f32>(indices.len())
+    // The last segment of a cyclic curve is also the last one when reversed.
+    for i in 0..indices.len() {
+        if indices[i] >= points - 1 && factors[i] > 0.0 {
+            new_indices.push(points - 1)
+            new_factors.push(1.0 - factors[i])
+        }
+    }
+    for i in 0..indices.len() {
+        let index = indices[i]
+        if factors[i] > 0.0 {
+            if index < points - 1 {
+                new_indices.push(points - 2 - index)
+                new_factors.push(1.0 - factors[i])
+            }
+        } else {
+            // Instead of a factor of one, use the next segment.
+            new_indices.push(points - 1 - index)
+            new_factors.push(0.0)
+        }
+    }
+    for i in 0..indices.len() {
+        indices[i] = new_indices[i]
+        factors[i] = new_factors[i]
+    }
+}
+
+/// Finds samples so that as many as possible are at the points of the curve.
+@export("bld_interpolate_curves_sample_padded")
+pub fn export_sample_padded(
+    positions: [[f32; 3]],
+    cyclic: bool,
+    reverse: bool,
+    mut indices: [i32],
+    mut factors: [f32]
+) {
+    let n = positions.len()
+    let count = indices.len()
+    if count == 0 || n == 0 {
+        return
+    }
+    if count == 1 || n == 1 {
+        for i in 0..count {
+            indices[i] = 0
+            factors[i] = 0.0
+        }
+    } else if count >= n {
+        sample_with_points(positions, cyclic, reverse, mut indices, mut factors)
+    } else {
+        sample_evenly(positions, cyclic, reverse, mut indices, mut factors)
+    }
+    if reverse {
+        reverse_samples(n.to_i32(), mut indices, mut factors)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Even samples
+
+/// Evenly spaced samples along the evaluated points, from their accumulated lengths.
+@export("bld_interpolate_curves_sample_uniform")
+pub fn export_sample_uniform(
+    lengths: [f32],
+    cyclic: bool,
+    reverse: bool,
+    count: u64,
+    start: u64,
+    mut indices: [i32],
+    mut factors: [f32]
+) {
+    if lengths.len() == 0 {
+        // Only one evaluated point.
+        for i in 0..indices.len() {
+            indices[i] = 0
+            factors[i] = 0.0
+        }
+        return
+    }
+    blender.curve_math.sample_uniform(lengths, !cyclic, reverse, count, start, mut indices, mut factors)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Samples on evaluated points
+
+/// `last` is the last evaluated point. Upstream can go past it in the last segment of cyclic Bezier
+/// curves, where it reads memory that has no values.
+@inline
+priv fn put_parameter(parameter: f32, last: i32, at: u64, mut indices: [i32], mut factors: [f32]) {
+    let index = blender.curve_math.to_int(parameter.floor())
+    indices[at] = if index < 0 { 0 } else if index > last { last } else { index }
+    factors[at] = parameter % 1.0
+}
+
+/// Moves samples from the segments of a curve to the segments between its evaluated points.
+///
+/// `offsets` is only used for Bezier curves: the first evaluated point of each segment.
+@export("bld_interpolate_curves_samples_on_evaluated")
+pub fn export_samples_on_evaluated(
+    kind: i8,
+    resolution: i32,
+    points: i32,
+    evaluated_points: i32,
+    offsets: [i32],
+    indices: [i32],
+    factors: [f32],
+    mut new_indices: [i32],
+    mut new_factors: [f32]
+) {
+    let last = evaluated_points - 1
+    if kind == blender.curve_math.BEZIER {
+        for i in 0..indices.len() {
+            let segment = limit(indices[i].to_u64(), points.to_u64() - 1)
+            let start = offsets[segment]
+            let size = offsets[segment + 1] - start + 1
+            put_parameter(start.to_f32() + factors[i] * size.to_f32(), last, i, mut new_indices, mut new_factors)
+        }
+    } else if kind == blender.curve_math.NURBS {
+        for i in 0..indices.len() {
+            let parameter = (indices[i].to_f32() + factors[i]) * evaluated_points.to_f32() / points.to_f32()
+            put_parameter(parameter, last, i, mut new_indices, mut new_factors)
+        }
+    } else {
+        for i in 0..indices.len() {
+            let parameter = (indices[i].to_f32() + factors[i]) * resolution.to_f32()
+            put_parameter(parameter, last, i, mut new_indices, mut new_factors)
+        }
+    }
+}
+
+/// Interpolates values that are 1 to 4 floats each.
+@export("bld_interpolate_curves_interpolate")
+pub fn export_interpolate(src: [f32], size: u64, indices: [i32], factors: [f32], mut dst: [f32]) {
+    // Constant sizes, so that the loops over them get unrolled.
+    if size == 1 {
+        blender.curve_math.interpolate_floats(src, 1, indices, factors, mut dst)
+    } else if size == 2 {
+        blender.curve_math.interpolate_floats(src, 2, indices, factors, mut dst)
+    } else if size == 3 {
+        blender.curve_math.interpolate_floats(src, 3, indices, factors, mut dst)
+    } else {
+        blender.curve_math.interpolate_floats(src, 4, indices, factors, mut dst)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Positions and handles
+
+@inline
+priv fn interpolate_positions(src: [[f32; 3]], indices: [i32], factors: [f32], mut dst: [[f32; 3]]) {
+    let last = src.len() - 1
+    for i in 0..indices.len() {
+        let from = limit(indices[i].to_u64(), last)
+        let to = if from == last { 0u64 } else { from + 1 }
+        dst[i] = blender.curve_math.interpolate(src[from], src[to], factors[i])
+    }
+}
+
+/// The samples next to each other, and whether there is a segment between them.
+@derive(Copy)
+priv struct Neighbors {
+    previous: u64
+    next: u64
+    has_previous: bool
+    has_next: bool
+}
+
+@inline
+priv fn neighbors(i: u64, count: u64, cyclic: bool) -> Neighbors {
+    Neighbors {
+        previous: if i > 0 { i - 1 } else { count - 1 },
+        next: if i + 1 < count { i + 1 } else { 0u64 },
+        has_previous: cyclic || i != 0,
+        has_next: cyclic || i + 1 != count
+    }
+}
+
+/// `position + (handle - position) * factor`
+@inline
+priv fn shorten(position: [f32; 3], handle: [f32; 3], factor: f32) -> [f32; 3] {
+    let offset = blender.curve_math.sub(handle, position)
+    blender.curve_math.add(position, blender.curve_math.scale(offset, factor))
+}
+
+/// Samples a poly curve, with handles.
+@export("bld_interpolate_curves_sample_poly")
+pub fn export_sample_poly(
+    cyclic: bool,
+    src: [[f32; 3]],
+    indices: [i32],
+    factors: [f32],
+    mut positions: [[f32; 3]],
+    mut left: [[f32; 3]],
+    mut right: [[f32; 3]],
+    mut types_left: [i8],
+    mut types_right: [i8]
+) {
+    interpolate_positions(src, indices, factors, mut positions)
+    let count = indices.len()
+    let part: f32 = 1.0 / 3.0
+    let outside: f32 = -1.0 / 3.0
+    for i in 0..count {
+        types_left[i] = blender.curve_math.VECTOR
+        types_right[i] = blender.curve_math.VECTOR
+        // Vector handles are one third of the length of the segment.
+        let near = neighbors(i, count, cyclic)
+        let position = positions[i]
+        let previous = positions[near.previous]
+        let next = positions[near.next]
+        left[i] = if near.has_previous {
+            blender.curve_math.interpolate(position, previous, part)
+        } else {
+            blender.curve_math.interpolate(position, next, outside)
+        }
+        right[i] = if near.has_next {
+            blender.curve_math.interpolate(position, next, part)
+        } else {
+            blender.curve_math.interpolate(position, previous, outside)
+        }
+    }
+}
+
+/// `mix4`
+@inline
+priv fn mix(w: [f32; 4], a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3]) -> [f32; 3] {
+    [
+        a[0] * w[0] + b[0] * w[1] + c[0] * w[2] + d[0] * w[3],
+        a[1] * w[0] + b[1] * w[1] + c[1] * w[2] + d[1] * w[3],
+        a[2] * w[0] + b[2] * w[1] + c[2] * w[2] + d[2] * w[3]
+    ]
+}
+
+@inline
+priv fn basis(t: f32) -> [f32; 4] {
+    let s = 1.0 - t
+    [
+        -t * s * s,
+        2.0 + t * t * (3.0 * t - 5.0),
+        2.0 + s * s * (3.0 * s - 5.0),
+        -s * t * t
+    ]
+}
+
+@inline
+priv fn basis_derivative(t: f32) -> [f32; 4] {
+    let s = 1.0 - t
+    [
+        s * (3.0 * t - 1.0),
+        9.0 * t * t - 10.0 * t,
+        10.0 * s - 9.0 * s * s,
+        t * (3.0 * t - 2.0)
+    ]
+}
+
+@inline
+priv fn limit(index: u64, last: u64) -> u64 { if index < last { index } else { last } }
+
+/// A point that can be after the last one. As upstream, this is one point too far on cyclic
+/// curves. With one or two points, that is in the next curve.
+@inline
+priv fn point_after(src: [[f32; 3]], index: u64, last: u64, cyclic: bool) -> [f32; 3] {
+    if index <= last {
+        return src[index]
+    }
+    if !cyclic || index - last >= src.len() {
+        return src[last]
+    }
+    src[index - last]
+}
+
+/// `src` has the points of the curve, and all points after it.
+@export("bld_interpolate_curves_sample_catmull_rom")
+pub fn export_sample_catmull_rom(
+    cyclic: bool,
+    with_handles: bool,
+    points: u64,
+    src: [[f32; 3]],
+    indices: [i32],
+    factors: [f32],
+    mut positions: [[f32; 3]],
+    mut left: [[f32; 3]],
+    mut right: [[f32; 3]],
+    mut types_left: [i8],
+    mut types_right: [i8]
+) {
+    let count = indices.len()
+    let last = points - 1
+    for i in 0..count {
+        types_left[i] = blender.curve_math.ALIGN
+        types_right[i] = blender.curve_math.ALIGN
+        let index = limit(indices[i].to_u64(), last)
+        let t = factors[i]
+        let a = src[if index > 0 { index - 1 } else if cyclic { last } else { 0u64 }]
+        let b = src[index]
+        let c = point_after(src, index + 1, last, cyclic)
+
+        let position = b
+        let derivative: [f32; 3] = [0.0, 0.0, 0.0]
+        if t == 0.0 {
+            derivative = blender.curve_math.scale(blender.curve_math.sub(c, a), 0.5)
+        } else {
+            let d = point_after(src, index + 2, last, cyclic)
+            position = blender.curve_math.scale(mix(basis(t), a, b, c, d), 0.5)
+            derivative = blender.curve_math.scale(mix(basis_derivative(t), a, b, c, d), 0.5)
+        }
+        positions[i] = position
+        if !with_handles {
+            continue
+        }
+
+        // Bezier handles are one third of the length of the derivative.
+        let offset = blender.curve_math.divide(derivative, 3.0)
+        let handle_right = blender.curve_math.add(position, offset)
+        let handle_left = blender.curve_math.sub(position, offset)
+        // Shorten the ones on segments that have more than one sample.
+        let near = neighbors(i, count, cyclic)
+        let from_start: f32 = if t == 0.0 { 1.0 } else { t }
+        if near.has_previous && indices[near.previous] == indices[i] - 1 {
+            handle_left = shorten(position, handle_left, from_start - factors[near.previous])
+        }
+        if near.has_next && indices[near.next] == indices[i] {
+            handle_right = shorten(position, handle_right, factors[near.next] - t)
+        }
+        left[i] = handle_left
+        right[i] = handle_right
+    }
+}
+
+@export("bld_interpolate_curves_sample_bezier")
+pub fn export_sample_bezier(
+    cyclic: bool,
+    src: [[f32; 3]],
+    src_left: [[f32; 3]],
+    src_right: [[f32; 3]],
+    src_types_left: [i8],
+    src_types_right: [i8],
+    indices: [i32],
+    factors: [f32],
+    mut positions: [[f32; 3]],
+    mut left: [[f32; 3]],
+    mut right: [[f32; 3]],
+    mut types_left: [i8],
+    mut types_right: [i8]
+) {
+    let count = indices.len()
+    for i in 0..count {
+        let index = limit(indices[i].to_u64(), src.len() - 1)
+        let t = factors[i]
+        let near = neighbors(i, count, cyclic)
+        let previous_factor = factors[near.previous]
+        let next_factor = factors[near.next]
+        if t == 0.0 {
+            let position = src[index]
+            positions[i] = position
+            left[i] = src_left[index]
+            right[i] = src_right[index]
+            if near.has_previous && indices[near.previous] == indices[i] - 1 {
+                left[i] = shorten(position, src_left[index], 1.0 - previous_factor)
+            }
+            if near.has_next && indices[near.next] == indices[i] {
+                right[i] = shorten(position, src_right[index], next_factor)
+            }
+            types_left[i] = src_types_left[index]
+            types_right[i] = src_types_right[index]
+            continue
+        }
+
+        // Insert a point with De Casteljau subdivision.
+        let next = if index + 1 < src.len() { index + 1 } else { 0u64 }
+        let center = blender.curve_math.interpolate(src_right[index], src_left[next], t)
+        let outer_left = blender.curve_math.interpolate(src[index], src_right[index], t)
+        let outer_right = blender.curve_math.interpolate(src_left[next], src[next], t)
+        let new_left = blender.curve_math.interpolate(outer_left, center, t)
+        let new_right = blender.curve_math.interpolate(center, outer_right, t)
+        let position = blender.curve_math.interpolate(new_left, new_right, t)
+        positions[i] = position
+        left[i] = new_left
+        right[i] = new_right
+
+        // The handles are for the whole segment. Shorten them when it has more samples.
+        if near.has_previous && indices[near.previous] == indices[i] {
+            let offset = blender.curve_math.scale(blender.curve_math.sub(new_left, position), t - previous_factor)
+            left[i] = blender.curve_math.add(position, blender.curve_math.divide(offset, t))
+        }
+        if near.has_next && indices[near.next] == indices[i] {
+            let offset = blender.curve_math.scale(blender.curve_math.sub(new_right, position), next_factor - t)
+            right[i] = blender.curve_math.add(position, blender.curve_math.divide(offset, 1.0 - t))
+        }
+
+        let straight = src_types_left[index] == blender.curve_math.VECTOR &&
+            src_types_left[next] == blender.curve_math.VECTOR
+        let kind = if straight { blender.curve_math.VECTOR } else { blender.curve_math.ALIGN }
+        types_left[i] = kind
+        types_right[i] = kind
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Mixing
+
+/// Mixes values that are `size` floats each, one group per curve. `dst` is only for the points from
+/// the first to the last curve.
+@export("bld_interpolate_curves_mix_groups")
+pub fn export_mix_groups(
+    curves: [i16],
+    part: blender.curve_math.Part,
+    offsets: [i32],
+    mix_factors: [f32],
+    size: u64,
+    from: [f32],
+    to: [f32],
+    mut dst: [f32]
+) {
+    for index in curves {
+        let curve = part.base + index.to_u64()
+        let src = blender.curve_math.range_of(offsets, curve)
+        let result = part.range_of(offsets, curve)
+        mix_floats(
+            from[src.start * size..src.end * size],
+            to[src.start * size..src.end * size],
+            mix_factors[curve],
+            mut dst[result.start * size..result.end * size]
+        )
+    }
+}
+
+/// The same for one value per curve. `dst` is only for the curves from the first to the last index.
+@export("bld_interpolate_curves_mix_values")
+pub fn export_mix_values(
+    curves: [i16],
+    base: u64,
+    mix_factors: [f32],
+    size: u64,
+    from: [f32],
+    to: [f32],
+    mut dst: [f32]
+) {
+    let first = curves[0].to_u64()
+    for index in curves {
+        let curve = base + index.to_u64()
+        let start = curve * size
+        let at = (index.to_u64() - first) * size
+        mix_floats(from[start..start + size], to[start..start + size], mix_factors[curve], mut dst[at..at + size])
+    }
+}
+
+@inline
+priv fn mix_floats(from: [f32], to: [f32], factor: f32, mut dst: [f32]) {
+    if factor == 0.0 {
+        for i in 0..dst.len() {
+            dst[i] = from[i]
+        }
+    } else if factor == 1.0 {
+        for i in 0..dst.len() {
+            dst[i] = to[i]
+        }
+    } else {
+        let rest = 1.0 - factor
+        for i in 0..dst.len() {
+            dst[i] = from[i] * rest + to[i] * factor
+        }
+    }
+}
+
+/// Vector handles only stay vector handles if both are.
+@inline
+priv fn mix_handle_type(a: i8, b: i8) -> i8 {
+    if a == blender.curve_math.VECTOR && b == blender.curve_math.VECTOR {
+        blender.curve_math.VECTOR
+    } else if a == blender.curve_math.VECTOR || b == blender.curve_math.VECTOR {
+        blender.curve_math.FREE
+    } else if a == blender.curve_math.FREE || b == blender.curve_math.FREE {
+        blender.curve_math.FREE
+    } else if a == blender.curve_math.ALIGN || b == blender.curve_math.ALIGN {
+        blender.curve_math.ALIGN
+    } else {
+        blender.curve_math.AUTO
+    }
+}
+
+/// `dst` is only for the points from the first to the last curve.
+@export("bld_interpolate_curves_mix_handle_types")
+pub fn export_mix_handle_types(
+    curves: [i16],
+    part: blender.curve_math.Part,
+    offsets: [i32],
+    from: [i8],
+    to: [i8],
+    mut dst: [i8]
+) {
+    for index in curves {
+        let points = blender.curve_math.range_of(offsets, part.base + index.to_u64())
+        for i in points.start..points.end {
+            dst[i - part.dst_start] = mix_handle_type(from[i], to[i])
+        }
+    }
+}
+
+/// The type with the highest priority: NURBS, Bezier, Catmull Rom, and then poly.
+@inline
+priv fn mix_curve_type(a: i8, b: i8) -> i8 {
+    if a == blender.curve_math.NURBS || b == blender.curve_math.NURBS {
+        blender.curve_math.NURBS
+    } else if a == blender.curve_math.BEZIER || b == blender.curve_math.BEZIER {
+        blender.curve_math.BEZIER
+    } else if a == blender.curve_math.CATMULL_ROM || b == blender.curve_math.CATMULL_ROM {
+        blender.curve_math.CATMULL_ROM
+    } else {
+        blender.curve_math.POLY
+    }
+}
+
+/// Mixes the types of each pair of curves. A curve that doesn't exist has a negative index.
+@export("bld_interpolate_curves_mix_curve_types")
+pub fn export_mix_curve_types(
+    curves: [i16],
+    base: u64,
+    from_indices: [i32],
+    to_indices: [i32],
+    from_types: [i8],
+    to_types: [i8],
+    mut dst: [i8]
+) {
+    for at in 0..curves.len() {
+        let from = from_indices[at]
+        let to = to_indices[at]
+        dst[base + curves[at].to_u64()] = if from < 0 {
+            to_types[to.to_u64()]
+        } else if to < 0 {
+            from_types[from.to_u64()]
+        } else {
+            mix_curve_type(from_types[from.to_u64()], to_types[to.to_u64()])
+        }
+    }
+}
