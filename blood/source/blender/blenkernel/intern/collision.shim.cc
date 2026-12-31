@@ -134,8 +134,45 @@ void bvhtree_update_from_mvert(BVHTree *bvhtree,
     return;
   }
   /* Other cloths may use the tree of a collider at the same time. */
-  BLI_bvhtree_update_triangles(
-      bvhtree, positions, moving ? positions_moving : nullptr, vert_tris, tri_num);
+  const bool use_moving = moving && positions_moving;
+  BLI_bvhtree_update_leafs(
+      bvhtree, tri_num, use_moving ? 6 : 3, [&](const IndexRange tris, float3 *r_points) {
+        for (const int64_t i : tris) {
+          for (int corner = 0; corner < 3; corner++) {
+            *r_points++ = float3(positions[vert_tris[i][corner]]);
+          }
+          for (int corner = 0; use_moving && corner < 3; corner++) {
+            *r_points++ = float3(positions_moving[vert_tris[i][corner]]);
+          }
+        }
+      });
+}
+
+/** `bvhtree_update_from_cloth` in `cloth.cc`, on all threads. */
+static void update_cloth_tree(const ClothModifierData *clmd, BVHTree *tree)
+{
+  const Cloth *cloth = clmd->clothObject;
+  const ClothVertex *verts = cloth->verts;
+  if (clmd->hairdata) {
+    const int2 *edges = cloth->edges;
+    BLI_bvhtree_update_leafs(
+        tree, cloth->primitive_num, 2, [&](const IndexRange range, float3 *r_points) {
+          for (const int64_t i : range) {
+            *r_points++ = float3(verts[edges[i][0]].tx);
+            *r_points++ = float3(verts[edges[i][1]].tx);
+          }
+        });
+  }
+  else {
+    BLI_bvhtree_update_leafs(
+        tree, cloth->primitive_num, 3, [&](const IndexRange range, float3 *r_points) {
+          for (const int64_t i : range) {
+            for (int corner = 0; corner < 3; corner++) {
+              *r_points++ = float3(verts[cloth->vert_tris[i][corner]].tx);
+            }
+          }
+        });
+  }
 }
 
 /* -------------------------------------------------------------------- */
@@ -630,7 +667,7 @@ int cloth_bvh_collision(
 
   Vector<ClothCollider> colliders;
   if (use_objects) {
-    bvhtree_update_from_cloth(clmd, false, false);
+    update_cloth_tree(clmd, cloth->bvhtree);
 
     /* Enable self collision if this is a hair sim. */
     const bool is_hair = clmd->hairdata != nullptr;
@@ -663,7 +700,7 @@ int cloth_bvh_collision(
   uint overlap_self_num = 0;
   if (use_self) {
     if (cloth->bvhselftree != cloth->bvhtree || !use_objects) {
-      bvhtree_update_from_cloth(clmd, false, true);
+      update_cloth_tree(clmd, cloth->bvhselftree);
     }
     overlap_self = BLI_bvhtree_overlap_self(
         cloth->bvhselftree, &overlap_self_num, cloth_bvh_self_overlap_cb, clmd);
