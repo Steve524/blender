@@ -415,16 +415,87 @@ priv fn larger(old: f32, new: f32) -> f32 {
     if old.abs() < new.abs() { new } else { old }
 }
 
-/// Each vertex gets the largest impulse of all its contacts.
+/// What a contact adds to a vertex.
+@repr(C)
+@derive(Copy)
+pub struct Push {
+    pub vert: i32
+    pub impulse: blender.vec3.V3
+}
+
+/// Most pairs that one call of `c_response` or `c_self_response` takes.
+const MAX_PAIRS: u64 = 256
+/// `MAX_PAIRS` times the 6 corners of a pair.
+const MAX_PUSHES: u64 = 1536
+/// Most ranges of vertices.
+const MAX_PARTS: u64 = 32
+
+/// The result of `c_response` and `c_self_response`: which items belong to which range of vertices.
+@repr(C)
+@derive(Copy)
+pub struct Pushes {
+    /// Start of each range, and the end of the last one.
+    pub starts: [u32; 33]
+    /// Items of each range before the first impulse. They only count if there was an impulse in earlier pairs.
+    pub skips: [u32; 32]
+    /// True if there is an impulse.
+    pub found: bool
+}
+
+/// Collects the impulses of some pairs.
+priv struct Collector {
+    items: [Push; 1536]
+    num: u64
+    /// Items before the first impulse.
+    skip: u64
+    found: bool
+    clamp_sq: f32
+}
+
+priv fn Collector.new(clamp: f32) -> Collector {
+    Collector { items: [Push { vert: 0, impulse: blender.vec3.ZERO }; 1536], num: 0, skip: 0, found: false, clamp_sq: clamp * clamp }
+}
+
 @inline
-priv fn add_impulse(mut verts: [blender.mass_spring.Vert], i: i32, impulse: blender.vec3.V3, clamp_sq: f32) {
-    if clamp_sq > 0.0 && impulse.dot(impulse) > clamp_sq {
+priv fn Collector.add(mut c: Collector, vert: i32, impulse: blender.vec3.V3) {
+    if c.clamp_sq > 0.0 && impulse.dot(impulse) > c.clamp_sq {
         return
     }
-    let v = i.to_u64()
-    let old = verts[v].impulse
-    verts[v].impulse = blender.implicit.Vec3 { x: larger(old.x, impulse.x), y: larger(old.y, impulse.y), z: larger(old.z, impulse.z) }
-    verts[v].impulse_count += 1
+    c.items[c.num] = Push { vert, impulse }
+    c.num += 1
+}
+
+@inline
+priv fn Collector.set_found(mut c: Collector) {
+    if !c.found {
+        c.found = true
+        c.skip = c.num
+    }
+}
+
+/// Sorts the items by range of vertices, and keeps their order in each. A range has `1 << part_shift` vertices.
+priv fn Collector.finish(c: Collector, part_shift: u32, mut r_pushes: [Push], mut result: Pushes) {
+    let skip = if c.found { c.skip } else { c.num }
+    let ends: [u32; 33] = [0; 33]
+    let skips: [u32; 32] = [0; 32]
+    for i in 0..c.num {
+        let part = (c.items[i].vert.to_u32() >> part_shift).to_u64()
+        ends[part + 1] += 1
+        if i < skip {
+            skips[part] += 1
+        }
+    }
+    for part in 0..MAX_PARTS {
+        ends[part + 1] += ends[part]
+    }
+    result.starts = ends
+    result.skips = skips
+    result.found = c.found
+    for i in 0..c.num {
+        let part = (c.items[i].vert.to_u32() >> part_shift).to_u64()
+        r_pushes[ends[part].to_u64()] = c.items[i]
+        ends[part] += 1
+    }
 }
 
 /// Moves the vertices by their impulses. Returns how many moved.
@@ -557,12 +628,23 @@ pub fn c_hair_pairs(
     collided
 }
 
-/// Adds impulses from contacts with an object that moves with `velocities`.
-/// Returns true if there are any.
+// Contacts don't depend on each other until their impulses are added up. So C++ calculates the impulses of
+// parts of the pairs on several threads. Then each thread adds the impulses for its own range of vertices, in
+// the order of the pairs.
+
+/// Impulses from contacts with an object that moves with `velocities`. `r_pushes` needs 6 items per pair.
 @export("bld_collision_response")
-pub fn c_response(p: Settings, mut verts: [blender.mass_spring.Vert], velocities: [blender.vec3.V3], pairs: [Pair], is_hair: bool) -> bool {
-    let found = false
-    let clamp_sq = p.clamp * p.clamp
+pub fn c_response(
+    p: Settings,
+    verts: [blender.mass_spring.Vert],
+    velocities: [blender.vec3.V3],
+    pairs: [Pair],
+    is_hair: bool,
+    part_shift: u32,
+    mut r_pushes: [Push],
+    mut result: Pushes
+) {
+    let out = Collector.new(p.clamp)
     let corners: u64 = if is_hair { 2 } else { 3 }
     for i in 0..pairs.len() {
         // Only static collisions.
@@ -582,24 +664,28 @@ pub fn c_response(p: Settings, mut verts: [blender.mass_spring.Vert], velocities
         )
         let response = respond(p, pair, speed_b.sub(speed_a), 1.5, 4.5)
         if response.is_some() {
-            found = true
+            out.set_found()
         }
         // Once there was an impulse, the contacts that follow count as one even if they are empty.
-        if found {
-            for c in 0..corners {
-                let impulse = if response is .Some(r) { r.impulse(pair.normal, pair.weight_a[c], 1.0, true) } else { blender.vec3.ZERO }
-                add_impulse(mut verts, pair.a[c], impulse, clamp_sq)
-            }
+        for c in 0..corners {
+            let impulse = if response is .Some(r) { r.impulse(pair.normal, pair.weight_a[c], 1.0, true) } else { blender.vec3.ZERO }
+            out.add(pair.a[c], impulse)
         }
     }
-    found
+    out.finish(part_shift, mut r_pushes, mut result)
 }
 
 /// The same for contacts of cloth with itself.
 @export("bld_collision_self_response")
-pub fn c_self_response(p: Settings, mut verts: [blender.mass_spring.Vert], pairs: [Pair]) -> bool {
-    let found = false
-    let clamp_sq = p.clamp * p.clamp
+pub fn c_self_response(
+    p: Settings,
+    verts: [blender.mass_spring.Vert],
+    pairs: [Pair],
+    part_shift: u32,
+    mut r_pushes: [Push],
+    mut result: Pushes
+) {
+    let out = Collector.new(p.clamp)
     for i in 0..pairs.len() {
         if (pairs[i].flag & (IN_FUTURE | INACTIVE)) != 0 {
             continue
@@ -615,20 +701,31 @@ pub fn c_self_response(p: Settings, mut verts: [blender.mass_spring.Vert], pairs
         // this has to be done after mass distribution is implemented.
         let response = respond(p, pair, speed_b.sub(speed_a), 3.0, 9.0)
         if response.is_some() {
-            found = true
+            out.set_found()
         }
-        if found {
-            for c in 0..3 {
-                let impulse = if response is .Some(r) { r.impulse(pair.normal, pair.weight_a[c], 1.0, false) } else { blender.vec3.ZERO }
-                add_impulse(mut verts, pair.a[c], impulse, clamp_sq)
-            }
-            for c in 0..3 {
-                let impulse = if response is .Some(r) { r.impulse(pair.normal, pair.weight_b[c], -1.0, false) } else { blender.vec3.ZERO }
-                add_impulse(mut verts, pair.b[c], impulse, clamp_sq)
-            }
+        for c in 0..3 {
+            let impulse = if response is .Some(r) { r.impulse(pair.normal, pair.weight_a[c], 1.0, false) } else { blender.vec3.ZERO }
+            out.add(pair.a[c], impulse)
+        }
+        for c in 0..3 {
+            let impulse = if response is .Some(r) { r.impulse(pair.normal, pair.weight_b[c], -1.0, false) } else { blender.vec3.ZERO }
+            out.add(pair.b[c], impulse)
         }
     }
-    found
+    out.finish(part_shift, mut r_pushes, mut result)
+}
+
+/// Each vertex gets the largest impulse of all its contacts.
+/// `verts` is a range that starts at index `first`, and all of `pushes` are in it.
+@export("bld_collision_add_pushes")
+pub fn c_add_pushes(mut verts: [blender.mass_spring.Vert], first: i32, pushes: [Push]) {
+    for push in pushes {
+        let v = (push.vert - first).to_u64()
+        let old = verts[v].impulse
+        let new = push.impulse
+        verts[v].impulse = blender.implicit.Vec3 { x: larger(old.x, new.x), y: larger(old.y, new.y), z: larger(old.z, new.z) }
+        verts[v].impulse_count += 1
+    }
 }
 
 @export("bld_collision_apply_impulses")
