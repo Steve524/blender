@@ -1,0 +1,1100 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenkernel/intern/pbvh.cc@856880c029a9a217c6b3b2d4c4821bf665bd25b4
+// port-uses: source/blender/blenkernel/BKE_paint_bvh.hh@42bc6b08957d70f1c0c5afaadff7a0dc3ae56944
+// port-uses: source/blender/blenkernel/BKE_ccg.hh@e74fa5d66d10360d80588315da8aadc088ed133d
+// port-uses: source/blender/blenkernel/BKE_mesh.hh@b3741c8c287bb6b968b4457e8592ca2460a52ecd
+// port-uses: source/blender/blenkernel/intern/mesh_normals.cc@8d0b1a9670e6df57235c8acbaab49f3d977b8f49
+// port-uses: source/blender/blenkernel/intern/paint.cc@a5c2b1fb4a30e0d56cf3e185b4f4445a3307d1d4
+// port-uses: source/blender/blenlib/BLI_math_vector.hh@efae354f17f64ace2a1e02b7425aec06a12cfc17
+// port-uses: source/blender/blenlib/intern/math_geom.cc@18e763eadcaa9fb8e9cdccab7c145f61647707d0
+// port-uses: source/blender/blenlib/intern/math_vector.cc@e9e556092168708ac542509aa097be61785fc2a5
+
+// The tree used for sculpting: building it, and everything that loops over the elements of a node. The C++ side
+// has the nodes, the caches, threading, and what works on `BMesh`.
+//
+// The corners of face `i` go from `face_offsets[i]` to `face_offsets[i + 1]`.
+
+namespace blender.pbvh
+
+const MAX: f32 = 3.40282347e+38
+const MIN_POSITIVE: f32 = 1.17549435e-38
+const EPSILON: f64 = 2.2204460492503131e-16
+
+/// A node this deep is always a leaf.
+const MAX_DEPTH: i32 = 99
+
+/// `Bounds<float3>`
+@repr(C)
+@derive(Copy)
+pub struct PbvhBounds {
+    pub min: blender.geom.V3
+    pub max: blender.geom.V3
+}
+
+const NO_BOUNDS: PbvhBounds = PbvhBounds {
+    min: blender.geom.V3 { x: MAX, y: MAX, z: MAX },
+    max: blender.geom.V3 { x: -MAX, y: -MAX, z: -MAX },
+}
+
+/// For using `i` as an index. A negative one becomes too high for any array, so this needs no check of its own.
+@inline(always)
+priv fn idx(i: i32) -> u64 { i.cast_unsigned().to_u64() }
+
+// Like `std::min` and `std::max`: the first one if they are equal.
+
+@inline(always)
+priv fn min_f(a: f32, b: f32) -> f32 {
+    if b < a { b } else { a }
+}
+
+@inline(always)
+priv fn max_f(a: f32, b: f32) -> f32 {
+    if a < b { b } else { a }
+}
+
+@inline(always)
+priv fn min_v(a: blender.geom.V3, b: blender.geom.V3) -> blender.geom.V3 {
+    blender.geom.v3(min_f(a.x, b.x), min_f(a.y, b.y), min_f(a.z, b.z))
+}
+
+@inline(always)
+priv fn max_v(a: blender.geom.V3, b: blender.geom.V3) -> blender.geom.V3 {
+    blender.geom.v3(max_f(a.x, b.x), max_f(a.y, b.y), max_f(a.z, b.z))
+}
+
+/// Bounds that are still growing. The last lane is not used.
+@derive(Copy)
+priv struct Growing {
+    min: simd<f32, 4>
+    max: simd<f32, 4>
+}
+
+@inline(always)
+priv fn lanes(p: blender.geom.V3) -> simd<f32, 4> { std.simd.f32x4.from_array([p.x, p.y, p.z, p.z]) }
+
+@inline(always)
+priv fn PbvhBounds.grow(b: PbvhBounds) -> Growing { Growing { min: lanes(b.min), max: lanes(b.max) } }
+
+@inline(always)
+priv fn Growing.with(b: Growing, p: blender.geom.V3) -> Growing {
+    let v = lanes(p)
+    // The current bounds go first, so that a `nan` in them does not stay.
+    Growing { min: std.simd.f32x4.min(b.min, v), max: std.simd.f32x4.max(b.max, v) }
+}
+
+@inline(always)
+priv fn Growing.done(b: Growing) -> PbvhBounds {
+    let min = std.simd.f32x4.to_array(b.min)
+    let max = std.simd.f32x4.to_array(b.max)
+    PbvhBounds { min: blender.geom.v3(min[0], min[1], min[2]), max: blender.geom.v3(max[0], max[1], max[2]) }
+}
+
+@inline(always)
+priv fn axis_of(v: blender.geom.V3, axis: i32) -> f32 {
+    match axis {
+        0 => v.x,
+        1 => v.y,
+        _ => v.z,
+    }
+}
+
+/// The vertices of a face.
+@inline(always)
+priv fn face_at(face_offsets: [i32], corner_verts: [i32], i: i32) -> [i32] {
+    let first = idx(i)
+    corner_verts[idx(face_offsets[first])..idx(face_offsets[first + 1])]
+}
+
+// Building.
+
+/// Finds the centers of the bounds of some faces, the first of which is `first`. Adds those bounds to `bounds`.
+@export("bld_pbvh_face_centers")
+pub fn face_centers(
+    positions: [blender.geom.V3],
+    face_offsets: [i32],
+    corner_verts: [i32],
+    first: i32,
+    mut centers: [blender.geom.V3],
+    mut bounds: PbvhBounds
+) {
+    let total = bounds
+    for i in 0..centers.len() {
+        let face = face_at(face_offsets, corner_verts, first + i.to_i32())
+        let start = positions[idx(face[0])]
+        let growing = Growing { min: lanes(start), max: lanes(start) }
+        for k in 1..face.len() {
+            growing = growing.with(positions[idx(face[k])])
+        }
+        let b = growing.done()
+        centers[i] = b.min.add(b.max).scale(0.5)
+        total = PbvhBounds { min: min_v(total.min, b.min), max: max_v(total.max, b.max) }
+    }
+    bounds = total
+}
+
+/// The same for faces of a subdivided mesh. Those have a grid with `grid_area` points for each corner.
+@export("bld_pbvh_face_grid_centers")
+pub fn face_grid_centers(
+    positions: [blender.geom.V3],
+    face_offsets: [i32],
+    grid_area: i32,
+    first: i32,
+    mut centers: [blender.geom.V3],
+    mut bounds: PbvhBounds
+) {
+    let total = bounds
+    for i in 0..centers.len() {
+        let face = first.to_u64() + i
+        let start = face_offsets[face].to_u64() * grid_area.to_u64()
+        let end = face_offsets[face + 1].to_u64() * grid_area.to_u64()
+        let growing = NO_BOUNDS.grow()
+        for k in start..end {
+            growing = growing.with(positions[k])
+        }
+        let b = growing.done()
+        centers[i] = b.min.add(b.max).scale(0.5)
+        total = PbvhBounds { min: min_v(total.min, b.min), max: max_v(total.max, b.max) }
+    }
+    bounds = total
+}
+
+/// Adds the positions of all `items` to `bounds`. Those are the centers of faces, or vertices.
+priv fn add_bounds(positions: [blender.geom.V3], items: [i32], mut bounds: PbvhBounds) {
+    let b = bounds.grow()
+    for i in 0..items.len() {
+        b = b.with(positions[idx(items[i])])
+    }
+    bounds = b.done()
+}
+
+/// Moves the faces with a center at or above `middle` to the front. Returns how many those are.
+priv fn partition_along_axis(centers: [blender.geom.V3], mut faces: [i32], axis: i32, middle: f32) -> i32 {
+    let first: u64 = 0
+    let last = faces.len()
+    loop {
+        while first != last && axis_of(centers[idx(faces[first])], axis) >= middle {
+            first += 1
+        }
+        if first == last {
+            return first.to_i32()
+        }
+        last -= 1
+        while first != last && !(axis_of(centers[idx(faces[last])], axis) >= middle) {
+            last -= 1
+        }
+        if first == last {
+            return first.to_i32()
+        }
+        let t = faces[first]
+        faces[first] = faces[last]
+        faces[last] = t
+        first += 1
+    }
+}
+
+/// Moves the faces with the same material as the first one to the front. Returns how many those are.
+priv fn partition_materials(materials: [i32], mut faces: [i32]) -> i32 {
+    let material = materials[idx(faces[0])]
+    let first: u64 = 0
+    let last = faces.len()
+    loop {
+        while first != last && materials[idx(faces[first])] == material {
+            first += 1
+        }
+        if first == last {
+            return first.to_i32()
+        }
+        last -= 1
+        while first != last && materials[idx(faces[last])] != material {
+            last -= 1
+        }
+        if first == last {
+            return first.to_i32()
+        }
+        let t = faces[first]
+        faces[first] = faces[last]
+        faces[last] = t
+        first += 1
+    }
+}
+
+/// Do these faces have more than one material? `materials` can be empty.
+priv fn has_mixed_materials(materials: [i32], faces: [i32]) -> bool {
+    // There are no faces when all of them ended up in the other child.
+    if materials.is_empty() || faces.is_empty() {
+        return false
+    }
+    let material = materials[idx(faces[0])]
+    for i in 1..faces.len() {
+        if materials[idx(faces[i])] != material {
+            return true
+        }
+    }
+    false
+}
+
+@repr(C)
+@derive(Copy)
+pub struct PbvhNode {
+    /// -1 for the first node.
+    pub parent: i32
+    /// The first of the two children, or 0 for a leaf.
+    pub children: i32
+    /// The range of faces.
+    pub start: i32
+    pub size: i32
+}
+
+extern service PbvhCallbacks {
+    /// Adds the centers of `faces` to `bounds`, using all threads.
+    @indirect fn add_bounds(fp: u64, userdata: u64, faces: [i32], mut bounds: PbvhBounds)
+    /// Gets the nodes.
+    @indirect fn store_nodes(fp: u64, userdata: u64, nodes: [PbvhNode])
+}
+
+priv struct Build {
+    leaf_limit: u64
+    add_bounds: u64
+    userdata: u64
+    nodes: Vec<PbvhNode>
+}
+
+/// From here on, it's worth it to use threads for finding the bounds.
+const MANY_FACES: u64 = 16384
+
+/// Splits node `node`, which has `faces`. `bounds` has their centers, or is `NO_BOUNDS` to find that here.
+priv fn Build.split(
+    mut b: Build,
+    materials: [i32],
+    centers: [blender.geom.V3],
+    mut faces: [i32],
+    node: u64,
+    bounds: Option<PbvhBounds>,
+    depth: i32
+) needs { PbvhCallbacks } {
+    let is_small = faces.len() <= b.leaf_limit || depth >= MAX_DEPTH
+    if is_small && !has_mixed_materials(materials, faces) {
+        return
+    }
+    let children = b.nodes.len()
+    let split: u64 = 0
+    if is_small {
+        split = partition_materials(materials, mut faces).to_u64()
+    } else {
+        let box = NO_BOUNDS
+        if bounds is .Some(known) {
+            box = known
+        } else if faces.len() >= MANY_FACES {
+            PbvhCallbacks.add_bounds(b.add_bounds, b.userdata, faces, mut box)
+        } else {
+            add_bounds(centers, faces, mut box)
+        }
+        let size = box.max.sub(box.min)
+        let x = size.x.abs()
+        let y = size.y.abs()
+        let z = size.z.abs()
+        let axis: i32 = if x > y {
+            if x > z { 0 } else { 2 }
+        } else if y > z {
+            1
+        } else {
+            2
+        }
+        let middle = (axis_of(box.min, axis) + axis_of(box.max, axis)) * 0.5
+        split = partition_along_axis(centers, mut faces, axis, middle).to_u64()
+    }
+    let n = faces.len()
+    let start = b.nodes[node].start
+    b.nodes[node].children = children.to_i32()
+    b.nodes.push(PbvhNode { parent: node.to_i32(), children: 0, start, size: split.to_i32() })
+    b.nodes.push(PbvhNode { parent: node.to_i32(), children: 0, start: start + split.to_i32(), size: (n - split).to_i32() })
+    b.split(materials, centers, mut faces[0..split], children, .None, depth + 1)
+    b.split(materials, centers, mut faces[split..n], children + 1, .None, depth + 1)
+}
+
+/// Makes the nodes, and sorts `faces` by node. `materials` can be empty.
+@export("bld_pbvh_build_nodes")
+pub fn build_nodes(
+    materials: [i32],
+    centers: [blender.geom.V3],
+    bounds: PbvhBounds,
+    leaf_limit: i32,
+    mut faces: [i32],
+    add_bounds: u64,
+    store_nodes: u64,
+    userdata: u64
+) {
+    let b = Build { leaf_limit: leaf_limit.to_u64(), add_bounds, userdata, nodes: [] }
+    b.nodes.push(PbvhNode { parent: -1, children: 0, start: 0, size: faces.len().to_i32() })
+    provide { std.Unsafe } {
+        provide { PbvhCallbacks } {
+            b.split(materials, centers, mut faces, 0, .Some(bounds), 0)
+            PbvhCallbacks.store_nodes(store_nodes, userdata, b.nodes)
+        }
+    }
+}
+
+/// Finds the vertices of `faces`, each only once and sorted. `verts` needs room for all corners. Returns how many
+/// there are.
+@export("bld_pbvh_leaf_verts")
+pub fn leaf_verts(face_offsets: [i32], corner_verts: [i32], faces: [i32], mut verts: [i32]) -> i32 {
+    let size: u64 = 16
+    while size < verts.len() {
+        size *= 2
+    }
+    // A hash table, with -1 for empty slots. Corners share vertices, so this stays far from full.
+    let table: Vec<i32> = Vec.filled(size, -1)
+    let mask = size - 1
+    let count: u64 = 0
+    for i in 0..faces.len() {
+        let face = face_at(face_offsets, corner_verts, faces[i])
+        for k in 0..face.len() {
+            let vert = face[k]
+            let slot = idx(vert) & mask
+            while table[slot] != vert && table[slot] != -1 {
+                slot = (slot + 1) & mask
+            }
+            if table[slot] == -1 {
+                table[slot] = vert
+                verts[count] = vert
+                count += 1
+            }
+        }
+    }
+    std.slice.sort(mut verts[0..count])
+    count.to_i32()
+}
+
+/// Copies `verts` to `out`, with the ones that are not in `used` yet first. Adds those to `used`, and returns how
+/// many there are.
+@export("bld_pbvh_split_owned_verts")
+pub fn split_owned_verts(verts: [i32], mut used: [u64], mut out: [i32]) -> i32 {
+    let owned: u64 = 0
+    let shared = out.len()
+    for i in 0..verts.len() {
+        let vert = verts[i]
+        let word = idx(vert) >> 6
+        let bit = 1u64 << (idx(vert) & 63)
+        if used[word] & bit == 0 {
+            used[word] = used[word] | bit
+            out[owned] = vert
+            owned += 1
+        } else {
+            shared -= 1
+            out[shared] = vert
+        }
+    }
+    // The shared ones were added back to front.
+    let a = owned
+    let b = out.len()
+    while a + 1 < b {
+        b -= 1
+        let t = out[a]
+        out[a] = out[b]
+        out[b] = t
+        a += 1
+    }
+    owned.to_i32()
+}
+
+// Normals.
+
+/// `face_normal_calc`
+@export("bld_pbvh_face_normals")
+pub fn face_normals(
+    positions: [blender.geom.V3],
+    face_offsets: [i32],
+    corner_verts: [i32],
+    faces: [i32],
+    mut normals: [blender.geom.V3]
+) {
+    for i in 0..faces.len() {
+        normals[idx(faces[i])] =
+            blender.mesh_evaluate.face_normal(positions, face_at(face_offsets, corner_verts, faces[i]))
+    }
+}
+
+/// The normals of `verts`, from the faces around each of them. Those of vertex `i` go from `map_offsets[i]` to
+/// `map_offsets[i + 1]` in `map_faces`.
+@export("bld_pbvh_vert_normals")
+pub fn vert_normals(
+    map_offsets: [i32],
+    map_faces: [i32],
+    face_normals: [blender.geom.V3],
+    verts: [i32],
+    mut normals: [blender.geom.V3]
+) {
+    for i in 0..verts.len() {
+        let vert = idx(verts[i])
+        let sum = blender.geom.ZERO
+        for k in idx(map_offsets[vert])..idx(map_offsets[vert + 1]) {
+            sum = sum.add(face_normals[idx(map_faces[k])])
+        }
+        let d = sum.dot(sum)
+        if d > 1.0e-35 {
+            let l = d.sqrt()
+            normals[vert] = blender.geom.v3(sum.x / l, sum.y / l, sum.z / l)
+        } else {
+            normals[vert] = blender.geom.v3(0.0, 0.0, 1.0)
+        }
+    }
+}
+
+/// Copies the `verts` that were not visited yet to `out`, and marks them. Returns how many there are.
+@export("bld_pbvh_gather_unvisited")
+pub fn gather_unvisited(verts: [i32], mut visited: [u64], mut out: [i32]) -> i32 {
+    let count: u64 = 0
+    for i in 0..verts.len() {
+        let vert = verts[i]
+        let word = idx(vert) >> 6
+        let bit = 1u64 << (idx(vert) & 63)
+        if visited[word] & bit == 0 {
+            visited[word] = visited[word] | bit
+            out[count] = vert
+            count += 1
+        }
+    }
+    count.to_i32()
+}
+
+// Bounds, masks and visibility of a node. A grid is a square of points that belong together. Grid `i` starts at
+// `i * grid_area`.
+
+@inline(always)
+priv fn grid_at(positions: [blender.geom.V3], grid: i32, grid_area: i32) -> [blender.geom.V3] {
+    let start = idx(grid) * idx(grid_area)
+    positions[start..start + idx(grid_area)]
+}
+
+@export("bld_pbvh_add_grid_bounds")
+pub fn add_grid_bounds(positions: [blender.geom.V3], grid_area: i32, grids: [i32], mut bounds: PbvhBounds) {
+    let b = bounds.grow()
+    for i in 0..grids.len() {
+        let points = grid_at(positions, grids[i], grid_area)
+        for k in 0..points.len() {
+            b = b.with(points[k])
+        }
+    }
+    bounds = b.done()
+}
+
+const FULLY_MASKED: i32 = 1
+const FULLY_UNMASKED: i32 = 2
+
+/// What the state of a node can still be, after its first mask.
+@inline(always)
+priv fn first_mask_state(mask: f32) -> i32 {
+    if mask == 1.0 {
+        FULLY_MASKED
+    } else if mask <= 0.0 {
+        FULLY_UNMASKED
+    } else {
+        0
+    }
+}
+
+/// Which of the constants above are true for all `verts`. That is both of them when there are no vertices.
+@export("bld_pbvh_mask_state")
+pub fn mask_state(masks: [f32], verts: [i32]) -> i32 {
+    if verts.is_empty() {
+        return FULLY_MASKED | FULLY_UNMASKED
+    }
+    let state = first_mask_state(masks[idx(verts[0])])
+    if state == FULLY_MASKED {
+        for vert in verts {
+            if !(masks[idx(vert)] == 1.0) {
+                return 0
+            }
+        }
+    } else if state == FULLY_UNMASKED {
+        for vert in verts {
+            if !(masks[idx(vert)] <= 0.0) {
+                return 0
+            }
+        }
+    }
+    state
+}
+
+/// The same for all points of `grids`.
+@export("bld_pbvh_grid_mask_state")
+pub fn grid_mask_state(masks: [f32], grid_area: i32, grids: [i32]) -> i32 {
+    if grids.is_empty() {
+        return FULLY_MASKED | FULLY_UNMASKED
+    }
+    let area = grid_area.to_u64()
+    let state = first_mask_state(masks[grids[0].to_u64() * area])
+    if state == 0 {
+        return 0
+    }
+    for i in 0..grids.len() {
+        let start = grids[i].to_u64() * area
+        let points: [f32] = masks[start..start + area]
+        // No early exit inside of a grid, so that this uses SIMD.
+        let others: u32 = 0
+        if state == FULLY_MASKED {
+            for k in 0..points.len() {
+                others = others | (if points[k] == 1.0 { 0u32 } else { 1u32 })
+            }
+        } else {
+            for k in 0..points.len() {
+                others = others | (if points[k] <= 0.0 { 0u32 } else { 1u32 })
+            }
+        }
+        if others != 0 {
+            return 0
+        }
+    }
+    state
+}
+
+@export("bld_pbvh_all_hidden")
+pub fn all_hidden(hide_vert: [u8], verts: [i32]) -> bool {
+    for i in 0..verts.len() {
+        if hide_vert[idx(verts[i])] == 0 {
+            return false
+        }
+    }
+    true
+}
+
+/// A bit for each point of all grids. Those of grid `i` start at `i * stride`. Empty when nothing is hidden.
+@derive(Copy)
+priv struct HiddenGrids {
+    stride: u64
+    size: u64
+}
+
+/// Is any corner of the face at `x` and `y` hidden?
+@inline(always)
+priv fn HiddenGrids.has_face(h: HiddenGrids, bits: [u64], grid: i32, x: u64, y: u64) -> bool {
+    if bits.is_empty() {
+        return false
+    }
+    let first = grid.to_u64() * h.stride + y * h.size + x
+    is_set(bits, first) || is_set(bits, first + 1) || is_set(bits, first + h.size + 1) || is_set(bits, first + h.size)
+}
+
+@inline(always)
+priv fn is_set(bits: [u64], i: u64) -> bool { bits[i >> 6] >> (i & 63) & 1 == 1 }
+
+@export("bld_pbvh_all_grids_hidden")
+pub fn all_grids_hidden(hidden: [u64], hidden_stride: i32, grid_area: i32, grids: [i32]) -> bool {
+    for i in 0..grids.len() {
+        let start = grids[i].to_u64() * hidden_stride.to_u64()
+        for k in 0..grid_area.to_u64() {
+            if !is_set(hidden, start + k) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// How many faces are visible, when drawing grids with `display_size` instead of `grid_size` points per side.
+@export("bld_pbvh_count_grid_quads")
+pub fn count_grid_quads(
+    hidden: [u64],
+    hidden_stride: i32,
+    grids: [i32],
+    grid_size: i32,
+    display_size: i32
+) -> i32 {
+    let depth: i32 = 0
+    let display_depth: i32 = 0
+    provide { blender.libm.F64 } {
+        depth = (blender.libm.F64.log2(grid_size.to_f64() - 1.0) + EPSILON).to_i32()
+        display_depth = (blender.libm.F64.log2(display_size.to_f64() - 1.0) + EPSILON).to_i32()
+    }
+    let skip: u64 = if display_depth < depth { 1u64 << (depth - display_depth - 1).to_u64() } else { 1 }
+    let size = grid_size.to_u64()
+    let h = HiddenGrids { stride: hidden_stride.to_u64(), size }
+    let count: i32 = 0
+    for i in 0..grids.len() {
+        let y: u64 = 0
+        while y + skip < size {
+            let x: u64 = 0
+            while x + skip < size {
+                if !h.has_face(hidden, grids[i], x, y) {
+                    count += 1
+                }
+                x += skip
+            }
+            y += skip
+        }
+    }
+    count
+}
+
+@export("bld_pbvh_add_bounds")
+pub fn export_add_bounds(positions: [blender.geom.V3], items: [i32], mut bounds: PbvhBounds) {
+    add_bounds(positions, items, mut bounds)
+}
+
+@export("bld_pbvh_partition_along_axis")
+pub fn export_partition_along_axis(centers: [blender.geom.V3], mut faces: [i32], axis: i32, middle: f32) -> i32 {
+    partition_along_axis(centers, mut faces, axis, middle)
+}
+
+@export("bld_pbvh_partition_materials")
+pub fn export_partition_materials(materials: [i32], mut faces: [i32]) -> i32 {
+    partition_materials(materials, mut faces)
+}
+
+@export("bld_pbvh_has_mixed_materials")
+pub fn export_has_mixed_materials(materials: [i32], faces: [i32]) -> bool { has_mixed_materials(materials, faces) }
+
+// Rays.
+
+/// `IsectRayPrecalc`
+@repr(C)
+@derive(Copy)
+pub struct PbvhRayAxes {
+    pub kx: i32
+    pub ky: i32
+    pub kz: i32
+    pub sx: f32
+    pub sy: f32
+    pub sz: f32
+}
+
+/// `isect_ray_tri_watertight_v3`. Returns the distance if that is less than `depth`, else `depth`.
+@inline
+priv fn PbvhRayAxes.hit_tri(
+    r: PbvhRayAxes,
+    from: blender.geom.V3,
+    v0: blender.geom.V3,
+    v1: blender.geom.V3,
+    v2: blender.geom.V3,
+    depth: f32
+) -> f32 {
+    let a = v0.sub(from)
+    let b = v1.sub(from)
+    let c = v2.sub(from)
+    let az = axis_of(a, r.kz)
+    let bz = axis_of(b, r.kz)
+    let cz = axis_of(c, r.kz)
+    let ax = axis_of(a, r.kx) - r.sx * az
+    let ay = axis_of(a, r.ky) - r.sy * az
+    let bx = axis_of(b, r.kx) - r.sx * bz
+    let by = axis_of(b, r.ky) - r.sy * bz
+    let cx = axis_of(c, r.kx) - r.sx * cz
+    let cy = axis_of(c, r.ky) - r.sy * cz
+
+    // Scaled barycentric coordinates.
+    let u = cx * by - cy * bx
+    let v = ax * cy - ay * cx
+    let w = bx * ay - by * ax
+    if (u < 0.0 || v < 0.0 || w < 0.0) && (u > 0.0 || v > 0.0 || w > 0.0) {
+        return depth
+    }
+    let det = u + v + w
+    if det == 0.0 || !std.f32.is_finite(det) {
+        return depth
+    }
+    let t = (u * az + v * bz + w * cz) * r.sz
+    if (if det < 0.0 { -t } else { t }) < 0.0 {
+        return depth
+    }
+    let distance = t * (1.0 / det)
+    if distance < depth { distance } else { depth }
+}
+
+/// What a ray is closest to.
+@repr(C)
+@derive(Copy)
+pub struct PbvhHit {
+    /// How far along the ray.
+    pub depth: f32
+    /// For the nearest functions, the squared distance to the ray.
+    pub dist_sq: f32
+    pub normal: blender.geom.V3
+    /// The face or grid.
+    pub item: i32
+    /// The nearest vertex, or for grids, the point in it.
+    pub vert: i32
+    pub x: i32
+    pub y: i32
+    pub is_hit: bool
+}
+
+@inline(always)
+priv fn distance_squared(a: blender.geom.V3, b: blender.geom.V3) -> f32 {
+    let d = b.sub(a)
+    d.dot(d)
+}
+
+/// The faces of a node, and where their vertices are.
+///
+/// `local_verts` is empty when `positions` has all vertices. Else `positions` has only those of the node, and
+/// `local_verts` has the index of each corner in there, for one face after another.
+@derive(Copy)
+priv struct FaceCorners {
+    /// Where the current face starts in `local_verts`.
+    local_start: u64
+    face_start: u64
+}
+
+@inline(always)
+priv fn FaceCorners.position(
+    f: FaceCorners,
+    positions: [blender.geom.V3],
+    corner_verts: [i32],
+    local_verts: [i32],
+    corner: i32
+) -> blender.geom.V3 {
+    if local_verts.is_empty() {
+        positions[idx(corner_verts[idx(corner)])]
+    } else {
+        positions[idx(local_verts[f.local_start + (idx(corner) - f.face_start)])]
+    }
+}
+
+/// Finds the first triangle that the ray hits before `hit.depth`. `hide_face` can be empty.
+@export("bld_pbvh_raycast_faces")
+pub fn raycast_faces(
+    faces: [i32],
+    positions: [blender.geom.V3],
+    local_verts: [i32],
+    face_offsets: [i32],
+    corner_verts: [i32],
+    corner_tris: [[i32; 3]],
+    hide_face: [u8],
+    from: blender.geom.V3,
+    direction: blender.geom.V3,
+    axes: PbvhRayAxes,
+    mut hit: PbvhHit
+) {
+    let depth = hit.depth
+    let f = FaceCorners { local_start: 0, face_start: 0 }
+    for i in 0..faces.len() {
+        let face = idx(faces[i])
+        let start = idx(face_offsets[face])
+        let size = idx(face_offsets[face + 1]) - start
+        f.face_start = start
+        if hide_face.is_empty() || hide_face[face] == 0 {
+            let first_tri = start - face * 2
+            for k in first_tri..first_tri + size - 2 {
+                let tri = corner_tris[k]
+                let a = f.position(positions, corner_verts, local_verts, tri[0])
+                let b = f.position(positions, corner_verts, local_verts, tri[1])
+                let c = f.position(positions, corner_verts, local_verts, tri[2])
+                let distance = axes.hit_tri(from, a, b, c, depth)
+                if !(distance < depth) {
+                    continue
+                }
+                depth = distance
+                let at = from.add(direction.scale(depth))
+                let corner = tri[0]
+                let best = distance_squared(at, a)
+                let to_b = distance_squared(at, b)
+                if to_b < best {
+                    best = to_b
+                    corner = tri[1]
+                }
+                if distance_squared(at, c) < best {
+                    corner = tri[2]
+                }
+                hit.is_hit = true
+                hit.normal = blender.geom.cross_tri(a, b, c).normalized()
+                hit.item = faces[i]
+                hit.vert = corner_verts[idx(corner)]
+            }
+        }
+        f.local_start += size
+    }
+    hit.depth = depth
+}
+
+/// The part of `positions` with the points of the grid at `i` in `grids`. When `is_local`, that has only the grids
+/// of the node.
+@inline(always)
+priv fn node_grid(
+    positions: [blender.geom.V3],
+    is_local: bool,
+    grids: [i32],
+    i: u64,
+    grid_size: i32
+) -> [blender.geom.V3] {
+    grid_at(positions, if is_local { i.to_i32() } else { grids[i] }, grid_size * grid_size)
+}
+
+/// Finds the first face of a grid that the ray hits before `hit.depth`.
+@export("bld_pbvh_raycast_grids")
+pub fn raycast_grids(
+    grids: [i32],
+    positions: [blender.geom.V3],
+    is_local: bool,
+    grid_size: i32,
+    hidden: [u64],
+    hidden_stride: i32,
+    from: blender.geom.V3,
+    direction: blender.geom.V3,
+    axes: PbvhRayAxes,
+    mut hit: PbvhHit
+) {
+    let depth = hit.depth
+    let size = grid_size.to_u64()
+    let h = HiddenGrids { stride: hidden_stride.to_u64(), size }
+    for i in 0..grids.len() {
+        let points = node_grid(positions, is_local, grids, i, grid_size)
+        for y in 0..size - 1 {
+            for x in 0..size - 1 {
+                if h.has_face(hidden, grids[i], x, y) {
+                    continue
+                }
+                let at = y * size + x
+                let a = points[at + size]
+                let b = points[at + size + 1]
+                let c = points[at + 1]
+                let d = points[at]
+                let distance = axes.hit_tri(from, a, b, c, depth)
+                if !(distance < depth) {
+                    distance = axes.hit_tri(from, a, c, d, depth)
+                    if !(distance < depth) {
+                        continue
+                    }
+                }
+                depth = distance
+                let p = from.add(direction.scale(depth))
+                let vert_x = x
+                let vert_y = y + 1
+                let best = distance_squared(p, a)
+                let to_b = distance_squared(p, b)
+                if to_b < best {
+                    best = to_b
+                    vert_x = x + 1
+                }
+                let to_c = distance_squared(p, c)
+                if to_c < best {
+                    best = to_c
+                    vert_x = x + 1
+                    vert_y = y
+                }
+                if distance_squared(p, d) < best {
+                    vert_x = x
+                    vert_y = y
+                }
+                hit.is_hit = true
+                hit.normal = a.sub(c).cross(b.sub(d)).normalized()
+                hit.item = grids[i]
+                hit.x = vert_x.to_i32()
+                hit.y = vert_y.to_i32()
+            }
+        }
+    }
+    hit.depth = depth
+}
+
+/// How far something is from a ray, and where along the ray that is.
+@derive(Copy)
+priv struct RayDistance {
+    dist_sq: f32
+    depth: f32
+}
+
+/// `dist_squared_ray_to_seg_v3`
+@inline
+priv fn ray_to_segment(
+    from: blender.geom.V3,
+    direction: blender.geom.V3,
+    v0: blender.geom.V3,
+    v1: blender.geom.V3
+) -> RayDistance {
+    let a = v1.sub(v0)
+    let n = a.cross(direction)
+    let n_len = n.dot(n)
+    let p = v0
+    // Else the lines are parallel.
+    if n_len != 0.0 {
+        let lambda = n.sub(v0.sub(from)).cross(direction).dot(n) / n_len
+        if lambda <= 0.0 {
+            p = v0
+        } else if lambda >= 1.0 {
+            p = v1
+        } else {
+            let s = 1.0 - lambda
+            p = blender.geom.v3(s * v0.x + lambda * v1.x, s * v0.y + lambda * v1.y, s * v0.z + lambda * v1.z)
+        }
+    }
+    let d = p.sub(from)
+    let depth = d.dot(direction)
+    RayDistance { dist_sq: d.dot(d) - depth * depth, depth }
+}
+
+/// The distance to the closest edge. The ray is known to not hit the triangle.
+@inline
+priv fn ray_to_tri(
+    from: blender.geom.V3,
+    direction: blender.geom.V3,
+    v0: blender.geom.V3,
+    v1: blender.geom.V3,
+    v2: blender.geom.V3
+) -> RayDistance {
+    let best = ray_to_segment(from, direction, v0, v2)
+    let second = ray_to_segment(from, direction, v1, v0)
+    if second.dist_sq < best.dist_sq {
+        best = second
+    }
+    let third = ray_to_segment(from, direction, v2, v1)
+    if third.dist_sq < best.dist_sq { third } else { best }
+}
+
+/// Finds the triangle that is closest to the ray, if that is closer than `hit.dist_sq`.
+@export("bld_pbvh_nearest_face")
+pub fn nearest_face(
+    faces: [i32],
+    positions: [blender.geom.V3],
+    local_verts: [i32],
+    face_offsets: [i32],
+    corner_verts: [i32],
+    corner_tris: [[i32; 3]],
+    hide_face: [u8],
+    from: blender.geom.V3,
+    direction: blender.geom.V3,
+    mut hit: PbvhHit
+) {
+    let f = FaceCorners { local_start: 0, face_start: 0 }
+    for i in 0..faces.len() {
+        let face = idx(faces[i])
+        let start = idx(face_offsets[face])
+        let size = idx(face_offsets[face + 1]) - start
+        f.face_start = start
+        if hide_face.is_empty() || hide_face[face] == 0 {
+            let first_tri = start - face * 2
+            for k in first_tri..first_tri + size - 2 {
+                let tri = corner_tris[k]
+                let a = f.position(positions, corner_verts, local_verts, tri[0])
+                let b = f.position(positions, corner_verts, local_verts, tri[1])
+                let c = f.position(positions, corner_verts, local_verts, tri[2])
+                let d = ray_to_tri(from, direction, a, b, c)
+                if d.dist_sq < hit.dist_sq {
+                    hit.dist_sq = d.dist_sq
+                    hit.depth = d.depth
+                    hit.is_hit = true
+                }
+            }
+        }
+        f.local_start += size
+    }
+}
+
+/// Finds the face of a grid that is closest to the ray, if that is closer than `hit.dist_sq`.
+@export("bld_pbvh_nearest_grid")
+pub fn nearest_grid(
+    grids: [i32],
+    positions: [blender.geom.V3],
+    is_local: bool,
+    grid_size: i32,
+    hidden: [u64],
+    hidden_stride: i32,
+    from: blender.geom.V3,
+    direction: blender.geom.V3,
+    mut hit: PbvhHit
+) {
+    let size = grid_size.to_u64()
+    let h = HiddenGrids { stride: hidden_stride.to_u64(), size }
+    for i in 0..grids.len() {
+        let points = node_grid(positions, is_local, grids, i, grid_size)
+        for y in 0..size - 1 {
+            for x in 0..size - 1 {
+                if h.has_face(hidden, grids[i], x, y) {
+                    continue
+                }
+                let at = y * size + x
+                let a = points[at]
+                let c = points[at + size + 1]
+                let first = ray_to_tri(from, direction, a, points[at + 1], c)
+                // Upstream only looks at the second half of the quad when the first half is an improvement.
+                if !(first.dist_sq < hit.dist_sq) {
+                    continue
+                }
+                let second = ray_to_tri(from, direction, a, c, points[at + size])
+                let d = if second.dist_sq < first.dist_sq { second } else { first }
+                hit.dist_sq = d.dist_sq
+                hit.depth = d.depth
+                hit.is_hit = true
+            }
+        }
+    }
+}
+
+/// `isect_ray_aabb_v3`. Where the ray enters the bounds.
+priv fn enter_bounds(from: blender.geom.V3, direction: blender.geom.V3, b: PbvhBounds) -> Option<f32> {
+    let ix = 1.0 / direction.x
+    let iy = 1.0 / direction.y
+    let iz = 1.0 / direction.z
+    let near = ((if ix < 0.0 { b.max.x } else { b.min.x }) - from.x) * ix
+    let far = ((if ix < 0.0 { b.min.x } else { b.max.x }) - from.x) * ix
+    let near_y = ((if iy < 0.0 { b.max.y } else { b.min.y }) - from.y) * iy
+    let far_y = ((if iy < 0.0 { b.min.y } else { b.max.y }) - from.y) * iy
+    if near > far_y || near_y > far {
+        return .None
+    }
+    near = max_f(near_y, near)
+    far = min_f(far_y, far)
+    let near_z = ((if iz < 0.0 { b.max.z } else { b.min.z }) - from.z) * iz
+    let far_z = ((if iz < 0.0 { b.min.z } else { b.max.z }) - from.z) * iz
+    if near > far_z || near_z > far {
+        return .None
+    }
+    .Some(max_f(near_z, near))
+}
+
+/// The next higher number, `nextafter(x, x + 1000)`.
+@overflow(wrap)
+priv fn next_up(x: f32) -> f32 {
+    if !(x < x + 1000.0) {
+        return x
+    }
+    if x == 0.0 {
+        return std.f32.from_bits(1)
+    }
+    let bits = x.to_bits()
+    std.f32.from_bits(if x > 0.0 { bits + 1 } else { bits - 1 })
+}
+
+/// Moves the ends of an orthographic view ray to where it enters and leaves the bounds of the tree. When it misses
+/// those, the ends are only close.
+@export("bld_pbvh_clip_ray")
+pub fn clip_ray(bounds: PbvhBounds, direction: blender.geom.V3, mut start: blender.geom.V3, mut end: blender.geom.V3) {
+    // How far the bounds go along the ray. This starts from `FLT_MIN` instead of `-FLT_MAX`, like upstream.
+    let z0 = direction.x * bounds.min.x + direction.y * bounds.min.y + direction.z * bounds.min.z
+    let z1 = direction.x * bounds.max.x + direction.y * bounds.max.y + direction.z * bounds.max.z
+    let low = min_f(min_f(MAX, z0), z1)
+    let high = max_f(max_f(MIN_POSITIVE, z0), z1)
+
+    // Rough ends, to avoid overflow later. These start from the point of the ray closest to the center.
+    let center = bounds.min.add(bounds.max).scale(0.5)
+    let along = end.sub(start)
+    let len_squared = along.dot(along)
+    let t = if len_squared > 0.0 { along.dot(center.sub(start)) / len_squared } else { 0.0 }
+    let s = 1.0 - t
+    let middle = blender.geom.v3(
+        s * start.x + t * end.x,
+        s * start.y + t * end.y,
+        s * start.z + t * end.z
+    )
+    let dist = high - low
+    start = middle.add(direction.scale(-dist))
+    end = middle.add(direction.scale(dist))
+
+    // Make the bounds a bit larger, in case they are flat or have faces on their border.
+    let half = bounds.max.sub(center).add(blender.geom.v3(1e-3, 1e-3, 1e-3))
+    let grow: f32 = 1.0 + 1e-3
+    let box = PbvhBounds { min: center.add(half.scale(-grow)), max: center.add(half.scale(grow)) }
+
+    let .Some(from_start) = enter_bounds(start, direction, box) else { return }
+    let back = direction.scale(-1.0)
+    let .Some(from_end) = enter_bounds(end, back, box) else { return }
+    if from_start == from_end {
+        let epsilon = (next_up(from_start) - from_start) * 5000.0
+        from_start -= epsilon
+        from_end += epsilon
+    }
+    start = start.add(direction.scale(from_start))
+    end = end.add(back.scale(from_end))
+}
