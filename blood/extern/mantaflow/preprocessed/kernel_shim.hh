@@ -200,4 +200,34 @@ struct CellReduce : public KernelBase {
   }
 };
 
+/** Loops over all cells like #IndexKernel, and adds up a result like #CellReduce. */
+struct IndexSum : public KernelBase {
+  template<typename Fn> struct Body {
+    const Fn &fn;
+    double sum = 0.0;
+
+    Body(const Fn &fn) : fn(fn) {}
+    Body(Body &o, tbb::split) : fn(o.fn) {}
+    void operator()(const tbb::blocked_range<IndexInt> &r)
+    {
+      sum = fn(size_t(r.begin()), size_t(r.end() - r.begin()), sum);
+    }
+    void join(const Body &o)
+    {
+      sum += o.sum;
+    }
+  };
+
+  IndexSum(const GridBase &grid) : KernelBase(&grid, 0) {}
+
+  template<typename Fn> static double run(const char *name, const GridBase &grid, const Fn &fn)
+  {
+    const IndexSum base(grid);
+    debMsg("Executing kernel " << name << " ", 3);
+    Body<Fn> body(fn);
+    tbb::parallel_reduce(tbb::blocked_range<IndexInt>(0, base.size), body);
+    return body.sum;
+  }
+};
+
 }  // namespace Manta

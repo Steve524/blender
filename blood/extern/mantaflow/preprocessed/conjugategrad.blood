@@ -1,0 +1,315 @@
+// SPDX-FileCopyrightText: 2011 Tobias Pfaff, Nils Thuerey
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// port-of: extern/mantaflow/preprocessed/conjugategrad.cpp@bdcceb295207148a7e6dafdc7b15d095ff2e0fe7
+// port-uses: extern/mantaflow/preprocessed/conjugategrad.h@e5edf2e6040f25f8ef41993a015a357a82a62be6
+
+// The steps of the conjugate gradient solver, for the Mantaflow solver.
+//
+// Matrices only have values for the cells next to each other: `diagonal` for a cell itself, and `next_x`, `next_y` and
+// `next_z` for the next cell on each axis. The one before a cell has the same value.
+//
+// conjugategrad.shim.cc calls the functions with `begin` and `count` from several threads, for a part of the cells.
+
+namespace blender.manta_conjugategrad
+
+/// A matrix, and the distance to the next cell on y and z.
+@derive(Copy)
+struct Matrix {
+    diagonal: [f32]
+    next_x: [f32]
+    next_y: [f32]
+    next_z: [f32]
+    row: u64
+    slab: u64
+}
+
+@inline(always)
+fn Matrix.times(m: Matrix, x: [f32], at: u64) -> f32 {
+    let y = m.row
+    let z = m.slab
+    let flat = x[at] * m.diagonal[at] + x[at - 1] * m.next_x[at - 1] + x[at + 1] * m.next_x[at]
+        + x[at - y] * m.next_y[at - y] + x[at + y] * m.next_y[at]
+    if z == 0 {
+        return flat
+    }
+    flat + x[at - z] * m.next_z[at - z] + x[at + z] * m.next_z[at]
+}
+
+/// Multiplies the matrix with `x`. Cells that are not fluid keep their value. In 2D, `slab` is 0.
+@export("bld_conjugategrad_multiply")
+pub fn multiply(
+    begin: u64, count: u64, row: u64, slab: u64, flags: [i32], mut result: [f32], x: [f32], diagonal: [f32]
+    next_x: [f32], next_y: [f32], next_z: [f32]
+) {
+    let m = Matrix { diagonal, next_x, next_y, next_z, row, slab }
+    let end = begin + count
+    // The first and last cells don't have others around them. They are only read for fluid, one at a time.
+    let edge = if slab > row { slab } else { row }
+    let size = flags.len()
+    let first = if begin > edge { begin } else { edge }
+    let last = if end + edge < size { end } else if size > edge { size - edge } else { 0 }
+    if first >= last {
+        multiply_cells(m, flags, mut result, x, begin, end)
+        return
+    }
+    multiply_cells(m, flags, mut result, x, begin, first)
+    multiply_inner(m, flags, mut result[first..last], x, first, last)
+    multiply_cells(m, flags, mut result, x, last, end)
+}
+
+/// Multiplies cells that all have others around them. `out` is for the cells from `first` to `last`.
+fn multiply_inner(m: Matrix, flags: [i32], mut out: [f32], x: [f32], first: u64, last: u64) {
+    let n = last - first
+    let row = m.row
+    let slab = m.slab
+    let f = flags[first..last]
+    let c = x[first..last]
+    let d = m.diagonal[first..last]
+    let x0 = x[first - 1..last - 1]
+    let x1 = x[first + 1..last + 1]
+    let ax0 = m.next_x[first - 1..last - 1]
+    let ax1 = m.next_x[first..last]
+    let y0 = x[first - row..last - row]
+    let y1 = x[first + row..last + row]
+    let ay0 = m.next_y[first - row..last - row]
+    let ay1 = m.next_y[first..last]
+    if slab == 0 {
+        for i in 0..n {
+            let sum = c[i] * d[i] + x0[i] * ax0[i] + x1[i] * ax1[i] + y0[i] * ay0[i] + y1[i] * ay1[i]
+            out[i] = if f[i] & blender.manta.FLUID != 0 { sum } else { c[i] }
+        }
+    } else {
+        let z0 = x[first - slab..last - slab]
+        let z1 = x[first + slab..last + slab]
+        let az0 = m.next_z[first - slab..last - slab]
+        let az1 = m.next_z[first..last]
+        for i in 0..n {
+            let sum = c[i] * d[i] + x0[i] * ax0[i] + x1[i] * ax1[i] + y0[i] * ay0[i] + y1[i] * ay1[i]
+                + z0[i] * az0[i] + z1[i] * az1[i]
+            out[i] = if f[i] & blender.manta.FLUID != 0 { sum } else { c[i] }
+        }
+    }
+}
+
+fn multiply_cells(m: Matrix, flags: [i32], mut result: [f32], x: [f32], begin: u64, end: u64) {
+    for at in begin..end {
+        result[at] = if flags[at] & blender.manta.FLUID != 0 { m.times(x, at) } else { x[at] }
+    }
+}
+
+/// Multiplies the matrix for the velocity on one axis, which also depends on the other two. `a` is the distance to
+/// the next cell on the axis, and `b` and `c` the ones on the axes of `other_b` and `other_c`.
+@export("bld_conjugategrad_multiply_viscosity")
+pub fn multiply_viscosity(
+    r: blender.manta.Range, a: u64, b: u64, c: u64, mut result: [f32], x: [f32], other_b: [f32], other_c: [f32]
+    m0: [f32]
+    m1: [f32], m2: [f32], m3: [f32], m4: [f32], m5: [f32], m6: [f32], m7: [f32], m8: [f32], m9: [f32], m10: [f32]
+    m11: [f32], m12: [f32], m13: [f32], m14: [f32]
+) {
+    let s = r.size
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    let width = (r.max_x - r.border).to_u64()
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            let at = s.index(r.border, j, k)
+            let end = at + width
+            multiply_row(
+                at, end, row, slab, a, b, c, mut result[at..end], x, other_b, other_c, m0, m1, m2, m3, m4, m5, m6, m7
+                m8, m9, m10, m11, m12, m13, m14
+            )
+        }
+    }
+}
+
+fn multiply_row(
+    at: u64, end: u64, row: u64, slab: u64, a: u64, b: u64, c: u64, mut out: [f32], x: [f32], other_b: [f32]
+    other_c: [f32], m0: [f32], m1: [f32], m2: [f32], m3: [f32], m4: [f32], m5: [f32], m6: [f32], m7: [f32]
+    m8: [f32], m9: [f32], m10: [f32], m11: [f32], m12: [f32], m13: [f32], m14: [f32]
+) {
+    let x0 = x[at..end]
+    let x1 = x[at + 1..end + 1]
+    let x2 = x[at + row..end + row]
+    let x3 = x[at + slab..end + slab]
+    let x4 = x[at - 1..end - 1]
+    let x5 = x[at - row..end - row]
+    let x6 = x[at - slab..end - slab]
+    let b0 = other_b[at + b..end + b]
+    let b1 = other_b[at + b - a..end + b - a]
+    let b2 = other_b[at..end]
+    let b3 = other_b[at - a..end - a]
+    let c0 = other_c[at + c..end + c]
+    let c1 = other_c[at + c - a..end + c - a]
+    let c2 = other_c[at..end]
+    let c3 = other_c[at - a..end - a]
+    let n0 = m0[at..end]
+    let n1 = m1[at..end]
+    let n2 = m2[at..end]
+    let n3 = m3[at..end]
+    let n4 = m4[at..end]
+    let n5 = m5[at..end]
+    let n6 = m6[at..end]
+    let n7 = m7[at..end]
+    let n8 = m8[at..end]
+    let n9 = m9[at..end]
+    let n10 = m10[at..end]
+    let n11 = m11[at..end]
+    let n12 = m12[at..end]
+    let n13 = m13[at..end]
+    let n14 = m14[at..end]
+    for i in 0..out.len() {
+        let same = x0[i] * n0[i] + x1[i] * n1[i] + x2[i] * n2[i] + x3[i] * n3[i] + x4[i] * n4[i]
+            + x5[i] * n5[i] + x6[i] * n6[i]
+        let others = b0[i] * n7[i] + b1[i] * n8[i] + b2[i] * n9[i] + b3[i] * n10[i] + c0[i] * n11[i]
+            + c1[i] * n12[i] + c2[i] * n13[i] + c3[i] * n14[i]
+        out[i] = same + others
+    }
+}
+
+/// Adds the products of all numbers to `start`.
+@export("bld_conjugategrad_dot")
+pub fn dot(a: [f32], b: [f32], start: f64) -> f64 {
+    let sum = start
+    for i in 0..a.len() {
+        sum += (a[i] * b[i]).to_f64()
+    }
+    sum
+}
+
+@export("bld_conjugategrad_update_search")
+pub fn update_search(mut search: [f32], x: [f32], factor: f32) {
+    for i in 0..search.len() {
+        search[i] = x[i] + factor * search[i]
+    }
+}
+
+@export("bld_conjugategrad_add_scaled")
+pub fn add_scaled(mut result: [f32], x: [f32], factor: f32) {
+    for i in 0..result.len() {
+        result[i] = result[i] + x[i] * factor
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Preconditioners. They solve a similar equation that is much simpler. Each cell needs the ones before it, so these
+// are not for several threads.
+
+/// Prepares the incomplete Cholesky factorization. The matrix is a copy that this changes.
+@export("bld_conjugategrad_init_cholesky")
+pub fn init_cholesky(
+    s: blender.manta.Size, flags: [i32], mut diagonal: [f32], mut next_x: [f32], mut next_y: [f32], mut next_z: [f32]
+) {
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    for at in 0..flags.len() {
+        if flags[at] & blender.manta.FLUID == 0 {
+            continue
+        }
+        let root = diagonal[at].sqrt()
+        diagonal[at] = root
+        let inverse = 1.0 / root
+        let x = next_x[at] * inverse
+        let y = next_y[at] * inverse
+        let z = next_z[at] * inverse
+        next_x[at] = x
+        next_y[at] = y
+        next_z[at] = z
+        diagonal[at + 1] = diagonal[at + 1] - x * x
+        diagonal[at + row] = diagonal[at + row] - y * y
+        diagonal[at + slab] = diagonal[at + slab] - z * z
+    }
+}
+
+@export("bld_conjugategrad_apply_cholesky")
+pub fn apply_cholesky(
+    s: blender.manta.Size, flags: [i32], mut result: [f32], x: [f32], diagonal: [f32], next_x: [f32], next_y: [f32]
+    next_z: [f32]
+) {
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    for at in 0..flags.len() {
+        if flags[at] & blender.manta.FLUID != 0 {
+            result[at] = diagonal[at] * (
+                x[at] - result[at - 1] * next_x[at - 1] - result[at - row] * next_y[at - row]
+                    - result[at - slab] * next_z[at - slab]
+            )
+        }
+    }
+    let at = flags.len()
+    while at > 0 {
+        at -= 1
+        if flags[at] & blender.manta.FLUID != 0 {
+            result[at] = diagonal[at] * (
+                result[at] - result[at + 1] * next_x[at] - result[at + row] * next_y[at]
+                    - result[at + slab] * next_z[at]
+            )
+        }
+    }
+}
+
+@inline(always)
+fn square(x: f32) -> f32 { x * x }
+
+/// Prepares the modified incomplete Cholesky factorization, which only needs one number for each cell.
+@export("bld_conjugategrad_init_modified")
+pub fn init_modified(
+    s: blender.manta.Size, flags: [i32], mut factor: [f32], diagonal: [f32], next_x: [f32], next_y: [f32], next_z: [f32]
+) {
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    let tau: f32 = 0.97
+    for at in 0..flags.len() {
+        if flags[at] & blender.manta.FLUID == 0 {
+            continue
+        }
+        let i = at - 1
+        let j = at - row
+        let k = at - slab
+        let fx = factor[i]
+        let fy = factor[j]
+        let fz = factor[k]
+        let own = diagonal[at]
+        let e = own - square(next_x[i] * fx) - square(next_y[j] * fy) - square(next_z[k] * fz)
+        let fill = next_x[i] * (next_y[i] + next_z[i]) * square(fx)
+            + next_y[j] * (next_x[j] + next_z[j]) * square(fy)
+            + next_z[k] * (next_x[k] + next_y[k]) * square(fz)
+        e = (e.to_f64() - tau.to_f64() * fill.to_f64()).to_f32()
+        if e < 0.25 * own {
+            e = own
+        }
+        factor[at] = 1.0 / e.sqrt()
+    }
+}
+
+@export("bld_conjugategrad_apply_modified")
+pub fn apply_modified(
+    s: blender.manta.Size, flags: [i32], mut result: [f32], x: [f32], factor: [f32], next_x: [f32], next_y: [f32]
+    next_z: [f32]
+) {
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    for at in 0..flags.len() {
+        if flags[at] & blender.manta.FLUID != 0 {
+            let i = at - 1
+            let j = at - row
+            let k = at - slab
+            result[at] = factor[at] * (
+                x[at] - result[i] * next_x[i] * factor[i] - result[j] * next_y[j] * factor[j]
+                    - result[k] * next_z[k] * factor[k]
+            )
+        }
+    }
+    let at = flags.len()
+    while at > 0 {
+        at -= 1
+        if flags[at] & blender.manta.FLUID != 0 {
+            let p = factor[at]
+            result[at] = p * (
+                result[at] - result[at + 1] * next_x[at] * p - result[at + row] * next_y[at] * p
+                    - result[at + slab] * next_z[at] * p
+            )
+        }
+    }
+}
