@@ -79,7 +79,7 @@ bool BLI_tridiagonal_solve(
 
   MEM_delete(c1);
 
-  return isfinite(x_prev);
+  return std::isfinite(x_prev);
 }
 
 bool BLI_tridiagonal_solve_cyclic(
