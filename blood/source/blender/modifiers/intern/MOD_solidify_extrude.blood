@@ -1,0 +1,822 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/modifiers/intern/MOD_solidify_extrude.cc@b6ac8ede4c38153388a952c8ec3e01ac5434f7bd
+
+// The C++ side owns the meshes and copies custom data. Functions here tell it what to copy where.
+//
+// The result has all original vertices, edges, faces and corners first. With a shell, a full copy
+// follows ("stride" 2). The rim comes last.
+
+namespace blender.solidify_extrude
+
+/// The edge has no face.
+const UNUSED: u32 = 0xffff_ffff
+/// The edge has more than one face.
+const PAIR: u32 = 0xffff_fffe
+
+@repr(C)
+@derive(Copy)
+pub struct Settings {
+    /// How far the second and the first side move.
+    pub ofs_new: f32
+    pub ofs_orig: f32
+    pub offset: f32
+    pub offset_fac: f32
+    pub offset_clamp: f32
+    pub offset_fac_vg: f32
+    pub bevel_convex: f32
+    pub do_shell: bool
+    pub do_rim: bool
+    pub do_flip: bool
+    pub do_clamp: bool
+    pub do_angle_clamp: bool
+    pub defgrp_invert: bool
+    pub normal_calc: bool
+    /// Even thickness.
+    pub even: bool
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Rim {
+    pub verts: u32
+    pub faces: u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct RimSettings {
+    pub verts_num: u32
+    pub edges_num: u32
+    pub faces_num: u32
+    pub loops_num: u32
+    pub rim_verts: u32
+    pub do_shell: bool
+    pub crease_rim: f32
+    pub crease_outer: f32
+    pub crease_inner: f32
+    pub mat_ofs_rim: i32
+    pub mat_nr_max: i32
+}
+
+@inline(always)
+priv fn is_single(user: u32) -> bool { user != UNUSED && user != PAIR }
+
+/// Finds the edges with one face, which get a rim, and their vertices.
+///
+/// `edge_users` gets the face, plus the number of faces if the edge runs the other way.
+/// `old_verts` is the inverse of `new_verts`.
+@overflow(wrap)
+pub fn find_rim(
+    edges: [blender.mod_math.Edge],
+    face_offsets: [i32],
+    corner_verts: [i32],
+    corner_edges: [i32],
+    mut edge_users: [u32],
+    mut edge_order: [i32],
+    mut new_edges: [u32],
+    mut new_verts: [u32],
+    mut old_verts: [u32]
+) -> Rim {
+    let faces_num: u64 = if face_offsets.len() == 0 { 0 } else { face_offsets.len() - 1 }
+    for i in 0..edge_users.len() {
+        edge_users[i] = UNUSED
+        edge_order[i] = 0
+    }
+    for face in 0..faces_num {
+        let start = face_offsets[face].to_u64()
+        let end = face_offsets[face + 1].to_u64()
+        let prev = end - 1
+        for corner in start..end {
+            let vert = corner_verts[corner]
+            let prev_vert = corner_verts[prev]
+            let e = corner_edges[prev].to_u64()
+            if edge_users[e] == UNUSED {
+                let edge = edges[e]
+                let same = (prev_vert > vert) == (edge.a < edge.b)
+                edge_users[e] = if same { face.to_u32() } else { face.to_u32() + faces_num.to_u32() }
+                edge_order[e] = (corner - start).to_i32()
+            } else {
+                edge_users[e] = PAIR
+            }
+            prev = corner
+        }
+    }
+
+    let on_rim: Vec<bool> = Vec.filled(old_verts.len(), false)
+    let rim = Rim { verts: 0, faces: 0 }
+    for e in 0..edge_users.len() {
+        if is_single(edge_users[e]) {
+            on_rim[edges[e].a.to_u64()] = true
+            on_rim[edges[e].b.to_u64()] = true
+            new_edges[rim.faces.to_u64()] = e.to_u32()
+            rim.faces += 1
+        }
+    }
+    for v in 0..old_verts.len() {
+        if on_rim[v] {
+            old_verts[v] = rim.verts
+            new_verts[rim.verts.to_u64()] = v.to_u32()
+            rim.verts += 1
+        } else {
+            old_verts[v] = UNUSED
+        }
+    }
+    rim
+}
+
+@derive(Copy)
+priv struct EdgeFaces {
+    p1: i32
+    p2: i32
+}
+
+/// High quality normals: every edge weighs in with the angle between its two faces.
+/// `non_manifold` is set for edges with three or more faces, which are skipped.
+pub fn high_quality_normals(
+    edges: [blender.mod_math.Edge],
+    face_offsets: [i32],
+    corner_edges: [i32],
+    face_normals: [blender.mod_math.V3],
+    vert_normals: [blender.mod_math.V3],
+    mut r_normals: [blender.mod_math.V3],
+    mut non_manifold: [u8]
+) needs { blender.libm.F32 } {
+    // Both zero means "not set yet", like in C++. So face 0 can be forgotten when it is used twice.
+    let refs: Vec<EdgeFaces> = Vec.filled(edges.len(), EdgeFaces { p1: 0, p2: 0 })
+    let faces_num: u64 = if face_offsets.len() == 0 { 0 } else { face_offsets.len() - 1 }
+    for face in 0..faces_num {
+        for corner in face_offsets[face].to_u64()..face_offsets[face + 1].to_u64() {
+            let e = corner_edges[corner].to_u64()
+            let r = refs[e]
+            if r.p1 == 0 && r.p2 == 0 {
+                refs[e] = EdgeFaces { p1: face.to_i32(), p2: -1 }
+            } else if r.p1 != -1 && r.p2 == -1 {
+                refs[e] = EdgeFaces { p1: r.p1, p2: face.to_i32() }
+            } else {
+                refs[e] = EdgeFaces { p1: -1, p2: -1 }
+                non_manifold[e] = 1
+            }
+        }
+    }
+    for e in 0..edges.len() {
+        let r = refs[e]
+        if (r.p1 == 0 && r.p2 == 0) || r.p1 == -1 {
+            continue
+        }
+        let n = face_normals[r.p1.to_u64()]
+        if r.p2 != -1 {
+            n = blender.mod_math.mid_angle_weighted(n, face_normals[r.p2.to_u64()])
+        }
+        let a = edges[e].a.to_u64()
+        let b = edges[e].b.to_u64()
+        r_normals[a] = r_normals[a].add(n)
+        r_normals[b] = r_normals[b].add(n)
+    }
+    for v in 0..r_normals.len() {
+        let n = r_normals[v]
+        if n.normalize() == 0.0 {
+            n = vert_normals[v]
+        }
+        r_normals[v] = n
+    }
+}
+
+/// Which corner each corner of the flipped copy comes from. The first vertex of a face stays
+/// first, so the diagonals of the copy match the original.
+pub fn flip_sources(face_offsets: [i32], mut sources: [i32]) {
+    let faces_num: u64 = if face_offsets.len() == 0 { 0 } else { face_offsets.len() - 1 }
+    for face in 0..faces_num {
+        let start = face_offsets[face].to_u64()
+        let end = face_offsets[face + 1].to_u64()
+        sources[start] = start.to_i32()
+        for corner in start + 1..end {
+            sources[corner] = (start + end - corner).to_i32()
+        }
+    }
+}
+
+/// Finishes the second half of a shell, after its data is copied. All `mut` slices except
+/// `edges` are only that half. `face_offsets` are the original ones.
+@overflow(wrap)
+pub fn finish_shell(
+    face_offsets: [i32],
+    verts_num: i32,
+    edges_num: i32,
+    mat_ofs: i32,
+    mat_nr_max: i32,
+    mut r_face_offsets: [i32],
+    mut corner_verts: [i32],
+    mut corner_edges: [i32],
+    mut edges: [blender.mod_math.Edge],
+    mut materials: [i32]
+) {
+    let loops_num = corner_verts.len().to_i32()
+    for face in 0..r_face_offsets.len() {
+        let start = face_offsets[face].to_u64()
+        let last = face_offsets[face + 1].to_u64() - 1
+        r_face_offsets[face] = face_offsets[face] + loops_num
+        if mat_ofs != 0 {
+            materials[face] = blender.mod_math.clamp_i(materials[face] + mat_ofs, 0, mat_nr_max)
+        }
+        let first = corner_edges[start]
+        for corner in start..last {
+            corner_edges[corner] = corner_edges[corner + 1] + edges_num
+        }
+        corner_edges[last] = first + edges_num
+        for corner in start..last + 1 {
+            corner_verts[corner] += verts_num
+        }
+    }
+    for i in 0..edges.len() {
+        edges[i] = blender.mod_math.Edge { a: edges[i].a + verts_num, b: edges[i].b + verts_num }
+    }
+}
+
+/// Without a shell, every rim edge gets one opposite edge.
+@overflow(wrap)
+pub fn opposite_edges(new_edges: [u32], old_verts: [u32], verts_num: i32, mut edges: [blender.mod_math.Edge], edges_num: u64) {
+    for i in 0..new_edges.len() {
+        let e = edges[new_edges[i].to_u64()]
+        edges[edges_num + i] = blender.mod_math.Edge {
+            a: old_verts[e.a.to_u64()].to_i32() + verts_num,
+            b: old_verts[e.b.to_u64()].to_i32() + verts_num,
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Pair {
+    a: u32
+    b: u32
+}
+
+/// The two faces of every edge that has exactly one in each direction.
+priv fn edge_face_pairs(edges: [blender.mod_math.Edge], face_offsets: [i32], corner_verts: [i32], corner_edges: [i32]) -> Vec<Pair> {
+    let pairs: Vec<Pair> = Vec.filled(edges.len(), Pair { a: UNUSED, b: UNUSED })
+    let faces_num: u64 = if face_offsets.len() == 0 { 0 } else { face_offsets.len() - 1 }
+    for face in 0..faces_num {
+        let start = face_offsets[face].to_u64()
+        let end = face_offsets[face + 1].to_u64()
+        let prev = end - 1
+        for corner in start..end {
+            let e = corner_edges[prev].to_u64()
+            let edge = edges[e]
+            let flip = (corner_verts[prev] > corner_verts[corner]) == (edge.a < edge.b)
+            let p = pairs[e]
+            if (if flip { p.b } else { p.a }) != UNUSED {
+                p = Pair { a: PAIR, b: PAIR }
+            } else if flip {
+                p.b = face.to_u32()
+            } else {
+                p.a = face.to_u32()
+            }
+            pairs[e] = p
+            prev = corner
+        }
+    }
+    pairs
+}
+
+@inline(always)
+priv fn edge_direction(positions: [blender.mod_math.V3], edge: blender.mod_math.Edge) -> blender.mod_math.V3 {
+    positions[edge.a.to_u64()].sub(positions[edge.b.to_u64()]).normalized()
+}
+
+/// The square of the shortest edge at each vertex.
+priv fn shortest_edges(positions: [blender.mod_math.V3], edges: [blender.mod_math.Edge], verts_num: u64) -> Vec<f32> {
+    let r: Vec<f32> = Vec.filled(verts_num, blender.mod_math.FLT_MAX)
+    for edge in edges {
+        let a = edge.a.to_u64()
+        let b = edge.b.to_u64()
+        let len = positions[a].sub(positions[b]).len_squared()
+        r[a] = blender.mod_math.min_ff(r[a], len)
+        r[b] = blender.mod_math.min_ff(r[b], len)
+    }
+    r
+}
+
+/// How much an offset has to shrink because of the angle at a vertex.
+@inline(always)
+priv fn angle_clamp(cos_ang: f32, len_sq: f32, offset: f32) -> f32 {
+    if cos_ang > 0.0 {
+        let max_off = len_sq.sqrt() * 0.5 / cos_ang
+        if max_off < offset * 0.5 {
+            return max_off / offset * 2.0
+        }
+    }
+    1.0
+}
+
+/// Adds to the bevel weight of edges between two faces. C++ reads unset memory for the angle of
+/// some edges that are not a clean pair. It is zero here.
+priv fn bevel_edges(s: Settings, edge_users: [u32], edge_angs: Vec<f32>, mut weights: [f32]) {
+    let n = edge_angs.len()
+    let convex = blender.mod_math.clamp_f(s.bevel_convex, 0.0, 1.0)
+    let concave = blender.mod_math.clamp_f(s.bevel_convex, -1.0, 0.0)
+    for i in 0..n {
+        if edge_users[i] != PAIR {
+            continue
+        }
+        let angle = edge_angs[i].to_f64()
+        let add = if angle < blender.mod_math.PI_F64 { convex } else { concave }
+        weights[i] = blender.mod_math.clamp_f(weights[i] + add, 0.0, 1.0)
+        if s.do_shell {
+            let add2 = if angle > blender.mod_math.PI_F64 { convex } else { concave }
+            weights[n + i] = blender.mod_math.clamp_f(weights[n + i] + add2, 0.0, 1.0)
+        }
+    }
+}
+
+/// Which vertices one side moves, see `INIT_VERT_ARRAY_OFFSETS` in C++.
+@derive(Copy)
+priv struct Side {
+    /// The first vertex of this side in the result.
+    first: u64
+    count: u64
+    /// Every vertex is on this side, not only those on the rim.
+    all: bool
+}
+
+priv fn side(s: Settings, second: bool, verts_num: u64, rim_verts: u64) -> Side {
+    if ((s.ofs_new >= s.ofs_orig) == s.do_flip) == second {
+        Side { first: 0, count: verts_num, all: true }
+    } else if s.do_shell {
+        Side { first: verts_num, count: verts_num, all: true }
+    } else {
+        Side { first: verts_num, count: rim_verts, all: false }
+    }
+}
+
+@inline(always)
+priv fn group_scale(s: Settings, weight: f32) -> f32 {
+    let w = if s.defgrp_invert { 1.0 - weight } else { weight }
+    s.offset_fac_vg + w * (1.0 - s.offset_fac_vg)
+}
+
+/// Moves the vertices along `normals`, without even thickness.
+priv fn offset_simple(
+    s: Settings,
+    second: bool,
+    ofs: f32,
+    normals: [blender.mod_math.V3],
+    weights: [f32],
+    new_verts: [u32],
+    lens: Vec<f32>,
+    angs: Vec<f32>,
+    mut positions: [blender.mod_math.V3]
+) needs { blender.libm.F32 } {
+    let offset = s.offset.abs() * s.offset_clamp
+    let offset_sq = offset * offset
+    let verts = side(s, second, normals.len(), new_verts.len())
+    for k in 0..verts.count {
+        let v = if verts.all { k } else { new_verts[k].to_u64() }
+        let d = if weights.len() > 0 { group_scale(s, weights[v]) * ofs } else { ofs }
+        if s.do_clamp && offset > blender.mod_math.FLT_EPSILON {
+            if s.do_angle_clamp {
+                let half: f32 = if second {
+                    // Not `v`, like in C++.
+                    angs[k] * 0.5
+                } else {
+                    ((2.0 * blender.mod_math.PI_F64 - angs[v].to_f64()) * 0.5).to_f32()
+                }
+                d *= angle_clamp(blender.libm.F32.cos(half), lens[v], offset)
+            } else if lens[v] < offset_sq {
+                d *= lens[v].sqrt() / offset
+            }
+        }
+        let at = verts.first + k
+        positions[at] = positions[at].madd(normals[v], d)
+    }
+}
+
+/// Moves the vertices of both sides, and sets bevel weights.
+///
+/// `positions` and `edge_weights` belong to the result, the other meshes slices to the original.
+/// `weights`, `edge_weights` and what is not needed for the settings can be empty.
+pub fn offset(
+    s: Settings,
+    orig_positions: [blender.mod_math.V3],
+    edges: [blender.mod_math.Edge],
+    face_offsets: [i32],
+    corner_verts: [i32],
+    corner_edges: [i32],
+    normals: [blender.mod_math.V3],
+    face_normals: [blender.mod_math.V3],
+    non_manifold: [u8],
+    weights: [f32],
+    rim_edge_users: [u32],
+    new_verts: [u32],
+    mut positions: [blender.mod_math.V3],
+    mut edge_weights: [f32]
+) needs { blender.libm.F32 } {
+    let verts_num = orig_positions.len()
+    let do_bevel = s.bevel_convex != 0.0
+    let lens: Vec<f32> = if s.do_clamp { shortest_edges(orig_positions, edges, verts_num) } else { [] }
+
+    let angs: Vec<f32> = []
+    if s.do_angle_clamp || do_bevel {
+        if s.do_angle_clamp {
+            angs = Vec.filled(verts_num, (0.5 * blender.mod_math.PI_F64).to_f32())
+        }
+        let edge_angs: Vec<f32> = if do_bevel { Vec.filled(edges.len(), 0.0) } else { [] }
+        let edge_users: Vec<u32> = if do_bevel && !s.do_rim { Vec.filled(edges.len(), UNUSED) } else { [] }
+        let pairs = edge_face_pairs(edges, face_offsets, corner_verts, corner_edges)
+        for i in 0..edges.len() {
+            let p = pairs[i]
+            if !is_single(p.a) || !is_single(p.b) {
+                continue
+            }
+            let edge = edges[i]
+            let n0 = face_normals[p.a.to_u64()]
+            let n1 = face_normals[p.b.to_u64()]
+            let on_axis: f32 = if do_bevel || !s.even {
+                blender.mod_math.angle_signed_on_axis(n0, n1, edge_direction(orig_positions, edge))
+            } else {
+                0.0
+            }
+            if s.do_angle_clamp {
+                let angle = if s.even {
+                    (blender.mod_math.PI_F64 - blender.mod_math.angle_normalized(n0, n1).to_f64()).to_f32()
+                } else {
+                    on_axis
+                }
+                let a = edge.a.to_u64()
+                let b = edge.b.to_u64()
+                angs[a] = blender.mod_math.max_ff(angs[a], angle)
+                angs[b] = blender.mod_math.max_ff(angs[b], angle)
+            }
+            if do_bevel {
+                edge_angs[i] = on_axis
+                if !s.do_rim {
+                    edge_users[i] = PAIR
+                }
+            }
+        }
+        if do_bevel {
+            if s.do_rim {
+                bevel_edges(s, rim_edge_users, edge_angs, mut edge_weights)
+            } else {
+                bevel_edges(s, edge_users, edge_angs, mut edge_weights)
+            }
+        }
+    }
+
+    if !s.even {
+        if s.ofs_new != 0.0 {
+            offset_simple(s, false, s.ofs_new, normals, weights, new_verts, lens, angs, mut positions)
+        }
+        if s.ofs_orig != 0.0 {
+            offset_simple(s, true, s.ofs_orig, normals, weights, new_verts, lens, angs, mut positions)
+        }
+        return
+    }
+
+    // Sums over the corners of a vertex: the face angles, and those scaled by the thickness.
+    let accum: Vec<f32> = Vec.filled(verts_num, 0.0)
+    let angles: Vec<f32> = Vec.filled(verts_num, 0.0)
+    let faces_num: u64 = if face_offsets.len() == 0 { 0 } else { face_offsets.len() - 1 }
+    for face in 0..faces_num {
+        let start = face_offsets[face].to_u64()
+        let end = face_offsets[face + 1].to_u64()
+        let curr = end - 1
+        let co = orig_positions[corner_verts[curr].to_u64()]
+        let prev_dir = orig_positions[corner_verts[curr - 1].to_u64()].sub(co).normalized()
+        for next in start..end {
+            let next_co = orig_positions[corner_verts[next].to_u64()]
+            let next_dir = co.sub(next_co).normalized()
+            let angle = blender.mod_math.angle_normalized(prev_dir, next_dir)
+            if angle < blender.mod_math.FLT_EPSILON {
+                angle = blender.mod_math.FLT_EPSILON
+            }
+            let v = corner_verts[curr].to_u64()
+            accum[v] += angle
+            if s.normal_calc && (non_manifold[corner_edges[curr].to_u64()] != 0 || non_manifold[corner_edges[next].to_u64()] != 0) {
+                angles[v] += angle
+            } else {
+                angles[v] += blender.mod_math.shell_dist(normals[v], face_normals[face]) * angle
+            }
+            prev_dir = next_dir
+            co = next_co
+            curr = next
+        }
+    }
+    for v in 0..weights.len() {
+        angles[v] *= group_scale(s, weights[v])
+    }
+
+    if s.do_clamp {
+        let clamp_fac: f32 = 1.0 + (if s.do_angle_clamp { s.offset_fac.abs() } else { 0.0 })
+        let offset = s.offset.abs() * s.offset_clamp * clamp_fac
+        if offset > blender.mod_math.FLT_EPSILON {
+            let offset_sq = offset * offset
+            for v in 0..verts_num {
+                if s.do_angle_clamp {
+                    angles[v] *= angle_clamp(blender.libm.F32.cos(angs[v] * 0.5), lens[v], offset)
+                } else if lens[v] < offset_sq {
+                    angles[v] *= lens[v].sqrt() / offset
+                }
+            }
+        }
+    }
+
+    for second in 0..2 {
+        let ofs = if second == 1 { s.ofs_orig } else { s.ofs_new }
+        if ofs == 0.0 {
+            continue
+        }
+        let verts = side(s, second == 1, verts_num, new_verts.len())
+        for k in 0..verts.count {
+            let v = if verts.all { k } else { new_verts[k].to_u64() }
+            // Zero if no face uses the vertex.
+            if accum[v] != 0.0 {
+                let at = verts.first + k
+                positions[at] = positions[at].madd(normals[v], ofs * (angles[v] / accum[v]))
+            }
+        }
+    }
+}
+
+/// Which face and corners each rim face copies its data from.
+@overflow(wrap)
+pub fn rim_sources(
+    new_edges: [u32],
+    edge_users: [u32],
+    edge_order: [i32],
+    face_offsets: [i32],
+    mut face_sources: [i32],
+    mut corner_sources: [i32]
+) {
+    let faces_num = (face_offsets.len() - 1).to_u32()
+    for i in 0..new_edges.len() {
+        let e = new_edges[i].to_u64()
+        let user = edge_users[e]
+        let face = if user >= faces_num { user - faces_num } else { user }
+        let start = face_offsets[face.to_u64()]
+        let size = face_offsets[face.to_u64() + 1] - start
+        let k1 = start + (edge_order[e] - 1 + size) % size
+        let k2 = start + edge_order[e]
+        face_sources[i] = face.to_i32()
+        corner_sources[i * 4] = k2
+        corner_sources[i * 4 + 1] = k1
+        corner_sources[i * 4 + 2] = k1
+        corner_sources[i * 4 + 3] = k2
+    }
+}
+
+@inline(always)
+priv fn add_crease(mut creases: [f32], at: u64, amount: f32) {
+    let v = creases[at] + amount
+    creases[at] = if v > 1.0 { 1.0 } else { v }
+}
+
+/// Adds the edges and faces of the rim, after their data is copied.
+///
+/// All `r_` slices are whole arrays of the result. `creases`, `edge_weights`, `vert_weights` and
+/// `origindex` can be empty.
+@overflow(wrap)
+pub fn build_rim(
+    s: RimSettings,
+    new_edges: [u32],
+    new_verts: [u32],
+    old_verts: [u32],
+    edge_users: [u32],
+    vert_weights: [f32],
+    mut r_edges: [blender.mod_math.Edge],
+    mut r_face_offsets: [i32],
+    mut r_corner_verts: [i32],
+    mut r_corner_edges: [i32],
+    mut materials: [i32],
+    mut creases: [f32],
+    mut edge_weights: [f32],
+    mut origindex: [i32]
+) {
+    let stride: u32 = if s.do_shell { 2 } else { 1 }
+    let opposite_num: u32 = if s.do_shell { 0 } else { new_edges.len().to_u32() }
+    // The first of the edges that go from one side to the other.
+    let side_edges = s.edges_num * stride + opposite_num
+    for i in 0..s.rim_verts.to_u64() {
+        let at = side_edges.to_u64() + i
+        let v = new_verts[i]
+        let other = (if s.do_shell { v } else { i.to_u32() }) + s.verts_num
+        r_edges[at] = blender.mod_math.Edge { a: v.to_i32(), b: other.to_i32() }
+        if edge_weights.len() > 0 && vert_weights.len() > 0 {
+            edge_weights[at] = vert_weights[v.to_u64()]
+        }
+        if origindex.len() > 0 {
+            origindex[at] = -1
+        }
+        if creases.len() > 0 && s.crease_rim != 0.0 {
+            creases[at] = s.crease_rim
+        }
+    }
+
+    let first_loop = s.loops_num * stride
+    let first_face = (s.faces_num * stride).to_u64()
+    for i in 0..new_edges.len() {
+        let e = new_edges[i]
+        let edge = r_edges[e.to_u64()]
+        let flip = edge_users[e.to_u64()] >= s.faces_num
+        let a = if flip { edge.b } else { edge.a }
+        let b = if flip { edge.a } else { edge.b }
+        let old_a = old_verts[a.to_u64()]
+        let old_b = old_verts[b.to_u64()]
+        let far_a = (if s.do_shell { a.to_u32() } else { old_a }) + s.verts_num
+        let far_b = (if s.do_shell { b.to_u32() } else { old_b }) + s.verts_num
+        let far_edge = (if s.do_shell { e } else { i.to_u32() }) + s.edges_num
+
+        let start = first_loop.to_u64() + i * 4
+        r_face_offsets[first_face + i] = start.to_i32()
+        r_corner_verts[start] = a
+        r_corner_edges[start] = e.to_i32()
+        r_corner_verts[start + 1] = b
+        r_corner_edges[start + 1] = (side_edges + old_b).to_i32()
+        r_corner_verts[start + 2] = far_b.to_i32()
+        r_corner_edges[start + 2] = far_edge.to_i32()
+        r_corner_verts[start + 3] = far_a.to_i32()
+        r_corner_edges[start + 3] = (side_edges + old_a).to_i32()
+
+        // Use the next material index if the option is enabled.
+        if s.mat_ofs_rim != 0 {
+            let m = materials[first_face + i] + s.mat_ofs_rim
+            materials[first_face + i] = blender.mod_math.clamp_i(m, 0, s.mat_nr_max)
+        }
+        if creases.len() > 0 {
+            if s.crease_outer != 0.0 {
+                add_crease(mut creases, e.to_u64(), s.crease_outer)
+            }
+            if s.crease_inner != 0.0 {
+                add_crease(mut creases, far_edge.to_u64(), s.crease_inner)
+            }
+        }
+    }
+}
+
+@export("bld_solidify_extrude_find_rim")
+pub fn export_find_rim(
+    edges: [blender.mod_math.Edge],
+    face_offsets: [i32],
+    corner_verts: [i32],
+    corner_edges: [i32],
+    mut edge_users: [u32],
+    mut edge_order: [i32],
+    mut new_edges: [u32],
+    mut new_verts: [u32],
+    mut old_verts: [u32]
+) -> Rim {
+    find_rim(
+        edges,
+        face_offsets,
+        corner_verts,
+        corner_edges,
+        mut edge_users,
+        mut edge_order,
+        mut new_edges,
+        mut new_verts,
+        mut old_verts
+    )
+}
+
+@export("bld_solidify_extrude_normals")
+pub fn export_normals(
+    edges: [blender.mod_math.Edge],
+    face_offsets: [i32],
+    corner_edges: [i32],
+    face_normals: [blender.mod_math.V3],
+    vert_normals: [blender.mod_math.V3],
+    mut r_normals: [blender.mod_math.V3],
+    mut non_manifold: [u8]
+) {
+    provide { blender.libm.F32 } {
+        high_quality_normals(
+            edges,
+            face_offsets,
+            corner_edges,
+            face_normals,
+            vert_normals,
+            mut r_normals,
+            mut non_manifold
+        )
+    }
+}
+
+@export("bld_solidify_extrude_flip_sources")
+pub fn export_flip_sources(face_offsets: [i32], mut sources: [i32]) { flip_sources(face_offsets, mut sources) }
+
+@export("bld_solidify_extrude_finish_shell")
+pub fn export_finish_shell(
+    face_offsets: [i32],
+    verts_num: i32,
+    edges_num: i32,
+    mat_ofs: i32,
+    mat_nr_max: i32,
+    mut r_face_offsets: [i32],
+    mut corner_verts: [i32],
+    mut corner_edges: [i32],
+    mut edges: [blender.mod_math.Edge],
+    mut materials: [i32]
+) {
+    finish_shell(
+        face_offsets,
+        verts_num,
+        edges_num,
+        mat_ofs,
+        mat_nr_max,
+        mut r_face_offsets,
+        mut corner_verts,
+        mut corner_edges,
+        mut edges,
+        mut materials
+    )
+}
+
+@export("bld_solidify_extrude_opposite_edges")
+pub fn export_opposite_edges(new_edges: [u32], old_verts: [u32], verts_num: i32, mut edges: [blender.mod_math.Edge], edges_num: u64) {
+    opposite_edges(new_edges, old_verts, verts_num, mut edges, edges_num)
+}
+
+@export("bld_solidify_extrude_offset")
+pub fn export_offset(
+    s: Settings,
+    orig_positions: [blender.mod_math.V3],
+    edges: [blender.mod_math.Edge],
+    face_offsets: [i32],
+    corner_verts: [i32],
+    corner_edges: [i32],
+    normals: [blender.mod_math.V3],
+    face_normals: [blender.mod_math.V3],
+    non_manifold: [u8],
+    weights: [f32],
+    edge_users: [u32],
+    new_verts: [u32],
+    mut positions: [blender.mod_math.V3],
+    mut edge_weights: [f32]
+) {
+    provide { blender.libm.F32 } {
+        offset(
+            s,
+            orig_positions,
+            edges,
+            face_offsets,
+            corner_verts,
+            corner_edges,
+            normals,
+            face_normals,
+            non_manifold,
+            weights,
+            edge_users,
+            new_verts,
+            mut positions,
+            mut edge_weights
+        )
+    }
+}
+
+@export("bld_solidify_extrude_rim_sources")
+pub fn export_rim_sources(
+    new_edges: [u32],
+    edge_users: [u32],
+    edge_order: [i32],
+    face_offsets: [i32],
+    mut face_sources: [i32],
+    mut corner_sources: [i32]
+) {
+    rim_sources(new_edges, edge_users, edge_order, face_offsets, mut face_sources, mut corner_sources)
+}
+
+@export("bld_solidify_extrude_build_rim")
+pub fn export_build_rim(
+    s: RimSettings,
+    new_edges: [u32],
+    new_verts: [u32],
+    old_verts: [u32],
+    edge_users: [u32],
+    vert_weights: [f32],
+    mut r_edges: [blender.mod_math.Edge],
+    mut r_face_offsets: [i32],
+    mut r_corner_verts: [i32],
+    mut r_corner_edges: [i32],
+    mut materials: [i32],
+    mut creases: [f32],
+    mut edge_weights: [f32],
+    mut origindex: [i32]
+) {
+    build_rim(
+        s,
+        new_edges,
+        new_verts,
+        old_verts,
+        edge_users,
+        vert_weights,
+        mut r_edges,
+        mut r_face_offsets,
+        mut r_corner_verts,
+        mut r_corner_edges,
+        mut materials,
+        mut creases,
+        mut edge_weights,
+        mut origindex
+    )
+}
