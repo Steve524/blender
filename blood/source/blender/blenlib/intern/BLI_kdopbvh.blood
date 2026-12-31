@@ -1,0 +1,155 @@
+// SPDX-FileCopyrightText: 2006 NaN Holding BV. All rights reserved.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenlib/intern/BLI_kdopbvh.cc@890203cfce6d2a830813800ad2f2b2cabb1a6860
+
+// Updates the bounds of a whole tree at once, for trees that use all 13 axes (26-DOP). Cloth does this for
+// every triangle in every step. The rest of the file is still C++, see the shim.
+
+namespace blender.kdopbvh
+
+/// The number of bounds per node: the minimum and maximum on each axis.
+const BOUNDS: u64 = 26
+
+/// `BVHNode`
+@repr(C)
+@derive(Copy)
+pub struct BvhNode {
+    pub children: u64
+    pub parent: u64
+    pub bv: u64
+    pub index: i32
+    pub node_num: u8
+    /// Leafs don't have an axis. The shim stores the number of points that wait in `bv` here.
+    pub main_axis: u8
+}
+
+/// `bvhtree_kdop_axes`, four axes at a time. The last three aren't used.
+const AXES_X: [[f32; 4]; 4] = [[1.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0], [1.0, 0.0, 1.0, 1.0], [0.0, 0.0, 0.0, 0.0]]
+const AXES_Y: [[f32; 4]; 4] = [[0.0, 1.0, 0.0, 1.0], [-1.0, 1.0, -1.0, 1.0], [0.0, 1.0, -1.0, 0.0], [1.0, 0.0, 0.0, 0.0]]
+const AXES_Z: [[f32; 4]; 4] = [[0.0, 0.0, 1.0, 1.0], [1.0, -1.0, -1.0, 0.0], [1.0, 1.0, 0.0, -1.0], [-1.0, 0.0, 0.0, 0.0]]
+
+/// `bvhtree_kdop_axes_length`
+const AXES_LENGTH: [[f32; 4]; 4] = [
+    [1.0, 1.0, 1.0, 1.7320508075688772],
+    [1.7320508075688772, 1.7320508075688772, 1.7320508075688772, 1.4142135623730951],
+    [1.4142135623730951, 1.4142135623730951, 1.4142135623730951, 1.4142135623730951],
+    [1.4142135623730951, 0.0, 0.0, 0.0],
+]
+
+/// The lowest and highest value on four axes.
+@derive(Copy)
+priv struct Range4 {
+    lo: simd<f32, 4>
+    hi: simd<f32, 4>
+}
+
+/// The bounds of the points on four axes, inflated by `epsilon`.
+@inline(always)
+priv fn range_of_points(points: [f32], group: u64, epsilon: f32) -> Range4 {
+    let axes_x = std.simd.f32x4.from_array(AXES_X[group])
+    let axes_y = std.simd.f32x4.from_array(AXES_Y[group])
+    let axes_z = std.simd.f32x4.from_array(AXES_Z[group])
+    let lo = std.simd.f32x4.splat(std.f32.MAX)
+    let hi = std.simd.f32x4.splat(-std.f32.MAX)
+    let i: u64 = 0
+    while i + 3 <= points.len() {
+        let x = std.simd.f32x4.mul(std.simd.f32x4.splat(points[i]), axes_x)
+        let y = std.simd.f32x4.mul(std.simd.f32x4.splat(points[i + 1]), axes_y)
+        let z = std.simd.f32x4.mul(std.simd.f32x4.splat(points[i + 2]), axes_z)
+        let v = std.simd.f32x4.add(std.simd.f32x4.add(x, y), z)
+        // In this order a NaN gives the same result as `std::min(v, lo)`.
+        lo = std.simd.f32x4.min(lo, v)
+        hi = std.simd.f32x4.max(hi, v)
+        i += 3
+    }
+    let dist = std.simd.f32x4.mul(std.simd.f32x4.splat(epsilon), std.simd.f32x4.from_array(AXES_LENGTH[group]))
+    Range4 { lo: std.simd.f32x4.sub(lo, dist), hi: std.simd.f32x4.add(hi, dist) }
+}
+
+/// Writes the minimum and maximum of each axis next to each other.
+@inline(always)
+priv fn store_range(r: Range4, mut bv: [f32], at: u64) {
+    let lo = std.simd.f32x4.to_array(r.lo)
+    let hi = std.simd.f32x4.to_array(r.hi)
+    std.simd.f32x4.store_slice(std.simd.f32x4.from_array([lo[0], hi[0], lo[1], hi[1]]), mut bv, at)
+    std.simd.f32x4.store_slice(std.simd.f32x4.from_array([lo[2], hi[2], lo[3], hi[3]]), mut bv, at + 4)
+}
+
+/// Replaces the points that wait in `bv` with their bounds.
+@inline(always)
+priv fn leaf_bounds(points_num: u64, epsilon: f32, mut bv: [f32]) {
+    let a = range_of_points(bv[0..points_num * 3], 0, epsilon)
+    let b = range_of_points(bv[0..points_num * 3], 1, epsilon)
+    let c = range_of_points(bv[0..points_num * 3], 2, epsilon)
+    let d = range_of_points(bv[0..points_num * 3], 3, epsilon)
+    store_range(a, mut bv, 0)
+    store_range(b, mut bv, 8)
+    store_range(c, mut bv, 16)
+    bv[24] = std.simd.f32x4.lane(d.lo, 0)
+    bv[25] = std.simd.f32x4.lane(d.hi, 0)
+}
+
+/// Calculates the bounds of each leaf that has points waiting.
+@export("bld_kdopbvh_update_leafs")
+pub fn update_leafs(epsilon: f32, mut leafs: [BvhNode], mut bounds: [f32]) {
+    for i in 0..leafs.len() {
+        let points_num = leafs[i].main_axis.to_u64()
+        if points_num != 0 {
+            leafs[i].main_axis = 0
+            leaf_bounds(points_num, epsilon, mut bounds[i * BOUNDS..(i + 1) * BOUNDS])
+        }
+    }
+}
+
+/// Joins bounds, where the even items are minimums and the odd ones maximums.
+@inline(always)
+priv fn join4(bv: simd<f32, 4>, child: simd<f32, 4>) -> simd<f32, 4> {
+    std.simd.f32x4.select(
+        std.simd.boolx4.from_array([true, false, true, false]),
+        std.simd.f32x4.min(bv, child),
+        std.simd.f32x4.max(bv, child)
+    )
+}
+
+/// Sets the bounds of all branches from their children. Those are leafs or have a higher index, so this starts
+/// at the last branch. `children` has `tree_type` pointers into `nodes` per node, unused ones are null.
+@export("bld_kdopbvh_update_branches")
+pub fn update_branches(nodes_start: u64, tree_type: u64, leaf_num: u64, children: [u64], mut bounds: [f32]) {
+    let empty = std.simd.f32x4.from_array([std.f32.MAX, -std.f32.MAX, std.f32.MAX, -std.f32.MAX])
+    let node = bounds.len() / BOUNDS
+    while node > leaf_num {
+        node -= 1
+        let a = empty
+        let b = empty
+        let c = empty
+        let d = empty
+        let e = empty
+        let f = empty
+        let g = empty
+        for child in children[node * tree_type..(node + 1) * tree_type] {
+            if child == 0 {
+                break
+            }
+            let at = (child - nodes_start) / std.mem.size_of<BvhNode>() * BOUNDS
+            let bv = bounds[at..at + BOUNDS]
+            a = join4(a, std.simd.f32x4.load_slice(bv, 0))
+            b = join4(b, std.simd.f32x4.load_slice(bv, 4))
+            c = join4(c, std.simd.f32x4.load_slice(bv, 8))
+            d = join4(d, std.simd.f32x4.load_slice(bv, 12))
+            e = join4(e, std.simd.f32x4.load_slice(bv, 16))
+            f = join4(f, std.simd.f32x4.load_slice(bv, 20))
+            g = join4(g, std.simd.f32x4.from_array([bv[24], bv[25], 0.0, 0.0]))
+        }
+        let at = node * BOUNDS
+        std.simd.f32x4.store_slice(a, mut bounds, at)
+        std.simd.f32x4.store_slice(b, mut bounds, at + 4)
+        std.simd.f32x4.store_slice(c, mut bounds, at + 8)
+        std.simd.f32x4.store_slice(d, mut bounds, at + 12)
+        std.simd.f32x4.store_slice(e, mut bounds, at + 16)
+        std.simd.f32x4.store_slice(f, mut bounds, at + 20)
+        bounds[at + 24] = std.simd.f32x4.lane(g, 0)
+        bounds[at + 25] = std.simd.f32x4.lane(g, 1)
+    }
+}
