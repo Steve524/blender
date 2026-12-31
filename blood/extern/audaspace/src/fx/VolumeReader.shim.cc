@@ -1,4 +1,4 @@
-/* SPDX-FileCopyrightText: 2009-2016 Jörg Müller
+/* SPDX-FileCopyrightText: 2015-2016 Juan Francisco Crespo Galán
  *
  * SPDX-License-Identifier: Apache-2.0 */
 
@@ -45,6 +45,9 @@ Specs VolumeReader::getSpecs() const
 void VolumeReader::read(int& length, bool& eos, sample_t* buffer)
 {
 	m_reader->read(length, eos, buffer);
+	if(length <= 0)
+		return;
+
 	bld_aud_volume(m_volumeStorage->getVolume(), buffer, size_t(length) * m_reader->getSpecs().channels);
 }
 

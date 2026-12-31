@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-of: source/blender/nodes/geometry/nodes/node_geo_uv_tangent.cc@8513f12203a2316d7b9c5e76ff5b18716fb4a5f5
+// port-uses: source/blender/blenlib/BLI_math_vector.hh@efae354f17f64ace2a1e02b7425aec06a12cfc17
 
 // Tangents that follow the U direction of a UV map, mixed between the triangles around each vertex.
 

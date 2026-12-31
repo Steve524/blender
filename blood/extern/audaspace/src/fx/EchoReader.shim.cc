@@ -1,4 +1,4 @@
-/* SPDX-FileCopyrightText: 2009-2016 Jörg Müller
+/* SPDX-FileCopyrightText: 2009-2025 Jörg Müller
  *
  * SPDX-License-Identifier: Apache-2.0 */
 
@@ -34,6 +34,9 @@ void EchoReader::read(int& length, bool& eos, sample_t* buffer)
 	m_delayBuffer.assureSize(delaySamples * AUD_SAMPLE_SIZE(specs));
 
 	m_reader->read(length, eos, m_inBuffer.getBuffer());
+
+	if(length <= 0)
+		return;
 
 	sample_t* delayBuffer = m_delayBuffer.getBuffer();
 

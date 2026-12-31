@@ -4,6 +4,7 @@
 
 // port-of: source/blender/bmesh/operators/bmo_space_edge_loops_evenly.cc@7f6f3269e68c0480e164559e65e8c7ddc27483ba
 // port-uses: source/blender/blenlib/BLI_length_parameterize.hh@b675911f8235af37a955aaaa20ed6badc9e4a5a5
+// port-uses: source/blender/blenlib/BLI_binary_search.hh@2794240f5d50e1a083714646ba57c7c22305ba94
 
 // Spaces the points of a chain evenly, along straight lines or a natural cubic spline through them.
 

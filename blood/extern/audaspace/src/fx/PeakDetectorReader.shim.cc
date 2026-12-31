@@ -1,4 +1,4 @@
-/* SPDX-FileCopyrightText: 2009-2016 Jörg Müller
+/* SPDX-FileCopyrightText: 2026 Mayank
  *
  * SPDX-License-Identifier: Apache-2.0 */
 
@@ -25,7 +25,8 @@ void PeakDetectorReader::read(int& length, bool& eos, sample_t* buffer)
 	if(channels == CHANNELS_MONO)
 	{
 		m_reader->read(length, eos, buffer);
-		bld_aud_absolute(buffer, size_t(length));
+		if(length > 0)
+			bld_aud_absolute(buffer, size_t(length));
 
 		return;
 	}
@@ -33,7 +34,7 @@ void PeakDetectorReader::read(int& length, bool& eos, sample_t* buffer)
 	m_buffer.assureSize(length * AUD_SAMPLE_SIZE(specs));
 	sample_t* buf = m_buffer.getBuffer();
 	m_reader->read(length, eos, buf);
-	if(length == 0)
+	if(length <= 0)
 		return;
 
 	bld_aud_peaks(buf, size_t(length) * channels, size_t(channels), buffer, size_t(length));

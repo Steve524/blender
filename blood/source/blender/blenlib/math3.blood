@@ -5,6 +5,8 @@
 // port-uses: source/blender/blenlib/BLI_math_base.hh@22f34fc0206fdc5fb10d9179627d6fd98613fe0e
 // port-uses: source/blender/blenlib/BLI_math_vector.hh@efae354f17f64ace2a1e02b7425aec06a12cfc17
 // port-uses: source/blender/blenlib/BLI_math_quaternion.hh@d778c8dfb3c27a92116e2be8cb5c66adc7dc9be9
+// port-uses: source/blender/blenlib/intern/math_vector.cc@e9e556092168708ac542509aa097be61785fc2a5
+// port-uses: source/blender/blenlib/intern/math_base_safe_inline.cc@c2957887e7145226a8205bcfdcd6887bfbddcb22
 
 /// Functions of the C++ `math` namespace, where they round in another way than the C functions in
 /// `vec3.blood` and `rotation.blood`.

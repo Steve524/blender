@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2009-2016 Jörg Müller
+// SPDX-FileCopyrightText: 2022 Marcos Perez Gonzalez
 //
 // SPDX-License-Identifier: Apache-2.0
 
@@ -74,6 +74,11 @@ pub fn take_logarithm(mut r: [[f32; 2]]) {
                 let v = if length.to_f64() < least { lowest } else { (0.5 * blender.libm.F32.log(length).to_f64()).to_f32() }
                 r[i] = [v, 0.0]
                 r[size - i - 1] = [v, 0.0]
+            }
+            if size % 2 == 1 {
+                // An odd size has a middle. C++ takes the logarithm of its real part, not of its length.
+                let middle = r[size / 2][0]
+                r[size / 2][0] = if middle.to_f64() < least { lowest } else { (0.5 * blender.libm.F32.log(middle).to_f64()).to_f32() }
             }
         }
     }

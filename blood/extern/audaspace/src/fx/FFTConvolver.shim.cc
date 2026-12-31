@@ -1,4 +1,4 @@
-/* SPDX-FileCopyrightText: 2009-2016 Jörg Müller
+/* SPDX-FileCopyrightText: 2015-2016 Juan Francisco Crespo Galán
  *
  * SPDX-License-Identifier: Apache-2.0 */
 

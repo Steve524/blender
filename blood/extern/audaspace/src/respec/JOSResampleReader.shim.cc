@@ -7,6 +7,7 @@
 #include "respec/JOSResampleReader.h"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -102,12 +103,13 @@ void JOSResampleReader::updateBuffer(int size, double factor, int samplesize)
 
 void JOSResampleReader::resample_generic(double target_factor, int length, sample_t* buffer)
 {
+	m_sums.assureSize(m_channels * sizeof(double));
 	blender_aud_jos_State state = {};
 	state.n = m_n;
 	state.rest = m_P;
 	const std::vector<float>& rows = m_coeff == m_coeff_high ? sortedTable<ResampleQuality::HIGH>(m_coeff, m_len, m_L) :
 		m_coeff == m_coeff_medium ? sortedTable<ResampleQuality::MEDIUM>(m_coeff, m_len, m_L) : sortedTable<ResampleQuality::LOW>(m_coeff, m_len, m_L);
-	bld_aud_jos_resample(m_coeff, size_t(m_len) + 1, rows.data(), rows.size(), m_L, m_buffer.getBuffer(), size_t(m_buffer.getSize()) / sizeof(sample_t), size_t(m_channels), m_cache_valid, m_last_factor, target_factor, &state, buffer, size_t(length) * m_channels);
+	bld_aud_jos_resample(m_coeff, size_t(m_len) + 1, rows.data(), rows.size(), m_L, m_buffer.getBuffer(), size_t(m_buffer.getSize()) / sizeof(sample_t), size_t(m_channels), m_cache_valid, m_last_factor, target_factor, reinterpret_cast<double*>(m_sums.getBuffer()), size_t(m_channels), &state, buffer, size_t(length) * m_channels);
 	m_n = state.n;
 	m_P = state.rest;
 }
@@ -138,7 +140,7 @@ Specs JOSResampleReader::getSpecs() const
 
 void JOSResampleReader::read(int& length, bool& eos, sample_t* buffer)
 {
-	if(length == 0)
+	if(length <= 0)
 		return;
 
 	Specs specs = m_reader->getSpecs();
@@ -156,6 +158,16 @@ void JOSResampleReader::read(int& length, bool& eos, sample_t* buffer)
 		reset();
 
 		m_resample = &JOSResampleReader::resample_generic;
+	}
+
+	// With such a pitch, C++ divides by zero or makes integers that are too big. There is nothing to hear, so
+	// give silence, and go on from here when the pitch is fine again.
+	const double least_factor = m_last_factor == 0 ? target_factor : std::min(target_factor, m_last_factor);
+	const double needed = (length + num_samples + 2) / std::min(least_factor, 1.0) + m_cache_valid;
+	if(!std::isfinite(target_factor) || !(least_factor * m_L * 4096 > 0.5) || !(needed * samplesize < INT_MAX))
+	{
+		std::memset(buffer, 0, size_t(length) * samplesize);
+		return;
 	}
 
 	if(m_last_factor == 0)
@@ -213,19 +225,15 @@ void JOSResampleReader::read(int& length, bool& eos, sample_t* buffer)
 				if(eos)
 				{
 					// end of stream, let's check how many more samples we can produce
-					len = std::floor((m_cache_valid - m_n) * factor);
-					if(len < length)
-						length = len;
+					length = std::min(double(length), std::floor((m_cache_valid - m_n) * factor));
 				}
 				else
 				{
 					// not enough data available yet, so we recalculate how 				many samples we can calculate
 					if(factor >= 1)
-						len = std::floor((num_samples + m_cache_valid - m_n) * factor);
+						length = std::min(double(length), std::floor((num_samples + m_cache_valid - m_n) * factor));
 					else
-						len = std::floor((num_samples * factor + m_cache_valid - m_n) * factor);
-					if(len < length)
-						length = len;
+						length = std::min(double(length), std::floor((num_samples * factor + m_cache_valid - m_n) * factor));
 				}
 			}
 		}

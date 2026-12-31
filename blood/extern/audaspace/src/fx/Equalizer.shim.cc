@@ -1,4 +1,4 @@
-/* SPDX-FileCopyrightText: 2009-2016 Jörg Müller
+/* SPDX-FileCopyrightText: 2022 Marcos Perez Gonzalez
  *
  * SPDX-License-Identifier: Apache-2.0 */
 

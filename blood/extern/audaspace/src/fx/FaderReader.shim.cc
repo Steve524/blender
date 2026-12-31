@@ -27,6 +27,8 @@ void FaderReader::read(int& length, bool& eos, sample_t* buffer)
 	int samplesize = AUD_SAMPLE_SIZE(specs);
 
 	m_reader->read(length, eos, buffer);
+	if(length <= 0)
+		return;
 
 	if((position + length) / specs.rate <= m_start)
 	{
