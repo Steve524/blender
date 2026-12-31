@@ -122,16 +122,19 @@ priv fn Base.side_before(b: Base, face: u64, corner: i32, g: Grid) -> Side {
 }
 
 @inline
+@overflow(wrap)
 priv fn grid_edges(resolution: i32) -> i32 {
     2 * (resolution - 1) * resolution
 }
 
 @inline
+@overflow(wrap)
 priv fn inner_edges(resolution: i32) -> i32 {
     if resolution < 2 { 0 } else { (resolution - 2) * resolution + (resolution - 1) * (resolution - 1) }
 }
 
 @inline
+@overflow(wrap)
 priv fn grid_faces(resolution: i32) -> i32 {
     (resolution - 1) * (resolution - 1)
 }
@@ -538,97 +541,38 @@ priv fn ngon_faces(b: Base, face: u64, ptex_face: i32, mut w: Writer, mut verts:
 
 /// Counts the elements inside of each face. The offsets have one item more than there are faces.
 @export("bld_subdiv_mesh_layout_offsets")
+@overflow(wrap)
 pub fn c_offsets(resolution: i32, offsets: [i32], mut r_verts: [i32], mut r_edges: [i32], mut r_faces: [i32]) {
     let half = (resolution >> 1) + 1
+    let quad_verts = (resolution - 2) * (resolution - 2)
+    let quad_edges = grid_edges(resolution - 2) + 4 * (resolution - 2)
+    let quad_faces = grid_faces(resolution)
+    // For each corner of other faces.
+    let corner_verts = (half - 2) * (half - 1)
+    let corner_edges = inner_edges(half - 1) + half - 2 + resolution - 2 + (if half >= 3 { 1 } else { 0 })
+    let corner_faces = grid_faces(half)
     let vert: i32 = 0
     let edge: i32 = 0
     let face: i32 = 0
-    for i in 0..r_verts.len() {
+    let num = r_verts.len() - 1
+    for i in 0..num {
         r_verts[i] = vert
         r_edges[i] = edge
         r_faces[i] = face
-        if i + 1 == r_verts.len() {
-            break
-        }
         let size = offsets[i + 1] - offsets[i]
         if size == 4 {
-            vert += (resolution - 2) * (resolution - 2)
-            edge += grid_edges(resolution - 2) + 4 * (resolution - 2)
-            face += grid_faces(resolution)
+            vert += quad_verts
+            edge += quad_edges
+            face += quad_faces
         } else {
-            vert += 1 + size * (half - 2) * (half - 1)
-            edge += size * (inner_edges(half - 1) + half - 2 + resolution - 2)
-            if half >= 3 {
-                edge += size
-            }
-            face += size * grid_faces(half)
+            vert += 1 + size * corner_verts
+            edge += size * corner_edges
+            face += size * corner_faces
         }
     }
-}
-
-/// The locations of the vertices inside of faces.
-@export("bld_subdiv_mesh_layout_inner_coords")
-@overflow(wrap)
-pub fn c_inner_coords(resolution: i32, offsets: [i32], ptex_offsets: [i32], first: u64, last: u64, mut r_coords: [Coord]) {
-    let at: u64 = 0
-    for face in first..last {
-        let size = offsets[face + 1] - offsets[face]
-        let ptex_face = ptex_offsets[face]
-        let is_quad = size == 4
-        let r = if is_quad { resolution } else { (resolution >> 1) + 1 }
-        let step = 1.0 / (r - 1).to_f32()
-        if !is_quad {
-            r_coords[at] = Coord { face: ptex_face, u: 1.0, v: 1.0 }
-            at += 1
-        }
-        for corner in 0..(if is_quad { 1 } else { size }) {
-            for y in 1..r - 1 {
-                for x in 1..(if is_quad { r - 1 } else { r }) {
-                    r_coords[at] = Coord { face: ptex_face + corner, u: x.to_f32() * step, v: y.to_f32() * step }
-                    at += 1
-                }
-            }
-        }
-    }
-}
-
-/// The locations of the vertices on an edge, in one of its faces. `flip` if the edge ends at the corner.
-@export("bld_subdiv_mesh_layout_edge_coords")
-pub fn c_edge_coords(resolution: i32, face_size: i32, ptex_face: i32, corner: i32, flip: bool, mut r_coords: [Coord]) {
-    let num = resolution - 2
-    if num <= 0 {
-        return
-    }
-    if face_size == 4 {
-        let step = 1.0 / (resolution - 1).to_f32()
-        for i in 0..num {
-            let fac = (i + 1).to_f32() * step
-            if flip {
-                fac = 1.0 - fac
-            }
-            if corner >= 2 {
-                fac = 1.0 - fac
-            }
-            r_coords[i.to_u64()] = if corner & 1 == 0 {
-                Coord { face: ptex_face, u: fac, v: if corner == 2 { 1.0 } else { 0.0 } }
-            } else {
-                Coord { face: ptex_face, u: if corner == 1 { 1.0 } else { 0.0 }, v: fac }
-            }
-        }
-        return
-    }
-    // The first half of the edge is in the grid of the corner, the second half is in that of the next corner.
-    let r = (resolution >> 1) + 1
-    let step = 1.0 / (r - 1).to_f32()
-    let next = if corner + 1 == face_size { 0 } else { corner + 1 }
-    for i in 0..num {
-        let coord = if i < r - 1 {
-            Coord { face: ptex_face + corner, u: (i + 1).to_f32() * step, v: 0.0 }
-        } else {
-            Coord { face: ptex_face + next, u: 0.0, v: 1.0 - (i - r + 2).to_f32() * step }
-        }
-        r_coords[(if flip { num - 1 - i } else { i }).to_u64()] = coord
-    }
+    r_verts[num] = vert
+    r_edges[num] = edge
+    r_faces[num] = face
 }
 
 /// The edges that replace edges of the base mesh: all from `first`, or those in `selection` if that isn't empty.
