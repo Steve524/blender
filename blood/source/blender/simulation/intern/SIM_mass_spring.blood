@@ -184,22 +184,36 @@ priv fn polygon(verts: u64, num: i32) -> blender.implicit.Polygon needs { std.Un
     blender.implicit.Polygon { verts: std.ffi.Ptr.from_raw<i32>(verts), num: num.to_u64() }
 }
 
-/// Returns true if the type of the spring is known.
-priv fn spring_force(mut d: blender.implicit.Solver, p: Settings, s: Spring, atan2_fn: u64) -> bool needs { blender.implicit.SolverCallbacks, std.Unsafe } {
+@derive(Copy)
+priv struct SpringResult {
+    angular: Option<blender.implicit.AngularForce>
+    linear: Option<blender.implicit.LinearForce>
+    /// True if the type of the spring is known.
+    needed: bool
+}
+
+/// The forces of any spring that isn't for hair.
+@inline
+priv fn calculate_spring(
+    p: Settings,
+    s: Spring,
+    x: [blender.implicit.Vec3],
+    v: [blender.implicit.Vec3],
+    atan2_fn: u64
+) -> SpringResult needs { blender.implicit.SolverCallbacks, std.Unsafe } {
     let i = s.ij.to_u64()
     let j = s.kl.to_u64()
     let resist_compress = p.resist_compress && !p.use_angular_bending
     let spring_len = p.avg_spring_len + std.f32.EPSILON
-    let needed = false
+    let result = SpringResult { angular: .None, linear: .None, needed: true }
 
     // Calculate force of bending springs.
     if s.kind & SPRING_BENDING != 0 && p.use_angular_bending {
-        needed = true
         // Multiplying by 0.1, just to scale the forces to more reasonable values.
         let k = scaled(p.bending, p.max_bend, s.ang_stiffness) * s.rest_len * 0.1
         let a = polygon(s.pa, s.la)
         let b = polygon(s.pb, s.lb)
-        d.force_spring_angular(i, j, a, b, s.rest_angle, k, p.bending_damping, atan2_fn)
+        result.angular = .Some(blender.implicit.angular_force(x, v, i, j, a, b, s.rest_angle, k, p.bending_damping, atan2_fn))
     }
 
     let linear = blender.implicit.LinearSpring {
@@ -239,22 +253,46 @@ priv fn spring_force(mut d: blender.implicit.Solver, p: Settings, s: Spring, ata
     } else if s.kind & SPRING_BENDING != 0 {
         let kb = scaled(p.bending, p.max_bend, s.lin_stiffness) / (20.0 * spring_len)
         // Fix for #45084 for cloth stiffness must have cb proportional to kb.
-        let _ = d.force_spring_bending(i, j, s.rest_len, kb, kb * p.bending_damping)
-        return true
-    } else if s.kind & SPRING_BENDING_HAIR != 0 {
+        result.linear = blender.implicit.bending_force(x, i, j, s.rest_len, kb, kb * p.bending_damping)
+        return result
+    } else {
+        result.needed = false
+        return result
+    }
+    result.linear = blender.implicit.linear_force(x, v, i, j, linear)
+    result
+}
+
+/// Returns true if the type of the spring is known.
+priv fn spring_force(mut d: blender.implicit.Solver, p: Settings, s: Spring, atan2_fn: u64) -> bool needs { blender.implicit.SolverCallbacks, std.Unsafe } {
+    let i = s.ij.to_u64()
+    let j = s.kl.to_u64()
+    if s.kind & (SPRING_SEWING | SPRING_STRUCTURAL | SPRING_INTERNAL | SPRING_SHEAR | SPRING_BENDING) == 0 && s.kind & SPRING_BENDING_HAIR != 0 {
         // XXX WARNING: angular bending springs for hair apply stiffness factor as an overall factor,
         // unlike cloth springs! This is crap, but needed due to cloth/hair mixing ... max_bend factor
         // is not even used for hair, so ...
-        let kb = s.lin_stiffness * p.bending / (20.0 * spring_len)
+        let kb = s.lin_stiffness * p.bending / (20.0 * (p.avg_spring_len + std.f32.EPSILON))
         // Fix for #45084 for cloth stiffness must have cb proportional to kb.
         // XXX assuming same rest length for ij and jk segments here, this can be done correctly for hair later.
         d.force_spring_bending_hair(i, j, s.mn.to_u64(), s.target, kb, kb * p.bending_damping)
         return true
-    } else {
-        return needed
     }
-    let _ = d.force_spring_linear(i, j, linear)
-    true
+    let result = calculate_spring(p, s, d.x, d.v, atan2_fn)
+    if result.angular is .Some(force) {
+        d.apply_angular(i, j, polygon(s.pa, s.la), polygon(s.pb, s.lb), force)
+    }
+    if result.linear is .Some(force) {
+        d.apply_spring(i, j, force)
+    }
+    result.needed
+}
+
+@inline
+priv fn set_needed(spring: u64, old_flags: i32, needed: bool) needs { std.Unsafe } {
+    let flags = (old_flags & ~SPRING_NEEDED) | (if needed { SPRING_NEEDED } else { 0 })
+    if flags != old_flags {
+        std.ffi.MutPtr.from_raw<i32>(spring + SPRING_FLAGS_OFFSET).write(flags)
+    }
 }
 
 priv fn spring_forces(mut d: blender.implicit.Solver, p: Settings, springs: u64, atan2_fn: u64) needs { blender.implicit.SolverCallbacks, std.Unsafe } {
@@ -265,12 +303,321 @@ priv fn spring_forces(mut d: blender.implicit.Solver, p: Settings, springs: u64,
         // Only handle active springs.
         if s.flags & SPRING_DEACTIVATE == 0 {
             let needed = spring_force(mut d, p, s, atan2_fn)
-            let flags = (s.flags & ~SPRING_NEEDED) | (if needed { SPRING_NEEDED } else { 0 })
-            if flags != s.flags {
-                std.ffi.MutPtr.from_raw<i32>(l.spring + SPRING_FLAGS_OFFSET).write(flags)
-            }
+            set_needed(l.spring, s.flags, needed)
         }
         link = l.next
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Springs on several threads.
+//
+// The forces of springs don't depend on each other, so threads calculate them in chunks first. Then each thread
+// adds up what belongs to its own vertices, in the order of the springs. This gives exactly the same result as
+// adding one spring after the other.
+
+/// Number of springs that are calculated together.
+const CHUNK: u64 = 256
+
+// `SpringPart`, what a spring adds to a vertex. The lowest bits of the items in `SpringLayout.parts`.
+const PART_BITS: u32 = 3
+const PART_POLY_A: u32 = 0
+const PART_POLY_B: u32 = 1
+const PART_EDGE: u32 = 2
+const PART_LINEAR_FIRST: u32 = 3
+const PART_LINEAR_SECOND: u32 = 4
+
+/// Most springs that fit in the other bits.
+const MAX_SPRINGS: u64 = 1 << 29
+/// Most parts per spring on average. A mesh of quads has less than 12. But a face with N sides has N springs with
+/// more than N parts each, so many large faces would need far too much memory.
+const MAX_AVERAGE_PARTS: u64 = 32
+
+/// Addresses for `SpringCallbacks`, and a pointer that is passed on to `calculate`.
+@repr(C)
+@derive(Copy)
+pub struct SpringFns {
+    calculate: u64
+    add: u64
+    context: u64
+}
+
+/// These call `c_calculate_springs` and `c_add_springs` for parts of the springs and vertices, on several threads.
+/// Matrices start with one for each vertex, then come those of the springs.
+pub extern service SpringCallbacks {
+    @indirect fn calculate(
+        fp: u64,
+        context: u64,
+        mut forces: [blender.implicit.SpringForces],
+        mut dfdx: [blender.implicit.Mat3],
+        mut dfdv: [blender.implicit.Mat3],
+        mut chunk_sizes: [u32],
+        springs: [u64],
+        x: [blender.implicit.Vec3],
+        v: [blender.implicit.Vec3]
+    );
+    @indirect fn add(
+        fp: u64,
+        mut f: [blender.implicit.Vec3],
+        mut dfdx: [blender.implicit.Mat3],
+        mut dfdv: [blender.implicit.Mat3],
+        starts: [u32],
+        parts: [u32],
+        forces: [blender.implicit.SpringForces],
+        chunk_starts: [u32]
+    );
+}
+
+/// How often `for_each_part` calls its function.
+priv fn count_parts(s: Spring) -> u64 {
+    if s.kind & SPRING_BENDING == 0 {
+        return 2
+    }
+    if s.pa != 0 && s.pb != 0 { s.la.to_u64() + s.lb.to_u64() + 4 } else { 4 }
+}
+
+/// Calls `f` with each vertex that a spring adds something to, in the same order as `spring_force`.
+priv fn for_each_part(s: Spring, f: |u64, u32|) needs { std.Unsafe } {
+    if s.kind & SPRING_BENDING != 0 {
+        // Only angular springs have polygons.
+        if s.pa != 0 && s.pb != 0 {
+            let a = polygon(s.pa, s.la)
+            for i in 0..a.num {
+                f(a.verts.read_at(i).to_u64(), PART_POLY_A)
+            }
+            let b = polygon(s.pb, s.lb)
+            for i in 0..b.num {
+                f(b.verts.read_at(i).to_u64(), PART_POLY_B)
+            }
+        }
+        f(s.ij.to_u64(), PART_EDGE)
+        f(s.kl.to_u64(), PART_EDGE)
+    }
+    f(s.ij.to_u64(), PART_LINEAR_FIRST)
+    f(s.kl.to_u64(), PART_LINEAR_SECOND)
+}
+
+priv fn make_layout(springs: u64, verts: u64) -> blender.implicit.SpringLayout needs { std.Unsafe } {
+    let l = blender.implicit.SpringLayout {
+        is_ready: true,
+        use_threads: false,
+        springs: [],
+        ends: [],
+        forces: [],
+        chunk_sizes: [],
+        chunk_starts: [],
+        starts: [],
+        parts: [],
+    }
+    let parts_num: u64 = 0
+    let springs_num: u64 = 0
+    let link = springs
+    while link != 0 {
+        let item = link_at(link)
+        let s = spring_at(item.spring)
+        // Hair springs have more blocks.
+        if s.kind & SPRING_BENDING_HAIR != 0 {
+            return l
+        }
+        parts_num += count_parts(s)
+        springs_num += 1
+        link = item.next
+    }
+    if springs_num > MAX_SPRINGS || parts_num > std.u32.MAX.to_u64() || parts_num > springs_num * MAX_AVERAGE_PARTS {
+        return l
+    }
+
+    l.use_threads = true
+    link = springs
+    while link != 0 {
+        let item = link_at(link)
+        let s = spring_at(item.spring)
+        l.springs.push(item.spring)
+        l.ends.push(blender.implicit.Block { row: s.ij.to_u32(), column: s.kl.to_u32() })
+        link = item.next
+    }
+    let num = springs_num
+    let chunks = (num + CHUNK - 1) / CHUNK
+    let none = blender.implicit.AngularForce { a: blender.implicit.ZERO3, b: blender.implicit.ZERO3, edge: blender.implicit.ZERO3 }
+    l.forces = Vec.filled(num, blender.implicit.SpringForces { angular: none, linear: blender.implicit.ZERO3, block: 0, has_angular: false, has_linear: false })
+    l.chunk_sizes = Vec.filled(chunks, 0)
+    l.chunk_starts = Vec.filled(chunks, 0)
+
+    // Count the parts of each vertex, then use the counts to find where each one goes.
+    let starts: Vec<u32> = Vec.filled(verts + 1, 0)
+    for spring in l.springs {
+        for_each_part(spring_at(spring)) { vert, _ =>
+            starts[vert + 1] += 1
+        }
+    }
+    for i in 0..verts {
+        starts[i + 1] += starts[i]
+    }
+    let next = starts.clone()
+    let parts: Vec<u32> = Vec.filled(starts[verts].to_u64(), 0)
+    for i in 0..num {
+        for_each_part(spring_at(l.springs[i])) { vert, part =>
+            parts[next[vert].to_u64()] = (i.to_u32() << PART_BITS) | part
+            next[vert] += 1
+        }
+    }
+    l.starts = starts
+    l.parts = parts
+    l
+}
+
+/// Closes the gaps that springs without a linear force leave between the blocks. Returns the number of blocks.
+priv fn pack_blocks(mut d: blender.implicit.Solver) -> u64 {
+    let verts = d.x.len()
+    let num: u64 = 0
+    let end: u64 = 0
+    for chunk in 0..d.springs.chunk_sizes.len() {
+        let from = chunk * CHUNK
+        let size = d.springs.chunk_sizes[chunk].to_u64()
+        d.springs.chunk_starts[chunk] = num.to_u32()
+        if num != from {
+            for i in 0..size {
+                d.dfdx[verts + num + i] = d.dfdx[verts + from + i]
+                d.dfdv[verts + num + i] = d.dfdv[verts + from + i]
+            }
+        }
+        let springs_end = std.num.min(from + CHUNK, d.springs.springs.len())
+        if from + size == springs_end {
+            for i in 0..size {
+                d.blocks[num + i] = d.springs.ends[from + i]
+            }
+        } else {
+            for i in from..springs_end {
+                if d.springs.forces[i].has_linear {
+                    d.blocks[num + d.springs.forces[i].block.to_u64()] = d.springs.ends[i]
+                }
+            }
+        }
+        num += size
+        if size != 0 {
+            end = from + size
+        }
+    }
+    // The rest has to be zero, as before the springs.
+    for i in num..end {
+        d.dfdx[verts + i] = blender.implicit.ZERO33
+        d.dfdv[verts + i] = blender.implicit.ZERO33
+    }
+    num
+}
+
+priv fn parallel_spring_forces(mut d: blender.implicit.Solver, fns: SpringFns) needs { SpringCallbacks } {
+    SpringCallbacks.calculate(
+        fns.calculate,
+        fns.context,
+        mut d.springs.forces.items.view_of_mut(),
+        mut d.dfdx.items.view_of_mut(),
+        mut d.dfdv.items.view_of_mut(),
+        mut d.springs.chunk_sizes.items.view_of_mut(),
+        d.springs.springs,
+        d.x,
+        d.v
+    )
+    d.num_blocks = pack_blocks(mut d)
+    SpringCallbacks.add(
+        fns.add,
+        mut d.f.items.view_of_mut(),
+        mut d.dfdx.items.view_of_mut(),
+        mut d.dfdv.items.view_of_mut(),
+        d.springs.starts,
+        d.springs.parts,
+        d.springs.forces,
+        d.springs.chunk_starts
+    )
+}
+
+/// Calculates the springs of a chunk. `dfdx` and `dfdv` are the blocks for them. Returns how many it used.
+@export("bld_mass_spring_calculate_springs")
+pub fn c_calculate_springs(
+    p: Settings,
+    atan2_fn: u64,
+    mut forces: [blender.implicit.SpringForces],
+    mut dfdx: [blender.implicit.Mat3],
+    mut dfdv: [blender.implicit.Mat3],
+    springs: [u64],
+    x: [blender.implicit.Vec3],
+    v: [blender.implicit.Vec3]
+) -> u32 {
+    let num: u64 = 0
+    provide { std.Unsafe } {
+        provide { blender.implicit.SolverCallbacks } {
+            for i in 0..springs.len() {
+                forces[i].has_angular = false
+                forces[i].has_linear = false
+                let s = spring_at(springs[i])
+                // Only handle active springs.
+                if s.flags & SPRING_DEACTIVATE != 0 {
+                    continue
+                }
+                let result = calculate_spring(p, s, x, v, atan2_fn)
+                set_needed(springs[i], s.flags, result.needed)
+                if result.angular is .Some(force) {
+                    forces[i].angular = force
+                    forces[i].has_angular = true
+                }
+                if result.linear is .Some(force) {
+                    forces[i].linear = force.f
+                    forces[i].block = num.to_u32()
+                    forces[i].has_linear = true
+                    dfdx[num] = blender.implicit.m_sub(blender.implicit.ZERO33, force.dfdx)
+                    dfdv[num] = blender.implicit.m_sub(blender.implicit.ZERO33, force.dfdv)
+                    num += 1
+                }
+            }
+        }
+    }
+    num.to_u32()
+}
+
+/// Adds the forces of springs to a range of vertices that starts with `first`.
+@export("bld_mass_spring_add_springs")
+pub fn c_add_springs(
+    first: u64,
+    mut f: [blender.implicit.Vec3],
+    mut dfdx: [blender.implicit.Mat3],
+    mut dfdv: [blender.implicit.Mat3],
+    starts: [u32],
+    parts: [u32],
+    forces: [blender.implicit.SpringForces],
+    chunk_starts: [u32],
+    blocks_dfdx: [blender.implicit.Mat3],
+    blocks_dfdv: [blender.implicit.Mat3]
+) {
+    for i in 0..f.len() {
+        let sum = f[i]
+        let sum_dfdx = dfdx[i]
+        let sum_dfdv = dfdv[i]
+        for item in parts[starts[first + i].to_u64()..starts[first + i + 1].to_u64()] {
+            let spring = (item >> PART_BITS).to_u64()
+            let part = item & 7
+            if part >= PART_LINEAR_FIRST {
+                if !forces[spring].has_linear {
+                    continue
+                }
+                let force = forces[spring].linear
+                sum = if part == PART_LINEAR_FIRST { blender.implicit.add(sum, force) } else { blender.implicit.sub(sum, force) }
+                // The blocks have the opposite of what the vertices get.
+                let block = (chunk_starts[spring / CHUNK] + forces[spring].block).to_u64()
+                sum_dfdx = blender.implicit.m_sub(sum_dfdx, blocks_dfdx[block])
+                sum_dfdv = blender.implicit.m_sub(sum_dfdv, blocks_dfdv[block])
+            } else if forces[spring].has_angular {
+                if part == PART_POLY_A {
+                    sum = blender.implicit.add(sum, forces[spring].angular.a)
+                } else if part == PART_POLY_B {
+                    sum = blender.implicit.add(sum, forces[spring].angular.b)
+                } else {
+                    sum = blender.implicit.sub(sum, forces[spring].angular.edge)
+                }
+            }
+        }
+        f[i] = sum
+        dfdx[i] = sum_dfdx
+        dfdv[i] = sum_dfdv
     }
 }
 
@@ -621,12 +968,22 @@ pub fn c_effector_forces(solver: u64, tris: [blender.implicit.Tri], winds: [blen
 
 /// Adds the forces of springs, and calculates new velocities.
 @export("bld_mass_spring_solve_velocities")
-pub fn c_solve_velocities(solver: u64, p: Settings, springs: u64, dt: f32, fns: blender.implicit.ParallelFns, atan2_fn: u64) -> blender.implicit.SolverResult {
+pub fn c_solve_velocities(solver: u64, p: Settings, springs: u64, dt: f32, fns: blender.implicit.ParallelFns, spring_fns: SpringFns, atan2_fn: u64) -> blender.implicit.SolverResult {
     let d = std.hot.box_take<blender.implicit.Solver>(solver)
     let result = blender.implicit.SolverResult { status: 0, iterations: 0, error: 0.0 }
     provide { std.Unsafe } {
         provide { blender.implicit.SolverCallbacks } {
-            spring_forces(mut d, p, springs, atan2_fn)
+            let use_threads = fns.use_for(d.x.len())
+            if use_threads && !d.springs.is_ready {
+                d.springs = make_layout(springs, d.x.len())
+            }
+            if use_threads && d.springs.use_threads {
+                provide { SpringCallbacks } {
+                    parallel_spring_forces(mut d, spring_fns)
+                }
+            } else {
+                spring_forces(mut d, p, springs, atan2_fn)
+            }
             result = d.solve_velocities(fns, dt)
         }
     }

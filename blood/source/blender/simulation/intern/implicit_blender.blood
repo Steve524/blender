@@ -220,6 +220,39 @@ priv struct Layout {
     entries: Vec<Entry>
 }
 
+/// The forces of one spring, before they are added to its vertices.
+@repr(C)
+@derive(Copy)
+pub struct SpringForces {
+    pub angular: AngularForce
+    pub linear: Vec3
+    /// Where the matrices of the linear force are, counted from the first ones of its chunk.
+    pub block: u32
+    pub has_angular: bool
+    pub has_linear: bool
+}
+
+/// What threads need to calculate springs. The springs of a cloth stay the same as long as its solver.
+pub struct SpringLayout {
+    /// False until it is needed for the first time.
+    pub is_ready: bool
+    /// False if threads can't calculate these springs, or would need too much memory. All lists are empty then.
+    pub use_threads: bool
+    /// Pointers to the springs.
+    pub springs: Vec<u64>
+    /// The ends of each spring.
+    pub ends: Vec<Block>
+    pub forces: Vec<SpringForces>
+    /// Number of linear forces in each chunk of springs, and the block that the chunk starts with.
+    pub chunk_sizes: Vec<u32>
+    pub chunk_starts: Vec<u32>
+    /// Start of the parts of each vertex, and the end of the last one.
+    pub starts: Vec<u32>
+    /// A spring and what it adds to the vertex, see `SpringPart`. In the order of the springs for each vertex,
+    /// because the order changes how sums are rounded.
+    pub parts: Vec<u32>
+}
+
 pub struct Solver {
     /// Local coordinate transform.
     pub tfm: Vec<Mat3>
@@ -255,6 +288,7 @@ pub struct Solver {
     dots: Vec<f32>
     lower: Vec<Vec3>
     layout: Layout
+    pub springs: SpringLayout
 }
 
 @repr(C)
@@ -292,10 +326,17 @@ pub struct ParallelFns {
     pub advance: u64
     pub next_direction: u64
     pub fill_matrix: u64
+    /// False if Blender only has one thread. Then the way for small cloths is faster for all.
+    pub use_threads: bool
 }
 
 /// Use threads for more vertices than this.
 const PARALLEL_LIMIT: u64 = 1024
+
+@inline
+pub fn ParallelFns.use_for(fns: ParallelFns, verts: u64) -> bool {
+    fns.use_threads && verts > PARALLEL_LIMIT
+}
 
 pub fn Solver.create(verts: u64, springs: u64) -> Solver {
     let total = verts + springs
@@ -322,6 +363,17 @@ pub fn Solver.create(verts: u64, springs: u64) -> Solver {
         dots: Vec.filled(verts, 0.0),
         lower: Vec.filled(verts, ZERO3),
         layout: Layout { blocks: [], starts: [], entries: [] },
+        springs: SpringLayout {
+            is_ready: false,
+            use_threads: false,
+            springs: [],
+            ends: [],
+            forces: [],
+            chunk_sizes: [],
+            chunk_starts: [],
+            starts: [],
+            parts: [],
+        },
     }
 }
 
@@ -497,7 +549,7 @@ priv fn solve_filtered(fns: ParallelFns, mut d: Solver) -> SolverResult needs { 
     let limit: i32 = 100
     let epsilon: f32 = 0.01
     let num = d.x.len()
-    let parallel = num > PARALLEL_LIMIT
+    let parallel = fns.use_for(num)
 
     // `d0 = filter(B)^T * P * filter(B)`
     let bnorm2: f32 = 0.0
@@ -573,7 +625,7 @@ priv fn slice(mut v: Vec<Vec3>) -> [Vec3] {
 pub fn Solver.solve_velocities(mut d: Solver, fns: ParallelFns, dt: f32) -> SolverResult needs { SolverCallbacks } {
     let num = d.x.len()
     let dt2 = dt * dt
-    if num > PARALLEL_LIMIT {
+    if fns.use_for(num) {
         if !d.layout.matches(d.blocks) {
             d.layout = Layout.new(d.blocks, num)
         }
@@ -889,14 +941,17 @@ priv fn bend_force(len: f32, rest_len: f32, kb: f32, cb: f32) -> BendForce {
 
 /// The direction and length of the spring from `i` to `j`.
 @inline
-priv fn Solver.spring_extent(d: Solver, i: u64, j: u64) -> Direction {
-    let extent = sub(d.x[j], d.x[i])
+priv fn spring_extent(x: [Vec3], i: u64, j: u64) -> Direction {
+    let extent = sub(x[j], x[i])
     let len = length(extent)
     Direction { dir: if len > ALMOST_ZERO { mul(extent, 1.0 / len) } else { ZERO3 }, len }
 }
 
 @inline
-priv fn Solver.apply_spring(mut d: Solver, i: u64, j: u64, f: Vec3, dfdx: Mat3, dfdv: Mat3) {
+pub fn Solver.apply_spring(mut d: Solver, i: u64, j: u64, spring: LinearForce) {
+    let f = spring.f
+    let dfdx = spring.dfdx
+    let dfdv = spring.dfdv
     let block = d.add_block(i, j)
     d.f[i] = add(d.f[i], f)
     d.f[j] = sub(d.f[j], f)
@@ -904,6 +959,14 @@ priv fn Solver.apply_spring(mut d: Solver, i: u64, j: u64, f: Vec3, dfdx: Mat3, 
     d.add_jacobians(j, dfdx, dfdv)
     d.dfdx[block] = m_sub(d.dfdx[block], dfdx)
     d.dfdv[block] = m_sub(d.dfdv[block], dfdv)
+}
+
+/// The force of a linear spring on its first point, the other one gets the opposite. Also its derivatives.
+@derive(Copy)
+pub struct LinearForce {
+    pub f: Vec3
+    pub dfdx: Mat3
+    pub dfdv: Mat3
 }
 
 /// Settings of a linear spring.
@@ -920,9 +983,10 @@ pub struct LinearSpring {
     pub new_compress: bool
 }
 
-/// Linear spring force between two points. Returns false if it has none.
-pub fn Solver.force_spring_linear(mut d: Solver, i: u64, j: u64, s: LinearSpring) -> bool {
-    let e = d.spring_extent(i, j)
+/// Linear spring force between two points.
+@inline
+pub fn linear_force(x: [Vec3], v: [Vec3], i: u64, j: u64, s: LinearSpring) -> Option<LinearForce> {
+    let e = spring_extent(x, i, j)
     let dir = e.dir
     let len = e.len
     let damping: f32 = 0.0
@@ -948,25 +1012,38 @@ pub fn Solver.force_spring_linear(mut d: Solver, i: u64, j: u64, s: LinearSpring
         f = mul(dir, b.force)
         dfdx = m_mul(outer(dir), b.jacobian)
     } else {
-        return false
+        return .None
     }
 
-    let vel = sub(d.v[j], d.v[i])
+    let vel = sub(v[j], v[i])
     f = madd(f, dir, damping * dot(vel, dir))
-    d.apply_spring(i, j, f, dfdx, dfdv_damp(dir, damping))
+    .Some(LinearForce { f, dfdx, dfdv: dfdv_damp(dir, damping) })
+}
+
+/// Returns false if the spring has no force.
+pub fn Solver.force_spring_linear(mut d: Solver, i: u64, j: u64, s: LinearSpring) -> bool {
+    let .Some(force) = linear_force(d.x, d.v, i, j, s) else { return false }
+    d.apply_spring(i, j, force)
     true
 }
 
 /// Bending force, forming a triangle at the base of two structural springs.
-/// See "Stable but Responsive Cloth" (Choi, Ko 2005). Returns false if there's none.
-pub fn Solver.force_spring_bending(mut d: Solver, i: u64, j: u64, rest_len: f32, kb: f32, cb: f32) -> bool {
-    let e = d.spring_extent(i, j)
+/// See "Stable but Responsive Cloth" (Choi, Ko 2005).
+@inline
+pub fn bending_force(x: [Vec3], i: u64, j: u64, rest_len: f32, kb: f32, cb: f32) -> Option<LinearForce> {
+    let e = spring_extent(x, i, j)
     if !(e.len < rest_len) {
-        return false
+        return .None
     }
     let b = bend_force(e.len, rest_len, kb, cb)
     // XXX damping not supported.
-    d.apply_spring(i, j, mul(e.dir, b.force), m_mul(outer(e.dir), b.jacobian), ZERO33)
+    .Some(LinearForce { f: mul(e.dir, b.force), dfdx: m_mul(outer(e.dir), b.jacobian), dfdv: ZERO33 })
+}
+
+/// Returns false if the spring has no force.
+pub fn Solver.force_spring_bending(mut d: Solver, i: u64, j: u64, rest_len: f32, kb: f32, cb: f32) -> bool {
+    let .Some(force) = bending_force(d.x, i, j, rest_len, kb, cb) else { return false }
+    d.apply_spring(i, j, force)
     true
 }
 
@@ -979,7 +1056,7 @@ pub struct Polygon {
 }
 
 @inline
-priv fn average(values: Vec<Vec3>, p: Polygon) -> Vec3 needs { std.Unsafe } {
+priv fn average(values: [Vec3], p: Polygon) -> Vec3 needs { std.Unsafe } {
     let factor = 1.0 / p.num.to_f32()
     let avg = ZERO3
     for i in 0..p.num {
@@ -989,14 +1066,25 @@ priv fn average(values: Vec<Vec3>, p: Polygon) -> Vec3 needs { std.Unsafe } {
 }
 
 /// The normal of the triangle between an edge and the center of a polygon.
-priv fn polygon_normal(x: Vec<Vec3>, i: u64, j: u64, p: Polygon) -> Vec3 needs { std.Unsafe } {
+priv fn polygon_normal(x: [Vec3], i: u64, j: u64, p: Polygon) -> Vec3 needs { std.Unsafe } {
     let mid = average(x, p)
     normalize(cross(sub(x[i], x[j]), sub(x[j], mid))).dir
 }
 
+/// Forces of an angular spring: on each vertex of both polygons, and the opposite on both ends of the edge.
+@repr(C)
+@derive(Copy)
+pub struct AngularForce {
+    pub a: Vec3
+    pub b: Vec3
+    pub edge: Vec3
+}
+
 /// Angular spring force between two polygons.
-pub fn Solver.force_spring_angular(
-    mut d: Solver,
+@inline
+pub fn angular_force(
+    x: [Vec3],
+    v: [Vec3],
     i: u64,
     j: u64,
     poly_a: Polygon,
@@ -1005,31 +1093,35 @@ pub fn Solver.force_spring_angular(
     stiffness: f32,
     damping: f32,
     atan2_fn: u64
-) needs { SolverCallbacks, std.Unsafe } {
-    let dir_a = polygon_normal(d.x, j, i, poly_a)
-    let dir_b = polygon_normal(d.x, i, j, poly_b)
-    let dir_e = normalize(sub(d.x[i], d.x[j])).dir
+) -> AngularForce needs { SolverCallbacks, std.Unsafe } {
+    let dir_a = polygon_normal(x, j, i, poly_a)
+    let dir_b = polygon_normal(x, i, j, poly_b)
+    let dir_e = normalize(sub(x[i], x[j])).dir
     let angle = SolverCallbacks.atan2(atan2_fn, dot(cross(dir_a, dir_b), dir_e), dot(dir_a, dir_b))
-    let vel_e = mul(add(d.v[i], d.v[j]), 0.5)
-    let vel_a = sub(average(d.v, poly_a), vel_e)
-    let vel_b = sub(average(d.v, poly_b), vel_e)
+    let vel_e = mul(add(v[i], v[j]), 0.5)
+    let vel_a = sub(average(v, poly_a), vel_e)
+    let vel_b = sub(average(v, poly_b), vel_e)
 
     // Spring force and damping force.
     let force = stiffness * (angle - rest_angle)
     force += -damping * (dot(vel_a, dir_a) + dot(vel_b, dir_b))
 
-    let f_a = mul(dir_a, force / poly_a.num.to_f32())
-    let f_b = mul(dir_b, force / poly_b.num.to_f32())
+    AngularForce {
+        a: mul(dir_a, force / poly_a.num.to_f32()),
+        b: mul(dir_b, force / poly_b.num.to_f32()),
+        edge: add(mul(dir_a, force * 0.5), mul(dir_b, force * 0.5)),
+    }
+}
+
+pub fn Solver.apply_angular(mut d: Solver, i: u64, j: u64, poly_a: Polygon, poly_b: Polygon, force: AngularForce) needs { std.Unsafe } {
     for v in 0..poly_a.num {
-        d.add_force(poly_a.verts.read_at(v).to_u64(), f_a)
+        d.add_force(poly_a.verts.read_at(v).to_u64(), force.a)
     }
     for v in 0..poly_b.num {
-        d.add_force(poly_b.verts.read_at(v).to_u64(), f_b)
+        d.add_force(poly_b.verts.read_at(v).to_u64(), force.b)
     }
-
-    let f_e = add(mul(dir_a, force * 0.5), mul(dir_b, force * 0.5))
-    d.f[i] = sub(d.f[i], f_e)
-    d.f[j] = sub(d.f[j], f_e)
+    d.f[i] = sub(d.f[i], force.edge)
+    d.f[j] = sub(d.f[j], force.edge)
 }
 
 /// A bending spring between two hair segments.
@@ -1386,7 +1478,8 @@ pub fn c_force_spring_angular(
         provide { SolverCallbacks } {
             let a = Polygon { verts: std.ffi.Ptr.from_raw<i32>(poly_a), num: num_a.to_u64() }
             let b = Polygon { verts: std.ffi.Ptr.from_raw<i32>(poly_b), num: num_b.to_u64() }
-            d.force_spring_angular(i.to_u64(), j.to_u64(), a, b, rest_angle, stiffness, damping, atan2_fn)
+            let force = angular_force(d.x, d.v, i.to_u64(), j.to_u64(), a, b, rest_angle, stiffness, damping, atan2_fn)
+            d.apply_angular(i.to_u64(), j.to_u64(), a, b, force)
         }
     }
     std.hot.box_put(data, move d)
