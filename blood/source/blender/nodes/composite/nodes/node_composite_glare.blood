@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// port-of: source/blender/nodes/composite/nodes/node_composite_glare.cc@eb92dcac5db523b1cb867c5fa549599849d85026
+// port-of: source/blender/nodes/composite/nodes/node_composite_glare.cc@d884a0485e9177bc86fbbd42abee6c5cb6ab37ed
 
 namespace blender.nodes.composite.glare
 

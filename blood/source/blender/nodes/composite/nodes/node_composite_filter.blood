@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// port-of: source/blender/nodes/composite/nodes/node_composite_filter.cc@1bf9514e4b00e3ec2002d2bd1d272bdeadc4c347
+// port-of: source/blender/nodes/composite/nodes/node_composite_filter.cc@03a4771bf50f12e9a3ca6079ad1db45143bb7183
 // port-uses: source/blender/makesdna/DNA_node_types.h@7e7f394c7fa473094cd732730a5781b7629c9379
 
 namespace blender.nodes.composite.filter
