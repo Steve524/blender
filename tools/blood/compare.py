@@ -84,13 +84,17 @@ class Build:
             sys.exit(f"{folder} is not a build folder. `blood/README.md` shows how to make one.")
         self.options = dict(re.findall(r"^([A-Z]\w+):\w+=(.*)$", cache.read_text(encoding="utf-8"), re.M))
         self.source = Path(self.options["CMAKE_HOME_DIRECTORY"]).resolve()
-        self.with_blood = self.options.get("WITH_BLOOD") in {"ON", "TRUE", "1"}
+        self.with_blood = self.has("WITH_BLOOD")
         # Visual Studio and others like it make a folder per configuration.
         self.config = "Release" if re.search("Visual Studio|Multi-Config|Xcode",
                                              self.options["CMAKE_GENERATOR"]) else ""
         self.bin = Path(self.options["CMAKE_INSTALL_PREFIX"].replace("${BUILD_TYPE}", self.config)).resolve()
         self.logs = self.folder / "blood_compare"
         self.logs.mkdir(exist_ok=True)
+
+    def has(self, option: str) -> bool:
+        """If an option is on, in any spelling that CMake knows."""
+        return self.options.get(option, "").upper() in {"ON", "TRUE", "YES", "Y", "1"}
 
     def make(self, target: str) -> None:
         print(f"Building {self.folder} ({target})", flush=True)
@@ -279,7 +283,7 @@ def main() -> int:
         if name.startswith(("WITH_", "CMAKE_BUILD_TYPE")) and name != "WITH_BLOOD" and values[0] != values[1]:
             problems.append(f"{name} is {values[0]} in one build and {values[1]} in the other")
     for build in (cpp, blood):
-        if build.options.get("WITH_ASSERT_RELEASE") in {"ON", "TRUE", "1"}:
+        if build.has("WITH_ASSERT_RELEASE"):
             print(f"WARNING: {build.folder} has WITH_ASSERT_RELEASE=ON. Then C++ stops in some cases, and is slow.")
     if args.no_build:
         for problem in ["the builds are used as they are, and may be out of date", *problems]:
@@ -301,7 +305,7 @@ def main() -> int:
             old.unlink()
     suites = [test_suites(build) if "tests" in names else [] for build in builds]
     verdicts = set()
-    if "compositor" in names and cpp.options.get("WITH_FFTW3") in {"OFF", "FALSE", "0"}:
+    if "compositor" in names and not cpp.has("WITH_FFTW3"):
         print("SKIPPED: fog glow glare, as the builds have WITH_FFTW3=OFF")
         verdicts.add("skipped")
     with ThreadPoolExecutor(args.jobs) as pool:
