@@ -1,0 +1,279 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/geometry/intern/mesh_primitive_cuboid.cc@182ac8585292be6b7411cdf60766868fbfa57589
+
+// Vertices are stored in layers along Z. The first and the last layer are full grids, the ones between them
+// only have the vertices on the outside. The faces are in the order bottom, front, top, back, left, right.
+
+namespace blender.mesh_primitive_cuboid
+
+@repr(C)
+@derive(Copy)
+pub struct Float2 {
+    pub x: f32
+    pub y: f32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Float3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+/// The number of vertices along each side.
+@repr(C)
+@derive(Copy)
+pub struct Counts {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+}
+
+@export("bld_mesh_primitive_cuboid_verts_num")
+@overflow(wrap)
+pub fn verts_num(verts: Counts) -> i32 {
+    verts.x * verts.y * verts.z - (verts.x - 2) * (verts.y - 2) * (verts.z - 2)
+}
+
+@export("bld_mesh_primitive_cuboid_faces_num")
+@overflow(wrap)
+pub fn faces_num(verts: Counts) -> i32 {
+    let x = verts.x - 1
+    let y = verts.y - 1
+    let z = verts.z - 1
+    2 * (x * y + y * z + z * x)
+}
+
+@export("bld_mesh_primitive_cuboid_positions")
+@overflow(wrap)
+pub fn positions(size: Float3, verts: Counts, mut positions: [Float3]) {
+    let edges_x = verts.x - 1
+    let edges_y = verts.y - 1
+    let edges_z = verts.z - 1
+    let x_left = -size.x / 2.0
+    let x_delta = size.x / edges_x.to_f32()
+    let y_front = -size.y / 2.0
+    let y_delta = size.y / edges_y.to_f32()
+    let z_bottom = -size.z / 2.0
+    let z_delta = size.z / edges_z.to_f32()
+
+    let i: u64 = 0
+    for z in 0..verts.z {
+        let z_pos = z_bottom + z_delta * z.to_f32()
+        let full_layer = z == 0 || z == edges_z
+        for y in 0..verts.y {
+            let y_pos = y_front + y_delta * y.to_f32()
+            // Between the first and the last row, inner layers only have the two outer vertices.
+            let full_row = full_layer || y == 0 || y == edges_y
+            let step = if full_row { 1 } else { edges_x }
+            let x: i32 = 0
+            while x < verts.x {
+                // `x_left + 0.0` would lose the sign of a negative zero, which only full rows do in C++.
+                let x_pos = if !full_row && x == 0 { x_left } else { x_left + x_delta * x.to_f32() }
+                positions[i] = Float3 { x: x_pos, y: y_pos, z: z_pos }
+                i += 1
+                x += step
+            }
+        }
+    }
+}
+
+/// The vertices of one face.
+@repr(C)
+@derive(Copy)
+pub struct Quad {
+    pub a: i32
+    pub b: i32
+    pub c: i32
+    pub d: i32
+}
+
+/// Fills in the faces of one row, from 4 vertices that all move by one for each face.
+@overflow(wrap)
+priv fn quad_row(first: Quad, num: i32, mut quads: [Quad], mut face: u64) {
+    for x in 0..num {
+        quads[face] = Quad { a: first.a + x, b: first.b + x, c: first.c + x, d: first.d + x }
+        face += 1
+    }
+}
+
+@export("bld_mesh_primitive_cuboid_corner_verts")
+@overflow(wrap)
+pub fn corner_verts(verts: Counts, mut quads: [Quad]) {
+    let edges_x = verts.x - 1
+    let edges_y = verts.y - 1
+    let edges_z = verts.z - 1
+    // The vertices in the first or last layer, and in a layer between them.
+    let layer_verts = verts.x * verts.y
+    let ring_verts = layer_verts - (verts.x - 2) * (verts.y - 2)
+    let face: u64 = 0
+
+    // Bottom faces.
+    let start = 0
+    for _ in 0..edges_y {
+        let up = start + verts.x
+        quad_row(Quad { a: start, b: up, c: up + 1, d: start + 1 }, edges_x, mut quads, mut face)
+        start += verts.x
+    }
+
+    // Front faces.
+    start = 0
+    let above = layer_verts
+    for _ in 0..edges_z {
+        quad_row(Quad { a: start, b: start + 1, c: above + 1, d: above }, edges_x, mut quads, mut face)
+        start = above
+        above += ring_verts
+    }
+
+    // Top faces.
+    start = layer_verts + (verts.z - 2) * ring_verts
+    for _ in 0..edges_y {
+        let up = start + verts.x
+        quad_row(Quad { a: start, b: start + 1, c: up + 1, d: up }, edges_x, mut quads, mut face)
+        start += verts.x
+    }
+
+    // Back faces.
+    start = verts.x * edges_y
+    above = start + ring_verts
+    for z in 0..edges_z {
+        if z == edges_z - 1 {
+            above += (verts.x - 2) * (verts.y - 2)
+        }
+        quad_row(Quad { a: start, b: above, c: above + 1, d: start + 1 }, edges_x, mut quads, mut face)
+        above += ring_verts
+        start += ring_verts
+    }
+
+    // Left faces.
+    start = 0
+    above = layer_verts
+    for z in 0..edges_z {
+        for y in 0..edges_y {
+            let q = Quad { a: 0, b: 0, c: 0, d: 0 }
+            if z == 0 || y == 0 {
+                q.a = start + verts.x * y
+                q.d = q.a + verts.x
+            } else {
+                q.a = start + 2 * y + verts.x - 2
+                q.d = q.a + 2
+            }
+            if y == 0 || z == edges_z - 1 {
+                q.b = above + verts.x * y
+                q.c = q.b + verts.x
+            } else {
+                q.b = above + 2 * y + verts.x - 2
+                q.c = q.b + 2
+            }
+            quads[face] = q
+            face += 1
+        }
+        start += if z == 0 { layer_verts } else { ring_verts }
+        above += ring_verts
+    }
+
+    // Right faces.
+    start = edges_x
+    above = start + layer_verts
+    for z in 0..edges_z {
+        for y in 0..edges_y {
+            let q = Quad { a: 0, b: 0, c: 0, d: 0 }
+            if z == 0 {
+                q.a = start + verts.x * y
+                q.b = q.a + verts.x
+            } else {
+                q.a = start + 2 * y
+                q.b = q.a + 2
+            }
+            if z == edges_z - 1 {
+                q.d = above + verts.x * y
+                q.c = q.d + verts.x
+            } else {
+                q.d = above + 2 * y
+                q.c = q.d + 2
+            }
+            if y == edges_y - 1 {
+                q.c = q.d + verts.x
+                q.b = q.a + verts.x
+            }
+            quads[face] = q
+            face += 1
+        }
+        start += if z == 0 { layer_verts } else { ring_verts }
+        above += ring_verts
+    }
+}
+
+/// The UVs of one face.
+@repr(C)
+@derive(Copy)
+pub struct QuadUVs {
+    pub a: Float2
+    pub b: Float2
+    pub c: Float2
+    pub d: Float2
+}
+
+/// Where one side of the cuboid is in the UV map. Its faces go along U first, then along V.
+@derive(Copy)
+priv struct Side {
+    u: f32
+    v: f32
+    u_num: i32
+    v_num: i32
+    u_delta: f32
+    v_delta: f32
+}
+
+/// The UV at `(i, j)` steps from the start of the side.
+@inline(always)
+priv fn Side.at(s: Side, i: i32, j: i32) -> Float2 {
+    Float2 { x: s.u + i.to_f32() * s.u_delta, y: s.v + j.to_f32() * s.v_delta }
+}
+
+/// `u_first` tells if the second corner of each face is along U or along V.
+@overflow(wrap)
+priv fn side_uvs(s: Side, u_first: bool, mut uvs: [QuadUVs], mut face: u64) {
+    for j in 0..s.v_num {
+        for i in 0..s.u_num {
+            let along_u = s.at(i + 1, j)
+            let along_v = s.at(i, j + 1)
+            uvs[face] = QuadUVs {
+                a: s.at(i, j)
+                b: if u_first { along_u } else { along_v }
+                c: s.at(i + 1, j + 1)
+                d: if u_first { along_v } else { along_u }
+            }
+            face += 1
+        }
+    }
+}
+
+@export("bld_mesh_primitive_cuboid_uvs")
+@overflow(wrap)
+pub fn uvs(verts: Counts, mut uvs: [QuadUVs]) {
+    let x = verts.x - 1
+    let y = verts.y - 1
+    let z = verts.z - 1
+    let dx = 0.25 / x.to_f32()
+    let dy = 0.25 / y.to_f32()
+    let dz = 0.25 / z.to_f32()
+    let face: u64 = 0
+    // `a - i * d` and `a + i * -d` round the same way.
+    let bottom = Side { u: 0.25, v: 0.375, u_num: x, v_num: y, u_delta: dx, v_delta: -dy }
+    side_uvs(bottom, false, mut uvs, mut face)
+    let front = Side { u: 0.25, v: 0.375, u_num: x, v_num: z, u_delta: dx, v_delta: dz }
+    side_uvs(front, true, mut uvs, mut face)
+    let top = Side { u: 0.25, v: 0.625, u_num: x, v_num: y, u_delta: dx, v_delta: dy }
+    side_uvs(top, true, mut uvs, mut face)
+    let back = Side { u: 1.0, v: 0.375, u_num: x, v_num: z, u_delta: -dx, v_delta: dz }
+    side_uvs(back, false, mut uvs, mut face)
+    let left = Side { u: 0.25, v: 0.375, u_num: y, v_num: z, u_delta: -dy, v_delta: dz }
+    side_uvs(left, false, mut uvs, mut face)
+    let right = Side { u: 0.5, v: 0.375, u_num: y, v_num: z, u_delta: dy, v_delta: dz }
+    side_uvs(right, true, mut uvs, mut face)
+}

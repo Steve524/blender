@@ -1,0 +1,269 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/geometry/intern/mesh_primitive_uv_sphere.cc@6db7f39bc5c3b14d8aae2e84423c9e515ffd9e36
+
+// The first vertex is the top, the last one the bottom, and between them are `rings - 1` rings of `segments`
+// vertices. Edges and faces are in the same order.
+
+namespace blender.mesh_primitive_uv_sphere
+
+@repr(C)
+@derive(Copy)
+pub struct Float2 {
+    pub x: f32
+    pub y: f32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Float3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Edge {
+    pub a: i32
+    pub b: i32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Bounds {
+    pub min: Float3
+    pub max: Float3
+}
+
+/// The sizes of the mesh.
+@repr(C)
+@derive(Copy)
+pub struct Counts {
+    pub verts: i32
+    pub edges: i32
+    pub faces: i32
+    pub corners: i32
+}
+
+/// `std::round`, for a value that is not negative.
+@inline
+priv fn round(x: f32) -> f32 {
+    let down = x.floor()
+    if x - down >= 0.5 { down + 1.0 } else { down }
+}
+
+@export("bld_mesh_primitive_uv_sphere_bounds_radial")
+pub fn bounds_radial(radius_top: f32, radius_bottom: f32, segments: i32, height: f32) -> Bounds {
+    provide { blender.libm.F32 } {
+        // `std::max`, which keeps the first one if either is NaN.
+        let radius = if radius_top < radius_bottom { radius_bottom } else { radius_top }
+        let delta_phi = ((2.0 * std.f64.PI) / segments.to_f32().to_f64()).to_f32()
+        let x_min = blender.libm.F32.cos(round(0.5 * segments.to_f32()) * delta_phi) * radius
+        let y_max = blender.libm.F32.sin(round(0.25 * segments.to_f32()) * delta_phi) * radius
+        Bounds {
+            min: Float3 { x: x_min, y: -y_max, z: -height }
+            max: Float3 { x: radius, y: y_max, z: height }
+        }
+    }
+}
+
+@export("bld_mesh_primitive_uv_sphere_bounds")
+pub fn bounds(radius: f32, segments: i32, rings: i32) -> Bounds {
+    provide { blender.libm.F32 } {
+        let delta_theta = (std.f64.PI / rings.to_f32().to_f64()).to_f32()
+        let sin_equator = blender.libm.F32.sin(round(0.5 * rings.to_f32()) * delta_theta)
+        bounds_radial(0.0, radius * sin_equator, segments, radius)
+    }
+}
+
+@export("bld_mesh_primitive_uv_sphere_counts")
+@overflow(wrap)
+pub fn counts(segments: i32, rings: i32) -> Counts {
+    Counts {
+        verts: segments * (rings - 1) + 2
+        edges: segments * (rings * 2 - 1)
+        faces: segments * (rings - 2) + segments * 2
+        corners: 4 * segments * (rings - 2) + 3 * segments * 2
+    }
+}
+
+/// Also fills in the normals, which are just the normalized positions. `cosines` and `sines` are memory for
+/// one value per segment.
+@export("bld_mesh_primitive_uv_sphere_verts")
+@overflow(wrap)
+pub fn verts(
+    radius: f32, rings: i32, mut cosines: [f32], mut sines: [f32], mut positions: [Float3], mut normals: [Float3]
+) {
+    provide { blender.libm.F32 } {
+        let segments = cosines.len()
+        let delta_theta = (std.f64.PI / rings.to_f64()).to_f32()
+        let delta_phi = ((2.0 * std.f64.PI) / segments.to_f64()).to_f32()
+        for i in 0..segments {
+            cosines[i] = blender.libm.F32.cos((i + 1).to_f32() * delta_phi)
+        }
+        for i in 0..segments {
+            sines[i] = blender.libm.F32.sin((i + 1).to_f32() * delta_phi)
+        }
+
+        positions[0] = Float3 { x: 0.0, y: 0.0, z: radius }
+        normals[0] = Float3 { x: 0.0, y: 0.0, z: 1.0 }
+        let vert: u64 = 1
+        for ring in 1..rings {
+            let theta = ring.to_f32() * delta_theta
+            let sin_theta = blender.libm.F32.sin(theta)
+            let z = blender.libm.F32.cos(theta)
+            for i in 0..segments {
+                let x = sin_theta * cosines[i]
+                let y = sin_theta * sines[i]
+                positions[vert] = Float3 { x: x * radius, y: y * radius, z: z * radius }
+                normals[vert] = Float3 { x, y, z }
+                vert += 1
+            }
+        }
+        positions[positions.len() - 1] = Float3 { x: 0.0, y: 0.0, z: -radius }
+        normals[normals.len() - 1] = Float3 { x: 0.0, y: 0.0, z: -1.0 }
+    }
+}
+
+@export("bld_mesh_primitive_uv_sphere_edges")
+@overflow(wrap)
+pub fn edges(segments: i32, rings: i32, mut edges: [Edge]) {
+    let i: u64 = 0
+    // From the top to the first ring.
+    for segment in 0..segments {
+        edges[i] = Edge { a: 0, b: 1 + segment }
+        i += 1
+    }
+    let start: i32 = 1
+    for ring in 0..rings - 1 {
+        // Along the ring.
+        for segment in 0..segments {
+            let next = if segment + 1 == segments { 0 } else { segment + 1 }
+            edges[i] = Edge { a: start + segment, b: start + next }
+            i += 1
+        }
+        // To the next ring.
+        if ring < rings - 2 {
+            for segment in 0..segments {
+                edges[i] = Edge { a: start + segment, b: start + segments + segment }
+                i += 1
+            }
+        }
+        start += segments
+    }
+    // From the last ring to the bottom.
+    let last_vert = segments * (rings - 1) + 1
+    for segment in 0..segments {
+        edges[i] = Edge { a: last_vert, b: last_vert - segments + segment }
+        i += 1
+    }
+}
+
+@export("bld_mesh_primitive_uv_sphere_face_sizes")
+pub fn face_sizes(segments: i32, mut sizes: [i32]) {
+    let num = segments.to_u64()
+    let quads_end = sizes.len() - num
+    for i in 0..sizes.len() {
+        // Triangles touch the top or the bottom.
+        sizes[i] = if i < num || i >= quads_end { 3 } else { 4 }
+    }
+}
+
+@export("bld_mesh_primitive_uv_sphere_corners")
+@overflow(wrap)
+pub fn corners(segments: i32, rings: i32, mut corner_verts: [i32], mut corner_edges: [i32]) {
+    let c: u64 = 0
+    // Triangles at the top.
+    for segment in 0..segments {
+        let next = if segment == segments - 1 { 0 } else { segment + 1 }
+        corner_verts[c] = 0
+        corner_edges[c] = segment
+        corner_verts[c + 1] = 1 + segment
+        corner_edges[c + 1] = segments + segment
+        corner_verts[c + 2] = 1 + next
+        corner_edges[c + 2] = next
+        c += 3
+    }
+
+    let vert = 1
+    let edge = segments
+    for _ in 1..rings - 1 {
+        let next_vert = vert + segments
+        let vertical_edge = edge + segments
+        let next_edge = edge + segments * 2
+        for segment in 0..segments {
+            let next = if segment == segments - 1 { 0 } else { segment + 1 }
+            corner_verts[c] = vert + segment
+            corner_edges[c] = vertical_edge + segment
+            corner_verts[c + 1] = next_vert + segment
+            corner_edges[c + 1] = next_edge + segment
+            corner_verts[c + 2] = next_vert + next
+            corner_edges[c + 2] = vertical_edge + next
+            corner_verts[c + 3] = vert + next
+            corner_edges[c + 3] = edge + segment
+            c += 4
+        }
+        vert = next_vert
+        edge = next_edge
+    }
+
+    // Triangles at the bottom.
+    let last_ring_edge = segments * (rings - 2) * 2 + segments
+    let bottom_edge = last_ring_edge + segments
+    let last_vert = segments * (rings - 1) + 1
+    let last_ring_vert = last_vert - segments
+    for segment in 0..segments {
+        let next = if segment == segments - 1 { 0 } else { segment + 1 }
+        corner_verts[c] = last_vert
+        corner_edges[c] = bottom_edge + next
+        corner_verts[c + 1] = last_ring_vert + next
+        corner_edges[c + 1] = last_ring_edge + segment
+        corner_verts[c + 2] = last_ring_vert + segment
+        corner_edges[c + 2] = bottom_edge + segment
+        c += 3
+    }
+}
+
+@export("bld_mesh_primitive_uv_sphere_uvs")
+@overflow(wrap)
+pub fn uvs(segments_num: i32, rings_num: i32, mut uvs: [Float2]) {
+    // C++ takes both counts as floats, and even computes corner indices with them. That changes the result
+    // once there are more than 2^24 corners, so do the same.
+    let segments = segments_num.to_f32()
+    let rings = rings_num.to_f32()
+    let dy = 1.0 / rings
+    let segments_inv = 1.0 / segments
+    for i in 0..segments_num {
+        let c = (i * 3).to_u64()
+        let segment = i.to_f32()
+        uvs[c] = Float2 { x: (segment + 0.5) * segments_inv, y: 0.0 }
+        uvs[c + 1] = Float2 { x: segment * segments_inv, y: dy }
+        uvs[c + 2] = Float2 { x: (segment + 1.0) * segments_inv, y: dy }
+    }
+
+    let rings_start = (segments * 3.0).to_i32()
+    for i_ring in 1..rings_num - 1 {
+        let ring_start = (rings_start.to_f32() + (i_ring - 1).to_f32() * segments * 4.0).to_i32()
+        let ring = i_ring.to_f32()
+        for i in 0..segments_num {
+            let c = (ring_start + i * 4).to_u64()
+            let segment = i.to_f32()
+            uvs[c] = Float2 { x: segment * segments_inv, y: ring / rings }
+            uvs[c + 1] = Float2 { x: segment * segments_inv, y: (ring + 1.0) / rings }
+            uvs[c + 2] = Float2 { x: (segment + 1.0) * segments_inv, y: (ring + 1.0) / rings }
+            uvs[c + 3] = Float2 { x: (segment + 1.0) * segments_inv, y: ring / rings }
+        }
+    }
+
+    let bottom_start = (rings_start.to_f32() + segments * (rings - 2.0) * 4.0).to_i32()
+    for i in 0..segments_num {
+        let c = (bottom_start + i * 3).to_u64()
+        let segment = i.to_f32()
+        uvs[c] = Float2 { x: (segment + 0.5) * segments_inv, y: 1.0 }
+        uvs[c + 1] = Float2 { x: (segment + 1.0) * segments_inv, y: 1.0 - dy }
+        uvs[c + 2] = Float2 { x: segment * segments_inv, y: 1.0 - dy }
+    }
+}
