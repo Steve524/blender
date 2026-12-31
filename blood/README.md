@@ -63,12 +63,19 @@ port and its shim to the matching folder. If upstream removed the code, delete b
 ### 3. Compare with the C++ code
 
 This needs two builds: the original C++, and the one with the ports. Make them once, with the same options.
-With `WITH_ASSERT_RELEASE=ON`, C++ stops in a few cases that work otherwise, and it is slower:
+Like in a release, these leave Embree on and stop at no failed `assert`:
 
 ```sh
-cmake -S . -B ../build_cpp -G Ninja -DCMAKE_BUILD_TYPE=Release -DWITH_GTESTS=ON -DWITH_ASSERT_RELEASE=OFF -DWITH_BLOOD=OFF
-cmake -S . -B ../build_blood -G Ninja -DCMAKE_BUILD_TYPE=Release -DWITH_GTESTS=ON -DWITH_ASSERT_RELEASE=OFF -DWITH_BLOOD=ON
+cmake -S . -B ../build_cpp -G Ninja -DCMAKE_BUILD_TYPE=Release -DWITH_GTESTS=ON -DWITH_ASSERT_RELEASE=OFF -DWITH_ASSERT_ABORT=OFF -DWITH_EMBREE=ON -DWITH_BLOOD=OFF
+cmake -S . -B ../build_blood -G Ninja -DCMAKE_BUILD_TYPE=Release -DWITH_GTESTS=ON -DWITH_ASSERT_RELEASE=OFF -DWITH_ASSERT_ABORT=OFF -DWITH_EMBREE=ON -DWITH_BLOOD=ON
 ```
+
+On Windows, Embree needs `lib/windows_x64/dpcpp`. If the build stops with `sycl9.lib : invalid or corrupt file`, that
+folder only has placeholders of about 130 bytes. Fetch it: `git -C lib/windows_x64 lfs pull --include "dpcpp"`
+
+To render on an NVIDIA card too, unpack CUDA 12.8 and the OptiX 8.0 headers anywhere, and add this to both. `sm_86` is
+for RTX 30 cards. CMake switches off what it can't find, so look for "Cycles CUDA: Using" and "Cycles OptiX: Using":
+`-DWITH_CYCLES_CUDA_BINARIES=ON -DCYCLES_CUDA_BINARIES_ARCH=sm_86 -DCUDA_TOOLKIT_ROOT_DIR=<cuda> -DCUDA_NVCC_EXECUTABLE=<cuda>/bin/nvcc.exe -DOPTIX_ROOT_DIR=<optix>`
 
 First run only the checks for what changed. If files are missing, this stops and shows the
 command that downloads them.
