@@ -104,7 +104,7 @@ add `--log-traps` to list the refused calls. It rebuilds all shims.
   yet that each check really reaches its ports, so don't skip the full run.
 - No check uses these ports: drawing meshes in the viewport (`mesh_extractors`, `gpu_vertex_format_normals`),
   painting on textures (`pbvh_pixels_copy`, `pbvh_uv_islands`), drawing annotations (`annotations_geom`), the scopes
-  of the video editor (`sequencer_scopes`) and `md4c`.
+  of the video editor (`sequencer_scopes`), automatic bone weights (half of `meshlaplacian`) and `md4c`.
   Try those by hand.
 - `tools/blood/compare_test.py` tests that a crashed or empty program can't pass. Run it after changing `compare.py`.
 - If a port copies constants or helpers from another upstream file, name that file in a `port-uses` line, written

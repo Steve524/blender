@@ -94,6 +94,7 @@ CHECKS = (
     ("source/blender/modifiers/intern/MOD_grease_pencil", "grease_pencil"),
     ("source/blender/modifiers/intern/mod_grease_pencil", "grease_pencil"),
     ("source/blender/modifiers/intern/mod_math", "grease_pencil mesh"),
+    ("source/blender/modifiers/intern/MOD_correctivesmooth", "deform"),
     ("source/blender/modifiers", "mesh"),
     ("source/blender/nodes/composite", "compositor"),
     ("source/blender/nodes/geometry", "geometry_nodes"),

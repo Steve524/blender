@@ -7,6 +7,7 @@
 import math
 import random
 import sys
+from collections import namedtuple
 from pathlib import Path
 
 import bmesh
@@ -20,14 +21,20 @@ from common import (
     require, require_distinct, uniform, use_cycles, weights)
 
 choice = random.choice
+Place = namedtuple("Place", "location rotation scale", defaults=((0, 0, 0), (1, 1, 1)))
 
 
 def with_modifier(kind, base="monkey", **settings):
-    """The mesh of a primitive with one modifier."""
-    obj = primitive(base)
+    """The mesh of a primitive with one modifier. A setting that is a `Place` becomes an object there."""
+    obj = primitive(base, location=(0.1, 0.2, -0.1), rotation=(0.2, 0, 0.4))
     if "vertex_group" in settings:
         weights(obj)
     before = evaluated_mesh(obj)
+    for name, value in settings.items():
+        if isinstance(value, Place):
+            settings[name] = add(None, name, value.location)
+            settings[name].rotation_euler, settings[name].scale = value.rotation, value.scale
+    bpy.context.view_layer.update()
     modifier(obj, kind, **settings)
     after = evaluated_mesh(obj)
     require(digest(before) != digest(after))
@@ -37,6 +44,7 @@ def with_modifier(kind, base="monkey", **settings):
 # --- Modifiers ---
 
 GROUP = {"vertex_group": "group"}
+FALLOFFS = ("NONE", "CURVE", "SMOOTH", "SPHERE", "ROOT", "SHARP", "LINEAR", "CONSTANT", "INVERSE_SQUARE")
 MODIFIERS = {
     'REMESH': [dict(mode=mode, octree_depth=5) for mode in ('SHARP', 'SMOOTH', 'BLOCKS')],
     'WELD': [dict(merge_threshold=0.1), dict(merge_threshold=0.3, mode='CONNECTED'), dict(merge_threshold=1)],
@@ -57,6 +65,32 @@ MODIFIERS = {
     'TRIANGULATE': [dict(ngon_method='BEAUTY', quad_method='BEAUTY'), dict(quad_method='LONGEST_DIAGONAL')],
     'LAPLACIANSMOOTH': [dict(lambda_factor=1, iterations=2)],
     'WIREFRAME': [dict(thickness=0.05)],
+    'ARRAY': [
+        dict(count=4), dict(count=5, use_merge_vertices=True, merge_threshold=0.05, offset_u=0.1),
+        dict(count=3, use_merge_vertices=True, merge_threshold=0.2, base="grid"),
+        dict(count=6, use_relative_offset=False, use_object_offset=True,
+             offset_object=Place((0.5, 1.1, 0.2), (0, 0, 0.5), (0.9, 0.9, 0.9)))],
+    'CAST': [
+        dict(cast_type='SPHERE'), dict(cast_type='CUBOID', size=0.8, **GROUP),
+        dict(cast_type='CYLINDER', radius=1.2, factor=0.9, object=Place((0.3, 0, 0.2), (0, 0.4, 0))),
+        dict(cast_type='SPHERE', use_transform=True, factor=-0.6, object=Place((0.3, 0, 0.2), (0, 0.4, 0)))],
+    'SIMPLE_DEFORM': [
+        dict(deform_method='TWIST', deform_axis='Z', limits=(0.1, 0.8), angle=1.5),
+        dict(deform_method='BEND', deform_axis='X', angle=-2, origin=Place((0.2, 0.1, 0), (0.3, 0, 0.2)), **GROUP),
+        dict(deform_method='TAPER', deform_axis='Y', factor=0.7, lock_x=True),
+        dict(deform_method='STRETCH', factor=-0.4, origin=Place((0.2, 0.1, 0)), invert_vertex_group=True, **GROUP)],
+    'WARP': [dict(object_from=Place((0.1, 0, 0)), object_to=Place((0.4, 0.5, 0.6), (0.3, 0.2, 0), (1.2, 1, 1)),
+                  falloff_type=falloff, falloff_radius=1.4, use_volume_preserve=index % 2 == 0,
+                  **(GROUP if index % 3 == 0 else {})) for index, falloff in enumerate(FALLOFFS)],
+    'HOOK': [dict(object=Place((0.4, 0.5, 0.6), (0.3, 0.2, 0)), falloff_type=falloff, falloff_radius=1.4, strength=0.8,
+                  use_falloff_uniform=index % 2 == 0, **GROUP) for index, falloff in enumerate(FALLOFFS)],
+    'WAVE': [
+        dict(time_offset=-12), dict(time_offset=-9, use_normal=True, **GROUP),
+        dict(time_offset=-4, use_cyclic=False, falloff_radius=4, use_y=False, base="grid"),
+        dict(time_offset=-15, lifetime=12, width=0.6, narrowness=3)],
+    'MASK': [
+        dict(threshold=0.4, **GROUP), dict(threshold=0.4, use_smooth=True, **GROUP),
+        dict(threshold=0.6, use_smooth=True, invert_vertex_group=True, **GROUP)],
 }
 for kind, variants in MODIFIERS.items():
     for index, settings in enumerate(variants):
@@ -194,6 +228,39 @@ def surface_deform(sparse):
     return coords(obj)
 
 
+def bound(kind, operator, prop, change, **settings):
+    """Modifiers that remember the shape when they are bound. `change` then moves something."""
+    obj = primitive("monkey")
+    weights(obj)
+    cage = primitive("ico_sphere", radius=1.9, subdivisions=2) if kind == 'MESH_DEFORM' else None
+    item = modifier(obj, kind, **settings, **({"object": cage} if cage else {}))
+    activate(obj)
+    bpy.context.view_layer.update()
+    getattr(bpy.ops.object, operator)(modifier=item.name)
+    require(getattr(item, prop), "not bound")
+    before = coords(obj)
+    change(obj, cage)
+    require(moved(before, coords(obj)))
+    return evaluated_mesh(obj)
+
+
+def move_cage(_obj, cage):
+    for vert in cage.data.vertices:
+        vert.co *= 1 + 0.3 * math.sin(vert.index * 2.1)
+    cage.data.update()
+
+
+def cast_first(obj, _cage):
+    modifier(obj, 'CAST', factor=0.6)
+    obj.modifiers.move(1, 0)
+
+
+def array_caps():
+    start, end = primitive("cube", size=0.5), primitive("plane", size=2)
+    return with_modifier('ARRAY', count=3, start_cap=start, end_cap=end, use_merge_vertices=True,
+                         use_merge_vertices_cap=True, merge_threshold=0.05)
+
+
 def shrinkwrap():
     obj = primitive("monkey")
     before = coords(obj)
@@ -236,6 +303,13 @@ case("explode", explode)
 case("surface_deform", surface_deform, False)
 case("surface_deform_group", surface_deform, True)
 case("shrinkwrap", shrinkwrap)
+case("array_caps", array_caps)
+for index, settings in enumerate((dict(precision=4), dict(precision=4, use_dynamic_bind=True),
+                                  dict(precision=3, **GROUP))):
+    case(f"mesh_deform_{index}", bound, 'MESH_DEFORM', "meshdeform_bind", "is_bound", move_cage, **settings)
+for iterations in (1, 3):
+    case(f"laplacian_deform_{iterations}", bound, 'LAPLACIANDEFORM', "laplaciandeform_bind", "is_bind", cast_first,
+         iterations=iterations, **GROUP)
 case("data_transfer", data_transfer)
 case("lineart", lineart)
 
