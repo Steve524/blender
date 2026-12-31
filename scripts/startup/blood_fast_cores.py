@@ -15,17 +15,21 @@ import sys
 import bpy
 
 
-def use_fast_cores():
+@bpy.app.handlers.persistent  # Stays when a file is loaded.
+def use_fast_cores(*_args):
     import ctypes
     from ctypes import wintypes
 
     # `PROCESS_POWER_THROTTLING_STATE`: version 1, control the execution speed (1), and don't throttle it (0).
     state = (wintypes.ULONG * 3)(1, 1, 0)
-    kernel = ctypes.WinDLL("kernel32")
-    kernel.GetCurrentProcess.restype = wintypes.HANDLE
-    kernel.SetProcessInformation.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
-    # 4 is `ProcessPowerThrottling`. Windows versions that don't know it return an error, which changes nothing.
-    kernel.SetProcessInformation(kernel.GetCurrentProcess(), 4, state, ctypes.sizeof(state))
+    try:
+        kernel = ctypes.WinDLL("kernel32")
+        kernel.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel.SetProcessInformation.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+        # 4 is `ProcessPowerThrottling`. Windows versions that don't know it return an error, which changes nothing.
+        kernel.SetProcessInformation(kernel.GetCurrentProcess(), 4, state, ctypes.sizeof(state))
+    except (AttributeError, OSError):
+        pass  # A Windows without this function.
 
 
 def register():
@@ -33,7 +37,11 @@ def register():
         return
     end = sys.argv.index("--") if "--" in sys.argv else None  # What follows is for scripts, not for Blender.
     if "--qos" not in sys.argv[:end]:
-        try:
-            use_fast_cores()
-        except (AttributeError, OSError):
-            pass  # A Windows without this function.
+        use_fast_cores()
+        # Blender takes the request back when it runs a bake as a job, so ask again before each render.
+        bpy.app.handlers.render_init.append(use_fast_cores)
+
+
+def unregister():
+    if use_fast_cores in bpy.app.handlers.render_init:
+        bpy.app.handlers.render_init.remove(use_fast_cores)

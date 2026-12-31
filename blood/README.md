@@ -19,7 +19,7 @@ in the shim wherever one exists, so no `CMakeLists.txt` needs editing to add a p
 
 One file isn't a port: `scripts/startup/blood_fast_cores.py`. On Windows it asks for the fast cores when Blender runs
 without a window. Windows may keep it on the slow ones, which made renders take twice as long. If somebody sets
-Blender's own `--qos`, that still decides.
+Blender's own `--qos`, that still decides. Bakes that Blender runs as a job, like ocean bakes, aren't covered.
 
 ## Get upstream changes
 
