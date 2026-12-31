@@ -50,7 +50,8 @@ This lists the ports whose upstream file changed, and the checks to run for each
 1. See what changed upstream since the port was written. This can be several commits together:
    `python tools/blood/port.py diff blood/.../file.blood`
 2. Make the same change in the port. Calculations are in `file.blood`, the rest is in `file.shim.cc` beside it.
-   If only names, comments or the C++ style changed, there is nothing to do.
+   If only comments, the C++ style or names inside the file changed, there is nothing to do. Names in quotes do
+   count, such as those of GPU shaders and their inputs. A wrong one still compiles.
 3. Record that the port is up to date: `python tools/blood/port.py stamp blood/.../file.blood`
 
 Go on when it says `0 stale`. If a file was deleted or renamed, change the path in the `port-of` line and move the
@@ -106,6 +107,8 @@ add `--log-traps` to list the refused calls. It rebuilds all shims.
   painting on textures (`pbvh_pixels_copy`, `pbvh_uv_islands`), drawing annotations (`annotations_geom`), the scopes
   of the video editor (`sequencer_scopes`), automatic bone weights (half of `meshlaplacian`) and `md4c`.
   Try those by hand.
+- Compositor shims also start GPU shaders. The `compositor` check runs each node on the GPU too, but says `SKIPPED`
+  on a computer without one. Then someone has to try the changed node with the GPU compositor.
 - `tools/blood/compare_test.py` tests that a crashed or empty program can't pass. Run it after changing `compare.py`.
 - If a port copies constants or helpers from another upstream file, name that file in a `port-uses` line, written
   like `port-of`. `stale` then catches changes there too.

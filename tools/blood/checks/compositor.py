@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: GPL-2.0-or-later
 
-"""Compositor nodes on the CPU, with random images and settings."""
+"""Compositor nodes on the CPU and the GPU, with random images and settings."""
 
 import math
 import random
@@ -10,10 +10,11 @@ import sys
 from pathlib import Path
 
 import bpy
+import gpu
 import numpy as np
 
 sys.path.append(str(Path(__file__).parent))
-from common import TMP, case, editor, moved, pixels, render, require, set_all
+from common import TMP, case, editor, moved, pixels, render, require, set_all, skip
 
 choice = random.choice
 
@@ -125,20 +126,21 @@ def composite(build):
     scene = bpy.context.scene
     scene.compositing_node_group = tree
     scene.view_settings.view_transform = 'Raw'
-    result = render(*size, use_compositing=True, use_sequencer=False, compositor_device='CPU',
+    result = render(*size, use_compositing=True, use_sequencer=False, compositor_device=device,
                     compositor_precision='FULL')
     bpy.data.node_groups.remove(tree)
     return result
 
 
 size = (0, 0)
+device = 'CPU'
 
 
-def run(name):
+def run(name, count):
     global size
     kind, images, values = NODES[name]
     result, effect = [], False
-    for index in range(8):
+    for index in range(count):
         size = choice(((1, 5), (7, 2), (33, 16), (48, 31), (64, 40), (64, 40)))
         sources = {key: image(value, *size, special=index == 7) for key, value in images.items()}
 
@@ -162,7 +164,7 @@ def run(name):
 
 
 for name in NODES:
-    case(name, run, name)
+    case(name, run, name, 8)
 
 
 def plane_track():
@@ -235,3 +237,24 @@ def mask(solver):
 case("plane_track", plane_track)
 for item in bpy.types.MaskLayer.bl_rna.properties['fill_solver'].enum_items:
     case(f"mask_{item.identifier}", mask, item.identifier)
+
+
+# --- The same on the GPU ---
+
+def has_gpu():
+    """Without a GPU, Blender would use the CPU and not tell."""
+    try:
+        gpu.init()
+        return gpu.platform.backend_type_get() not in {'NONE', 'UNKNOWN'}
+    except SystemError:
+        return False
+
+
+# No port runs there, but the shims have a copy of the C++ code that starts the shaders. A wrong name only shows here.
+device = 'GPU'
+if has_gpu():
+    for name in NODES:
+        case(f"gpu_{name}", run, name, 3)
+    case("gpu_plane_track", plane_track)
+else:
+    skip("gpu", "this computer has no GPU that works without a window")
