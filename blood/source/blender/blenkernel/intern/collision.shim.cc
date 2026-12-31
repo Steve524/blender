@@ -5,6 +5,7 @@
 /* C++ side of `collision.blood`. Finds the colliders and the pairs that may touch, and splits the
  * work over threads. */
 
+#include <atomic>
 #include <cstddef>
 #include <optional>
 
@@ -482,6 +483,19 @@ static Touches find_object_touches(ClothModifierData *clmd, const ClothCollider 
       });
 }
 
+/* Vertices per task, for simple loops. */
+constexpr int64_t VERTS_PER_TASK = 1024;
+
+/** Moves the vertices by their impulses. Returns how many moved. */
+static int apply_impulses(Cloth *cloth)
+{
+  std::atomic<int> num = 0;
+  threading::parallel_for(IndexRange(cloth->mvert_num), VERTS_PER_TASK, [&](const IndexRange range) {
+    num += bld_collision_apply_impulses(verts_ptr(cloth) + range.start(), size_t(range.size()));
+  });
+  return num;
+}
+
 /** Calculates the impulses of all \a touches with \a fn, and adds them to the vertices. The result doesn't
  * depend on the number of threads. Returns true if there are any. */
 template<typename Fn>
@@ -602,7 +616,7 @@ static int resolve_object_pairs(ClothModifierData *clmd,
     if (!found) {
       break;
     }
-    ret += bld_collision_apply_impulses(verts_ptr(cloth), cloth->mvert_num);
+    ret += apply_impulses(cloth);
   }
   return ret;
 }
@@ -666,7 +680,7 @@ static std::optional<int> self_collisions(ClothModifierData *clmd,
     if (!found) {
       break;
     }
-    ret += bld_collision_apply_impulses(verts_ptr(cloth), cloth->mvert_num);
+    ret += apply_impulses(cloth);
   }
   return ret;
 }
@@ -761,8 +775,12 @@ int cloth_bvh_collision(
 
     /* Apply all collision resolution. */
     if (moved) {
-      bld_collision_move_verts(
-          verts_ptr(cloth), cloth->mvert_num, clmd->sim_parms->vgroup_mass > 0);
+      const bool keep_pinned = clmd->sim_parms->vgroup_mass > 0;
+      threading::parallel_for(
+          IndexRange(cloth->mvert_num), VERTS_PER_TASK, [&](const IndexRange range) {
+            bld_collision_move_verts(
+                verts_ptr(cloth) + range.start(), size_t(range.size()), keep_pinned);
+          });
     }
 
     rounds++;

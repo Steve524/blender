@@ -238,6 +238,8 @@ pub struct SpringLayout {
     pub is_ready: bool
     /// False if threads can't calculate these springs, or would need too much memory. All lists are empty then.
     pub use_threads: bool
+    /// True if the blocks of the solver are exactly `ends`, which is so while all springs have a linear force.
+    pub ends_are_blocks: bool
     /// Pointers to the springs.
     pub springs: Vec<u64>
     /// The ends of each spring.
@@ -265,6 +267,8 @@ pub struct Solver {
     pub blocks: Vec<Block>
     /// Number of blocks used by springs in this step.
     pub num_blocks: u64
+    /// True if `blocks` may be different from the last time that `layout` was checked.
+    pub has_new_blocks: bool
 
     // Motion state.
     pub x: Vec<Vec3>
@@ -348,6 +352,7 @@ pub fn Solver.create(verts: u64, springs: u64) -> Solver {
         dfdv: Vec.filled(total, ZERO33),
         blocks: Vec.filled(springs, Block { row: 0, column: 0 }),
         num_blocks: 0,
+        has_new_blocks: true,
         x: Vec.filled(verts, ZERO3),
         x_new: Vec.filled(verts, ZERO3),
         v: Vec.filled(verts, ZERO3),
@@ -366,6 +371,7 @@ pub fn Solver.create(verts: u64, springs: u64) -> Solver {
         springs: SpringLayout {
             is_ready: false,
             use_threads: false,
+            ends_are_blocks: false,
             springs: [],
             ends: [],
             forces: [],
@@ -626,8 +632,11 @@ pub fn Solver.solve_velocities(mut d: Solver, fns: ParallelFns, dt: f32) -> Solv
     let num = d.x.len()
     let dt2 = dt * dt
     if fns.use_for(num) {
-        if !d.layout.matches(d.blocks) {
-            d.layout = Layout.new(d.blocks, num)
+        if d.has_new_blocks {
+            if !d.layout.matches(d.blocks) {
+                d.layout = Layout.new(d.blocks, num)
+            }
+            d.has_new_blocks = false
         }
         SolverCallbacks.fill_matrix(fns.fill_matrix, mut d.a.items.view_of_mut(), d.dfdx, d.dfdv, d.mass, dt)
         SolverCallbacks.multiply(fns.multiply, mut slice(mut d.q), mut d.dots.items.view_of_mut(), d.layout.starts, d.layout.entries, d.dfdx, d.v, [])
@@ -692,15 +701,27 @@ pub fn Solver.add_constraint_ndof2(mut d: Solver, i: u64, c1: Vec3, dv: Vec3) {
 // -----------------------------------------------------------------------------
 // Forces.
 
-pub fn Solver.clear_forces(mut d: Solver) {
+/// Clears everything except the blocks of springs.
+pub fn Solver.clear_vertex_forces(mut d: Solver) {
     for i in 0..d.f.len() {
         d.f[i] = ZERO3
-    }
-    for i in 0..d.dfdx.len() {
         d.dfdx[i] = ZERO33
         d.dfdv[i] = ZERO33
     }
     d.num_blocks = 0
+}
+
+/// Clears the blocks of springs, starting with `first`.
+pub fn Solver.clear_blocks(mut d: Solver, first: u64) {
+    for i in d.x.len() + first..d.dfdx.len() {
+        d.dfdx[i] = ZERO33
+        d.dfdv[i] = ZERO33
+    }
+}
+
+pub fn Solver.clear_forces(mut d: Solver) {
+    d.clear_vertex_forces()
+    d.clear_blocks(0)
 }
 
 @inline
@@ -893,6 +914,8 @@ priv fn Solver.add_block(mut d: Solver, row: u64, column: u64) -> u64 {
     let i = d.num_blocks
     d.num_blocks += 1
     d.blocks[i] = Block { row: row.to_u32(), column: column.to_u32() }
+    d.has_new_blocks = true
+    d.springs.ends_are_blocks = false
     d.x.len() + i
 }
 

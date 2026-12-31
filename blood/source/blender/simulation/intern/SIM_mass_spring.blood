@@ -401,6 +401,7 @@ priv fn make_layout(springs: u64, verts: u64) -> blender.implicit.SpringLayout n
     let l = blender.implicit.SpringLayout {
         is_ready: true,
         use_threads: false,
+        ends_are_blocks: false,
         springs: [],
         ends: [],
         forces: [],
@@ -469,40 +470,42 @@ priv fn make_layout(springs: u64, verts: u64) -> blender.implicit.SpringLayout n
 /// Closes the gaps that springs without a linear force leave between the blocks. Returns the number of blocks.
 priv fn pack_blocks(mut d: blender.implicit.Solver) -> u64 {
     let verts = d.x.len()
+    let springs = d.springs.springs.len()
     let num: u64 = 0
-    let end: u64 = 0
+    for chunk in 0..d.springs.chunk_sizes.len() {
+        d.springs.chunk_starts[chunk] = num.to_u32()
+        num += d.springs.chunk_sizes[chunk].to_u64()
+    }
+    if num == springs {
+        // There are no gaps, as in most cloths.
+        if !d.springs.ends_are_blocks {
+            for i in 0..springs {
+                d.blocks[i] = d.springs.ends[i]
+            }
+            d.springs.ends_are_blocks = true
+            d.has_new_blocks = true
+        }
+        return num
+    }
+
+    d.springs.ends_are_blocks = false
+    d.has_new_blocks = true
     for chunk in 0..d.springs.chunk_sizes.len() {
         let from = chunk * CHUNK
-        let size = d.springs.chunk_sizes[chunk].to_u64()
-        d.springs.chunk_starts[chunk] = num.to_u32()
-        if num != from {
-            for i in 0..size {
-                d.dfdx[verts + num + i] = d.dfdx[verts + from + i]
-                d.dfdv[verts + num + i] = d.dfdv[verts + from + i]
+        let to = d.springs.chunk_starts[chunk].to_u64()
+        if to != from {
+            for i in 0..d.springs.chunk_sizes[chunk].to_u64() {
+                d.dfdx[verts + to + i] = d.dfdx[verts + from + i]
+                d.dfdv[verts + to + i] = d.dfdv[verts + from + i]
             }
         }
-        let springs_end = std.num.min(from + CHUNK, d.springs.springs.len())
-        if from + size == springs_end {
-            for i in 0..size {
-                d.blocks[num + i] = d.springs.ends[from + i]
+        for i in from..std.num.min(from + CHUNK, springs) {
+            if d.springs.forces[i].has_linear {
+                d.blocks[to + d.springs.forces[i].block.to_u64()] = d.springs.ends[i]
             }
-        } else {
-            for i in from..springs_end {
-                if d.springs.forces[i].has_linear {
-                    d.blocks[num + d.springs.forces[i].block.to_u64()] = d.springs.ends[i]
-                }
-            }
-        }
-        num += size
-        if size != 0 {
-            end = from + size
         }
     }
-    // The rest has to be zero, as before the springs.
-    for i in num..end {
-        d.dfdx[verts + i] = blender.implicit.ZERO33
-        d.dfdv[verts + i] = blender.implicit.ZERO33
-    }
+    d.clear_blocks(num)
     num
 }
 
@@ -751,7 +754,8 @@ priv fn begin_step(mut d: blender.implicit.Solver, p: Settings, mut verts: [Vert
         }
         verts[i].impulse_count = 0
     }
-    d.clear_forces()
+    // `c_solve_velocities` clears the blocks of springs, if it has to.
+    d.clear_vertex_forces()
 
     for i in 0..verts.len() {
         let vert = verts[i]
@@ -982,6 +986,7 @@ pub fn c_solve_velocities(solver: u64, p: Settings, springs: u64, dt: f32, fns: 
                     parallel_spring_forces(mut d, spring_fns)
                 }
             } else {
+                d.clear_blocks(0)
                 spring_forces(mut d, p, springs, atan2_fn)
             }
             result = d.solve_velocities(fns, dt)
