@@ -112,7 +112,7 @@ int ImageHandle::num_tiles() const
   return 0;
 }
 
-ImageMetaData ImageHandle::metadata(Progress &progress)
+ImageMetaData ImageHandle::metadata(Progress &progress) const
 {
   if (image_texture) {
     if (image_texture->type == ImageTexture::SINGLE) {
@@ -908,7 +908,7 @@ void ImageManager::collect_statistics(RenderStats *stats, Scene *scene)
       image_cache.collect_statistics(dscene, tex, image->metadata, tile_stats);
 
       stats->image.tiled_images.push_back(tile_stats);
-      stats->image.tiled_images_size += tile_stats.size;
+      stats->image.tiled_images_size += tile_stats.loaded_size;
     }
     else {
       /* Non-tiled image. */
