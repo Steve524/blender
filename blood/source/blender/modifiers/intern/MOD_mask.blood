@@ -1,0 +1,267 @@
+// SPDX-FileCopyrightText: 2005 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/modifiers/intern/MOD_mask.cc@d2ec75066bb553558d89f360eb79ff4468bf0bf6
+
+// The C++ side finds out which vertices to keep, and copies the data of everything that is left.
+//
+// With smooth masking, edges that are half in the mask are cut. Faces that are partly in it become
+// one face for every part. New vertices and edges come after the others.
+
+namespace blender.mod_mask
+
+/// A copy of `a`, or a mix of `a` and `b` if that is not -1.
+@repr(C)
+@derive(Copy)
+pub struct Source {
+    pub a: i32
+    pub b: i32
+    pub fac: f32
+}
+
+priv fn copy_of(a: i32) -> Source { Source { a, b: -1, fac: 0.0 } }
+
+pub extern service Output {
+    /// `edge_sources` is -1 for new edges between two cuts.
+    @indirect
+    fn done(
+        fp: u64,
+        userdata: u64,
+        vert_sources: [Source],
+        edges: [blender.mod_math.Edge],
+        edge_sources: [i32],
+        face_offsets: [i32],
+        face_sources: [i32],
+        corner_verts: [i32],
+        corner_edges: [i32],
+        corner_sources: [Source]
+    )
+}
+
+@derive(Copy)
+priv struct Input {
+    mask: [u8]
+    edges: [blender.mod_math.Edge]
+    face_offsets: [i32]
+    corner_verts: [i32]
+    corner_edges: [i32]
+    /// Only for smooth masking.
+    weights: [f32]
+    threshold: f32
+}
+
+@inline(always)
+priv fn Input.has(m: Input, vert: i32) -> bool { m.mask[vert.to_u64()] != 0 }
+
+/// Where between two vertices the weight is at the threshold.
+priv fn Input.cut(m: Input, a: i32, b: i32) -> f32 {
+    let w1 = m.weights[a.to_u64()]
+    (m.threshold - w1) / (m.weights[b.to_u64()] - w1)
+}
+
+priv struct Mesh {
+    /// The new index of each original vertex and edge, or -1.
+    vert_map: Vec<i32>
+    edge_map: Vec<i32>
+    vert_sources: Vec<Source>
+    edges: Vec<blender.mod_math.Edge>
+    edge_sources: Vec<i32>
+    face_offsets: Vec<i32>
+    face_sources: Vec<i32>
+    corner_verts: Vec<i32>
+    corner_edges: Vec<i32>
+    corner_sources: Vec<Source>
+}
+
+priv fn Mesh.corner(mut r: Mesh, vert: i32, edge: i32, source: Source) {
+    r.corner_verts.push(vert)
+    r.corner_edges.push(edge)
+    r.corner_sources.push(source)
+}
+
+/// The part of a face that starts after its corner `start`, which is not in the mask. Cuts both
+/// ends, and closes it with a new edge.
+priv fn add_part(m: Input, mut r: Mesh, first: i32, size: i32, start: i32) {
+    let first_corner = r.corner_verts.len()
+    let last = first + start
+    let last_in = m.has(m.corner_verts[last.to_u64()])
+    for j in 0..size {
+        let corner = first + (start + 1 + j) % size
+        let vert = m.corner_verts[corner.to_u64()]
+        let is_in = m.has(vert)
+        if is_in != last_in {
+            let fac = m.cut(m.corner_verts[last.to_u64()], vert)
+            let cut_edge = r.edge_map[m.corner_edges[last.to_u64()].to_u64()]
+            let source = Source { a: last, b: corner, fac }
+            // The first vertex of a cut edge is the new one.
+            let cut_vert = r.edges[cut_edge.to_u64()].a
+            if !is_in {
+                let closing = r.edges.len().to_i32()
+                r.edges.push(blender.mod_math.Edge { a: r.corner_verts[first_corner], b: cut_vert })
+                r.edge_sources.push(-1)
+                r.corner(cut_vert, closing, source)
+                // Only one part at a time.
+                return
+            }
+            r.corner(cut_vert, cut_edge, source)
+        }
+        if is_in {
+            r.corner(
+                r.vert_map[vert.to_u64()],
+                r.edge_map[m.corner_edges[corner.to_u64()].to_u64()],
+                copy_of(corner)
+            )
+        }
+        last = corner
+        last_in = is_in
+    }
+}
+
+/// Adds every part of a face that is partly in the mask.
+priv fn add_parts(m: Input, mut r: Mesh, face: i32, first: i32, size: i32) {
+    // The first corner that is not in the mask.
+    let start: i32 = 0
+    while m.has(m.corner_verts[(first + start).to_u64()]) {
+        start += 1
+    }
+    // The number of parts.
+    let parts: i32 = 0
+    let last_in = false
+    for j in 0..size {
+        let is_in = m.has(m.corner_verts[(first + (start + 1 + j) % size).to_u64()])
+        if last_in && !is_in {
+            parts += 1
+        }
+        last_in = is_in
+    }
+    for part in 0..parts {
+        // Find the start of this part, like in C++.
+        let at = -part - 1
+        let skip = false
+        for j in 0..size {
+            if !m.has(m.corner_verts[(first + j).to_u64()]) {
+                if at == -1 {
+                    at = j
+                    break
+                }
+                skip = true
+            } else if skip {
+                skip = false
+                at += 1
+            }
+        }
+        r.face_offsets.push(r.corner_verts.len().to_i32())
+        r.face_sources.push(face)
+        add_part(m, mut r, first, size, at)
+    }
+}
+
+priv fn build(m: Input, smooth: bool, done: u64, userdata: u64) needs { Output } {
+    let r = Mesh {
+        vert_map: Vec.filled(m.mask.len(), -1),
+        edge_map: Vec.filled(m.edges.len(), -1),
+        vert_sources: [],
+        edges: [],
+        edge_sources: [],
+        face_offsets: [],
+        face_sources: [],
+        corner_verts: [],
+        corner_edges: [],
+        corner_sources: [],
+    }
+    for v in 0..m.mask.len() {
+        if m.mask[v] != 0 {
+            r.vert_map[v] = r.vert_sources.len().to_i32()
+            r.vert_sources.push(copy_of(v.to_i32()))
+        }
+    }
+    for i in 0..m.edges.len() {
+        let e = m.edges[i]
+        if m.has(e.a) && m.has(e.b) {
+            r.edge_map[i] = r.edges.len().to_i32()
+            r.edges.push(blender.mod_math.Edge { a: r.vert_map[e.a.to_u64()], b: r.vert_map[e.b.to_u64()] })
+            r.edge_sources.push(i.to_i32())
+        }
+    }
+    if smooth {
+        for i in 0..m.edges.len() {
+            let e = m.edges[i]
+            if m.has(e.a) == m.has(e.b) {
+                continue
+            }
+            // The new vertex comes first.
+            let inside = if m.has(e.a) { e.a } else { e.b }
+            r.edge_map[i] = r.edges.len().to_i32()
+            r.edges.push(blender.mod_math.Edge { a: r.vert_sources.len().to_i32(), b: r.vert_map[inside.to_u64()] })
+            r.edge_sources.push(i.to_i32())
+            r.vert_sources.push(Source { a: e.a, b: e.b, fac: m.cut(e.a, e.b) })
+        }
+    }
+
+    // First all whole faces, then the parts.
+    let partial: Vec<i32> = []
+    for face in 1..m.face_offsets.len() {
+        let first = m.face_offsets[face - 1]
+        let end = m.face_offsets[face]
+        let count: i32 = 0
+        for corner in first..end {
+            if m.has(m.corner_verts[corner.to_u64()]) {
+                count += 1
+            }
+        }
+        if count != end - first {
+            if count > 0 {
+                partial.push(face.to_i32() - 1)
+            }
+            continue
+        }
+        r.face_offsets.push(r.corner_verts.len().to_i32())
+        r.face_sources.push(face.to_i32() - 1)
+        for corner in first..end {
+            r.corner(
+                r.vert_map[m.corner_verts[corner.to_u64()].to_u64()],
+                r.edge_map[m.corner_edges[corner.to_u64()].to_u64()],
+                copy_of(corner)
+            )
+        }
+    }
+    if smooth {
+        for face in partial {
+            let first = m.face_offsets[face.to_u64()]
+            add_parts(m, mut r, face, first, m.face_offsets[face.to_u64() + 1] - first)
+        }
+    }
+    Output.done(
+        done,
+        userdata,
+        r.vert_sources,
+        r.edges,
+        r.edge_sources,
+        r.face_offsets,
+        r.face_sources,
+        r.corner_verts,
+        r.corner_edges,
+        r.corner_sources
+    )
+}
+
+/// `weights` is only used with `smooth`. Calls `done` with the new mesh.
+@export("bld_mod_mask_build")
+pub fn export_build(
+    mask: [u8],
+    edges: [blender.mod_math.Edge],
+    face_offsets: [i32],
+    corner_verts: [i32],
+    corner_edges: [i32],
+    weights: [f32],
+    threshold: f32,
+    smooth: bool,
+    done: u64,
+    userdata: u64
+) {
+    let m = Input { mask, edges, face_offsets, corner_verts, corner_edges, weights, threshold }
+    provide { std.Unsafe } {
+        provide { Output } { build(m, smooth, done, userdata) }
+    }
+}
