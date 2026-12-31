@@ -295,9 +295,27 @@ pub fn write_f32(mut out: std.bytes.Bytes, x: f32) {
     }
     let s: str = ""
     s.push_f32_shortest(a)
-    let text: [u8] = s
-    // Take the digits and where the point is out of `12.5`, `0.001` or `1e-7`.
-    let digits: [u8; 24] = [0; 24]
+    write_shortest(mut out, s, 7)
+}
+
+/// Same as `write_f32`.
+pub fn write_f64(mut out: std.bytes.Bytes, x: f64) {
+    if (x.to_bits() >> 63) != 0 {
+        out.push_byte('-')
+    }
+    if !x.is_finite() {
+        out.push_bytes(if x == x { b"inf" } else { b"nan" })
+        return
+    }
+    let s: str = ""
+    s.push_f64_shortest(x.abs())
+    write_shortest(mut out, s, 16)
+}
+
+/// Writes the same digits as `text`, which is like `12.5`, `0.001` or `1e-7`. Numbers with more than
+/// `max_whole` digits before the point get an exponent.
+priv fn write_shortest(mut out: std.bytes.Bytes, text: [u8], max_whole: i64) {
+    let digits: [u8; 400] = [0; 400]
     let n: u64 = 0
     let exponent: i64 = 0
     let after_point = false
@@ -316,6 +334,10 @@ pub fn write_f32(mut out: std.bytes.Bytes, x: f32) {
         }
         i += 1
     }
+    if n == 0 {
+        out.push_byte('0')
+        return
+    }
     if i < text.len() {
         exponent += std.num.parse_i64_bytes(text[i + 1..]) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
     }
@@ -323,15 +345,15 @@ pub fn write_f32(mut out: std.bytes.Bytes, x: f32) {
         n -= 1
         exponent += 1
     }
-    write_digits(mut out, digits[0..n], exponent)
+    write_digits(mut out, digits[0..n], exponent, max_whole)
 }
 
 /// Writes `digits * 10^exponent`.
-priv fn write_digits(mut out: std.bytes.Bytes, digits: [u8], exponent: i64) {
+priv fn write_digits(mut out: std.bytes.Bytes, digits: [u8], exponent: i64, max_whole: i64) {
     let len = digits.len().to_i64()
     // The exponent when there is one digit before the point.
     let scientific = exponent + len - 1
-    if scientific < -4 || scientific >= 7 {
+    if scientific < -4 || scientific >= max_whole {
         out.push_byte(digits[0])
         if len > 1 {
             out.push_byte('.')
@@ -416,6 +438,275 @@ priv fn write_large_fixed(mut out: std.bytes.Bytes, a: f32, places: u64) {
     let s: str = ""
     s.push_f64_ties_even(a.to_f64(), places.to_u8())
     out.push_str(s)
+}
+
+/// All digits of the exact value of a number.
+priv struct Exact {
+    digits: Vec<u8>
+    /// How many of them are before the point. Negative when there are zeros after the point.
+    point: i64
+}
+
+const LIMB: u64 = 1000000000
+
+/// Gets the digits of a positive finite number. There can be up to about 1100.
+priv fn exact_digits(x: f64) -> Exact {
+    let bits = x.to_bits()
+    let exponent = ((bits >> 52) & 0x7ff).to_i64()
+    let mantissa = bits & 0xfffffffffffff
+    let shift = exponent - 1075
+    if exponent == 0 {
+        shift = -1074
+    } else {
+        mantissa |= 0x10000000000000
+    }
+    // The number is `mantissa * 2^shift`. The limbs before the point have the lowest one first, the
+    // ones after it have the highest one first. All of them have 9 digits.
+    let whole: Vec<u64> = []
+    let fraction: Vec<u64> = []
+    if shift >= 0 {
+        let rest = mantissa
+        while rest > 0 {
+            whole.push(rest % LIMB)
+            rest = rest / LIMB
+        }
+        while shift > 0 {
+            let by = std.num.min(shift, 29).to_u64()
+            let carry: u64 = 0
+            for k in 0..whole.len() {
+                let v = (whole[k] << by) + carry
+                whole[k] = v % LIMB
+                carry = v / LIMB
+            }
+            if carry > 0 {
+                whole.push(carry)
+            }
+            shift -= by.to_i64()
+        }
+    } else {
+        let down = (-shift).to_u64()
+        let rest: u64 = if down < 64 { mantissa >> down } else { 0 }
+        while rest > 0 {
+            whole.push(rest % LIMB)
+            rest = rest / LIMB
+        }
+        // The fraction as limbs of 32 bits, highest first. Multiplying it gives 9 digits at a time.
+        let words = (down + 31) / 32
+        let binary = Vec.filled<u64>(words, 0)
+        for k in 0..53 {
+            // Bit `k` has the value `2^(k - down)`.
+            if k < down && ((mantissa >> k) & 1) != 0 {
+                let from_top = down - k - 1
+                binary[from_top / 32] = binary[from_top / 32] | (1u64 << (31 - from_top % 32))
+            }
+        }
+        let used = words
+        while used > 0 {
+            if binary[used - 1] == 0 {
+                used -= 1
+                continue
+            }
+            let carry: u64 = 0
+            let k = used
+            while k > 0 {
+                k -= 1
+                let v = binary[k] * LIMB + carry
+                binary[k] = v & 0xffffffff
+                carry = v >> 32
+            }
+            fraction.push(carry)
+        }
+    }
+    let digits: Vec<u8> = []
+    let point: i64 = 0
+    let k = whole.len()
+    while k > 0 {
+        k -= 1
+        push_limb(mut digits, mut point, whole[k], true)
+    }
+    for limb in fraction.view_of() {
+        push_limb(mut digits, mut point, limb, false)
+    }
+    Exact { digits: move digits, point }
+}
+
+/// Adds 9 digits, without the zeros at the start of the number.
+priv fn push_limb(mut digits: Vec<u8>, mut point: i64, limb: u64, before_point: bool) {
+    let divisor: u64 = 100000000
+    while divisor > 0 {
+        let digit = (limb / divisor % 10).to_u8() + '0'
+        if digits.len() > 0 || digit != '0' {
+            digits.push(digit)
+            if before_point {
+                point += 1
+            }
+        } else if !before_point {
+            point -= 1
+        }
+        divisor = divisor / 10
+    }
+}
+
+/// Keeps the first `count` digits and rounds to the nearest, where a tie goes to the even digit.
+priv fn round_digits(mut x: Exact, count: i64) {
+    let n = x.digits.len()
+    if count < 0 {
+        x.digits.clear()
+        return
+    }
+    let keep = count.to_u64()
+    if keep >= n {
+        return
+    }
+    let next = x.digits[keep]
+    let up = next > '5'
+    if next == '5' {
+        let is_tie = true
+        for k in keep + 1..n {
+            is_tie = is_tie && x.digits[k] == '0'
+        }
+        up = !is_tie || (keep > 0 && (x.digits[keep - 1] & 1) == 1)
+    }
+    x.digits.truncate(keep)
+    if !up {
+        return
+    }
+    let k = keep
+    while k > 0 {
+        k -= 1
+        if x.digits[k] != '9' {
+            x.digits[k] = x.digits[k] + 1
+            return
+        }
+        x.digits[k] = '0'
+    }
+    // All of them were nines, so now all are zeros.
+    if keep == 0 {
+        x.digits.push('1')
+    } else {
+        x.digits[0] = '1'
+    }
+    x.point += 1
+}
+
+const PLACES: [u64; 7] = [1, 10, 100, 1000, 10000, 100000, 1000000]
+
+/// Writes `mantissa / 2^down` with up to 6 places.
+priv fn write_medium_fixed(mut out: std.bytes.Bytes, negative: bool, mantissa: u64, down: u64, places: u64) {
+    let whole = mantissa >> down
+    let rest = mantissa & ((1u64 << down) - 1)
+    // The rest times 10^places can have more than 64 bits, so multiply it in two parts.
+    let low = (rest & 0xffffffff) * PLACES[places]
+    let high = (rest >> 32) * PLACES[places] + (low >> 32)
+    let units: u64 = 0
+    let left: u64 = 0
+    if down >= 32 {
+        units = high >> (down - 32)
+        left = ((high & ((1u64 << (down - 32)) - 1)) << 32) | (low & 0xffffffff)
+    } else {
+        units = low >> down
+        left = low & ((1u64 << down) - 1)
+    }
+    let half = 1u64 << (down - 1)
+    // A tie goes to the even number.
+    let last = if places == 0 { whole } else { units }
+    if left > half || (left == half && (last & 1) == 1) {
+        units += 1
+    }
+    if units == PLACES[places] {
+        whole += 1
+        units = 0
+    }
+    if negative {
+        out.push_byte('-')
+    }
+    out.push_u64(whole)
+    if places > 0 {
+        let text: [u8; 7] = [0; 7]
+        text[0] = '.'
+        let i = places
+        while i > 0 {
+            text[i] = (units % 10).to_u8() + '0'
+            units = units / 10
+            i -= 1
+        }
+        out.push_bytes(text[0..places + 1])
+    }
+}
+
+/// Same as `%.<places>f` in C, and in `fmt`.
+pub fn write_f64_fixed(mut out: std.bytes.Bytes, x: f64, places: u64) {
+    let bits = x.to_bits()
+    // The number is the mantissa divided by `2^down`.
+    let down = 1075u64.wrapping_sub((bits >> 52) & 0x7ff)
+    if places <= 6 && down >= 1 && down <= 63 {
+        write_medium_fixed(mut out, (bits >> 63) != 0, (bits & 0xfffffffffffff) | 0x10000000000000, down, places)
+        return
+    }
+    if x.is_finite() && places <= 18 {
+        let s: str = ""
+        s.push_f64_ties_even(x, places.to_u8())
+        out.push_str(s)
+        return
+    }
+    if (x.to_bits() >> 63) != 0 {
+        out.push_byte('-')
+    }
+    if !x.is_finite() {
+        out.push_bytes(if x == x { b"inf" } else { b"nan" })
+        return
+    }
+    let e = exact_digits(x.abs())
+    round_digits(mut e, e.point + places.to_i64())
+    let digits = e.digits.view_of()
+    if e.point <= 0 {
+        out.push_byte('0')
+    }
+    // `at` is relative to the point.
+    let at = -std.num.max(e.point, 0)
+    while at < places.to_i64() {
+        if at == 0 {
+            out.push_byte('.')
+        }
+        let k = at + e.point
+        out.push_byte(if k >= 0 && k < digits.len().to_i64() { digits[k.to_u64()] } else { '0' })
+        at += 1
+    }
+}
+
+/// Same as `%.<count>g` in C.
+pub fn write_f64_general(mut out: std.bytes.Bytes, x: f64, count: u64) {
+    if (x.to_bits() >> 63) != 0 {
+        out.push_byte('-')
+    }
+    if !x.is_finite() {
+        out.push_bytes(if x == x { b"inf" } else { b"nan" })
+        return
+    }
+    if x == 0.0 {
+        out.push_byte('0')
+        return
+    }
+    let e = exact_digits(x.abs())
+    round_digits(mut e, count.to_i64())
+    while e.digits.len() > 1 && e.digits[e.digits.len() - 1] == '0' {
+        e.digits.truncate(e.digits.len() - 1)
+    }
+    write_digits(mut out, e.digits.view_of(), e.point - e.digits.len().to_i64(), count.to_i64())
+}
+
+test "exact" {
+    let out = std.bytes.Bytes.new()
+    write_f64_general(mut out, 0.1, 9)
+    out.push_byte(' ')
+    write_f64_general(mut out, 999999999.5, 9)
+    out.push_byte(' ')
+    write_f64_general(mut out, 0.0000254, 9)
+    out.push_byte(' ')
+    write_f64_fixed(mut out, 0.5, 20)
+    out.push_byte(' ')
+    write_f64(mut out, 1.0e16)
+    assert out.view_of().eq(b"0.1 1e+09 2.54e-05 0.50000000000000000000 1e+16")
 }
 
 test "reads" {
