@@ -48,6 +48,11 @@ class CompareTest(unittest.TestCase):
         self.assertFalse(self.is_good("tests", "", 0), "printed nothing")
         self.assertFalse(self.is_good("tests", "[  PASSED  ] 0 tests.\n", 0), "ran nothing")
 
+    def test_skipped_suite(self):
+        some = "[  SKIPPED ] Suite.a (0 ms)\n"
+        self.assertEqual(self.verdict("tests", some + DONE, 0), "skipped")
+        self.assertEqual(self.verdict("tests", some + "[       OK ] Suite.b (0 ms)\n" + DONE, 0), "good")
+
     def test_check(self):
         self.assertTrue(self.is_good("mesh", "RES a 0123456789abcdef\n", 0))
         self.assertFalse(self.is_good("mesh", "RES a FAILED line 1: no effect\n", 0))

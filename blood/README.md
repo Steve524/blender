@@ -85,7 +85,10 @@ Both bring the builds up to date first. To choose the checks yourself, name them
 
 ### 4. Commit
 
-Commit when it ends with `All good`. If it doesn't:
+Commit when it ends with `All good`. GitHub doesn't take upstream's new test images (LFS) on a fork, so push the
+merge with `GIT_LFS_SKIP_PUSH=1 git push`. The images stay on projects.blender.org.
+
+If it doesn't end that way:
 
 | It says | What to do |
 |---|---|

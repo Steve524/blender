@@ -197,8 +197,7 @@ def report(name: str, first: dict[str, str], second: dict[str, str], traps: list
     cases = sorted(first.keys() | second.keys())
     differ = [case for case in cases if first.get(case) != second.get(case)]
     failed = [case for case in cases if case not in differ and first[case].startswith(("FAILED", "ERROR"))]
-    # Upstream's C++ tests may skip what a computer can't do. A skipped case of ours leaves a port unchecked.
-    skipped = [case for case in cases if case not in differ and first[case].startswith("SKIPPED") and name != "tests"]
+    skipped = [case for case in cases if case not in differ and first[case].startswith("SKIPPED")]
     count = len(cases) - len(skipped)
     verdict = f"DIFFERENT in {len(differ)} of {count}" if differ else f"identical, {count} cases"
     print(f"{name:<18} {verdict}{f', {len(skipped)} SKIPPED' if skipped else ''}")
@@ -215,7 +214,8 @@ def report(name: str, first: dict[str, str], second: dict[str, str], traps: list
     tolerated = name == "tests" and all(first[case].startswith("FAILED") for case in failed)
     if not cases or differ or traps or failed and not tolerated:
         return "wrong"
-    return "skipped" if skipped else "good"
+    # Upstream's C++ tests may skip what a computer can't do. A skipped case of ours leaves a port unchecked.
+    return "skipped" if skipped and (name != "tests" or not count) else "good"
 
 
 def choose_checks(wanted: list[str], since: str | None) -> list[str]:
@@ -301,6 +301,9 @@ def main() -> int:
             old.unlink()
     suites = [test_suites(build) if "tests" in names else [] for build in builds]
     verdicts = set()
+    if "compositor" in names and cpp.options.get("WITH_FFTW3") in {"OFF", "FALSE", "0"}:
+        print("SKIPPED: fog glow glare, as the builds have WITH_FFTW3=OFF")
+        verdicts.add("skipped")
     with ThreadPoolExecutor(args.jobs) as pool:
         # Each check has a list of programs to run in each build. They all run at once, the reports come in order.
         work = {name: [[pool.submit(run_check, build, name)] for build in builds] for name in names if name != "tests"}
