@@ -1,0 +1,126 @@
+// SPDX-FileCopyrightText: 2020 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/editors/sculpt_paint/mesh/sculpt_filter_color.cc@96881de5cbc11f1d8fd1fd3e11b488d4bf835b60
+// port-uses: source/blender/editors/sculpt_paint/mesh/sculpt.cc@09097240a2bfeed3c45fbc1997541c9067569cf2
+// port-uses: source/blender/blenlib/intern/math_color_blend_inline.cc@bf29e750c5220548894691dd1bb196592599ff2c
+// port-uses: source/blender/blenlib/intern/math_vector.cc@e9e556092168708ac542509aa097be61785fc2a5
+
+/// Filters for the colors of vertices.
+namespace blender.sculpt_filter_color
+
+// `FilterType`
+const FILL: i32 = 0
+const HUE: i32 = 1
+const SATURATION: i32 = 2
+const VALUE: i32 = 3
+const BRIGHTNESS: i32 = 4
+const CONTRAST: i32 = 5
+const RED: i32 = 6
+const GREEN: i32 = 7
+const BLUE: i32 = 8
+
+const EPSILON: f32 = 1.1920929e-7
+
+/// `float4`
+@repr(C)
+@derive(Copy)
+pub struct Color {
+    r: f32
+    g: f32
+    b: f32
+    a: f32
+}
+
+@inline(always)
+fn clamp(f: f32, min: f32, max: f32) -> f32 { if f < min { min } else if max < f { max } else { f } }
+
+@inline(always)
+fn unit(f: f32) -> f32 { clamp(f, 0.0, 1.0) }
+
+@inline(always)
+fn from_hsv(h: f32, s: f32, v: f32, alpha: f32) -> Color {
+    let rgb = blender.imbuf.pixel.hsv_to_rgb(h, s, v)
+    Color { r: rgb[0], g: rgb[1], b: rgb[2], a: alpha }
+}
+
+@inline(always)
+fn linear(c: Color, gain: f32, offset: f32) -> Color {
+    Color { r: unit(gain * c.r + offset), g: unit(gain * c.g + offset), b: unit(gain * c.b + offset), a: c.a }
+}
+
+/// `a * fa + b * fb`
+@inline(always)
+fn mix(a: Color, fa: f32, b: Color, fb: f32) -> Color {
+    Color { r: a.r * fa + b.r * fb, g: a.g * fa + b.g * fb, b: a.b * fa + b.b * fb, a: a.a * fa + b.a * fb }
+}
+
+@inline(always)
+fn filter(kind: i32, fill: blender.geom.V3, c: Color, f: f32) -> Color {
+    match kind {
+        FILL => {
+            let t = unit(f)
+            if t == 0.0 {
+                return c
+            }
+            let mt = 1.0 - t
+            Color { r: mt * c.r + fill.x * t, g: mt * c.g + fill.y * t, b: mt * c.b + fill.z * t, a: mt * c.a + t }
+        },
+        HUE => {
+            let hsv = blender.imbuf.pixel.rgb_to_hsv(c.r, c.g, c.b)
+            let hue = hsv[0] + f.abs() - hsv[0]
+            from_hsv(hue - hue.trunc(), hsv[1], hsv[2], c.a)
+        },
+        SATURATION => {
+            let hsv = blender.imbuf.pixel.rgb_to_hsv(c.r, c.g, c.b)
+            if hsv[1] > 0.001 { from_hsv(hsv[0], unit(hsv[1] + f * hsv[1]), hsv[2], c.a) } else { c }
+        },
+        VALUE => {
+            let hsv = blender.imbuf.pixel.rgb_to_hsv(c.r, c.g, c.b)
+            from_hsv(hsv[0], hsv[1], unit(hsv[2] + f), c.a)
+        },
+        BRIGHTNESS => linear(c, 1.0, clamp(f, -1.0, 1.0)),
+        CONTRAST => {
+            let contrast = clamp(f, -1.0, 1.0)
+            let delta = contrast / 2.0
+            let gain = 1.0 - delta * 2.0
+            if contrast > 0.0 {
+                gain = 1.0 / (if gain != 0.0 { gain } else { EPSILON })
+            }
+            linear(c, gain, gain * -delta)
+        },
+        RED => Color { r: unit(c.r + f), g: c.g, b: c.b, a: c.a },
+        GREEN => Color { r: c.r, g: unit(c.g + f), b: c.b, a: c.a },
+        _ => Color { r: c.r, g: c.g, b: unit(c.b + f), a: c.a },
+    }
+}
+
+@export("bld_sculpt_filter_color_apply")
+pub fn export_apply(kind: i32, fill: blender.geom.V3, orig: [Color], factors: [f32], mut out: [Color]) {
+    for i in 0..out.len() {
+        out[i] = filter(kind, fill, orig[i], factors[i])
+    }
+}
+
+/// Smooths, or sharpens for negative factors. `pre_smoothed` has colors for the whole mesh.
+@export("bld_sculpt_filter_color_smooth")
+pub fn export_smooth(verts: [u32], pre_smoothed: [Color], colors: [Color], averages: [Color], factors: [f32], mut out: [Color]) {
+    for i in 0..out.len() {
+        let f = clamp(factors[i], -1.0, 1.0)
+        let c = colors[i]
+        let average = averages[i]
+        let result = c
+        if f < 0.0 {
+            // Unsharp mask.
+            average = mix(average, 0.5, c, 0.5)
+            let delta = mix(pre_smoothed[verts[i].to_u64()], 1.0, average, -1.0)
+            result = mix(c, 1.0, delta, f)
+        } else {
+            result = mix(c, 1.0 - f, average, f)
+        }
+        // Keeps rounding errors out of the alpha.
+        let alpha = if c.a == average.a { average.a } else { unit(result.a) }
+        out[i] = Color { r: unit(result.r), g: unit(result.g), b: unit(result.b), a: alpha }
+    }
+}
