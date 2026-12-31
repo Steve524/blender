@@ -85,6 +85,7 @@ PtexCoord face_corner_ptex_coord(const IndexRange face,
   return {face_ptex_offset + corner, float2(0.0f)};
 }
 
+/* Called for one edge at a time, that is faster without Blood. */
 void fill_face_corner_edge_ptex_coords(const MeshLayout &layout,
                                        const IndexRange face,
                                        const int face_ptex_offset,
@@ -92,14 +93,96 @@ void fill_face_corner_edge_ptex_coords(const MeshLayout &layout,
                                        const bool flip,
                                        MutableSpan<PtexCoord> ptex_coords)
 {
-  BLI_assert(ptex_coords.size() == layout.resolution - 2);
-  bld_subdiv_mesh_layout_edge_coords(layout.resolution,
-                                     int(face.size()),
-                                     face_ptex_offset,
-                                     corner,
-                                     flip,
-                                     ptr(ptex_coords),
-                                     ptex_coords.size());
+  const int resolution = layout.resolution;
+  const int num_subdiv_vertices_per_coarse_edge = resolution - 2;
+  BLI_assert(ptex_coords.size() == num_subdiv_vertices_per_coarse_edge);
+  if (num_subdiv_vertices_per_coarse_edge <= 0) {
+    return;
+  }
+  if (face.size() == 4) {
+    const int resolution_1 = resolution - 1;
+    const float inv_resolution_1 = 1.0f / float(resolution_1);
+    for (int vert_index = 0; vert_index < num_subdiv_vertices_per_coarse_edge; vert_index++) {
+      float fac = (vert_index + 1) * inv_resolution_1;
+      if (flip) {
+        fac = 1.0f - fac;
+      }
+      if (corner >= 2) {
+        fac = 1.0f - fac;
+      }
+      float u, v;
+      if ((corner & 1) == 0) {
+        u = fac;
+        v = (corner == 2) ? 1.0f : 0.0f;
+      }
+      else {
+        u = (corner == 1) ? 1.0f : 0.0f;
+        v = fac;
+      }
+      ptex_coords[vert_index] = {face_ptex_offset, float2(u, v)};
+    }
+    return;
+  }
+  /* The first half of the edge is in the ptex face of the corner, the second half is in the ptex
+   * face of the next corner. */
+  const int num_vertices_per_ptex_edge = ((resolution >> 1) + 1);
+  const float inv_ptex_resolution_1 = 1.0f / float(num_vertices_per_ptex_edge - 1);
+  const int ptex_face_index = face_ptex_offset + corner;
+  const int next_corner = (corner + 1) % face.size();
+  const int next_ptex_face_index = face_ptex_offset + next_corner;
+  int subdiv_vert_index = 0;
+  int vert_delta = 1;
+  if (flip) {
+    subdiv_vert_index += num_subdiv_vertices_per_coarse_edge - 1;
+    vert_delta = -1;
+  }
+  for (int vert_index = 1; vert_index < num_vertices_per_ptex_edge;
+       vert_index++, subdiv_vert_index += vert_delta)
+  {
+    const float u = vert_index * inv_ptex_resolution_1;
+    ptex_coords[subdiv_vert_index] = {ptex_face_index, float2(u, 0.0f)};
+  }
+  for (int vert_index = 1; vert_index < num_vertices_per_ptex_edge - 1;
+       vert_index++, subdiv_vert_index += vert_delta)
+  {
+    const float v = 1.0f - vert_index * inv_ptex_resolution_1;
+    ptex_coords[subdiv_vert_index] = {next_ptex_face_index, float2(0.0f, v)};
+  }
+}
+
+/* The vertices inside of a face are too few for Blood to be faster. */
+
+static void fill_inner_verts_quad(const int resolution,
+                                  const int ptex_face,
+                                  MutableSpan<PtexCoord> ptex_coords)
+{
+  const float step = 1.0f / float(resolution - 1);
+  int i = 0;
+  for (int y = 1; y < resolution - 1; y++) {
+    const float v = y * step;
+    for (int x = 1; x < resolution - 1; x++, i++) {
+      ptex_coords[i] = {ptex_face, float2(x * step, v)};
+    }
+  }
+}
+
+static void fill_inner_verts_ngon(const int resolution,
+                                  const int size,
+                                  const int ptex_face,
+                                  MutableSpan<PtexCoord> ptex_coords)
+{
+  const int ptex_resolution = (resolution >> 1) + 1;
+  const float step = 1.0f / float(ptex_resolution - 1);
+  ptex_coords[0] = {ptex_face, float2(1.0f, 1.0f)};
+  int i = 1;
+  for (int corner = 0; corner < size; corner++) {
+    for (int y = 1; y < ptex_resolution - 1; y++) {
+      const float v = y * step;
+      for (int x = 1; x < ptex_resolution; x++, i++) {
+        ptex_coords[i] = {ptex_face + corner, float2(x * step, v)};
+      }
+    }
+  }
 }
 
 void fill_inner_vert_ptex_coords(const MeshLayout &layout,
@@ -108,22 +191,22 @@ void fill_inner_vert_ptex_coords(const MeshLayout &layout,
                                  const IndexRange base_faces,
                                  MutableSpan<PtexCoord> vert_ptex_coords)
 {
-  const Span<int> offsets = base_mesh.face_offsets();
+  const OffsetIndices<int> faces = base_mesh.faces();
   const OffsetIndices<int> inner_verts_by_face = layout.inner_verts_by_face();
   const IndexRange chunk_verts = inner_verts_by_face[base_faces];
   BLI_assert(vert_ptex_coords.size() == chunk_verts.size());
   threading::parallel_for(base_faces, layout.base_face_grain_size(), [&](const IndexRange range) {
-    MutableSpan<PtexCoord> coords = vert_ptex_coords.slice(
-        inner_verts_by_face[range].shift(-chunk_verts.start()));
-    bld_subdiv_mesh_layout_inner_coords(layout.resolution,
-                                        offsets.data(),
-                                        offsets.size(),
-                                        face_ptex_offset.data(),
-                                        face_ptex_offset.size(),
-                                        range.start(),
-                                        range.one_after_last(),
-                                        ptr(coords),
-                                        coords.size());
+    for (const int face : range) {
+      MutableSpan<PtexCoord> coords = vert_ptex_coords.slice(
+          inner_verts_by_face[face].shift(-chunk_verts.start()));
+      const int size = faces[face].size();
+      if (size == 4) {
+        fill_inner_verts_quad(layout.resolution, face_ptex_offset[face], coords);
+      }
+      else {
+        fill_inner_verts_ngon(layout.resolution, size, face_ptex_offset[face], coords);
+      }
+    }
   });
 }
 
