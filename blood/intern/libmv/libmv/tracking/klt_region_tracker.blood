@@ -1,0 +1,114 @@
+// Copyright (c) 2011 libmv authors.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to
+// deal in the Software without restriction, including without limitation the
+// rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+// sell copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+// FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+// IN THE SOFTWARE.
+
+// port-of: intern/libmv/libmv/tracking/klt_region_tracker.cc@df1ded6548924aa7a0849814b1d6ef3521919644
+// port-uses: intern/libmv/libmv/tracking/klt_region_tracker.h@07ed1b7155cf9d83f2e442c71c1492fa9e375f61
+
+// The tracker of Kanade, Lucas and Tomasi. The C++ side blurs the images.
+
+namespace blender.libmv_klt
+
+/// The fields of `KltRegionTracker`.
+@repr(C)
+@derive(Copy)
+pub struct KltSettings {
+    pub half_window_size: i32
+    pub max_iterations: i32
+    pub min_determinant: f64
+    pub min_update_squared_distance: f64
+}
+
+/// Sums over the window, see "Good Features to Track".
+@derive(Copy)
+priv struct Equation {
+    gxx: f32
+    gxy: f32
+    gyy: f32
+    ex: f32
+    ey: f32
+}
+
+priv fn equation_at(
+    image1: blender.libmv_sample.MvImage,
+    pixels1: [f32],
+    image2: blender.libmv_sample.MvImage,
+    pixels2: [f32],
+    from: [f64],
+    to: [f64],
+    half: i32
+) -> Equation {
+    let e = Equation { gxx: 0.0, gxy: 0.0, gyy: 0.0, ex: 0.0, ey: 0.0 }
+    for r in -half..=half {
+        let y1 = (from[1] + r.to_f64()).to_f32()
+        let y2 = (to[1] + r.to_f64()).to_f32()
+        for c in -half..=half {
+            let a = image1.place(y1, (from[0] + c.to_f64()).to_f32())
+            let b = image2.place(y2, (to[0] + c.to_f64()).to_f32())
+            let difference = a.read(pixels1, 0) - b.read(pixels2, 0)
+            let gx = b.read(pixels2, 1)
+            let gy = b.read(pixels2, 2)
+            e.gxx += gx * gx
+            e.gxy += gx * gy
+            e.gyy += gy * gy
+            e.ex += difference * gx
+            e.ey += difference * gy
+        }
+    }
+    e
+}
+
+// How tracking ended.
+const SUCCESS: i32 = 0
+const OUT_OF_IMAGE2: i32 = 1
+const SMALL_DETERMINANT: i32 = 2
+const TOO_MANY_ITERATIONS: i32 = 3
+
+/// Moves `to` to where the window around `from` went. The images have the blurred value and its gradient in X and Y.
+/// `to` changes even when tracking fails, since a bad place is better than none.
+@export("bld_libmv_klt_track")
+pub fn track(
+    settings: KltSettings,
+    image1: blender.libmv_sample.MvImage,
+    pixels1: [f32],
+    image2: blender.libmv_sample.MvImage,
+    pixels2: [f32],
+    from: [f64],
+    mut to: [f64]
+) -> i32 {
+    for _ in 0..settings.max_iterations {
+        if !image2.has_window(to[0], to[1], settings.half_window_size) {
+            return OUT_OF_IMAGE2
+        }
+        let e = equation_at(image1, pixels1, image2, pixels2, from, to, settings.half_window_size)
+        // Solve [gxx gxy; gxy gyy] * [dx; dy] = [ex; ey].
+        let determinant = e.gxx * e.gyy - e.gxy * e.gxy
+        let dx = (e.gyy * e.ex - e.gxy * e.ey) / determinant
+        let dy = (e.gxx * e.ey - e.gxy * e.ex) / determinant
+        to[0] += dx.to_f64()
+        to[1] += dy.to_f64()
+        if determinant.to_f64() < settings.min_determinant {
+            return SMALL_DETERMINANT
+        }
+        if (dx * dx + dy * dy).to_f64() < settings.min_update_squared_distance {
+            return SUCCESS
+        }
+    }
+    TOO_MANY_ITERATIONS
+}
