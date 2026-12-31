@@ -1,0 +1,76 @@
+// SPDX-FileCopyrightText: 2011 Tobias Pfaff, Nils Thuerey
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// port-of: extern/mantaflow/preprocessed/plugin/waves.cpp@53c56b8c506551990843f48c3fede60a0907311e
+
+// Waves on a height field, for the Mantaflow solver.
+//
+// waves.shim.cc calls each function here for a range of cells, from several threads.
+
+namespace blender.manta_waves
+
+/// The sum of the cells around a cell, minus 4 times the cell itself.
+@inline(always)
+fn bend(v: [f32], at: u64, row: u64) -> f64 {
+    -4.0 * v[at].to_f64() + v[at - 1].to_f64() + v[at + 1].to_f64() + v[at - row].to_f64() + v[at + row].to_f64()
+}
+
+@export("bld_waves_second_derivative")
+pub fn second_derivative(r: blender.manta.Range, v: [f32], mut result: [f32]) {
+    let s = r.size
+    let row = s.x.to_u64()
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let at = s.index(i, j, k)
+                result[at] = bend(v, at, row).to_f32()
+            }
+        }
+    }
+}
+
+/// Adds all heights to `start`.
+@export("bld_waves_sum")
+pub fn sum(r: blender.manta.Range, height: [f32], start: f64) -> f64 {
+    let s = r.size
+    let result = start
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                result += height[s.index(i, j, k)].to_f64()
+            }
+        }
+    }
+    result
+}
+
+/// Builds the right side of the wave equation from the last two states.
+@export("bld_waves_make_rhs")
+pub fn make_rhs(r: blender.manta.Range, mut rhs: [f32], now: [f32], before: [f32], factor: f32, crank_nicolson: bool) {
+    let s = r.size
+    let row = s.x.to_u64()
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let at = s.index(i, j, k)
+                let x = (2.0 * now[at].to_f64() - before[at].to_f64()).to_f32()
+                if crank_nicolson {
+                    x = (x.to_f64() + factor.to_f64() * bend(now, at, row)).to_f32()
+                }
+                rhs[at] = x
+            }
+        }
+    }
+}
+
+/// Turns the matrix of the pressure equation into the one for waves.
+@export("bld_waves_scale_matrix")
+pub fn scale_matrix(mut diagonal: [f32], mut next_x: [f32], mut next_y: [f32], mut next_z: [f32], factor: f32) {
+    for at in 0..diagonal.len() {
+        next_x[at] = next_x[at] * factor
+        next_y[at] = next_y[at] * factor
+        next_z[at] = next_z[at] * factor
+        diagonal[at] = diagonal[at] * factor + 1.0
+    }
+}
