@@ -1,0 +1,504 @@
+// SPDX-FileCopyrightText: 2003-2006 Erwin Coumans, http://continuousphysics.com/Bullet/
+//
+// SPDX-License-Identifier: Zlib
+
+// port-of: extern/bullet2/src/BulletCollision/BroadphaseCollision/btQuantizedBvh.cpp@19f1737b73cc3aef847a991c767610a69f9e9bd6
+// port-uses: extern/bullet2/src/BulletCollision/BroadphaseCollision/btQuantizedBvh.h@1c47b9ccf29635118dfe4cca43ad907ca725e2df
+// port-uses: extern/bullet2/src/LinearMath/btAabbUtil2.h@eea49dd33f9c13bab151da8ee65cb12dad845753
+// port-uses: extern/bullet2/src/LinearMath/btVector3.h@d65ed9808d13f5526bececff8e552c2fc577aae8
+// port-uses: extern/bullet2/src/LinearMath/btScalar.h@86d94e897493892c4fcba711cae482833a6d8df9
+
+/// A tree of boxes around the triangles of a mesh, to find the ones near something.
+///
+/// The nodes are in the order of a walk through the tree. A node that is not touched says how many to
+/// skip. The boxes are rounded outwards to 16 bits, with the box of everything as the range.
+namespace blender.quantized_bvh
+
+/// How the 16 bit numbers get back to positions.
+@repr(C)
+@derive(Copy)
+pub struct Bounds {
+    min: [f64; 3]
+    max: [f64; 3]
+    scale: [f64; 3]
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Box {
+    min: [f64; 3]
+    max: [f64; 3]
+}
+
+/// `btQuantizedBvhNode`.
+@repr(C)
+@derive(Copy)
+pub struct Node {
+    min: [u16; 3]
+    max: [u16; 3]
+    /// For a leaf, its part and triangle. Else, minus the number of nodes to skip.
+    index: i32
+}
+
+/// The start of `btBvhSubtreeInfo`: a part of the tree with at most 2048 bytes.
+@repr(C)
+@derive(Copy)
+pub struct Subtree {
+    min: [u16; 3]
+    max: [u16; 3]
+    root: i32
+    size: i32
+}
+
+/// `btOptimizedBvhNode`, for a tree with boxes that are not rounded.
+@repr(C)
+@derive(Copy)
+pub struct WideNode {
+    min: [f64; 4]
+    max: [f64; 4]
+    /// How many nodes to skip, or -1 for a leaf.
+    escape: i32
+    part: i32
+    triangle: i32
+    _padding: [u8; 20]
+}
+
+/// The nodes in 2048 bytes.
+const SUBTREE_NODES: u64 = 128
+const LARGE: f64 = 1e30
+const EPSILON: f64 = 2.2204460492503131e-016
+
+// ---------------------------------------------------------------------------
+// Rounding.
+
+/// A C++ cast to `unsigned short` on x86.
+@inline
+priv fn to_short(v: f64) -> u16 { if v > -2147483649.0 && v < 2147483648.0 { v.to_i32().to_u16() } else { 0 } }
+
+@inline
+priv fn scaled(b: Bounds, p: [f64; 3], k: u64) -> f64 { (p[k] - b.min[k]) * b.scale[k] }
+
+/// Rounds down. The lowest bit is always 0 here and 1 for the other one, so that boxes which touch
+/// overlap.
+@inline
+priv fn round_down(b: Bounds, p: [f64; 3]) -> [u16; 3] {
+    [to_short(scaled(b, p, 0)) & 0xfffe, to_short(scaled(b, p, 1)) & 0xfffe, to_short(scaled(b, p, 2)) & 0xfffe]
+}
+
+@inline
+priv fn round_up(b: Bounds, p: [f64; 3]) -> [u16; 3] {
+    [to_short(scaled(b, p, 0) + 1.0) | 1, to_short(scaled(b, p, 1) + 1.0) | 1, to_short(scaled(b, p, 2) + 1.0) | 1]
+}
+
+@inline
+priv fn position(b: Bounds, v: [u16; 3]) -> [f64; 3] {
+    [v[0].to_f64() / b.scale[0] + b.min[0], v[1].to_f64() / b.scale[1] + b.min[1], v[2].to_f64() / b.scale[2] + b.min[2]]
+}
+
+/// Moves a position into the bounds.
+@inline
+priv fn clamped(b: Bounds, p: [f64; 3]) -> [f64; 3] {
+    let r = p
+    for k in 0..3 {
+        if r[k] < b.min[k] {
+            r[k] = b.min[k]
+        }
+        if b.max[k] < r[k] {
+            r[k] = b.max[k]
+        }
+    }
+    r
+}
+
+priv fn set_scale(mut b: Bounds) {
+    for k in 0..3 {
+        b.scale[k] = 65533.0 / (b.max[k] - b.min[k])
+    }
+}
+
+/// Prepares the rounding for boxes that are all in `all`.
+@export("bld_btQuantizedBvh_bounds")
+pub fn bounds(all: Box, margin: f64) -> Bounds {
+    let min = all.min
+    let max = all.max
+    let b = Bounds { min: [min[0] - margin, min[1] - margin, min[2] - margin], max: [max[0] + margin, max[1] + margin, max[2] + margin], scale: [0.0; 3] }
+    set_scale(mut b)
+    let low = position(b, round_down(b, b.min))
+    for k in 0..3 {
+        if low[k] - margin < b.min[k] {
+            b.min[k] = low[k] - margin
+        }
+    }
+    set_scale(mut b)
+    let high = position(b, round_up(b, b.max))
+    for k in 0..3 {
+        if b.max[k] < high[k] + margin {
+            b.max[k] = high[k] + margin
+        }
+    }
+    set_scale(mut b)
+    b
+}
+
+// ---------------------------------------------------------------------------
+// Building.
+
+/// A leaf that is not in the tree yet. The box is what gets into the nodes above it: the one of the
+/// leaf, after going to positions and back.
+@derive(Copy)
+priv struct Leaf {
+    center: [f64; 3]
+    min: [u16; 3]
+    max: [u16; 3]
+    index: u32
+}
+
+priv fn max_axis(v: [f64; 3]) -> u64 { if v[0] < v[1] { if v[1] < v[2] { 2 } else { 1 } } else if v[0] < v[2] { 2 } else { 0 } }
+
+/// Sorts the leaves in two halves, along the axis where they are spread the most. Returns the start of
+/// the second one.
+priv fn split(mut leaves: [Leaf]) -> u64 {
+    let count = leaves.len()
+    let mean: [f64; 3] = [0.0; 3]
+    for l in leaves {
+        mean[0] += l.center[0]
+        mean[1] += l.center[1]
+        mean[2] += l.center[2]
+    }
+    let inv = 1.0 / count.to_f64()
+    for k in 0..3 {
+        mean[k] = mean[k] * inv
+    }
+    let variance: [f64; 3] = [0.0; 3]
+    for l in leaves {
+        let x = l.center[0] - mean[0]
+        let y = l.center[1] - mean[1]
+        let z = l.center[2] - mean[2]
+        variance[0] += x * x
+        variance[1] += y * y
+        variance[2] += z * z
+    }
+    let inv_variance = 1.0 / (count.to_f64() - 1.0)
+    for k in 0..3 {
+        variance[k] = variance[k] * inv_variance
+    }
+    let axis = max_axis(variance)
+    let middle = mean[axis]
+    let end: u64 = 0
+    for i in 0..count {
+        let l = leaves[i]
+        if l.center[axis] > middle {
+            leaves[i] = leaves[end]
+            leaves[end] = l
+            end += 1
+        }
+    }
+    // Unbalanced trees could be too deep.
+    let third = count / 3
+    if end <= third || end + 1 + third >= count { count / 2 } else { end }
+}
+
+priv struct Builder {
+    /// What nodes start with: nothing, as the lowest box that is above the highest one.
+    empty_min: [u16; 3]
+    empty_max: [u16; 3]
+    /// How many nodes there are before the first one.
+    first: u64
+    subtrees_num: u64
+}
+
+@inline
+priv fn node_count(n: Node) -> i32 { if n.index >= 0 { 1 } else { -n.index } }
+
+priv fn add_subtree(mut b: Builder, nodes: [Node], root: u64, mut subtrees: [Subtree]) {
+    let n = nodes[root]
+    if node_count(n).to_u64() <= SUBTREE_NODES {
+        subtrees[b.subtrees_num] = Subtree { min: n.min, max: n.max, root: (b.first + root).to_i32(), size: node_count(n) }
+        b.subtrees_num += 1
+    }
+}
+
+/// Adds the tree of the leaves at `start`. `source` has the leaves in their old order.
+priv fn build(mut b: Builder, mut leaves: [Leaf], source: [Node], start: u64, mut nodes: [Node], mut subtrees: [Subtree]) {
+    let count = leaves.len()
+    if count == 1 {
+        nodes[start] = source[leaves[0].index.to_u64()]
+        return
+    }
+    let middle = split(mut leaves)
+    let min = b.empty_min
+    let max = b.empty_max
+    for l in leaves {
+        for k in 0..3 {
+            min[k] = std.num.min(min[k], l.min[k])
+            max[k] = std.num.max(max[k], l.max[k])
+        }
+    }
+    let size = 2 * count - 1
+    nodes[start] = Node { min, max, index: -size.to_i32() }
+    let left = start + 1
+    let right = left + 2 * middle - 1
+    build(mut b, mut leaves[..middle], source, left, mut nodes, mut subtrees)
+    build(mut b, mut leaves[middle..], source, right, mut nodes, mut subtrees)
+    if size > SUBTREE_NODES {
+        add_subtree(mut b, nodes, left, mut subtrees)
+        add_subtree(mut b, nodes, right, mut subtrees)
+    }
+}
+
+/// Makes the tree. `nodes` gets one less than twice as many as there are leaves, and `subtrees` the
+/// largest parts of it with at most 128 nodes, when there are more. That can be as many as there are
+/// leaves. `first` is how many nodes there are before these. Returns the number of subtrees.
+@export("bld_btQuantizedBvh_build")
+pub fn build_tree(b: Bounds, source: [Node], first: u64, mut nodes: [Node], mut subtrees: [Subtree]) -> u64 {
+    let leaves: Vec<Leaf> = Vec.with_capacity(source.len())
+    for i in 0..source.len() {
+        let min = position(b, source[i].min)
+        let max = position(b, source[i].max)
+        leaves.push(Leaf {
+            center: [(max[0] + min[0]) * 0.5, (max[1] + min[1]) * 0.5, (max[2] + min[2]) * 0.5]
+            min: round_down(b, min)
+            max: round_up(b, max)
+            index: i.to_u32()
+        })
+    }
+    let builder = Builder { empty_min: round_down(b, b.max), empty_max: round_up(b, b.min), first, subtrees_num: 0 }
+    build(mut builder, mut leaves[..], source, 0, mut nodes, mut subtrees)
+    builder.subtrees_num
+}
+
+priv fn build_wide(b: Bounds, mut leaves: [Leaf], source: [WideNode], start: u64, mut nodes: [WideNode]) {
+    let count = leaves.len()
+    if count == 1 {
+        nodes[start] = source[leaves[0].index.to_u64()]
+        return
+    }
+    let middle = split(mut leaves)
+    let n = nodes[start]
+    n.min = [b.max[0], b.max[1], b.max[2], 0.0]
+    n.max = [b.min[0], b.min[1], b.min[2], 0.0]
+    for l in leaves {
+        let s = source[l.index.to_u64()]
+        for k in 0..3 {
+            if s.min[k] < n.min[k] {
+                n.min[k] = s.min[k]
+            }
+            if n.max[k] < s.max[k] {
+                n.max[k] = s.max[k]
+            }
+        }
+    }
+    n.escape = (2 * count - 1).to_i32()
+    nodes[start] = n
+    build_wide(b, mut leaves[..middle], source, start + 1, mut nodes)
+    build_wide(b, mut leaves[middle..], source, start + 2 * middle, mut nodes)
+}
+
+/// Like `build_tree`, for boxes that are not rounded.
+@export("bld_btQuantizedBvh_build_wide")
+pub fn build_wide_tree(b: Bounds, source: [WideNode], mut nodes: [WideNode]) {
+    let leaves: Vec<Leaf> = Vec.with_capacity(source.len())
+    for i in 0..source.len() {
+        let s = source[i]
+        leaves.push(Leaf {
+            center: [(s.max[0] + s.min[0]) * 0.5, (s.max[1] + s.min[1]) * 0.5, (s.max[2] + s.min[2]) * 0.5]
+            min: [0; 3]
+            max: [0; 3]
+            index: i.to_u32()
+        })
+    }
+    build_wide(b, mut leaves[..], source, 0, mut nodes)
+}
+
+// ---------------------------------------------------------------------------
+// Finding leaves. They go in `hits`, until that is full. `cursor` is the node where it goes on.
+
+@inline
+priv fn overlaps(min: [u16; 3], max: [u16; 3], n: Node) -> bool {
+    let x = (n.max[0].to_i32() - min[0].to_i32()) | (max[0].to_i32() - n.min[0].to_i32())
+    let y = (n.max[1].to_i32() - min[1].to_i32()) | (max[1].to_i32() - n.min[1].to_i32())
+    let z = (n.max[2].to_i32() - min[2].to_i32()) | (max[2].to_i32() - n.min[2].to_i32())
+    // None is negative.
+    (x | y | z) >= 0
+}
+
+/// Finds the leaves whose box touches the rounded box from `min` to `max`. `hits` gets their `index`.
+/// Returns how many.
+@export("bld_btQuantizedBvh_find")
+pub fn find(nodes: [Node], min: [u16], max: [u16], mut cursor: u64, mut hits: [i32]) -> u64 {
+    let box_min: [u16; 3] = [min[0], min[1], min[2]]
+    let box_max: [u16; 3] = [max[0], max[1], max[2]]
+    let count: u64 = 0
+    let i = cursor
+    while i < nodes.len() && count < hits.len() {
+        let n = nodes[i]
+        let is_hit = overlaps(box_min, box_max, n)
+        if n.index >= 0 {
+            hits[count] = n.index
+            count += if is_hit { 1 } else { 0 }
+            i += 1
+        } else {
+            i += if is_hit { 1 } else { (-n.index).to_u64() }
+        }
+    }
+    cursor = i
+    count
+}
+
+@inline
+priv fn overlaps_wide(min: [f64; 3], max: [f64; 3], n: WideNode) -> bool {
+    !(min[0] > n.max[0] || max[0] < n.min[0] || min[2] > n.max[2] || max[2] < n.min[2] || min[1] > n.max[1] || max[1] < n.min[1])
+}
+
+/// Like `find`. `hits` gets the numbers of the nodes.
+@export("bld_btQuantizedBvh_find_wide")
+pub fn find_wide(nodes: [WideNode], box: Box, mut cursor: u64, mut hits: [i32]) -> u64 {
+    let count: u64 = 0
+    let i = cursor
+    while i < nodes.len() && count < hits.len() {
+        let n = nodes[i]
+        let is_hit = overlaps_wide(box.min, box.max, n)
+        if n.escape == -1 && is_hit {
+            hits[count] = i.to_i32()
+            count += 1
+        }
+        i += if is_hit || n.escape == -1 { 1 } else { n.escape.to_u64() }
+    }
+    cursor = i
+    count
+}
+
+/// A box that moves along a line. It is around the line, from `box_min` to `box_max`.
+@repr(C)
+@derive(Copy)
+pub struct Ray {
+    from: [f64; 3]
+    to: [f64; 3]
+    box_min: [f64; 3]
+    box_max: [f64; 3]
+}
+
+/// What the tests need.
+@derive(Copy)
+priv struct RayTest {
+    from: [f64; 3]
+    inverse: [f64; 3]
+    is_down: [bool; 3]
+    length: f64
+    box_min: [f64; 3]
+    box_max: [f64; 3]
+    /// The box around all of it.
+    min: [f64; 3]
+    max: [f64; 3]
+}
+
+priv fn prepare(r: Ray) -> RayTest {
+    let line: [f64; 3] = [r.to[0] - r.from[0], r.to[1] - r.from[1], r.to[2] - r.from[2]]
+    let dir: [f64; 3] = [1.0, 0.0, 0.0]
+    let squared = line[0] * line[0] + line[1] * line[1] + line[2] * line[2]
+    if squared >= EPSILON * EPSILON {
+        let inv = 1.0 / squared.sqrt()
+        dir = [line[0] * inv, line[1] * inv, line[2] * inv]
+    }
+    let t = RayTest {
+        from: r.from
+        inverse: [0.0; 3]
+        is_down: [false; 3]
+        length: dir[0] * line[0] + dir[1] * line[1] + dir[2] * line[2]
+        box_min: r.box_min
+        box_max: r.box_max
+        min: r.from
+        max: r.from
+    }
+    for k in 0..3 {
+        t.inverse[k] = if dir[k] == 0.0 { LARGE } else { 1.0 / dir[k] }
+        t.is_down[k] = t.inverse[k] < 0.0
+        if r.to[k] < t.min[k] {
+            t.min[k] = r.to[k]
+        }
+        if t.max[k] < r.to[k] {
+            t.max[k] = r.to[k]
+        }
+        t.min[k] = t.min[k] + r.box_min[k]
+        t.max[k] = t.max[k] + r.box_max[k]
+    }
+    t
+}
+
+/// When the box starts and stops touching the space between `min` and `max` along one axis.
+@inline
+priv fn touches(t: RayTest, min: f64, max: f64, k: u64) -> (f64, f64) {
+    let low = min - t.box_max[k]
+    let high = max - t.box_min[k]
+    if t.is_down[k] {
+        ((high - t.from[k]) * t.inverse[k], (low - t.from[k]) * t.inverse[k])
+    } else {
+        ((low - t.from[k]) * t.inverse[k], (high - t.from[k]) * t.inverse[k])
+    }
+}
+
+/// Whether the box goes through another one on its way.
+priv fn hits_box(t: RayTest, min: [f64; 3], max: [f64; 3]) -> bool {
+    let (first, last) = touches(t, min[0], max[0], 0)
+    let (y0, y1) = touches(t, min[1], max[1], 1)
+    if first > y1 || y0 > last {
+        return false
+    }
+    if y0 > first {
+        first = y0
+    }
+    if y1 < last {
+        last = y1
+    }
+    let (z0, z1) = touches(t, min[2], max[2], 2)
+    if first > z1 || z0 > last {
+        return false
+    }
+    if z0 > first {
+        first = z0
+    }
+    if z1 < last {
+        last = z1
+    }
+    first < t.length && last > 0.0
+}
+
+/// Like `find`, for the leaves that a moving box goes through.
+@export("bld_btQuantizedBvh_find_ray")
+pub fn find_ray(b: Bounds, nodes: [Node], ray: Ray, mut cursor: u64, mut hits: [i32]) -> u64 {
+    let t = prepare(ray)
+    let min = round_down(b, clamped(b, t.min))
+    let max = round_up(b, clamped(b, t.max))
+    let count: u64 = 0
+    let i = cursor
+    while i < nodes.len() && count < hits.len() {
+        let n = nodes[i]
+        let is_hit = overlaps(min, max, n) && hits_box(t, position(b, n.min), position(b, n.max))
+        if n.index >= 0 && is_hit {
+            hits[count] = n.index
+            count += 1
+        }
+        i += if is_hit || n.index >= 0 { 1 } else { (-n.index).to_u64() }
+    }
+    cursor = i
+    count
+}
+
+/// Like `find_ray`. `hits` gets the numbers of the nodes.
+@export("bld_btQuantizedBvh_find_ray_wide")
+pub fn find_ray_wide(nodes: [WideNode], ray: Ray, mut cursor: u64, mut hits: [i32]) -> u64 {
+    let t = prepare(ray)
+    let count: u64 = 0
+    let i = cursor
+    while i < nodes.len() && count < hits.len() {
+        let n = nodes[i]
+        let is_hit = overlaps_wide(t.min, t.max, n) && hits_box(t, [n.min[0], n.min[1], n.min[2]], [n.max[0], n.max[1], n.max[2]])
+        if n.escape == -1 && is_hit {
+            hits[count] = i.to_i32()
+            count += 1
+        }
+        i += if is_hit || n.escape == -1 { 1 } else { n.escape.to_u64() }
+    }
+    cursor = i
+    count
+}

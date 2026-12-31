@@ -1,0 +1,86 @@
+// SPDX-FileCopyrightText: 1999, 2002 Aladdin Enterprises
+// SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+//
+// SPDX-License-Identifier: Zlib
+
+// port-of: intern/cycles/util/md5.cpp@12b4dd3ff6c6aeaa0a0c0e657e031067b2bf4ceb
+// port-uses: intern/cycles/util/md5.h@7135a7c23d09820068be78c2d80f2b3f759520c1
+
+/// MD5 hash of data that comes in pieces.
+namespace cycles.md5
+
+/// The members of `MD5Hash`.
+@repr(C)
+@derive(Copy)
+pub struct State {
+    /// Message length in bits, lowest word first.
+    count: [u32; 2]
+    /// Digest buffer.
+    abcd: [u32; 4]
+    /// Accumulate block.
+    buf: [u8; 64]
+}
+
+/// Adds whole blocks.
+fn State.process(mut s: State, data: [u8]) {
+    let ctx = blender.hash_md5.Ctx { a: s.abcd[0], b: s.abcd[1], c: s.abcd[2], d: s.abcd[3] }
+    ctx = blender.hash_md5.process(ctx, data)
+    s.abcd = [ctx.a, ctx.b, ctx.c, ctx.d]
+}
+
+fn State.append(mut s: State, data: [u8]) {
+    let offset = ((s.count[0] >> 3) & 63).to_u64()
+
+    // Update the message length.
+    let bits = ((s.count[1].to_u64() << 32) | s.count[0].to_u64()).wrapping_add(data.len() * 8)
+    s.count = [(bits & 0xffffffff).to_u32(), (bits >> 32).to_u32()]
+
+    // Process an initial partial block.
+    let at: u64 = 0
+    if offset != 0 {
+        let copy = if offset + data.len() > 64 { 64 - offset } else { data.len() }
+        for i in 0..copy {
+            s.buf[offset + i] = data[i]
+        }
+        if offset + copy < 64 {
+            return
+        }
+        at = copy
+        let block = s.buf
+        s.process(block)
+    }
+
+    // Process full blocks, and keep a final partial block.
+    let whole = (data.len() - at) & ~63
+    s.process(data[at..at + whole])
+    let rest = data[at + whole..]
+    for i in 0..rest.len() {
+        s.buf[i] = rest[i]
+    }
+}
+
+@export("bld_md5_append")
+pub fn export_append(mut s: State, data: [u8]) {
+    s.append(data)
+}
+
+/// Writes 32 hexadecimal digits. This changes the state, like in C++.
+@export("bld_md5_hex")
+pub fn export_hex(mut s: State, mut hex: [u8]) {
+    // Pad to 56 bytes mod 64, then append the length from before the padding.
+    let pad: [u8; 64] = [0; 64]
+    pad[0] = 0x80
+    let length: [u8; 8] = [0; 8]
+    std.bytes.store_u32_le_slice(mut length, 0, s.count[0])
+    std.bytes.store_u32_le_slice(mut length, 4, s.count[1])
+    let used = ((s.count[0] >> 3) & 63).to_u64()
+    s.append(pad[0..((119 - used) & 63) + 1])
+    s.append(length)
+
+    let digits: [u8; 16] = b"0123456789ABCDEF"
+    for i in 0..16 {
+        let c = (s.abcd[i / 4] >> ((i & 3) * 8).to_u32()) & 255
+        hex[i * 2] = digits[(c >> 4).to_u64()]
+        hex[i * 2 + 1] = digits[(c & 15).to_u64()]
+    }
+}

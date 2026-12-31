@@ -1,0 +1,118 @@
+// SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// port-uses: intern/cycles/util/boundbox.h@c3f35ed2f49ef2b67a24c1f3caa16e12f55a7922
+// port-uses: intern/cycles/util/math_float3.h@2bd25a95cbd83377b9f7b64a437cba41433369c0
+// port-uses: intern/cycles/bvh/params.h@5b7fadfa6008f6ca74e636d274aeaded6d43289e
+
+/// Bounding boxes for the BVH builder.
+///
+/// Cycles builds its C++ with fast math, so the compiler picks the order of scalar math. This has the
+/// order that MSVC picks, for the same rounding.
+namespace cycles.boundbox
+
+pub const MAX: f32 = 3.4028234663852886e38
+
+/// `float3` in C++, where the fourth lane is not used, or holds an integer.
+@repr(C)
+@derive(Copy)
+pub struct V4 {
+    x: f32
+    y: f32
+    z: f32
+    w: f32
+}
+
+@inline(always)
+pub fn V4.load(v: V4) -> simd<f32, 4> { std.simd.f32x4.from_array([v.x, v.y, v.z, v.w]) }
+
+@inline(always)
+pub fn v4(v: simd<f32, 4>) -> V4 {
+    V4 { x: std.simd.f32x4.lane(v, 0), y: std.simd.f32x4.lane(v, 1), z: std.simd.f32x4.lane(v, 2), w: std.simd.f32x4.lane(v, 3) }
+}
+
+/// `BoundBox`, as it is in memory.
+@repr(C)
+@derive(Copy)
+pub struct Stored {
+    min: V4
+    max: V4
+}
+
+@derive(Copy)
+pub struct Box {
+    min: simd<f32, 4>
+    max: simd<f32, 4>
+}
+
+@inline(always)
+pub fn Stored.load(b: Stored) -> Box { Box { min: b.min.load(), max: b.max.load() } }
+
+@inline(always)
+pub fn Box.store(b: Box) -> Stored { Stored { min: v4(b.min), max: v4(b.max) } }
+
+@inline(always)
+pub fn empty() -> Box { Box { min: std.simd.f32x4.splat(MAX), max: std.simd.f32x4.splat(-MAX) } }
+
+/// The new box goes first, so that `nan` has no influence.
+@inline(always)
+pub fn Box.grow(b: Box, other: Box) -> Box {
+    Box { min: std.simd.f32x4.min(other.min, b.min), max: std.simd.f32x4.max(other.max, b.max) }
+}
+
+@inline(always)
+pub fn Box.grow_point(b: Box, p: simd<f32, 4>) -> Box {
+    Box { min: std.simd.f32x4.min(p, b.min), max: std.simd.f32x4.max(p, b.max) }
+}
+
+@inline(always)
+pub fn Box.merge(a: Box, b: Box) -> Box {
+    Box { min: std.simd.f32x4.min(a.min, b.min), max: std.simd.f32x4.max(a.max, b.max) }
+}
+
+@inline(always)
+pub fn Box.intersect(a: Box, b: Box) -> Box {
+    Box { min: std.simd.f32x4.max(a.min, b.min), max: std.simd.f32x4.min(a.max, b.max) }
+}
+
+/// Twice the center.
+@inline(always)
+pub fn Box.center2(b: Box) -> simd<f32, 4> { std.simd.f32x4.add(b.min, b.max) }
+
+@inline(always)
+pub fn Box.size(b: Box) -> simd<f32, 4> { std.simd.f32x4.sub(b.max, b.min) }
+
+/// Written as `x * z + y * z + x * y` in C++.
+@inline(always)
+pub fn Box.half_area(b: Box) -> f32 {
+    let d = b.size()
+    let x = std.simd.f32x4.lane(d, 0)
+    let y = std.simd.f32x4.lane(d, 1)
+    let z = std.simd.f32x4.lane(d, 2)
+    (x + y) * z + x * y
+}
+
+/// Zero when the box is empty. The sum is made of two equal halves.
+@inline(always)
+pub fn Box.safe_area(b: Box) -> f32 {
+    let min = std.simd.f32x4.to_array(b.min)
+    let max = std.simd.f32x4.to_array(b.max)
+    if min[0] > max[0] || min[1] > max[1] || min[2] > max[2] {
+        return 0.0
+    }
+    let half = b.half_area()
+    half + half
+}
+
+/// `BVHReference`: a box around a primitive.
+@repr(C)
+@derive(Copy)
+pub struct Reference {
+    /// The index of the primitive is in the last lane of `min`, that of the object in `max`.
+    bounds: Stored
+    kind: u32
+    time_from: f32
+    time_to: f32
+    padding: u32
+}

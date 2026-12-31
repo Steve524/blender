@@ -1,0 +1,570 @@
+// SPDX-FileCopyrightText: 2009-2010 NVIDIA Corporation
+// SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+// Adapted code from NVIDIA Corporation.
+
+// port-of: intern/cycles/bvh/split.cpp@b351757f68fdfd4e1dfb7213f22adeebd39aac59
+// port-uses: intern/cycles/bvh/split.h@9c4ef3899d24481e6b20fe030db5af43f4e1d527
+// port-uses: intern/cycles/bvh/params.h@5b7fadfa6008f6ca74e636d274aeaded6d43289e
+// port-uses: intern/cycles/util/math_base.h@c6df7489bf74aba05ce05360b39ec74ae539ebd8
+
+/// Finds where to split a node of a BVH, either between primitives or through them.
+namespace cycles.bvh_split
+
+const BINS: u64 = 32
+
+const TRIANGLE: i32 = 1
+const CURVE: i32 = 2
+const POINT: i32 = 3
+
+/// Best split between primitives.
+@repr(C)
+@derive(Copy)
+pub struct ObjectSplit {
+    sah: f32
+    dim: i32
+    num_left: i32
+    left: cycles.boundbox.Stored
+    right: cycles.boundbox.Stored
+}
+
+/// Best split through primitives.
+@repr(C)
+@derive(Copy)
+pub struct SpatialSplit {
+    sah: f32
+    dim: i32
+    pos: f32
+}
+
+/// The costs used by both.
+@repr(C)
+@derive(Copy)
+pub struct Cost {
+    node_sah: f32
+    primitive: f32
+}
+
+@inline(always)
+fn Cost.of(c: Cost, primitives: i32) -> f32 { primitives.to_f32() * c.primitive }
+
+/// The primitive of a reference, filled in by C++. For an object, it has the bounds of both sides.
+@repr(C)
+@derive(Copy)
+pub struct Shape {
+    kind: i32
+    radius: f32
+    points: [cycles.boundbox.V4; 3]
+    left: cycles.boundbox.Stored
+    right: cycles.boundbox.Stored
+}
+
+pub extern service SplitCallbacks {
+    /// Fills in the shape for a reference. When `dim` is not negative, the object is split there.
+    @indirect fn shape(fp: u64, context: u64, ref: u64, dim: i32, pos: f32);
+}
+
+/// How to get shapes.
+@repr(C)
+@derive(Copy)
+pub struct Shapes {
+    fp: u64
+    context: u64
+    /// Where the callback writes.
+    shape: u64
+}
+
+@inline(always)
+fn Shapes.get(s: Shapes, ref: u64, dim: i32, pos: f32) -> Shape needs { SplitCallbacks, std.Unsafe } {
+    SplitCallbacks.shape(s.fp, s.context, ref, dim, pos)
+    std.ffi.Ptr.from_raw<Shape>(s.shape).read()
+}
+
+/// Two sides of a plane.
+@derive(Copy)
+struct Sides {
+    left: cycles.boundbox.Box
+    right: cycles.boundbox.Box
+}
+
+@inline(always)
+fn no_sides() -> Sides { Sides { left: cycles.boundbox.empty(), right: cycles.boundbox.empty() } }
+
+@inline(always)
+fn at(v: simd<f32, 4>, dim: u64) -> f32 { std.simd.f32x4.to_array(v)[dim] }
+
+/// Insert a vertex to the boxes it belongs to.
+@inline(always)
+fn Sides.add(s: Sides, v: simd<f32, 4>, p: f32, pos: f32) -> Sides {
+    let r = s
+    if p <= pos {
+        r.left = r.left.grow_point(v)
+    }
+    if p >= pos {
+        r.right = r.right.grow_point(v)
+    }
+    r
+}
+
+/// When the edge intersects the plane, insert the intersection to both boxes.
+@inline(always)
+fn Sides.add_edge(s: Sides, v0: simd<f32, 4>, v1: simd<f32, 4>, p0: f32, p1: f32, pos: f32) -> Sides {
+    if (p0 < pos && p1 > pos) || (p0 > pos && p1 < pos) {
+        let t = (pos - p0) / (p1 - p0)
+        t = if t > 0.0 { t } else { 0.0 }
+        t = if t < 1.0 { t } else { 1.0 }
+        let v = std.simd.f32x4.add(v0, std.simd.f32x4.mul(std.simd.f32x4.splat(t), std.simd.f32x4.sub(v1, v0)))
+        return Sides { left: s.left.grow_point(v), right: s.right.grow_point(v) }
+    }
+    s
+}
+
+@inline(always)
+fn Sides.add_triangle(s: Sides, points: [simd<f32, 4>; 3], dim: u64, pos: f32) -> Sides {
+    let r = s
+    let v1 = points[2]
+    let p1 = at(v1, dim)
+    for i in 0..3 {
+        let v0 = v1
+        let p0 = p1
+        v1 = points[i]
+        p1 = at(v1, dim)
+        r = r.add(v0, p0, pos).add_edge(v0, v1, p0, p1, pos)
+    }
+    r
+}
+
+/// NOTE: Currently ignores curve width and needs to be fixed.
+@inline(always)
+fn Sides.add_curve(s: Sides, v0: simd<f32, 4>, v1: simd<f32, 4>, dim: u64, pos: f32) -> Sides {
+    let p0 = at(v0, dim)
+    let p1 = at(v1, dim)
+    s.add(v0, p0, pos).add(v1, p1, pos).add_edge(v0, v1, p0, p1, pos)
+}
+
+/// No real splitting support for points, assume they are small enough for it not to matter.
+@inline(always)
+fn Sides.add_point(s: Sides, v: simd<f32, 4>, radius: f32, dim: u64, pos: f32) -> Sides {
+    let r = s
+    let border = std.simd.f32x4.splat(radius)
+    let sphere = cycles.boundbox.Box { min: std.simd.f32x4.sub(v, border), max: std.simd.f32x4.add(v, border) }
+    let p = at(v, dim)
+    if p - radius <= pos {
+        r.left = r.left.grow(sphere)
+    }
+    if p + radius >= pos {
+        r.right = r.right.grow(sphere)
+    }
+    r
+}
+
+/// `a`, but `b` in the lane of the dimension.
+@inline(always)
+fn with(a: simd<f32, 4>, dim: u64, b: f32) -> simd<f32, 4> {
+    let lane = std.simd.i32x4.from_array([0, 1, 2, 3]) == std.simd.i32x4.splat(dim.to_i32())
+    std.simd.f32x4.select(lane, std.simd.f32x4.splat(b), a)
+}
+
+/// Splits the part of a primitive that is in `bounds`.
+@inline(always)
+fn split_reference(shape: Shape, shapes: Shapes, ref: u64, bounds: cycles.boundbox.Box, dim: u64, pos: f32) -> Sides needs { SplitCallbacks, std.Unsafe } {
+    let s = no_sides()
+    if shape.kind == TRIANGLE {
+        s = s.add_triangle([shape.points[0].load(), shape.points[1].load(), shape.points[2].load()], dim, pos)
+    } else if shape.kind == CURVE {
+        s = s.add_curve(shape.points[0].load(), shape.points[1].load(), dim, pos)
+    } else if shape.kind == POINT {
+        s = s.add_point(shape.points[0].load(), shape.radius, dim, pos)
+    } else {
+        let object = shapes.get(ref, dim.to_i32(), pos)
+        s = Sides { left: object.left.load(), right: object.right.load() }
+    }
+    s.left.max = with(s.left.max, dim, pos)
+    s.right.min = with(s.right.min, dim, pos)
+    Sides { left: s.left.intersect(bounds), right: s.right.intersect(bounds) }
+}
+
+/// Finds the best split in one dimension, for references that are sorted in it.
+fn sweep(
+    refs: [cycles.boundbox.Reference],
+    aligned: [cycles.boundbox.Stored],
+    keys: [cycles.bvh_sort.Key],
+    dim: i32,
+    cost: Cost,
+    mut right: [cycles.boundbox.Stored],
+    mut best: ObjectSplit
+) {
+    let size = keys.len()
+    // Sweep right to left and determine bounds.
+    let r = cycles.boundbox.empty()
+    for k in 1..size {
+        let i = size - k
+        r = r.grow(cycles.bvh_sort.bounds_of(refs, aligned, keys[i].slot.to_u64()))
+        right[i - 1] = r.store()
+    }
+
+    // Sweep left to right and select lowest SAH.
+    let l = cycles.boundbox.empty()
+    let n = size.to_i32()
+    for i in 1..size {
+        l = l.grow(cycles.bvh_sort.bounds_of(refs, aligned, keys[i - 1].slot.to_u64()))
+        let num_left = i.to_i32()
+        let right_area = right[i - 1].load().safe_area()
+        let sah = cost.node_sah + l.safe_area() * cost.of(num_left) + right_area * cost.of(n - num_left)
+        if sah < best.sah {
+            best = ObjectSplit { sah, dim, num_left, left: l.store(), right: right[i - 1] }
+        }
+    }
+}
+
+/// The references are sorted in the last dimension after this.
+@export("bld_bvh_split_object")
+pub fn export_object(
+    mut refs: [cycles.boundbox.Reference],
+    cost: Cost,
+    mut keys: [cycles.bvh_sort.Key],
+    mut right: [cycles.boundbox.Stored],
+    mut best: ObjectSplit
+) {
+    let found = best
+    for dim in 0u64..3 {
+        cycles.bvh_sort.fill(refs, [], dim, dim == 0, mut keys)
+        cycles.bvh_sort.sort(refs, mut keys)
+        sweep(refs, [], keys, dim.to_i32(), cost, mut right, mut found)
+    }
+    cycles.bvh_sort.apply(mut refs, mut keys)
+    best = found
+}
+
+/// One dimension of the above, with keys that are sorted already.
+@export("bld_bvh_split_sweep")
+pub fn export_sweep(
+    refs: [cycles.boundbox.Reference],
+    aligned: [cycles.boundbox.Stored],
+    keys: [cycles.bvh_sort.Key],
+    dim: i32,
+    cost: Cost,
+    mut right: [cycles.boundbox.Stored],
+    mut best: ObjectSplit
+) {
+    let found = best
+    sweep(refs, aligned, keys, dim, cost, mut right, mut found)
+    best = found
+}
+
+@inline(always)
+fn safe_inverse(a: f32) -> f32 { if a != 0.0 { 1.0 / a } else { 0.0 } }
+
+/// Converts to integers, from 0 to 31. What does not fit in an integer becomes 0, because C++ turns that
+/// into the lowest integer.
+@inline(always)
+fn bin_of(v: simd<f32, 4>) -> simd<i32, 4> {
+    let small = std.simd.f32x4.select(v < std.simd.f32x4.splat(2147483648.0), v, std.simd.f32x4.splat(0.0))
+    std.simd.f32x4.to_i32(std.simd.f32x4.min(std.simd.f32x4.max(small, std.simd.f32x4.splat(0.0)), std.simd.f32x4.splat(31.0)))
+}
+
+fn spatial(
+    refs: [cycles.boundbox.Reference],
+    aligned: [cycles.boundbox.Stored],
+    bounds: cycles.boundbox.Box,
+    cost: Cost,
+    shapes: Shapes
+) -> SpatialSplit needs { SplitCallbacks, std.Unsafe } {
+    let origin = bounds.min
+    let bin_size = std.simd.f32x4.mul(bounds.size(), std.simd.f32x4.splat(1.0 / 32.0))
+    let size = std.simd.f32x4.to_array(bin_size)
+    let start = std.simd.f32x4.to_array(origin)
+    let inverse = std.simd.f32x4.from_array([safe_inverse(size[0]), safe_inverse(size[1]), safe_inverse(size[2]), 0.0])
+
+    let boxes: [[cycles.boundbox.Box; 32]; 3] = [[cycles.boundbox.empty(); 32]; 3]
+    let enter: [[i32; 32]; 3] = [[0; 32]; 3]
+    let exit: [[i32; 32]; 3] = [[0; 32]; 3]
+
+    // Chop references into bins.
+    let zero = cycles.boundbox.v4(std.simd.f32x4.splat(0.0))
+    let nothing = cycles.boundbox.empty().store()
+    let shape = Shape { kind: 0, radius: 0.0, points: [zero; 3], left: nothing, right: nothing }
+    for ref in 0..refs.len() {
+        let b = cycles.bvh_sort.bounds_of(refs, aligned, ref)
+        let first_bin = bin_of(std.simd.f32x4.mul(std.simd.f32x4.sub(b.min, origin), inverse))
+        let last_bin = bin_of(std.simd.f32x4.mul(std.simd.f32x4.sub(b.max, origin), inverse))
+        last_bin = std.simd.i32x4.max(last_bin, first_bin)
+        let first = std.simd.i32x4.to_array(first_bin)
+        let last = std.simd.i32x4.to_array(last_bin)
+        let one_bin = first[0] == last[0] && first[1] == last[1] && first[2] == last[2]
+        if !one_bin {
+            shape = shapes.get(ref, -1, 0.0)
+        }
+
+        for dim in 0..3 {
+            let from = (first[dim] & 31).to_u64()
+            let to = (last[dim] & 31).to_u64()
+            let rest = b
+            for i in from..to {
+                let pos = start[dim] + size[dim] * (i + 1).to_f32()
+                let sides = split_reference(shape, shapes, ref, rest, dim, pos)
+                boxes[dim][i] = boxes[dim][i].grow(sides.left)
+                rest = sides.right
+            }
+            boxes[dim][to] = boxes[dim][to].grow(rest)
+            enter[dim][from] = enter[dim][from].wrapping_add(1)
+            exit[dim][to] = exit[dim][to].wrapping_add(1)
+        }
+    }
+
+    // Select best split plane.
+    let best = SpatialSplit { sah: cycles.boundbox.MAX, dim: 0, pos: 0.0 }
+    let right_area: [f32; 32] = [0.0; 32]
+    for dim in 0..3 {
+        // Sweep right to left and determine bounds.
+        let r = cycles.boundbox.empty()
+        for k in 1..BINS {
+            let i = BINS - k
+            r = r.grow(boxes[dim][i])
+            right_area[i] = r.safe_area()
+        }
+
+        // Sweep left to right and select lowest SAH.
+        let l = cycles.boundbox.empty()
+        let left_num: i32 = 0
+        let right_num = refs.len().to_i32()
+        for i in 1..BINS {
+            l = l.grow(boxes[dim][i - 1])
+            left_num += enter[dim][i - 1]
+            right_num -= exit[dim][i - 1]
+            let sah = cost.node_sah + l.safe_area() * cost.of(left_num) + right_area[i] * cost.of(right_num)
+            if sah < best.sah {
+                best = SpatialSplit { sah, dim: dim.to_i32(), pos: start[dim] + size[dim] * i.to_f32() }
+            }
+        }
+    }
+    best
+}
+
+@export("bld_bvh_split_spatial")
+pub fn export_spatial(
+    refs: [cycles.boundbox.Reference],
+    aligned: [cycles.boundbox.Stored],
+    bounds: cycles.boundbox.Stored,
+    cost: Cost,
+    shapes: Shapes,
+    mut best: SpatialSplit
+) {
+    provide { std.Unsafe } {
+        provide { SplitCallbacks } {
+            best = spatial(refs, aligned, bounds.load(), cost, shapes)
+        }
+    }
+}
+
+/// Left-hand side: `0..left_end`. Uncategorized or split: `left_end..right_start`. Right-hand side:
+/// from `right_start`. When references were duplicated, `right_end` is more than their number was.
+@repr(C)
+@derive(Copy)
+pub struct Division {
+    left_end: i32
+    right_start: i32
+    right_end: i32
+    left: cycles.boundbox.Stored
+    right: cycles.boundbox.Stored
+}
+
+@inline(always)
+fn swap(mut refs: [cycles.boundbox.Reference], mut aligned: [cycles.boundbox.Stored], a: u64, b: u64) {
+    let ref = refs[a]
+    refs[a] = refs[b]
+    refs[b] = ref
+    if !aligned.is_empty() {
+        let bounds = aligned[a]
+        aligned[a] = aligned[b]
+        aligned[b] = bounds
+    }
+}
+
+/// Categorizes the references that are entirely on one side, and computes bounds of both sides.
+@export("bld_bvh_split_categorize")
+pub fn export_categorize(
+    mut refs: [cycles.boundbox.Reference],
+    mut aligned: [cycles.boundbox.Stored],
+    dim: i32,
+    pos: f32,
+    mut division: Division
+) {
+    let s = no_sides()
+    let d = dim.to_u64()
+    let left_end: u64 = 0
+    let right_start = refs.len()
+    let i: u64 = 0
+    while i < right_start {
+        let b = cycles.bvh_sort.bounds_of(refs, aligned, i)
+        if at(b.max, d) <= pos {
+            s.left = s.left.grow(b)
+            swap(mut refs, mut aligned, i, left_end)
+            left_end += 1
+            i += 1
+        } else if at(b.min, d) >= pos {
+            s.right = s.right.grow(b)
+            right_start -= 1
+            swap(mut refs, mut aligned, i, right_start)
+        } else {
+            i += 1
+        }
+    }
+    division = Division {
+        left_end: left_end.to_i32()
+        right_start: right_start.to_i32()
+        right_end: refs.len().to_i32()
+        left: s.left.store()
+        right: s.right.store()
+    }
+}
+
+/// The part of `ref` that is in `bounds`.
+@inline(always)
+fn part(ref: cycles.boundbox.Reference, bounds: cycles.boundbox.Box) -> cycles.boundbox.Reference {
+    let stored = bounds.store()
+    stored.min.w = ref.bounds.min.w
+    stored.max.w = ref.bounds.max.w
+    cycles.boundbox.Reference { bounds: stored, kind: ref.kind, time_from: 0.0, time_to: 1.0, padding: 0 }
+}
+
+/// Duplicates or unsplits references intersecting both sides. The right halves of duplicates go to `added`.
+@export("bld_bvh_split_divide")
+pub fn export_divide(
+    mut refs: [cycles.boundbox.Reference],
+    mut aligned: [cycles.boundbox.Stored],
+    dim: i32,
+    pos: f32,
+    cost: Cost,
+    shapes: Shapes,
+    mut added: [cycles.boundbox.Reference],
+    mut division: Division
+) {
+    let d = dim.to_u64()
+    let left_end = division.left_end.to_u64()
+    let right_start = division.right_start.to_u64()
+    let right_end = division.right_end.to_u64()
+    let left = division.left.load()
+    let right = division.right.load()
+    let num: u64 = 0
+    provide { std.Unsafe } {
+        provide { SplitCallbacks } {
+            while left_end < right_start {
+                // Split reference.
+                let b = cycles.bvh_sort.bounds_of(refs, aligned, left_end)
+                let s = split_reference(shapes.get(left_end, -1, 0.0), shapes, left_end, b, d, pos)
+
+                // Compute SAH for duplicate and unsplit candidates.
+                let unsplit_left = left.grow(b)
+                let unsplit_right = right.grow(b)
+                let duplicate_left = left.grow(s.left)
+                let duplicate_right = right.grow(s.right)
+
+                let lac = cost.of(left_end.to_i32())
+                let rac = cost.of((right_end - right_start).to_i32())
+                let lbc = cost.of(left_end.to_i32() + 1)
+                let rbc = cost.of((right_end - right_start).to_i32() + 1)
+
+                let left_sah = unsplit_left.safe_area() * lbc + right.safe_area() * rac
+                let right_sah = left.safe_area() * lac + unsplit_right.safe_area() * rbc
+                let duplicate_sah = duplicate_left.safe_area() * lbc + duplicate_right.safe_area() * rbc
+                let least = if left_sah < right_sah { left_sah } else { right_sah }
+                least = if least < duplicate_sah { least } else { duplicate_sah }
+
+                if least == left_sah {
+                    left = unsplit_left
+                    left_end += 1
+                } else if least == right_sah {
+                    right = unsplit_right
+                    right_start -= 1
+                    swap(mut refs, mut aligned, left_end, right_start)
+                } else {
+                    left = duplicate_left
+                    right = duplicate_right
+                    let ref = refs[left_end]
+                    refs[left_end] = part(ref, s.left)
+                    added[num] = part(ref, s.right)
+                    num += 1
+                    left_end += 1
+                    right_end += 1
+                }
+            }
+        }
+    }
+    division = Division {
+        left_end: left_end.to_i32()
+        right_start: right_start.to_i32()
+        right_end: right_end.to_i32()
+        left: left.store()
+        right: right.store()
+    }
+}
+
+/// Where to split all primitives of an object.
+@repr(C)
+@derive(Copy)
+pub struct Plane {
+    object: cycles.transform.Transform
+    /// Used when the BVH node is not axis aligned.
+    space: cycles.transform.Transform
+    has_space: i32
+    dim: i32
+    pos: f32
+}
+
+@derive(Copy)
+struct ToPlane {
+    object: cycles.transform.Columns
+    space: cycles.transform.Columns
+    has_space: bool
+}
+
+@inline(always)
+fn to_plane(p: Plane) -> ToPlane {
+    ToPlane { object: p.object.columns(), space: p.space.columns(), has_space: p.has_space != 0 }
+}
+
+@inline(always)
+fn ToPlane.of(t: ToPlane, p: cycles.transform.P3) -> simd<f32, 4> {
+    let v = t.object.point(p.load())
+    if t.has_space { t.space.point(v) } else { v }
+}
+
+@export("bld_bvh_split_triangles")
+pub fn export_triangles(triangles: [i32], positions: [cycles.transform.P3], plane: Plane, mut left: cycles.boundbox.Stored, mut right: cycles.boundbox.Stored) {
+    let t = to_plane(plane)
+    let s = Sides { left: left.load(), right: right.load() }
+    for i in 0..triangles.len() / 3 {
+        let a = t.of(positions[triangles[i * 3].to_u64()])
+        let b = t.of(positions[triangles[i * 3 + 1].to_u64()])
+        let c = t.of(positions[triangles[i * 3 + 2].to_u64()])
+        s = s.add_triangle([a, b, c], plane.dim.to_u64(), plane.pos)
+    }
+    left = s.left.store()
+    right = s.right.store()
+}
+
+/// `keys` has the points of a curve.
+@export("bld_bvh_split_curve")
+pub fn export_curve(keys: [cycles.transform.P3], plane: Plane, mut left: cycles.boundbox.Stored, mut right: cycles.boundbox.Stored) {
+    let t = to_plane(plane)
+    let s = Sides { left: left.load(), right: right.load() }
+    for i in 1..keys.len() {
+        s = s.add_curve(t.of(keys[i - 1]), t.of(keys[i]), plane.dim.to_u64(), plane.pos)
+    }
+    left = s.left.store()
+    right = s.right.store()
+}
+
+@export("bld_bvh_split_points")
+pub fn export_points(positions: [cycles.transform.P3], radius: [f32], plane: Plane, mut left: cycles.boundbox.Stored, mut right: cycles.boundbox.Stored) {
+    let t = to_plane(plane)
+    let s = Sides { left: left.load(), right: right.load() }
+    for i in 0..positions.len() {
+        s = s.add_point(t.of(positions[i]), radius[i], plane.dim.to_u64(), plane.pos)
+    }
+    left = s.left.store()
+    right = s.right.store()
+}

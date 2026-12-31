@@ -80,13 +80,13 @@ priv fn has_bit(bits: Vec<u64>, i: u64) -> bool {
 priv fn solve(nodes: std.ffi.Ptr<AstarNode>, node_num: u64, s: Solution, cost: CostCallback, src: i32, max_steps: i32) -> i32 needs { AstarCallbacks, std.Unsafe } {
     // A bit per node, since clearing this takes most of the time when the path is short.
     let done: Vec<u64> = Vec.filled(node_num / 64 + 1, 0)
-    let todo: Vec<blender.kdopbvh.HeapItem> = []
+    let todo: Vec<blender.heap_simple.HeapItem> = []
     let first_cost = AstarCallbacks.f_cost(cost.fp, cost.graph, cost.solution, 0, -1, src, cost.dst)
-    blender.kdopbvh.heap_insert(mut todo, blender.kdopbvh.HeapItem { value: first_cost, node: src.to_u32() })
+    blender.heap_simple.heap_insert(mut todo, blender.heap_simple.HeapItem { value: first_cost, node: src.to_u32() })
 
     while todo.len() != 0 {
         let curr = todo[0].node.to_u64()
-        blender.kdopbvh.heap_pop(mut todo)
+        blender.heap_simple.heap_pop(mut todo)
         // Nodes may be added more than once, because they are never removed when evaluating them again.
         if has_bit(done, curr) {
             continue
@@ -120,7 +120,7 @@ priv fn solve(nodes: std.ffi.Ptr<AstarNode>, node_num: u64, s: Solution, cost: C
                 // We might have this node already in the heap, but since this 'instance'
                 // will be evaluated first, no problem.
                 let value = AstarCallbacks.f_cost(cost.fp, cost.graph, cost.solution, ld.link, curr.to_i32(), next, cost.dst)
-                blender.kdopbvh.heap_insert(mut todo, blender.kdopbvh.HeapItem { value, node: next.to_u32() })
+                blender.heap_simple.heap_insert(mut todo, blender.heap_simple.HeapItem { value, node: next.to_u32() })
             }
         }
     }

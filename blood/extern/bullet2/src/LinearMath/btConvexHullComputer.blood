@@ -1,0 +1,1741 @@
+// SPDX-FileCopyrightText: 2011 Ole Kniemeyer, MAXON, www.maxon.net
+//
+// SPDX-License-Identifier: Zlib
+
+// port-of: extern/bullet2/src/LinearMath/btConvexHullComputer.cpp@fe1981a9a24d3602a4104ce8a029743294e211d3
+// port-uses: extern/bullet2/src/LinearMath/btConvexHullComputer.h@18b26eea9a84cb659ceaeba2b58650f121a437c7
+// port-uses: extern/bullet2/src/LinearMath/btAlignedObjectArray.h@b3d5d64b58ba19f34ce7c2426a96812bddc6d913
+// port-uses: extern/bullet2/src/LinearMath/btVector3.h@d65ed9808d13f5526bececff8e552c2fc577aae8
+// port-uses: extern/bullet2/src/LinearMath/btScalar.h@86d94e897493892c4fcba711cae482833a6d8df9
+
+/// The convex hull of points, by dividing them in two halves and merging the hulls of those.
+///
+/// Based on Preparata and Hong. The points are rounded to integers, so that all decisions are exact.
+/// Shrinking moves each face inwards. That gives points between the integers, which are fractions of
+/// 128 bit numbers.
+namespace blender.convex_hull
+
+pub extern service Out {
+    /// Gets the finished hull. The first number of an edge is how far the next one around its start is,
+    /// the second one that of its reverse, and the third one the vertex at its end.
+    @indirect
+    fn hull(fp: u64, userdata: u64, vertices: [[f64; 4]], original: [i32], edges: [[i32; 3]], faces: [i32])
+}
+
+/// No vertex, edge or face.
+const NONE: u64 = 0xffffffffffffffff
+const DBL_MAX: f64 = 1.7976931348623157e308
+
+// ---------------------------------------------------------------------------
+// Numbers.
+
+/// A C++ cast to `int` on x86, where values that don't fit give the lowest integer.
+@inline
+priv fn to_int(v: f64) -> i32 { if v > -2147483649.0 && v < 2147483648.0 { v.to_i32() } else { std.i32.MIN } }
+
+@derive(Copy)
+priv struct Point64 {
+    x: i64
+    y: i64
+    z: i64
+}
+
+@derive(Copy)
+priv struct Point32 {
+    x: i32
+    y: i32
+    z: i32
+    /// The input point, or -1.
+    index: i32
+}
+
+@inline
+priv fn is_same(a: Point32, b: Point32) -> bool { a.x == b.x && a.y == b.y && a.z == b.z }
+
+@inline
+@overflow(wrap)
+priv fn add(a: Point32, b: Point32) -> Point32 { Point32 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z, index: -1 } }
+
+@inline
+@overflow(wrap)
+priv fn sub(a: Point32, b: Point32) -> Point32 { Point32 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z, index: -1 } }
+
+/// Like in C++, the products only have 32 bits.
+@inline
+@overflow(wrap)
+priv fn cross(a: Point32, b: Point32) -> Point64 {
+    Point64 { x: (a.y * b.z - a.z * b.y).to_i64(), y: (a.z * b.x - a.x * b.z).to_i64(), z: (a.x * b.y - a.y * b.x).to_i64() }
+}
+
+@inline
+@overflow(wrap)
+priv fn cross_wide(a: Point32, b: Point64) -> Point64 {
+    let x = a.x.to_i64()
+    let y = a.y.to_i64()
+    let z = a.z.to_i64()
+    Point64 { x: y * b.z - z * b.y, y: z * b.x - x * b.z, z: x * b.y - y * b.x }
+}
+
+@inline
+@overflow(wrap)
+priv fn dot(a: Point32, b: Point32) -> i64 { (a.x * b.x + a.y * b.y + a.z * b.z).to_i64() }
+
+@inline
+@overflow(wrap)
+priv fn dot_wide(a: Point32, b: Point64) -> i64 { a.x.to_i64() * b.x + a.y.to_i64() * b.y + a.z.to_i64() * b.z }
+
+/// A signed number of 128 bits.
+@derive(Copy)
+priv struct Int128 {
+    low: u64
+    high: u64
+}
+
+const ZERO: Int128 = Int128 { low: 0, high: 0 }
+
+@inline
+priv fn wide(v: i64) -> Int128 { Int128 { low: v.to_u64(), high: if v >= 0 { 0 } else { 0xffffffffffffffff } } }
+
+@inline
+@overflow(wrap)
+priv fn neg(a: Int128) -> Int128 { Int128 { low: 0 - a.low, high: ~a.high + (if a.low == 0 { 1u64 } else { 0u64 }) } }
+
+@inline
+@overflow(wrap)
+priv fn add128(a: Int128, b: Int128) -> Int128 {
+    let low = a.low + b.low
+    Int128 { low, high: a.high + b.high + (if low < a.low { 1u64 } else { 0u64 }) }
+}
+
+@inline
+priv fn sub128(a: Int128, b: Int128) -> Int128 { add128(a, neg(b)) }
+
+@inline
+priv fn is_negative(a: Int128) -> bool { a.high >= 0x8000000000000000 }
+
+@inline
+priv fn sign_of(a: Int128) -> i32 { if is_negative(a) { -1 } else if a.high != 0 || a.low != 0 { 1 } else { 0 } }
+
+/// Compares them as unsigned numbers.
+@inline
+priv fn compare128(a: Int128, b: Int128) -> i32 {
+    if a.high < b.high {
+        -1
+    } else if a.high > b.high {
+        1
+    } else if a.low < b.low {
+        -1
+    } else if a.low > b.low {
+        1
+    } else {
+        0
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn mul_unsigned(a: u64, b: u64) -> Int128 {
+    let a0 = a & 0xffffffff
+    let a1 = a >> 32
+    let b0 = b & 0xffffffff
+    let b1 = b >> 32
+    let p00 = a0 * b0
+    let p01 = a0 * b1
+    let p10 = a1 * b0
+    let middle = (p00 >> 32) + (p01 & 0xffffffff) + (p10 & 0xffffffff)
+    Int128 { low: (middle << 32) | (p00 & 0xffffffff), high: a1 * b1 + (p01 >> 32) + (p10 >> 32) + (middle >> 32) }
+}
+
+@overflow(wrap)
+priv fn mul_signed(a: i64, b: i64) -> Int128 {
+    let r = mul_unsigned(magnitude(a), magnitude(b))
+    if (a < 0) != (b < 0) { neg(r) } else { r }
+}
+
+@inline
+@overflow(wrap)
+priv fn magnitude(a: i64) -> u64 { if a < 0 { 0 - a.to_u64() } else { a.to_u64() } }
+
+@overflow(wrap)
+priv fn mul_int(value: Int128, b: i64) -> Int128 {
+    let a = if is_negative(value) { neg(value) } else { value }
+    let r = mul_unsigned(a.low, magnitude(b))
+    r.high += a.high * magnitude(b)
+    if is_negative(value) != (b < 0) { neg(r) } else { r }
+}
+
+priv fn to_float(a: Int128) -> f64 {
+    if is_negative(a) {
+        let b = neg(a)
+        // The lowest number has no positive one. C++ would never return from this.
+        -(b.high.to_f64() * 18446744073709551616.0 + b.low.to_f64())
+    } else {
+        a.high.to_f64() * 18446744073709551616.0 + a.low.to_f64()
+    }
+}
+
+/// The product of two unsigned numbers, with 256 bits.
+@derive(Copy)
+priv struct Product {
+    low: Int128
+    high: Int128
+}
+
+priv fn mul128(a: Int128, b: Int128) -> Product {
+    let p01 = mul_unsigned(a.low, b.high)
+    let p10 = mul_unsigned(a.high, b.low)
+    let low = mul_unsigned(a.low, b.low)
+    let high = mul_unsigned(a.high, b.high)
+    let middle = add128(Int128 { low: p01.low, high: 0 }, Int128 { low: p10.low, high: 0 })
+    high = add128(high, Int128 { low: p01.high, high: 0 })
+    high = add128(high, Int128 { low: p10.high, high: 0 })
+    high = add128(high, Int128 { low: middle.high, high: 0 })
+    let shifted = Int128 { low: 0, high: middle.low }
+    low = add128(low, shifted)
+    if compare128(low, shifted) < 0 {
+        high = add128(high, Int128 { low: 1, high: 0 })
+    }
+    Product { low, high }
+}
+
+/// A fraction. The denominator can be zero, for infinity.
+@derive(Copy)
+priv struct Rational64 {
+    numerator: u64
+    denominator: u64
+    sign: i32
+}
+
+@inline
+priv fn rational(numerator: i64, denominator: i64) -> Rational64 {
+    let sign: i32 = if numerator > 0 { 1 } else if numerator < 0 { -1 } else { 0 }
+    Rational64 {
+        numerator: magnitude(numerator)
+        denominator: magnitude(denominator)
+        sign: if denominator < 0 { -sign } else { sign }
+    }
+}
+
+const NO_ANGLE: Rational64 = Rational64 { numerator: 0, denominator: 0, sign: 0 }
+
+@inline
+priv fn is_negative_infinity(a: Rational64) -> bool { a.sign < 0 && a.denominator == 0 }
+
+@inline
+priv fn is_nan(a: Rational64) -> bool { a.sign == 0 && a.denominator == 0 }
+
+@inline
+priv fn compare(a: Rational64, b: Rational64) -> i32 {
+    if a.sign != b.sign {
+        return a.sign - b.sign
+    }
+    if a.sign == 0 {
+        return 0
+    }
+    a.sign * compare128(mul_unsigned(a.numerator, b.denominator), mul_unsigned(a.denominator, b.numerator))
+}
+
+/// A fraction of 128 bit numbers.
+@derive(Copy)
+priv struct Rational128 {
+    numerator: Int128
+    denominator: Int128
+    sign: i32
+    is_int: bool
+}
+
+@inline
+priv fn rational_int(v: i64) -> Rational128 {
+    Rational128 {
+        numerator: Int128 { low: magnitude(v), high: 0 }
+        denominator: Int128 { low: 1, high: 0 }
+        sign: if v > 0 { 1 } else if v < 0 { -1 } else { 0 }
+        is_int: true
+    }
+}
+
+@inline
+priv fn rational_128(numerator: Int128, denominator: Int128) -> Rational128 {
+    let sign = sign_of(numerator)
+    Rational128 {
+        numerator: if is_negative(numerator) { neg(numerator) } else { numerator }
+        denominator: if is_negative(denominator) { neg(denominator) } else { denominator }
+        sign: if is_negative(denominator) { -sign } else { sign }
+        is_int: false
+    }
+}
+
+@overflow(wrap)
+priv fn compare_int(a: Rational128, b: i64) -> i32 {
+    if a.is_int {
+        let v = a.sign.to_i64() * a.numerator.low.to_i64()
+        return if v > b { 1 } else if v < b { -1 } else { 0 }
+    }
+    if b > 0 {
+        if a.sign <= 0 {
+            return -1
+        }
+    } else if b < 0 {
+        if a.sign >= 0 {
+            return 1
+        }
+    } else {
+        return a.sign
+    }
+    compare128(a.numerator, mul_int(a.denominator, magnitude(b).to_i64())) * a.sign
+}
+
+@overflow(wrap)
+priv fn compare_rational(a: Rational128, b: Rational128) -> i32 {
+    if a.sign != b.sign {
+        return a.sign - b.sign
+    }
+    if a.sign == 0 {
+        return 0
+    }
+    if a.is_int {
+        return -compare_int(b, a.sign.to_i64() * a.numerator.low.to_i64())
+    }
+    let p = mul128(a.numerator, b.denominator)
+    let q = mul128(a.denominator, b.numerator)
+    let high = compare128(p.high, q.high)
+    (if high != 0 { high } else { compare128(p.low, q.low) }) * a.sign
+}
+
+// ---------------------------------------------------------------------------
+// The hull.
+
+/// A vertex. `next` and `prev` go around the outline of the hull, seen from above.
+@derive(Copy)
+priv struct Vertex {
+    next: u64
+    prev: u64
+    /// One of its edges, or `NONE`.
+    edge: u64
+    first_face: u64
+    last_face: u64
+    point: Point32
+    /// Where it is when `point.index` is -1. Only shrinking makes those, see `Hull.fractions`.
+    fraction: u32
+    copy: i32
+}
+
+/// A point with fractions: all are divided by `w`.
+@derive(Copy)
+priv struct Fraction {
+    x: Int128
+    y: Int128
+    z: Int128
+    w: Int128
+}
+
+/// One direction of an edge. `next` and `prev` go around the vertex at its start.
+@derive(Copy)
+priv struct Edge {
+    next: u64
+    prev: u64
+    reverse: u64
+    target: u64
+    face: u64
+    copy: i32
+}
+
+@derive(Copy)
+priv struct Face {
+    vertex: u64
+    /// The next face with the same vertex.
+    next: u64
+    origin: Point32
+    dir0: Point32
+    dir1: Point32
+}
+
+/// The outline of a part of the hull: the vertices with the lowest and highest x and y. The first
+/// letter is the axis that decides.
+@derive(Copy)
+priv struct Part {
+    min_xy: u64
+    max_xy: u64
+    min_yx: u64
+    max_yx: u64
+}
+
+const NO_PART: Part = Part { min_xy: NONE, max_xy: NONE, min_yx: NONE, max_yx: NONE }
+
+priv struct Hull {
+    vertices: Vec<Vertex>
+    fractions: Vec<Fraction>
+    edges: Vec<Edge>
+    free_edges: Vec<u64>
+    faces: Vec<Face>
+    stamp: i32
+    /// How the integers get back to the input.
+    scaling: [f64; 3]
+    center: [f64; 3]
+    min_axis: u64
+    med_axis: u64
+    max_axis: u64
+    /// The hull is what is connected to this one.
+    start: u64
+}
+
+@inline
+priv fn reverse(h: Hull, e: u64) -> u64 { h.edges[e].reverse }
+
+@inline
+priv fn next(h: Hull, e: u64) -> u64 { h.edges[e].next }
+
+@inline
+priv fn prev(h: Hull, e: u64) -> u64 { h.edges[e].prev }
+
+/// Where an edge goes to.
+@inline
+priv fn target(h: Hull, e: u64) -> u64 { h.edges[e].target }
+
+@inline
+priv fn target_point(h: Hull, e: u64) -> Point32 { h.vertices[h.edges[e].target].point }
+
+/// Puts `n` after `e`.
+@inline
+priv fn link(mut h: Hull, e: u64, n: u64) {
+    h.edges[e].next = n
+    h.edges[n].prev = e
+}
+
+priv fn new_edge(mut h: Hull, e: Edge) -> u64 {
+    let n = h.free_edges.len()
+    if n > 0 {
+        let i = h.free_edges[n - 1]
+        h.free_edges.truncate(n - 1)
+        h.edges[i] = e
+        return i
+    }
+    h.edges.push(e)
+    h.edges.len() - 1
+}
+
+/// Adds both directions, and returns the one to `to`.
+priv fn new_edge_pair(mut h: Hull, from: u64, to: u64) -> u64 {
+    let e = new_edge(mut h, Edge { next: NONE, prev: NONE, reverse: NONE, target: to, face: NONE, copy: h.stamp })
+    let r = new_edge(mut h, Edge { next: NONE, prev: NONE, reverse: e, target: from, face: NONE, copy: h.stamp })
+    h.edges[e].reverse = r
+    e
+}
+
+/// Takes one direction of an edge from the vertex it starts at.
+@inline
+priv fn unlink(mut h: Hull, e: u64, vertex: u64) {
+    let n = next(h, e)
+    if n != e {
+        let p = prev(h, e)
+        h.edges[n].prev = p
+        h.edges[p].next = n
+        h.vertices[vertex].edge = n
+    } else {
+        h.vertices[vertex].edge = NONE
+    }
+}
+
+priv fn remove_edge_pair(mut h: Hull, e: u64) {
+    let r = reverse(h, e)
+    unlink(mut h, e, target(h, r))
+    unlink(mut h, r, target(h, e))
+    h.free_edges.push(e)
+    h.free_edges.push(r)
+}
+
+@inline
+priv fn is_before_xy(a: Point32, b: Point32) -> bool { a.x < b.x || (a.x == b.x && a.y < b.y) }
+
+/// Joins the outlines of two parts. Returns where the first new edge goes: from a vertex of `h0` to one
+/// of `h1`. It is false when that is right above the other.
+@overflow(wrap)
+priv fn merge_projection(mut h: Hull, mut h0: Part, mut h1: Part, mut c0: u64, mut c1: u64) -> bool {
+    let v0 = h0.max_yx
+    let v1 = h1.min_yx
+    if h.vertices[v0].point.x == h.vertices[v1].point.x && h.vertices[v0].point.y == h.vertices[v1].point.y {
+        let p = h.vertices[v1].prev
+        if p == v1 {
+            c0 = v0
+            if h.vertices[v1].edge != NONE {
+                v1 = target(h, h.vertices[v1].edge)
+            }
+            c1 = v1
+            return false
+        }
+        let n = h.vertices[v1].next
+        h.vertices[p].next = n
+        h.vertices[n].prev = p
+        let pn = h.vertices[n].point
+        let pp = h.vertices[p].point
+        if v1 == h1.min_xy {
+            h1.min_xy = if is_before_xy(pn, pp) { n } else { p }
+        }
+        if v1 == h1.max_xy {
+            h1.max_xy = if is_before_xy(pp, pn) { n } else { p }
+        }
+    }
+
+    v0 = h0.max_xy
+    v1 = h1.max_xy
+    let v00 = NONE
+    let v10 = NONE
+    let sign: i32 = 1
+    for side in [false, true] {
+        let p0 = h.vertices[v0].point
+        let p1 = h.vertices[v1].point
+        let dx = (p1.x - p0.x) * sign
+        if dx > 0 {
+            while true {
+                let dy = p1.y - p0.y
+                let w0 = if side { h.vertices[v0].next } else { h.vertices[v0].prev }
+                if w0 != v0 {
+                    let q0 = h.vertices[w0].point
+                    let dx0 = (q0.x - p0.x) * sign
+                    let dy0 = q0.y - p0.y
+                    if dy0 <= 0 && (dx0 == 0 || (dx0 < 0 && dy0 * dx <= dy * dx0)) {
+                        v0 = w0
+                        p0 = q0
+                        dx = (p1.x - p0.x) * sign
+                        continue
+                    }
+                }
+                let w1 = if side { h.vertices[v1].next } else { h.vertices[v1].prev }
+                if w1 != v1 {
+                    let q1 = h.vertices[w1].point
+                    let dx1 = (q1.x - p1.x) * sign
+                    let dy1 = q1.y - p1.y
+                    let dxn = (q1.x - p0.x) * sign
+                    if dxn > 0 && dy1 < 0 && (dx1 == 0 || (dx1 < 0 && dy1 * dx < dy * dx1)) {
+                        v1 = w1
+                        p1 = q1
+                        dx = dxn
+                        continue
+                    }
+                }
+                break
+            }
+        } else if dx < 0 {
+            while true {
+                let dy = p1.y - p0.y
+                let w1 = if side { h.vertices[v1].prev } else { h.vertices[v1].next }
+                if w1 != v1 {
+                    let q1 = h.vertices[w1].point
+                    let dx1 = (q1.x - p1.x) * sign
+                    let dy1 = q1.y - p1.y
+                    if dy1 >= 0 && (dx1 == 0 || (dx1 < 0 && dy1 * dx <= dy * dx1)) {
+                        v1 = w1
+                        p1 = q1
+                        dx = (p1.x - p0.x) * sign
+                        continue
+                    }
+                }
+                let w0 = if side { h.vertices[v0].prev } else { h.vertices[v0].next }
+                if w0 != v0 {
+                    let q0 = h.vertices[w0].point
+                    let dx0 = (q0.x - p0.x) * sign
+                    let dy0 = q0.y - p0.y
+                    let dxn = (p1.x - q0.x) * sign
+                    if dxn < 0 && dy0 > 0 && (dx0 == 0 || (dx0 < 0 && dy0 * dx < dy * dx0)) {
+                        v0 = w0
+                        p0 = q0
+                        dx = dxn
+                        continue
+                    }
+                }
+                break
+            }
+        } else {
+            let y0 = p0.y
+            let w0 = v0
+            while true {
+                let t = if side { h.vertices[w0].next } else { h.vertices[w0].prev }
+                if t == v0 || h.vertices[t].point.x != p0.x || h.vertices[t].point.y > y0 {
+                    break
+                }
+                w0 = t
+                y0 = h.vertices[t].point.y
+            }
+            v0 = w0
+            let y1 = p1.y
+            let w1 = v1
+            while true {
+                let t = if side { h.vertices[w1].prev } else { h.vertices[w1].next }
+                if t == v1 || h.vertices[t].point.x != p0.x || h.vertices[t].point.y < y1 {
+                    break
+                }
+                w1 = t
+                y1 = h.vertices[t].point.y
+            }
+            v1 = w1
+        }
+        if !side {
+            v00 = v0
+            v10 = v1
+            v0 = h0.min_xy
+            v1 = h1.min_xy
+            sign = -1
+        }
+    }
+    h.vertices[v0].prev = v1
+    h.vertices[v1].next = v0
+    h.vertices[v00].next = v10
+    h.vertices[v10].prev = v00
+
+    if h.vertices[h1.min_xy].point.x < h.vertices[h0.min_xy].point.x {
+        h0.min_xy = h1.min_xy
+    }
+    if h.vertices[h1.max_xy].point.x >= h.vertices[h0.max_xy].point.x {
+        h0.max_xy = h1.max_xy
+    }
+    h0.max_yx = h1.max_yx
+    c0 = v00
+    c1 = v10
+    true
+}
+
+/// The hull of the vertices from `start` to `end`.
+@overflow(wrap)
+priv fn compute_part(mut h: Hull, start: u64, end: u64) -> Part {
+    let n = end - start
+    if n == 0 {
+        return NO_PART
+    }
+    if n == 2 && !is_same(h.vertices[start].point, h.vertices[start + 1].point) {
+        let v = start
+        let w = start + 1
+        let dx = h.vertices[v].point.x - h.vertices[w].point.x
+        let dy = h.vertices[v].point.y - h.vertices[w].point.y
+        let r = NO_PART
+        if dx == 0 && dy == 0 {
+            if h.vertices[v].point.z > h.vertices[w].point.z {
+                v = start + 1
+                w = start
+            }
+            h.vertices[v].next = v
+            h.vertices[v].prev = v
+            r = Part { min_xy: v, max_xy: v, min_yx: v, max_yx: v }
+        } else {
+            h.vertices[v].next = w
+            h.vertices[v].prev = w
+            h.vertices[w].next = v
+            h.vertices[w].prev = v
+            let is_v_first = dx < 0 || (dx == 0 && dy < 0)
+            r.min_xy = if is_v_first { v } else { w }
+            r.max_xy = if is_v_first { w } else { v }
+            let is_v_low = dy < 0 || (dy == 0 && dx < 0)
+            r.min_yx = if is_v_low { v } else { w }
+            r.max_yx = if is_v_low { w } else { v }
+        }
+        let e = new_edge_pair(mut h, v, w)
+        link(mut h, e, e)
+        h.vertices[v].edge = e
+        e = reverse(h, e)
+        link(mut h, e, e)
+        h.vertices[w].edge = e
+        return r
+    }
+    if n <= 2 {
+        // One vertex, or two that are the same.
+        h.vertices[start].edge = NONE
+        h.vertices[start].next = start
+        h.vertices[start].prev = start
+        return Part { min_xy: start, max_xy: start, min_yx: start, max_yx: start }
+    }
+    let split = start + n / 2
+    let p = h.vertices[split - 1].point
+    let second = split
+    while second < end && is_same(h.vertices[second].point, p) {
+        second += 1
+    }
+    let r = compute_part(mut h, start, split)
+    let other = compute_part(mut h, second, end)
+    merge(mut h, mut r, other)
+    r
+}
+
+@derive(Copy, Eq)
+priv enum Orientation {
+    Unclear
+    Clockwise
+    CounterClockwise
+}
+
+/// How to get from one edge of a vertex to another one.
+priv fn orientation(h: Hull, a: u64, b: u64, s: Point32, t: Point32) -> Orientation {
+    if next(h, a) == b {
+        if prev(h, a) == b {
+            let n = cross(t, s)
+            let origin = target_point(h, reverse(h, b))
+            let m = cross(sub(target_point(h, a), origin), sub(target_point(h, b), origin))
+            return if dot_points(n, m) > 0 { .CounterClockwise } else { .Clockwise }
+        }
+        return .CounterClockwise
+    }
+    if prev(h, a) == b { .Clockwise } else { .Unclear }
+}
+
+@inline
+@overflow(wrap)
+priv fn dot_points(a: Point64, b: Point64) -> i64 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+/// The edge of `start` with the largest angle, or `NONE`. `min_cot` gets the cotangent of that.
+priv fn find_max_angle(h: Hull, ccw: bool, start: u64, s: Point32, rxs: Point64, sxrxs: Point64, mut min_cot: Rational64) -> u64 {
+    let found = NONE
+    let first = h.vertices[start].edge
+    if first == NONE {
+        return NONE
+    }
+    let origin = h.vertices[start].point
+    let e = first
+    while true {
+        let edge = h.edges[e]
+        if edge.copy > h.stamp {
+            let t = sub(h.vertices[edge.target].point, origin)
+            let cot = rational(dot_wide(t, sxrxs), dot_wide(t, rxs))
+            if !is_nan(cot) {
+                if found == NONE {
+                    min_cot = cot
+                    found = e
+                } else {
+                    let cmp = compare(cot, min_cot)
+                    if cmp < 0 {
+                        min_cot = cot
+                        found = e
+                    } else if cmp == 0 && ccw == (orientation(h, found, e, s, t) == .CounterClockwise) {
+                        found = e
+                    }
+                }
+            }
+        }
+        e = edge.next
+        if e == first {
+            break
+        }
+    }
+    found
+}
+
+/// Moves two edges along the faces that lie in one plane, so that what is between them is as large as
+/// possible. The edges can be `NONE`.
+@overflow(wrap)
+priv fn find_edges_in_plane(h: Hull, c0: u64, c1: u64, mut e0: u64, mut e1: u64) {
+    let start0 = e0
+    let start1 = e1
+    let p0 = h.vertices[c0].point
+    let p1 = h.vertices[c1].point
+    let et0 = if start0 != NONE { target_point(h, start0) } else { p0 }
+    let et1 = if start1 != NONE { target_point(h, start1) } else { p1 }
+    let s = sub(p1, p0)
+    let normal = cross(sub(target_point(h, if start0 != NONE { start0 } else { start1 }), p0), s)
+    let dist = dot_wide(p0, normal)
+    let perp = cross_wide(s, normal)
+
+    let max0 = dot_wide(et0, perp)
+    if e0 != NONE {
+        while true {
+            let e = prev(h, reverse(h, e0))
+            let p = target_point(h, e)
+            if dot_wide(p, normal) < dist || h.edges[e].copy == h.stamp {
+                break
+            }
+            let d = dot_wide(p, perp)
+            if d <= max0 {
+                break
+            }
+            max0 = d
+            e0 = e
+            et0 = p
+        }
+    }
+    let max1 = dot_wide(et1, perp)
+    if e1 != NONE {
+        while true {
+            let e = next(h, reverse(h, e1))
+            let p = target_point(h, e)
+            if dot_wide(p, normal) < dist || h.edges[e].copy == h.stamp {
+                break
+            }
+            let d = dot_wide(p, perp)
+            if d <= max1 {
+                break
+            }
+            max1 = d
+            e1 = e
+            et1 = p
+        }
+    }
+
+    let dx = max1 - max0
+    if dx > 0 {
+        while true {
+            let dy = dot(sub(et1, et0), s)
+            if e0 != NONE {
+                let f0 = reverse(h, next(h, e0))
+                if h.edges[f0].copy > h.stamp {
+                    let p = target_point(h, f0)
+                    let dx0 = dot_wide(sub(p, et0), perp)
+                    let dy0 = dot(sub(p, et0), s)
+                    if if dx0 == 0 { dy0 < 0 } else { dx0 < 0 && compare(rational(dy0, dx0), rational(dy, dx)) >= 0 } {
+                        et0 = p
+                        dx = dot_wide(sub(et1, et0), perp)
+                        e0 = if e0 == start0 { NONE } else { f0 }
+                        continue
+                    }
+                }
+            }
+            if e1 != NONE {
+                let f1 = next(h, reverse(h, e1))
+                if h.edges[f1].copy > h.stamp {
+                    let p = target_point(h, f1)
+                    let d1 = sub(p, et1)
+                    if dot_wide(d1, normal) == 0 {
+                        let dx1 = dot_wide(d1, perp)
+                        let dy1 = dot(d1, s)
+                        let dxn = dot_wide(sub(p, et0), perp)
+                        if dxn > 0 && (if dx1 == 0 { dy1 < 0 } else { dx1 < 0 && compare(rational(dy1, dx1), rational(dy, dx)) > 0 }) {
+                            e1 = f1
+                            et1 = p
+                            dx = dxn
+                            continue
+                        }
+                    }
+                }
+            }
+            break
+        }
+    } else if dx < 0 {
+        while true {
+            let dy = dot(sub(et1, et0), s)
+            if e1 != NONE {
+                let f1 = reverse(h, prev(h, e1))
+                if h.edges[f1].copy > h.stamp {
+                    let p = target_point(h, f1)
+                    let dx1 = dot_wide(sub(p, et1), perp)
+                    let dy1 = dot(sub(p, et1), s)
+                    if if dx1 == 0 { dy1 > 0 } else { dx1 < 0 && compare(rational(dy1, dx1), rational(dy, dx)) <= 0 } {
+                        et1 = p
+                        dx = dot_wide(sub(et1, et0), perp)
+                        e1 = if e1 == start1 { NONE } else { f1 }
+                        continue
+                    }
+                }
+            }
+            if e0 != NONE {
+                let f0 = prev(h, reverse(h, e0))
+                if h.edges[f0].copy > h.stamp {
+                    let p = target_point(h, f0)
+                    let d0 = sub(p, et0)
+                    if dot_wide(d0, normal) == 0 {
+                        let dx0 = dot_wide(d0, perp)
+                        let dy0 = dot(d0, s)
+                        let dxn = dot_wide(sub(et1, p), perp)
+                        if dxn < 0 && (if dx0 == 0 { dy0 > 0 } else { dx0 < 0 && compare(rational(dy0, dx0), rational(dy, dx)) < 0 }) {
+                            e0 = f0
+                            et0 = p
+                            dx = dxn
+                            continue
+                        }
+                    }
+                }
+            }
+            break
+        }
+    }
+}
+
+/// The edge of `c` in the plane straight below the first new edge, on the side of `t`.
+priv fn find_start(h: Hull, c: u64, s: Point32, normal: Point64, t: Point64, side: Orientation) -> u64 {
+    let start = NONE
+    let first = h.vertices[c].edge
+    if first == NONE {
+        return NONE
+    }
+    let origin = h.vertices[c].point
+    let e = first
+    while true {
+        let d = sub(target_point(h, e), origin)
+        if dot_wide(d, normal) == 0 && dot_wide(d, t) > 0 {
+            if start == NONE || orientation(h, start, e, s, Point32 { x: 0, y: 0, z: -1, index: -1 }) == side {
+                start = e
+            }
+        }
+        e = next(h, e)
+        if e == first {
+            return start
+        }
+    }
+    start
+}
+
+/// One of the two sides of the seam while merging. New edges wait until the old edge after them is
+/// known.
+@derive(Copy)
+priv struct Side {
+    to_prev: u64
+    first_new: u64
+    pending_head: u64
+    pending_tail: u64
+}
+
+const NO_SIDE: Side = Side { to_prev: NONE, first_new: NONE, pending_head: NONE, pending_tail: NONE }
+
+/// Adds the hull `h1` to `h0`, by going around the seam between them.
+@overflow(wrap)
+priv fn merge(mut h: Hull, mut h0: Part, other: Part) {
+    let h1 = other
+    if h1.max_xy == NONE {
+        return
+    }
+    if h0.max_xy == NONE {
+        h0 = h1
+        return
+    }
+    h.stamp -= 1
+
+    let c0 = NONE
+    let c1 = NONE
+    let a = NO_SIDE
+    let b = NO_SIDE
+    let prev_point: Point32 = Point32 { x: 0, y: 0, z: 0, index: -1 }
+    if merge_projection(mut h, mut h0, mut h1, mut c0, mut c1) {
+        let s = sub(h.vertices[c1].point, h.vertices[c0].point)
+        let normal = cross(Point32 { x: 0, y: 0, z: -1, index: -1 }, s)
+        let t = cross_wide(s, normal)
+        let start0 = find_start(h, c0, s, normal, t, .Clockwise)
+        let start1 = find_start(h, c1, s, normal, t, .CounterClockwise)
+        if start0 != NONE || start1 != NONE {
+            find_edges_in_plane(h, c0, c1, mut start0, mut start1)
+            if start0 != NONE {
+                c0 = target(h, start0)
+            }
+            if start1 != NONE {
+                c1 = target(h, start1)
+            }
+        }
+        prev_point = h.vertices[c1].point
+        prev_point.z += 1
+    } else {
+        prev_point = h.vertices[c1].point
+        prev_point.x += 1
+    }
+
+    let first0 = c0
+    let first1 = c1
+    let is_first = true
+    while true {
+        let s = sub(h.vertices[c1].point, h.vertices[c0].point)
+        let r = sub(prev_point, h.vertices[c0].point)
+        let rxs = cross(r, s)
+        let sxrxs = cross_wide(s, rxs)
+        let cot0 = NO_ANGLE
+        let min0 = find_max_angle(h, false, c0, s, rxs, sxrxs, mut cot0)
+        let cot1 = NO_ANGLE
+        let min1 = find_max_angle(h, true, c1, s, rxs, sxrxs, mut cot1)
+        if min0 == NONE && min1 == NONE {
+            let e = new_edge_pair(mut h, c0, c1)
+            link(mut h, e, e)
+            h.vertices[c0].edge = e
+            e = reverse(h, e)
+            link(mut h, e, e)
+            h.vertices[c1].edge = e
+            return
+        }
+        let cmp: i32 = if min0 == NONE { 1 } else if min1 == NONE { -1 } else { compare(cot0, cot1) }
+        if is_first || (if cmp >= 0 { !is_negative_infinity(cot1) } else { !is_negative_infinity(cot0) }) {
+            let e = new_edge_pair(mut h, c0, c1)
+            if a.pending_tail != NONE {
+                h.edges[a.pending_tail].prev = e
+            } else {
+                a.pending_head = e
+            }
+            h.edges[e].next = a.pending_tail
+            a.pending_tail = e
+            e = reverse(h, e)
+            if b.pending_tail != NONE {
+                h.edges[b.pending_tail].next = e
+            } else {
+                b.pending_head = e
+            }
+            h.edges[e].prev = b.pending_tail
+            b.pending_tail = e
+        }
+        let e0 = min0
+        let e1 = min1
+        if cmp == 0 {
+            find_edges_in_plane(h, c0, c1, mut e0, mut e1)
+        }
+        if cmp >= 0 && e1 != NONE {
+            if b.to_prev != NONE {
+                let e = next(h, b.to_prev)
+                while e != min1 {
+                    let n = next(h, e)
+                    remove_edge_pair(mut h, e)
+                    e = n
+                }
+            }
+            if b.pending_tail != NONE {
+                if b.to_prev != NONE {
+                    link(mut h, b.to_prev, b.pending_head)
+                } else {
+                    link(mut h, prev(h, min1), b.pending_head)
+                    b.first_new = b.pending_head
+                }
+                link(mut h, b.pending_tail, min1)
+                b.pending_head = NONE
+                b.pending_tail = NONE
+            } else if b.to_prev == NONE {
+                b.first_new = min1
+            }
+            prev_point = h.vertices[c1].point
+            c1 = target(h, e1)
+            b.to_prev = reverse(h, e1)
+        }
+        if cmp <= 0 && e0 != NONE {
+            if a.to_prev != NONE {
+                let e = prev(h, a.to_prev)
+                while e != min0 {
+                    let n = prev(h, e)
+                    remove_edge_pair(mut h, e)
+                    e = n
+                }
+            }
+            if a.pending_tail != NONE {
+                if a.to_prev != NONE {
+                    link(mut h, a.pending_head, a.to_prev)
+                } else {
+                    link(mut h, a.pending_head, next(h, min0))
+                    a.first_new = a.pending_head
+                }
+                link(mut h, min0, a.pending_tail)
+                a.pending_head = NONE
+                a.pending_tail = NONE
+            } else if a.to_prev == NONE {
+                a.first_new = min0
+            }
+            prev_point = h.vertices[c0].point
+            c0 = target(h, e0)
+            a.to_prev = reverse(h, e0)
+        }
+
+        if c0 == first0 && c1 == first1 {
+            if a.to_prev == NONE {
+                link(mut h, a.pending_head, a.pending_tail)
+                h.vertices[c0].edge = a.pending_tail
+            } else {
+                let e = prev(h, a.to_prev)
+                while e != a.first_new {
+                    let n = prev(h, e)
+                    remove_edge_pair(mut h, e)
+                    e = n
+                }
+                if a.pending_tail != NONE {
+                    link(mut h, a.pending_head, a.to_prev)
+                    link(mut h, a.first_new, a.pending_tail)
+                }
+            }
+            if b.to_prev == NONE {
+                link(mut h, b.pending_tail, b.pending_head)
+                h.vertices[c1].edge = b.pending_tail
+            } else {
+                let e = next(h, b.to_prev)
+                while e != b.first_new {
+                    let n = next(h, e)
+                    remove_edge_pair(mut h, e)
+                    e = n
+                }
+                if b.pending_tail != NONE {
+                    link(mut h, b.to_prev, b.pending_head)
+                    link(mut h, b.pending_tail, b.first_new)
+                }
+            }
+            return
+        }
+        is_first = false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The input.
+
+@inline
+priv fn is_before(p: Point32, q: Point32) -> bool { p.y < q.y || (p.y == q.y && (p.x < q.x || (p.x == q.x && p.z < q.z))) }
+
+/// The sort of `btAlignedObjectArray`, which decides the order of points that are the same.
+priv fn quick_sort(mut a: [Point32], lo: i64, hi: i64) {
+    let i = lo
+    let j = hi
+    let x = a[((lo + hi) / 2).to_u64()]
+    while true {
+        while is_before(a[i.to_u64()], x) {
+            i += 1
+        }
+        while is_before(x, a[j.to_u64()]) {
+            j -= 1
+        }
+        if i <= j {
+            let t = a[i.to_u64()]
+            a[i.to_u64()] = a[j.to_u64()]
+            a[j.to_u64()] = t
+            i += 1
+            j -= 1
+        }
+        if i > j {
+            break
+        }
+    }
+    if lo < j {
+        quick_sort(mut a, lo, j)
+    }
+    if i < hi {
+        quick_sort(mut a, i, hi)
+    }
+}
+
+priv fn min_axis(v: [f64; 3]) -> u64 { if v[0] < v[1] { if v[0] < v[2] { 0 } else { 2 } } else if v[1] < v[2] { 1 } else { 2 } }
+
+priv fn max_axis(v: [f64; 3]) -> u64 { if v[0] < v[1] { if v[1] < v[2] { 2 } else { 1 } } else if v[0] < v[2] { 2 } else { 0 } }
+
+priv fn compute(input: [[f64; 3]]) -> Hull {
+    let count = input.len()
+    let low: [f64; 3] = [1e30, 1e30, 1e30]
+    let high: [f64; 3] = [-1e30, -1e30, -1e30]
+    for p in input {
+        for k in 0..3 {
+            if p[k] < low[k] {
+                low[k] = p[k]
+            }
+            if high[k] < p[k] {
+                high[k] = p[k]
+            }
+        }
+    }
+    let s: [f64; 3] = [high[0] - low[0], high[1] - low[1], high[2] - low[2]]
+    let max = max_axis(s)
+    let min = min_axis(s)
+    if min == max {
+        min = (max + 1) % 3
+    }
+    let med = 3 - max - min
+    let shrunk: f64 = 1.0 / 10216.0
+    let flip: f64 = if (med + 1) % 3 != max { -1.0 } else { 1.0 }
+    let scaling: [f64; 3] = [0.0; 3]
+    let center: [f64; 3] = [0.0; 3]
+    for k in 0..3 {
+        s[k] = s[k] * shrunk
+        if flip < 0.0 {
+            s[k] = s[k] * -1.0
+        }
+        scaling[k] = s[k]
+        if s[k] != 0.0 {
+            s[k] = 1.0 / s[k]
+        }
+        center[k] = (low[k] + high[k]) * 0.5
+    }
+
+    let points: Vec<Point32> = Vec.with_capacity(count)
+    for i in 0..count {
+        let p = input[i]
+        points.push(Point32 {
+            x: to_int((p[med] - center[med]) * s[med])
+            y: to_int((p[max] - center[max]) * s[max])
+            z: to_int((p[min] - center[min]) * s[min])
+            index: i.to_i32()
+        })
+    }
+    if count > 1 {
+        quick_sort(mut points[..], 0, count.to_i64() - 1)
+    }
+    let vertices: Vec<Vertex> = Vec.with_capacity(count)
+    for p in points {
+        vertices.push(Vertex { next: NONE, prev: NONE, edge: NONE, first_face: NONE, last_face: NONE, point: p, fraction: 0, copy: -1 })
+    }
+    let h = Hull {
+        vertices: move vertices
+        fractions: []
+        edges: Vec.with_capacity(6 * count)
+        free_edges: []
+        faces: []
+        stamp: -3
+        scaling
+        center
+        min_axis: min
+        med_axis: med
+        max_axis: max
+        start: NONE
+    }
+    h.start = compute_part(mut h, 0, count).min_xy
+    h
+}
+
+// ---------------------------------------------------------------------------
+// Shrinking.
+
+/// Without the center.
+priv fn to_vector(h: Hull, p: Point32) -> [f64; 3] {
+    let v: [f64; 3] = [0.0; 3]
+    v[h.med_axis] = p.x.to_f64()
+    v[h.max_axis] = p.y.to_f64()
+    v[h.min_axis] = p.z.to_f64()
+    [v[0] * h.scaling[0], v[1] * h.scaling[1], v[2] * h.scaling[2]]
+}
+
+priv fn face_normal(h: Hull, f: Face) -> [f64; 3] {
+    let a = to_vector(h, f.dir0)
+    let b = to_vector(h, f.dir1)
+    let n: [f64; 3] = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    let inv: f64 = 1.0 / (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt()
+    [n[0] * inv, n[1] * inv, n[2] * inv]
+}
+
+/// How far a vertex is along `normal`.
+priv fn vertex_dot(h: Hull, vertex: u64, normal: Point64) -> Rational128 {
+    let v = h.vertices[vertex]
+    if v.point.index >= 0 {
+        return rational_int(dot_wide(v.point, normal))
+    }
+    let f = h.fractions[v.fraction.to_u64()]
+    rational_128(add128(add128(mul_int(f.x, normal.x), mul_int(f.y, normal.y)), mul_int(f.z, normal.z)), f.w)
+}
+
+/// Where a vertex is in the input.
+priv fn coordinates(h: Hull, vertex: u64) -> [f64; 4] {
+    let v = h.vertices[vertex]
+    let p: [f64; 3] = [v.point.x.to_f64(), v.point.y.to_f64(), v.point.z.to_f64()]
+    if v.point.index < 0 {
+        let f = h.fractions[v.fraction.to_u64()]
+        let w = to_float(f.w)
+        p = [to_float(f.x) / w, to_float(f.y) / w, to_float(f.z) / w]
+    }
+    let r: [f64; 4] = [0.0; 4]
+    r[h.med_axis] = p[0]
+    r[h.max_axis] = p[1]
+    r[h.min_axis] = p[2]
+    for k in 0..3 {
+        r[k] = r[k] * h.scaling[k] + h.center[k]
+    }
+    r
+}
+
+/// Gives the faces of `from` to `to`.
+priv fn take_faces(mut h: Hull, to: u64, from: u64) {
+    let first = h.vertices[from].first_face
+    let last = h.vertices[from].last_face
+    if h.vertices[to].last_face != NONE {
+        h.faces[h.vertices[to].last_face].next = first
+    } else {
+        h.vertices[to].first_face = first
+    }
+    if last != NONE {
+        h.vertices[to].last_face = last
+    }
+    let f = first
+    while f != NONE {
+        h.faces[f].vertex = to
+        f = h.faces[f].next
+    }
+    h.vertices[from].first_face = NONE
+    h.vertices[from].last_face = NONE
+}
+
+/// Makes the faces. Returns the sum of the centers of the tetrahedra to one vertex, and the volume.
+@overflow(wrap)
+priv fn make_faces(mut h: Hull) -> [Int128; 4] {
+    h.stamp -= 1
+    let stamp = h.stamp
+    let stack: Vec<u64> = [h.start]
+    h.vertices[h.start].copy = stamp
+    let origin = h.vertices[h.start].point
+    let sum: [Int128; 4] = [ZERO; 4]
+    while stack.len() > 0 {
+        let v = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        let first = h.vertices[v].edge
+        if first == NONE {
+            continue
+        }
+        let e = first
+        while true {
+            let t = target(h, e)
+            if h.vertices[t].copy != stamp {
+                h.vertices[t].copy = stamp
+                stack.push(t)
+            }
+            if h.edges[e].copy != stamp {
+                let face = h.faces.len()
+                let third = target(h, prev(h, reverse(h, e)))
+                let p = h.vertices[t].point
+                h.faces.push(Face { vertex: t, next: NONE, origin: p, dir0: sub(h.vertices[third].point, p), dir1: sub(h.vertices[v].point, p) })
+                if h.vertices[t].last_face != NONE {
+                    h.faces[h.vertices[t].last_face].next = face
+                } else {
+                    h.vertices[t].first_face = face
+                }
+                h.vertices[t].last_face = face
+
+                let a = NONE
+                let b = NONE
+                let f = e
+                while true {
+                    if a != NONE && b != NONE {
+                        let pv = h.vertices[v].point
+                        let pa = h.vertices[a].point
+                        let pb = h.vertices[b].point
+                        let volume = dot_wide(sub(pv, origin), cross(sub(pa, origin), sub(pb, origin)))
+                        let c = add(add(add(pv, pa), pb), origin)
+                        sum[0] = add128(sum[0], wide(volume * c.x.to_i64()))
+                        sum[1] = add128(sum[1], wide(volume * c.y.to_i64()))
+                        sum[2] = add128(sum[2], wide(volume * c.z.to_i64()))
+                        sum[3] = add128(sum[3], wide(volume))
+                    }
+                    h.edges[f].copy = stamp
+                    h.edges[f].face = face
+                    a = b
+                    b = target(h, f)
+                    f = prev(h, reverse(h, f))
+                    if f == e {
+                        break
+                    }
+                }
+            }
+            e = next(h, e)
+            if e == first {
+                break
+            }
+        }
+    }
+    sum
+}
+
+/// Moves all faces inwards. Returns by how much, or a negative number when nothing is left.
+priv fn shrink(mut h: Hull, wanted: f64, clamp: f64) -> f64 {
+    if h.start == NONE {
+        return 0.0
+    }
+    let sum = make_faces(mut h)
+    if sign_of(sum[3]) <= 0 {
+        return 0.0
+    }
+    let middle: [f64; 3] = [0.0; 3]
+    middle[h.med_axis] = to_float(sum[0])
+    middle[h.max_axis] = to_float(sum[1])
+    middle[h.min_axis] = to_float(sum[2])
+    let inv: f64 = 1.0 / (4.0 * to_float(sum[3]))
+    for k in 0..3 {
+        middle[k] = middle[k] * inv
+        middle[k] = middle[k] * h.scaling[k]
+    }
+
+    let amount = wanted
+    let count = h.faces.len()
+    if clamp > 0.0 {
+        let nearest = DBL_MAX
+        for f in h.faces.view_of() {
+            let n = face_normal(h, f)
+            let o = to_vector(h, f.origin)
+            let dist = n[0] * (o[0] - middle[0]) + n[1] * (o[1] - middle[1]) + n[2] * (o[2] - middle[2])
+            if dist < nearest {
+                nearest = dist
+            }
+        }
+        if nearest <= 0.0 {
+            return 0.0
+        }
+        let most = nearest * clamp
+        if !(amount < most) {
+            amount = most
+        }
+    }
+
+    // In a random order.
+    let order: Vec<u64> = Vec.with_capacity(count)
+    for i in 0..count {
+        order.push(i)
+    }
+    let seed: u32 = 243703
+    for i in 0..count {
+        let j = (seed % count.to_u32()).to_u64()
+        let t = order[i]
+        order[i] = order[j]
+        order[j] = t
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+    }
+    for f in order {
+        if !shift_face(mut h, f, amount) {
+            return -amount
+        }
+    }
+    amount
+}
+
+/// Whether the end of an edge is above (1), on (0) or below (-1) the plane of the moved face.
+@inline
+priv fn side_of(h: Hull, e: u64, normal: Point64, distance: i64) -> i32 { compare_int(vertex_dot(h, target(h, e), normal), distance) }
+
+/// Makes the vertex where an edge goes through the plane of the moved face.
+@overflow(wrap)
+priv fn cut_vertex(mut h: Hull, face: Face, intersection: u64, origin: Point32) -> u64 {
+    let f0 = h.faces[h.edges[intersection].face]
+    let f1 = h.faces[h.edges[reverse(h, intersection)].face]
+    let n0 = cross(f0.dir0, f0.dir1)
+    let n1 = cross(f1.dir0, f1.dir1)
+    let m00 = dot_wide(face.dir0, n0)
+    let m01 = dot_wide(face.dir1, n0)
+    let m10 = dot_wide(face.dir0, n1)
+    let m11 = dot_wide(face.dir1, n1)
+    let r0 = dot_wide(sub(f0.origin, origin), n0)
+    let r1 = dot_wide(sub(f1.origin, origin), n1)
+    let w = sub128(mul_signed(m00, m11), mul_signed(m01, m10))
+    let dir0: [i32; 3] = [face.dir0.x, face.dir0.y, face.dir0.z]
+    let dir1: [i32; 3] = [face.dir1.x, face.dir1.y, face.dir1.z]
+    let from: [i32; 3] = [origin.x, origin.y, origin.z]
+    let p: [Int128; 3] = [ZERO; 3]
+    for k in 0..3 {
+        let a = dir0[k].to_i64()
+        let b = dir1[k].to_i64()
+        let sum = sub128(mul_signed(a * r0, m11), mul_signed(a * r1, m01))
+        sum = add128(sum, mul_signed(b * r1, m00))
+        sum = sub128(sum, mul_signed(b * r0, m10))
+        p[k] = add128(sum, mul_int(w, from[k].to_i64()))
+    }
+    let scale = to_float(w)
+    let point = Point32 { x: to_int(to_float(p[0]) / scale), y: to_int(to_float(p[1]) / scale), z: to_int(to_float(p[2]) / scale), index: -1 }
+    h.fractions.push(Fraction { x: p[0], y: p[1], z: p[2], w })
+    h.vertices.push(Vertex { next: NONE, prev: NONE, edge: NONE, first_face: NONE, last_face: NONE, point, fraction: (h.fractions.len() - 1).to_u32(), copy: -1 })
+    h.vertices.len() - 1
+}
+
+/// Moves a face inwards and cuts off what is outside of it. Returns false when nothing is left.
+@overflow(wrap)
+priv fn shift_face(mut h: Hull, index: u64, amount: f64) -> bool {
+    let face = h.faces[index]
+    let shift = face_normal(h, face)
+    for k in 0..3 {
+        shift[k] = shift[k] * -amount
+        if h.scaling[k] != 0.0 {
+            shift[k] = shift[k] / h.scaling[k]
+        }
+    }
+    let moved = Point32 { x: to_int(shift[h.med_axis]), y: to_int(shift[h.max_axis]), z: to_int(shift[h.min_axis]), index: -1 }
+    if moved.x == 0 && moved.y == 0 && moved.z == 0 {
+        return true
+    }
+    let normal = cross(face.dir0, face.dir1)
+    let origin = add(face.origin, moved)
+    let distance = dot_wide(origin, normal)
+    if distance >= dot_wide(face.origin, normal) {
+        return false
+    }
+
+    // Walk to an edge that goes through the plane.
+    let intersection = NONE
+    let start = h.vertices[face.vertex].edge
+    let best = vertex_dot(h, face.vertex, normal)
+    let cmp = compare_int(best, distance)
+    let is_above = cmp >= 0
+    let e = start
+    while true {
+        let d = vertex_dot(h, target(h, e), normal)
+        let order = compare_rational(d, best)
+        if is_above && order < 0 {
+            let c = compare_int(d, distance)
+            best = d
+            e = reverse(h, e)
+            start = e
+            if c < 0 {
+                intersection = e
+                break
+            }
+            cmp = c
+        } else if !is_above && order > 0 {
+            cmp = compare_int(d, distance)
+            if cmp >= 0 {
+                intersection = e
+                break
+            }
+            best = d
+            e = reverse(h, e)
+            start = e
+        }
+        e = prev(h, e)
+        if e == start {
+            break
+        }
+    }
+    if intersection == NONE {
+        return !is_above
+    }
+
+    if cmp == 0 {
+        // Without an edge that goes further out, all is inside.
+        let e = next(h, reverse(h, intersection))
+        while side_of(h, e, normal, distance) <= 0 {
+            e = next(h, e)
+            if e == reverse(h, intersection) {
+                return true
+            }
+        }
+    }
+
+    // Go around the cut, and make the edges of the moved face. `stack` gets lists of vertices, with
+    // `NONE` at their end: one that is kept, and the ones that are cut off next to it.
+    let stack: Vec<u64> = []
+    let first_intersection = NONE
+    let face_edge = NONE
+    let first_face_edge = NONE
+    while true {
+        if cmp == 0 {
+            let e = next(h, reverse(h, intersection))
+            start = e
+            while side_of(h, e, normal, distance) < 0 {
+                intersection = reverse(h, e)
+                e = next(h, e)
+                if e == start {
+                    return true
+                }
+            }
+        }
+        if first_intersection == NONE {
+            first_intersection = intersection
+        } else if intersection == first_intersection {
+            break
+        }
+        let prev_cmp = cmp
+        let prev_intersection = intersection
+        let prev_face_edge = face_edge
+
+        let e = reverse(h, intersection)
+        while true {
+            e = prev(h, reverse(h, e))
+            cmp = side_of(h, e, normal, distance)
+            if cmp >= 0 {
+                intersection = e
+                break
+            }
+        }
+
+        if cmp > 0 {
+            let removed = target(h, intersection)
+            e = reverse(h, intersection)
+            if prev(h, e) == e {
+                h.vertices[removed].edge = NONE
+            } else {
+                h.vertices[removed].edge = prev(h, e)
+                link(mut h, prev(h, e), next(h, e))
+                link(mut h, e, e)
+            }
+            let v = cut_vertex(mut h, face, intersection, origin)
+            h.edges[intersection].target = v
+            h.vertices[v].edge = e
+            stack.push(v)
+            stack.push(removed)
+            stack.push(NONE)
+        }
+
+        if cmp != 0 || prev_cmp != 0 || target(h, next(h, reverse(h, prev_intersection))) != target(h, intersection) {
+            face_edge = new_edge_pair(mut h, target(h, prev_intersection), target(h, intersection))
+            if prev_cmp == 0 {
+                link(mut h, face_edge, next(h, reverse(h, prev_intersection)))
+            }
+            if prev_cmp == 0 || prev_face_edge != NONE {
+                link(mut h, reverse(h, prev_intersection), face_edge)
+            }
+            if cmp == 0 {
+                link(mut h, prev(h, reverse(h, intersection)), reverse(h, face_edge))
+            }
+            link(mut h, reverse(h, face_edge), reverse(h, intersection))
+        } else {
+            face_edge = next(h, reverse(h, prev_intersection))
+        }
+
+        if prev_face_edge != NONE {
+            if prev_cmp > 0 {
+                link(mut h, face_edge, reverse(h, prev_face_edge))
+            } else if face_edge != reverse(h, prev_face_edge) {
+                stack.push(target(h, prev_face_edge))
+                remove_between(mut h, face_edge, reverse(h, prev_face_edge), mut stack)
+            }
+        }
+        h.edges[face_edge].face = index
+        h.edges[reverse(h, face_edge)].face = h.edges[intersection].face
+        if first_face_edge == NONE {
+            first_face_edge = face_edge
+        }
+    }
+
+    if cmp > 0 {
+        h.edges[reverse(h, first_face_edge)].target = target(h, face_edge)
+        link(mut h, reverse(h, first_intersection), first_face_edge)
+        link(mut h, first_face_edge, reverse(h, face_edge))
+    } else if first_face_edge != reverse(h, face_edge) {
+        stack.push(target(h, face_edge))
+        remove_between(mut h, first_face_edge, reverse(h, face_edge), mut stack)
+    }
+    h.start = stack[0]
+
+    // Remove all that is connected to what was cut off.
+    let pos: u64 = 0
+    while pos < stack.len() {
+        let end = stack.len()
+        while pos < end {
+            let kept = stack[pos]
+            pos += 1
+            let is_deeper = false
+            while true {
+                let removed = stack[pos]
+                pos += 1
+                if removed == NONE {
+                    break
+                }
+                take_faces(mut h, kept, removed)
+                while h.vertices[removed].edge != NONE {
+                    if !is_deeper {
+                        is_deeper = true
+                        stack.push(kept)
+                    }
+                    let e = h.vertices[removed].edge
+                    stack.push(target(h, e))
+                    remove_edge_pair(mut h, e)
+                }
+            }
+            if is_deeper {
+                stack.push(NONE)
+            }
+        }
+    }
+    h.faces[index].origin = origin
+    true
+}
+
+/// Removes the edges between two of the same vertex. `stack` gets where they went, and `NONE`.
+priv fn remove_between(mut h: Hull, from: u64, to: u64, mut stack: Vec<u64>) {
+    while next(h, from) != to {
+        let e = next(h, from)
+        stack.push(target(h, e))
+        remove_edge_pair(mut h, e)
+    }
+    stack.push(NONE)
+}
+
+// ---------------------------------------------------------------------------
+// The output.
+
+/// The number of a vertex in the output, which is a new one the first time.
+@inline
+priv fn output_index(mut h: Hull, v: u64, mut order: Vec<u64>) -> i32 {
+    if h.vertices[v].copy < 0 {
+        h.vertices[v].copy = order.len().to_i32()
+        order.push(v)
+    }
+    h.vertices[v].copy
+}
+
+priv fn write_hull(mut h: Hull, output: u64, userdata: u64) needs { Out } {
+    let order: Vec<u64> = []
+    let vertices: Vec<[f64; 4]> = []
+    let original: Vec<i32> = []
+    let edges: Vec<[i32; 3]> = []
+    let faces: Vec<i32> = []
+    let _ = output_index(mut h, h.start, mut order)
+    let copied: u64 = 0
+    while copied < order.len() {
+        let v = order[copied]
+        vertices.push(coordinates(h, v))
+        original.push(h.vertices[v].point.index)
+        let first = h.vertices[v].edge
+        if first != NONE {
+            let first_copy: i32 = -1
+            let prev_copy: i32 = -1
+            let e = first
+            while true {
+                if h.edges[e].copy < 0 {
+                    let n = edges.len().to_i32()
+                    h.edges[e].copy = n
+                    h.edges[reverse(h, e)].copy = n + 1
+                    edges.push([0, 1, output_index(mut h, target(h, e), mut order)])
+                    edges.push([0, -1, copied.to_i32()])
+                }
+                let copy = h.edges[e].copy
+                if prev_copy >= 0 {
+                    edges[copy.to_u64()][0] = prev_copy - copy
+                } else {
+                    first_copy = copy
+                }
+                prev_copy = copy
+                e = next(h, e)
+                if e == first {
+                    break
+                }
+            }
+            edges[first_copy.to_u64()][0] = prev_copy - first_copy
+        }
+        copied += 1
+    }
+    for v in order.view_of() {
+        let first = h.vertices[v].edge
+        if first == NONE {
+            continue
+        }
+        let e = first
+        while true {
+            if h.edges[e].copy >= 0 {
+                faces.push(h.edges[e].copy)
+                let f = e
+                while true {
+                    h.edges[f].copy = -1
+                    f = prev(h, reverse(h, f))
+                    if f == e {
+                        break
+                    }
+                }
+            }
+            e = next(h, e)
+            if e == first {
+                break
+            }
+        }
+    }
+    Out.hull(output, userdata, vertices.view_of(), original.view_of(), edges.view_of(), faces.view_of())
+}
+
+/// Makes the hull of the points, and moves its faces inwards by `amount`. That is at most `clamp` times
+/// the distance to the center, when `clamp` is above zero. Returns how much it was. When that is
+/// negative nothing is left, and `output` is not called. It is the address of a function like
+/// `Out.hull`.
+priv fn hull(input: [[f64; 3]], amount: f64, clamp: f64, output: u64, userdata: u64) -> f64 needs { Out } {
+    let h = compute(input)
+    let moved: f64 = 0.0
+    if amount > 0.0 {
+        moved = shrink(mut h, amount, clamp)
+        if moved < 0.0 {
+            return moved
+        }
+    }
+    write_hull(mut h, output, userdata)
+    moved
+}
+
+/// Like `hull`, for `count` points that are `stride` numbers apart.
+@export("bld_btConvexHullComputer_f64")
+pub fn export_f64(coords: [f64], stride: u64, count: u64, amount: f64, clamp: f64, output: u64, userdata: u64) -> f64 {
+    let points: Vec<[f64; 3]> = Vec.with_capacity(count)
+    for i in 0..count {
+        let p = coords[i * stride..i * stride + 3]
+        points.push([p[0], p[1], p[2]])
+    }
+    provide { std.Unsafe } {
+        provide { Out } { return hull(points.view_of(), amount, clamp, output, userdata) }
+    }
+}
+
+@export("bld_btConvexHullComputer_f32")
+pub fn export_f32(coords: [f32], stride: u64, count: u64, amount: f64, clamp: f64, output: u64, userdata: u64) -> f64 {
+    let points: Vec<[f64; 3]> = Vec.with_capacity(count)
+    for i in 0..count {
+        let p = coords[i * stride..i * stride + 3]
+        points.push([p[0].to_f64(), p[1].to_f64(), p[2].to_f64()])
+    }
+    provide { std.Unsafe } {
+        provide { Out } { return hull(points.view_of(), amount, clamp, output, userdata) }
+    }
+}

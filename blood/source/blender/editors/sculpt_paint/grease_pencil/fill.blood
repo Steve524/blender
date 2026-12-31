@@ -1,0 +1,781 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/editors/sculpt_paint/grease_pencil/fill.cc@ce3f47cdc281f0d078bef13c5b2a55bd48f31a8a
+// port-uses: source/blender/blenlib/BLI_map.hh@72ef2e85f121a4c43b6232cd830e8a8aef3a9677
+// port-uses: source/blender/blenlib/BLI_set.hh@ba0c9a0b81d6fc0a66dbf3788d4e7e24450029da
+// port-uses: source/blender/blenlib/BLI_probing_strategies.hh@88be37582ac67a6d068ac3701ee5318534b866e9
+// port-uses: source/blender/blenlib/BLI_math_vector.hh@efae354f17f64ace2a1e02b7425aec06a12cfc17
+
+// Finds the outlines of the area to fill, in two ways: in an image of the strokes, or in a triangulation of them.
+
+namespace blender.gp.fill
+
+/// Gets the outlines: indices of pixels or vertices, and where each outline starts, with the end of the last one.
+extern service Caller {
+    @indirect
+    fn outlines(fp: u64, userdata: u64, points: [i32], offsets: [i32])
+}
+
+@inline(always)
+priv fn at(i: i32) -> u64 { i.to_i64().to_u64() }
+
+/// The numbers of a C++ `Map` or `Set`, in the same order, because that is the order of the outlines.
+priv struct HashSet {
+    /// -1 is empty.
+    slots: Vec<i32>
+    num: u64
+}
+
+priv fn no_numbers() -> HashSet { HashSet { slots: Vec.new(), num: 0 } }
+
+/// Returns the first slot in the order for a number that is empty, or has `same`.
+@overflow(wrap)
+priv fn find_slot(slots: [i32], key: i32, same: i32) -> u64 {
+    let mask = slots.len() - 1
+    let hash = at(key)
+    let perturb = hash
+    while true {
+        let slot = hash & mask
+        if slots[slot] == -1 || slots[slot] == same {
+            return slot
+        }
+        perturb = perturb >> 5
+        hash = 5 * hash + 1 + perturb
+    }
+    0
+}
+
+/// Makes room for one more number. At most half of the slots are used.
+priv fn HashSet.grow(mut set: HashSet) {
+    if set.num * 2 < set.slots.len() {
+        return
+    }
+    let slots: Vec<i32> = Vec.filled(if set.num == 0 { 8 } else { set.num * 4 }, -1)
+    for i in 0..set.slots.len() {
+        let old = set.slots[i]
+        if old != -1 {
+            let slot = find_slot(slots, old, -1)
+            slots[slot] = old
+        }
+    }
+    set.slots = slots
+}
+
+priv fn HashSet.add(mut set: HashSet, key: i32) {
+    set.grow()
+    let slot = find_slot(set.slots, key, key)
+    if set.slots[slot] == -1 {
+        set.slots[slot] = key
+        set.num += 1
+    }
+}
+
+/// Doesn't look if the number is already there. It is there twice then.
+priv fn HashSet.add_new(mut set: HashSet, key: i32) {
+    set.grow()
+    let slot = find_slot(set.slots, key, -1)
+    set.slots[slot] = key
+    set.num += 1
+}
+
+priv fn HashSet.numbers(set: HashSet) -> Vec<i32> {
+    let out: Vec<i32> = Vec.with_capacity(set.num)
+    for i in 0..set.slots.len() {
+        if set.slots[i] != -1 {
+            out.push(set.slots[i])
+        }
+    }
+    out
+}
+
+// The image. The first byte of a pixel has the flags, while the outline is traced.
+
+const BORDER: u32 = 1
+const STROKE: u32 = 2
+const FILL: u32 = 4
+const SEED: u32 = 8
+const DEBUG: u32 = 128
+
+/// Strokes are red and the point to fill from is green.
+priv fn colors_to_flags(mut pixels: [u32]) {
+    for i in 0..pixels.len() {
+        let color = pixels[i]
+        pixels[i] = (if color & 0xff != 0 { STROKE } else { 0 }) | (if color & 0xff00 != 0 { SEED } else { 0 })
+    }
+}
+
+@inline(always)
+priv fn add_channel(a: u32, b: u32, shift: u32) -> u32 {
+    let sum = ((a >> shift) & 0xff) + ((b >> shift) & 0xff)
+    (if sum > 255 { 255 } else { sum }) << shift
+}
+
+priv fn add_color(a: u32, b: u32) -> u32 {
+    add_channel(a, b, 0) | add_channel(a, b, 8) | add_channel(a, b, 16) | add_channel(a, b, 24)
+}
+
+priv fn flags_to_color(flags: u32) -> u32 {
+    let color: u32 = 0
+    if flags & DEBUG != 0 {
+        color = add_color(color, 0xff007fff)
+    }
+    if flags & FILL != 0 {
+        color = add_color(color, 0xff00ff7f)
+    }
+    if flags & STROKE != 0 {
+        color = add_color(color, 0xff0000ff)
+    }
+    if flags & BORDER != 0 {
+        color = add_color(color, 0xffff0000)
+    }
+    if flags & SEED != 0 {
+        color = add_color(color, 0xff007f7f)
+    }
+    color
+}
+
+/// Marks the edge of the image, that fills must not cross.
+priv fn mark_borders(mut pixels: [u32], width: u64) {
+    let last_row = pixels.len() - width
+    for x in 0..width {
+        pixels[x] = pixels[x] | BORDER
+        pixels[last_row + x] = pixels[last_row + x] | BORDER
+    }
+    let row = width
+    while row < last_row {
+        pixels[row] = pixels[row] | BORDER
+        pixels[row + width - 1] = pixels[row + width - 1] | BORDER
+        row += width
+    }
+}
+
+@inline(always)
+priv fn smaller(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+/// Fills from the seeds up to the strokes. Gives false if it came to the border, and then stops there if
+/// `stop_at_border` is set.
+///
+/// Gaps in the strokes of up to `leak_width` pixels are closed: it doesn't go on past a pixel that has a
+/// stroke close beside it.
+priv fn flood_fill(mut pixels: [u32], width: u64, leak_width: u64, stop_at_border: bool) -> bool {
+    let height = pixels.len() / width
+    let active: Vec<i32> = Vec.new()
+    for i in 0..pixels.len() {
+        if pixels[i] & SEED != 0 {
+            active.push(i.to_i32())
+        }
+    }
+
+    let is_inside = true
+    while active.len() > 0 {
+        let index = at(active[active.len() - 1])
+        active.truncate(active.len() - 1)
+        let pixel = pixels[index]
+        if pixel & BORDER != 0 {
+            is_inside = false
+            if stop_at_border {
+                break
+            }
+        }
+        if pixel & (FILL | STROKE) != 0 {
+            continue
+        }
+        pixels[index] = pixel | FILL
+
+        let y = index / width
+        let x = index - y * width
+        let beside_y: u32 = 0
+        for i in 1..smaller(y, leak_width) + 1 {
+            beside_y = beside_y | pixels[index - i * width]
+        }
+        for i in 1..smaller(height - 1 - y, leak_width) + 1 {
+            beside_y = beside_y | pixels[index + i * width]
+        }
+        let beside_x: u32 = 0
+        for i in 1..smaller(x, leak_width) + 1 {
+            beside_x = beside_x | pixels[index - i]
+        }
+        for i in 1..smaller(width - 1 - x, leak_width) + 1 {
+            beside_x = beside_x | pixels[index + i]
+        }
+
+        if (beside_y & STROKE) == 0 {
+            if x > 0 {
+                active.push((index - 1).to_i32())
+            }
+            if x < width - 1 {
+                active.push((index + 1).to_i32())
+            }
+        }
+        if beside_x & STROKE == 0 {
+            if y > 0 {
+                active.push((index - width).to_i32())
+            }
+            if y < height - 1 {
+                active.push((index + width).to_i32())
+            }
+        }
+    }
+    is_inside
+}
+
+/// Fills or empties all pixels that have a neighbor, also a diagonal one, that is different.
+priv fn grow(mut pixels: [u32], width: u64, iterations: i32, is_filling: bool) {
+    let height = pixels.len() / width
+    // With this flipped, the pixels to change don't have the fill flag, and the neighbors to look for do.
+    let flip = if is_filling { 0 } else { FILL }
+    let changed: Vec<i32> = Vec.new()
+    for iteration in 0..iterations {
+        for y in 0..height {
+            let from_y = if y > 0 { y - 1 } else { 0 }
+            let to_y = smaller(y + 2, height)
+            for x in 0..width {
+                let index = y * width + x
+                if (pixels[index] ^ flip) & FILL != 0 {
+                    continue
+                }
+                let from_x = if x > 0 { x - 1 } else { 0 }
+                let to_x = smaller(x + 2, width)
+                let found: u32 = 0
+                for row in from_y..to_y {
+                    for i in row * width + from_x..row * width + to_x {
+                        found = found | (pixels[i] ^ flip)
+                    }
+                }
+                if found & FILL != 0 {
+                    changed.push(index.to_i32())
+                }
+            }
+        }
+        for i in 0..changed.len() {
+            pixels[at(changed[i])] = pixels[at(changed[i])] ^ FILL
+        }
+        changed.clear()
+    }
+}
+
+/// Outlines, one after the other.
+priv struct Outlines {
+    points: Vec<i32>
+    offsets: Vec<i32>
+}
+
+const NOT_A_START: i32 = -1
+const NEW_START: i32 = -2
+
+/// Gets the outlines of the filled pixels with the Moore neighborhood algorithm.
+///
+/// This is a Blender customized version of the general algorithm described in
+/// https://en.wikipedia.org/wiki/Moore_neighborhood
+@overflow(wrap)
+priv fn trace(pixels: [u32], width: u64) -> Outlines {
+    let w = width.to_i64()
+    // The neighbors, clockwise. Filled pixels that aren't on the border always have all of them.
+    let around: [i64; 8] = [-1 - w, -w, 1 - w, 1, 1 + w, w, w - 1, -1]
+
+    // An outline can start where the pixel to the left is empty.
+    let starts = no_numbers()
+    // For each pixel, the outline that started there.
+    let started: Vec<i32> = Vec.filled(pixels.len(), NOT_A_START)
+    for i in 1..pixels.len() {
+        if pixels[i] & (FILL | BORDER) == FILL && pixels[i - 1] & FILL == 0 {
+            starts.add(i.to_i32())
+            started[i] = NEW_START
+        }
+    }
+
+    let points: Vec<i32> = Vec.new()
+    // For each outline, where it starts in `points` and if it is kept.
+    let first_points: Vec<u64> = Vec.new()
+    let is_kept: Vec<bool> = Vec.new()
+    for start in starts.numbers() {
+        if started[at(start)] != NEW_START {
+            continue
+        }
+        let first = points.len()
+        let outline = is_kept.len()
+        started[at(start)] = outline.to_i32()
+        first_points.push(first)
+        points.push(start)
+
+        let index = at(start)
+        // To the right.
+        let direction: u64 = 3
+        let is_closed = true
+        while true {
+            // Look at all neighbors, from the one after the one it came from.
+            let found = for i in 0u64..8 {
+                let next_direction = (direction + 5 + i) & 7
+                let next = (index.to_i64() + around[next_direction]).to_u64()
+                if pixels[next] & (FILL | BORDER) == FILL {
+                    index = next
+                    direction = next_direction
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found || index == at(start) {
+                is_closed = index == at(start)
+                break
+            }
+            let other = started[index]
+            if other != NOT_A_START {
+                started[index] = NOT_A_START
+                if other != NEW_START {
+                    // It ran into an outline that was already done. Neither is kept.
+                    is_kept[at(other)] = false
+                    is_closed = false
+                    break
+                }
+            }
+            points.push(index.to_i32())
+        }
+        is_kept.push(is_closed)
+        if !is_closed {
+            points.truncate(first)
+            started[at(start)] = NOT_A_START
+        }
+    }
+
+    let out = Outlines { points: Vec.with_capacity(points.len()), offsets: Vec.new() }
+    first_points.push(points.len())
+    for i in 0..is_kept.len() {
+        if is_kept[i] {
+            out.offsets.push(out.points.len().to_i32())
+            for k in first_points[i]..first_points[i + 1] {
+                out.points.push(points[k])
+            }
+        }
+    }
+    out.offsets.push(out.points.len().to_i32())
+    out
+}
+
+/// Wider gaps than this between strokes let the fill out.
+const LEAK_WIDTH: u64 = 3
+
+/// Gives nothing if there is no closed area.
+priv fn fill_image(mut pixels: [u32], width: u64, invert: bool, dilate: i32) -> Option<Outlines> {
+    colors_to_flags(mut pixels)
+    mark_borders(mut pixels, width)
+    let is_inside = flood_fill(mut pixels, width, LEAK_WIDTH, !invert)
+    if invert {
+        // The borders are fine then.
+        for i in 0..pixels.len() {
+            pixels[i] = pixels[i] ^ FILL
+        }
+    } else if !is_inside {
+        return .None
+    }
+    if dilate > 0 {
+        grow(mut pixels, width, dilate, true)
+    } else if dilate < 0 {
+        grow(mut pixels, width, -dilate, false)
+    }
+    .Some(trace(pixels, width))
+}
+
+// The triangulation.
+
+/// The vertices or edges of a triangle.
+@repr(C)
+@derive(Copy)
+pub struct Tri {
+    pub i: [i32; 3]
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Edge {
+    pub v: [i32; 2]
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Point {
+    pub x: f64
+    pub y: f64
+}
+
+@inline(always)
+priv fn Point.to_float(p: Point) -> blender.geom.V2 { blender.geom.v2(p.x.to_f32(), p.y.to_f32()) }
+
+/// For each edge of each triangle the triangle on the other side, or -1.
+priv fn find_neighbors(edges_num: u64, tri_edges: [Tri]) -> Vec<Tri> {
+    let edge_tris: Vec<Edge> = Vec.filled(edges_num, Edge { v: [-1, -1] })
+    for i in 0..tri_edges.len() {
+        for j in 0u64..3 {
+            let edge = at(tri_edges[i].i[j])
+            if edge_tris[edge].v[0] == -1 {
+                edge_tris[edge].v[0] = i.to_i32()
+            } else {
+                edge_tris[edge].v[1] = i.to_i32()
+            }
+        }
+    }
+    let neighbors: Vec<Tri> = Vec.with_capacity(tri_edges.len())
+    for i in 0..tri_edges.len() {
+        let own = i.to_i32()
+        let n = Tri { i: [-1, -1, -1] }
+        for j in 0u64..3 {
+            let tris = edge_tris[at(tri_edges[i].i[j])]
+            n.i[j] = if tris.v[0] != own && tris.v[0] != -1 {
+                tris.v[0]
+            } else if tris.v[1] != own {
+                tris.v[1]
+            } else {
+                -1
+            }
+        }
+        neighbors.push(n)
+    }
+    neighbors
+}
+
+priv fn edge_lengths(verts: [Point], edges: [Edge]) -> Vec<f32> {
+    let lengths: Vec<f32> = Vec.with_capacity(edges.len())
+    for e in edges {
+        let a = verts[at(e.v[0])]
+        let b = verts[at(e.v[1])]
+        let x = a.x - b.x
+        let y = a.y - b.y
+        lengths.push((x * x + y * y).sqrt().to_f32())
+    }
+    lengths
+}
+
+/// The fill goes through the edges between the triangles, except the ones of strokes. The longer an edge is, the more
+/// weight goes through.
+priv struct Mesh {
+    neighbors: Vec<Tri>
+    /// Negative for edges of strokes.
+    lengths: Vec<f32>
+}
+
+/// What came to each triangle, and from which source.
+priv struct Weights {
+    sources: Vec<i32>
+    weights: Vec<f32>
+}
+
+/// The most weight that can get into a triangle.
+priv fn max_weights(m: Mesh, tri_edges: [Tri]) -> Vec<f32> {
+    let weights: Vec<f32> = Vec.with_capacity(tri_edges.len())
+    for i in 0..tri_edges.len() {
+        let weight: f32 = 0.0
+        for j in 0u64..3 {
+            let length = m.lengths[at(tri_edges[i].i[j])]
+            if m.neighbors[i].i[j] != -1 && weight < length {
+                weight = length
+            }
+        }
+        weights.push(weight)
+    }
+    weights
+}
+
+/// Spreads the weight of a triangle to the ones around it, as long as they have less.
+priv fn spread(m: Mesh, tri_edges: [Tri], max: [f32], tri: i32, source: i32, mut w: Weights) {
+    w.sources[at(tri)] = source
+    w.weights[at(tri)] = max[at(tri)]
+    let queue: Vec<i32> = Vec.new()
+    queue.push(tri)
+    let done: u64 = 0
+    while done < queue.len() {
+        let current = at(queue[done])
+        done += 1
+        for j in 0u64..3 {
+            let next = m.neighbors[current].i[j]
+            let length = m.lengths[at(tri_edges[current].i[j])]
+            if next == -1 || length < 0.0 {
+                continue
+            }
+            let own = w.weights[current]
+            let weight = if own < length { own } else { length }
+            let old = w.weights[at(next)]
+            if weight > old || (weight == old && w.sources[at(next)] != source) {
+                queue.push(next)
+                w.sources[at(next)] = source
+                w.weights[at(next)] = weight
+            }
+        }
+    }
+}
+
+/// Like `math::almost_equal_relative`.
+@inline(always)
+priv fn is_near(a: blender.geom.V2, b: blender.geom.V2) -> bool {
+    !((a.x - b.x).abs() > 1.0e-4 * a.x.abs()) && !((a.y - b.y).abs() > 1.0e-4 * a.y.abs())
+}
+
+/// -1 if there is none.
+priv fn tri_at(p: blender.geom.V2, verts: [Point], tris: [Tri]) -> i32 {
+    for i in 0..tris.len() {
+        let a = verts[at(tris[i].i[0])].to_float()
+        let b = verts[at(tris[i].i[1])].to_float()
+        let c = verts[at(tris[i].i[2])].to_float()
+        let ab = blender.geom.line_side(a, b, p)
+        let bc = blender.geom.line_side(b, c, p)
+        let ca = blender.geom.line_side(c, a, p)
+        if !((ab >= 0.0 && bc >= 0.0 && ca >= 0.0) || (ab <= 0.0 && bc <= 0.0 && ca <= 0.0)) {
+            continue
+        }
+        if !is_near(a, b) && !is_near(b, c) && !is_near(c, a) {
+            return i.to_i32()
+        }
+    }
+    -1
+}
+
+@inline(always)
+priv fn is_outside(tri: Tri, is_corner: [bool]) -> bool {
+    is_corner[at(tri.i[0])] || is_corner[at(tri.i[1])] || is_corner[at(tri.i[2])]
+}
+
+priv fn first_outside(tris: [Tri], is_corner: [bool]) -> i32 {
+    for i in 0..tris.len() {
+        if is_outside(tris[i], is_corner) {
+            return i.to_i32()
+        }
+    }
+    -1
+}
+
+/// The unfinished triangle with the most weight. -1 if none has any.
+priv fn heaviest(tris: [i32], weights: [f32]) -> i32 {
+    let best = -1
+    let best_weight: f32 = 0.0
+    for tri in tris {
+        if best_weight < weights[at(tri)] {
+            best = tri
+            best_weight = weights[at(tri)]
+        }
+    }
+    best
+}
+
+/// Encodes the start or end of an edge. Zero is none.
+@inline(always)
+priv fn encode(edge: u64, side: u64) -> i32 { if side == 0 { edge.to_i32() + 1 } else { -(edge.to_i32() + 1) } }
+
+@inline(always)
+priv fn slot_of(end: i32) -> u64 { if end > 0 { at(end - 1) * 2 } else { at(-end - 1) * 2 + 1 } }
+
+/// Joins the edges between filled and other triangles to outlines of vertices. Gives nothing if all of space would
+/// be filled, which is only fine if it is inverted.
+priv fn outline_tris(filled: [bool], invert: bool, neighbors: [Tri], tri_edges: [Tri], edges: [Edge], verts_num: u64) -> Option<Outlines> {
+    let set = no_numbers()
+    let is_boundary: Vec<bool> = Vec.filled(edges.len(), false)
+    for i in 0..filled.len() {
+        if !filled[i] {
+            continue
+        }
+        for j in 0u64..3 {
+            let next = neighbors[i].i[j]
+            if next == -1 {
+                if !invert {
+                    return .None
+                }
+            } else if !filled[at(next)] {
+                // In a broken triangulation, an edge can have more than two triangles.
+                set.add_new(tri_edges[i].i[j])
+                is_boundary[at(tri_edges[i].i[j])] = true
+            }
+        }
+    }
+
+    // Connect the ends at each vertex, in pairs.
+    let connections: Vec<i32> = Vec.filled(edges.len() * 2, 0)
+    let waiting: Vec<i32> = Vec.filled(verts_num, 0)
+    for edge in set.numbers() {
+        for side in 0u64..2 {
+            let vert = at(edges[at(edge)].v[side])
+            let end = encode(at(edge), side)
+            let other = waiting[vert]
+            if other == 0 {
+                waiting[vert] = end
+            } else {
+                connections[slot_of(other)] = end
+                connections[slot_of(end)] = other
+                waiting[vert] = 0
+            }
+        }
+    }
+
+    let out = Outlines { points: Vec.new(), offsets: Vec.new() }
+    out.offsets.push(0)
+    for start in 0..edges.len() {
+        if !is_boundary[start] {
+            continue
+        }
+        let edge = start
+        let side: u64 = 0
+        while is_boundary[edge] {
+            is_boundary[edge] = false
+            out.points.push(edges[edge].v[side])
+            let next = connections[edge * 2 + (1 - side)]
+            if next == 0 {
+                break
+            }
+            edge = slot_of(next) / 2
+            side = slot_of(next) & 1
+        }
+        out.offsets.push(out.points.len().to_i32())
+    }
+    .Some(out)
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Settings {
+    pub invert: bool
+    /// Also splits areas that are only connected by a gap that is narrow compared to them.
+    pub internal_gaps: bool
+    /// How much of its possible weight a triangle needs to be finished.
+    pub gap_factor: f32
+}
+
+/// `is_corner` is for the vertices of the box around the strokes. Gives nothing if there is no closed area.
+priv fn fill_tris(
+    verts: [Point],
+    edges: [Edge],
+    tris: [Tri],
+    tri_edges: [Tri],
+    is_stroke: [bool],
+    is_corner: [bool],
+    points: [blender.geom.V2],
+    settings: Settings
+) -> Option<Outlines> {
+    // The triangulation can be broken when points are nearly the same. C++ crashes then.
+    for t in tri_edges {
+        if t.i[0] < 0 || t.i[1] < 0 || t.i[2] < 0 {
+            return .None
+        }
+    }
+    let m = Mesh { neighbors: find_neighbors(edges.len(), tri_edges), lengths: edge_lengths(verts, edges) }
+    for i in 0..is_stroke.len() {
+        if is_stroke[i] {
+            m.lengths[i] = -1.0
+        }
+    }
+
+    let set = no_numbers()
+    for p in points {
+        let tri = tri_at(p, verts, tris)
+        if tri != -1 && !is_outside(tris[at(tri)], is_corner) {
+            set.add(tri)
+        }
+    }
+    let has_gaps = settings.internal_gaps && settings.gap_factor > 0.0
+    let outside = first_outside(tris, is_corner)
+    // That is only possible if the triangulation is broken.
+    if outside == -1 && (set.num == 0 || !has_gaps) {
+        return .None
+    }
+    // The user clicked outside of the box.
+    if set.num == 0 {
+        if !settings.invert {
+            return .None
+        }
+        set.add(outside)
+    }
+    let seeds = set.numbers()
+
+    let max = max_weights(m, tri_edges)
+    let w = Weights { sources: Vec.filled(tris.len(), -1), weights: Vec.filled(tris.len(), 0.0) }
+    let source = 0
+    if has_gaps {
+        for i in 0..seeds.len() {
+            spread(m, tri_edges, max, seeds[i], source, mut w)
+        }
+        // Add sources until all triangles are nearly full.
+        let set = no_numbers()
+        for i in 0..tris.len() {
+            if w.weights[i] < max[i] * settings.gap_factor {
+                set.add(i.to_i32())
+            }
+        }
+        let unfinished = set.numbers()
+        let tri = heaviest(unfinished, w.weights)
+        source += 1
+        while tri != -1 {
+            spread(m, tri_edges, max, tri, source, mut w)
+            tri = heaviest(unfinished, w.weights)
+            source += 1
+            let count: u64 = 0
+            for i in 0..unfinished.len() {
+                let k = at(unfinished[i])
+                if !(w.weights[k] >= max[k] * settings.gap_factor) {
+                    unfinished[count] = unfinished[i]
+                    count += 1
+                }
+            }
+            unfinished.truncate(count)
+        }
+    } else {
+        spread(m, tri_edges, max, outside, source, mut w)
+        source += 1
+    }
+
+    if !settings.invert {
+        // Again, so it has priority.
+        for i in 0..seeds.len() {
+            spread(m, tri_edges, max, seeds[i], source, mut w)
+        }
+    }
+    let filled: Vec<bool> = Vec.with_capacity(tris.len())
+    for i in 0..tris.len() {
+        filled.push(if settings.invert { w.sources[i] != 0 } else { w.sources[i] == source })
+    }
+    outline_tris(filled, settings.invert, m.neighbors, tri_edges, edges, verts.len())
+}
+
+priv fn send(outlines: Option<Outlines>, done: u64, userdata: u64) needs { Caller } {
+    match outlines {
+        .Some(o) => Caller.outlines(done, userdata, o.points, o.offsets)
+        .None => {}
+    }
+}
+
+/// Changes the pixels to flags. `done` is a pointer to a function that gets the outlines, see `Caller`. It is not
+/// called if there is no closed area.
+@export("bld_grease_pencil_fill_image")
+pub fn export_fill_image(mut pixels: [u32], width: u64, invert: bool, dilate: i32, done: u64, userdata: u64) {
+    if width == 0 || pixels.len() < width * 2 {
+        return
+    }
+    let outlines = fill_image(mut pixels, width, invert, dilate)
+    provide { std.Unsafe } {
+        provide { Caller } { send(outlines, done, userdata) }
+    }
+}
+
+/// To look at the result.
+@export("bld_grease_pencil_fill_flags_to_colors")
+pub fn export_flags_to_colors(mut pixels: [u32]) {
+    for i in 0..pixels.len() {
+        pixels[i] = flags_to_color(pixels[i])
+    }
+}
+
+@export("bld_grease_pencil_fill_tris")
+pub fn export_fill_tris(
+    verts: [Point],
+    edges: [Edge],
+    tris: [Tri],
+    tri_edges: [Tri],
+    is_stroke: [bool],
+    is_corner: [bool],
+    points: [blender.geom.V2],
+    settings: Settings,
+    done: u64,
+    userdata: u64
+) {
+    let outlines = fill_tris(verts, edges, tris, tri_edges, is_stroke, is_corner, points, settings)
+    provide { std.Unsafe } {
+        provide { Caller } { send(outlines, done, userdata) }
+    }
+}

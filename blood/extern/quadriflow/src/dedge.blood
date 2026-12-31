@@ -1,0 +1,119 @@
+// SPDX-FileCopyrightText: 2018 Jingwei Huang, Yichao Zhou, Matthias Niessner, Jonathan Shewchuk and Leonidas Guibas
+//
+// SPDX-License-Identifier: MIT
+
+// port-of: extern/quadriflow/src/dedge.cpp@b030e20d6a1ecf350fb4f16655af6d74180080ee
+// port-uses: extern/quadriflow/src/dedge.hpp@e8ee372f0124bba51d72f1234d8b27dcca786c50
+
+/// Finds which edges of the faces of a mesh lie on each other.
+///
+/// Edge `i` of a face starts at its corner `i`. Its number is that of the face, times the corners of a
+/// face, plus `i`.
+namespace blender.qflow
+
+/// An edge, as part of the list of those that start at the same vertex.
+@derive(Copy)
+priv struct HalfEdge {
+    end: i32
+    next: i32
+}
+
+/// The edge before this one in its face.
+@inline
+priv fn edge_before(e: i32, corners: i32) -> i32 { if e % corners == 0 { e + corners - 1 } else { e - 1 } }
+
+/// Links the edges of faces with `corners` corners. `opposite` gets the edge that goes the other way, or
+/// -1. `first_edge` gets an edge that starts at each vertex, which is the first one at a boundary, or -1
+/// when there is none or when faces don't fit together there. That is in `non_manifold`. Returns false
+/// when a face has a vertex that does not exist.
+@export("bld_qflow_link_edges")
+pub fn link_edges(faces: [i32], corners: i32, mut first_edge: [i32], mut opposite: [i32], mut boundary: [i32], mut non_manifold: [i32]) -> bool {
+    let vertices = first_edge.len()
+    for i in 0..vertices {
+        first_edge[i] = -1
+        boundary[i] = 0
+        non_manifold[i] = 0
+    }
+    for i in 0..opposite.len() {
+        opposite[i] = -1
+    }
+    let edges: Vec<HalfEdge> = Vec.with_capacity(faces.len())
+    // The last one of each vertex. The order decides nothing but the time that it takes to find one.
+    for i in 0..faces.len() {
+        let e = i.to_i32()
+        let start = faces[i]
+        let end = faces[(if (e + 1) % corners == 0 { e + 1 - corners } else { e + 1 }).to_u64()]
+        if start < 0 || end < 0 || start.to_u64() >= vertices || end.to_u64() >= vertices {
+            return false
+        }
+        if start == end {
+            edges.push(HalfEdge { end: -1, next: -1 })
+            continue
+        }
+        // The lowest number stays the first.
+        let first = first_edge[start.to_u64()]
+        if first == -1 {
+            first_edge[start.to_u64()] = e
+            edges.push(HalfEdge { end, next: -1 })
+        } else {
+            edges.push(HalfEdge { end, next: edges[first.to_u64()].next })
+            edges[first.to_u64()].next = e
+        }
+    }
+
+    for i in 0..faces.len() {
+        let e = i.to_i32()
+        let start = faces[i]
+        let end = edges[i].end
+        if end == -1 {
+            continue
+        }
+        let found: i32 = -1
+        let other = first_edge[end.to_u64()]
+        while other != -1 {
+            if edges[other.to_u64()].end == start {
+                if found != -1 {
+                    non_manifold[start.to_u64()] = 1
+                    non_manifold[end.to_u64()] = 1
+                    found = -1
+                    break
+                }
+                found = other
+            }
+            other = edges[other.to_u64()].next
+        }
+        if found != -1 && e < found {
+            opposite[i] = found
+            opposite[found.to_u64()] = e
+        }
+    }
+
+    for i in 0..vertices {
+        let start = first_edge[i]
+        if start == -1 {
+            continue
+        }
+        if non_manifold[i] != 0 {
+            first_edge[i] = -1
+            continue
+        }
+        // Go around it, back to the boundary if there is one.
+        let e = start
+        let first = start
+        while true {
+            first = std.num.min(first, e)
+            let before = opposite[edge_before(e, corners).to_u64()]
+            if before == -1 {
+                first = e
+                boundary[i] = 1
+                break
+            }
+            e = before
+            if e == start {
+                break
+            }
+        }
+        first_edge[i] = first
+    }
+    true
+}

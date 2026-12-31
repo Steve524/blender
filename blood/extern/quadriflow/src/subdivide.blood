@@ -1,0 +1,586 @@
+// SPDX-FileCopyrightText: 2018 Jingwei Huang, Yichao Zhou, Matthias Niessner, Jonathan Shewchuk and Leonidas Guibas
+//
+// SPDX-License-Identifier: MIT
+
+// port-of: extern/quadriflow/src/subdivide.cpp@babff96ccb4a2f401e20570f1ac75f46843af089
+// port-uses: extern/quadriflow/src/dedge.hpp@e8ee372f0124bba51d72f1234d8b27dcca786c50
+// port-uses: extern/quadriflow/src/field-math.hpp@3f4fe3fa097abfe5658a7c83324a9867b639b2c2
+
+/// Splits long edges of a mesh.
+///
+/// ```text
+///      /   v0  \              /   v0  \
+///     v1p 1 | 0 v0p    ->    /  1 | 0  \
+///      \   v1  /            v1p - vn - v0p
+///                            \  2 | 3  /
+///                             \   v1  /
+/// ```
+namespace blender.qflow
+
+pub extern service Meshes {
+    /// Gets the mesh with its split edges. `values` has the numbers of the vertices. See `link_edges` for
+    /// the others.
+    @indirect
+    fn surface(
+        fp: u64,
+        userdata: u64,
+        faces: [[i32; 3]],
+        v: [[f64; 3]],
+        values: [f64],
+        first_edge: [i32],
+        opposite: [i32],
+        boundary: [i32],
+        non_manifold: [i32]
+    )
+    /// Gets the fields on the vertices, after `surface`.
+    @indirect
+    fn fields(fp: u64, userdata: u64, n: [[f64; 3]], q: [[f64; 3]], o: [[f64; 3]], sizes: [[f64; 2]])
+    /// Gets the edges, after `surface`.
+    @indirect
+    fn grid(fp: u64, userdata: u64, lengths: [[i32; 2]], ends: [[i32; 2]], turns: [[i32; 3]], face_edges: [[i32; 3]], is_sharp: [i32])
+}
+
+/// A mesh that gets more faces.
+priv struct Mesh {
+    faces: Vec<[i32; 3]>
+    v: Vec<[f64; 3]>
+    first_edge: Vec<i32>
+    opposite: Vec<i32>
+    boundary: Vec<i32>
+    non_manifold: Vec<i32>
+}
+
+priv fn copy_list<T: Copy>(a: [T]) -> Vec<T> {
+    let r: Vec<T> = Vec.with_capacity(a.len())
+    for x in a {
+        r.push(x)
+    }
+    r
+}
+
+@inline
+priv fn before(e: i32) -> i32 { if e % 3 == 0 { e + 2 } else { e - 1 } }
+
+@inline
+priv fn after(e: i32) -> i32 { if e % 3 == 2 { e - 2 } else { e + 1 } }
+
+/// The squared length of an edge.
+@inline
+priv fn edge_length(m: Mesh, e: i32) -> f64 {
+    let f = m.faces[(e / 3).to_u64()]
+    let k = (e % 3).to_u64()
+    let d = sub(m.v[f[k].to_u64()], m.v[f[(k + 1) % 3].to_u64()])
+    dot(d, d)
+}
+
+@inline
+priv fn link_opposite(mut m: Mesh, a: i32, b: i32) {
+    m.opposite[a.to_u64()] = b
+    if b != -1 {
+        m.opposite[b.to_u64()] = a
+    }
+}
+
+/// The names in the picture. The ones on the right side of a boundary are -1.
+@derive(Copy)
+priv struct Split {
+    e0: i32
+    e1: i32
+    v0: i32
+    v1: i32
+    v0p: i32
+    v1p: i32
+    vn: i32
+    f: [i32; 4]
+}
+
+/// Splits an edge in the middle.
+priv fn split_edge(mut m: Mesh, e0: i32) -> Split {
+    let e1 = m.opposite[e0.to_u64()]
+    let is_boundary = e1 == -1
+    let f0 = e0 / 3
+    let corners = m.faces[f0.to_u64()]
+    let k = (e0 % 3).to_u64()
+    let v0 = corners[k]
+    let v1 = corners[(k + 1) % 3]
+    let v0p = corners[(k + 2) % 3]
+    let vn = m.v.len().to_i32()
+    m.v.push(mul(add(m.v[v0.to_u64()], m.v[v1.to_u64()]), 0.5))
+    m.non_manifold.push(0)
+    m.boundary.push(if is_boundary { 1 } else { 0 })
+    m.first_edge.push(3 * f0)
+
+    let f1: i32 = -1
+    let f2: i32 = -1
+    let v1p: i32 = -1
+    if !is_boundary {
+        f1 = e1 / 3
+        v1p = m.faces[f1.to_u64()][((e1 + 2) % 3).to_u64()]
+        f2 = m.faces.len().to_i32()
+        m.faces[f1.to_u64()] = [vn, v0, v1p]
+        m.faces.push([vn, v1p, v1])
+    }
+    let f3 = m.faces.len().to_i32()
+    m.faces[f0.to_u64()] = [vn, v0p, v0]
+    m.faces.push([vn, v1, v0p])
+    while m.opposite.len() < m.faces.len() * 3 {
+        m.opposite.push(-1)
+    }
+
+    let e0p = m.opposite[before(e0).to_u64()]
+    let e0n = m.opposite[after(e0).to_u64()]
+    link_opposite(mut m, 3 * f0, 3 * f3 + 2)
+    link_opposite(mut m, 3 * f0 + 1, e0p)
+    link_opposite(mut m, 3 * f3 + 1, e0n)
+    if is_boundary {
+        link_opposite(mut m, 3 * f0 + 2, -1)
+        link_opposite(mut m, 3 * f3, -1)
+    } else {
+        let e1p = m.opposite[before(e1).to_u64()]
+        let e1n = m.opposite[after(e1).to_u64()]
+        link_opposite(mut m, 3 * f0 + 2, 3 * f1)
+        link_opposite(mut m, 3 * f1 + 1, e1n)
+        link_opposite(mut m, 3 * f1 + 2, 3 * f2)
+        link_opposite(mut m, 3 * f2 + 1, e1p)
+        link_opposite(mut m, 3 * f2 + 2, 3 * f3)
+    }
+    m.first_edge[v0.to_u64()] = 3 * f0 + 2
+    m.first_edge[v1.to_u64()] = 3 * f3 + 1
+    m.first_edge[v0p.to_u64()] = 3 * f0 + 1
+    if !is_boundary {
+        m.first_edge[v1p.to_u64()] = 3 * f1 + 2
+    }
+    Split { e0, e1, v0, v1, v0p, v1p, vn, f: [f0, f1, f2, f3] }
+}
+
+/// An edge to split, with its length to see whether it has changed since. `rank` says which one is first.
+@derive(Copy)
+priv struct LongEdge {
+    length: f64
+    edge: i32
+    rank: i32
+}
+
+/// Whether `a` comes after `b`. With `by_length` it depends on the length, and else on the rank.
+@inline
+priv fn is_later(a: LongEdge, b: LongEdge, by_length: bool) -> bool {
+    if by_length { a.length < b.length || (!(b.length < a.length) && a.edge < b.edge) } else { a.rank < b.rank }
+}
+
+/// Moves an item up from a hole. Together with `pop_edge` this is the heap of the C++ library, which
+/// decides the order of edges with the same rank.
+priv fn sift_up(mut heap: Vec<LongEdge>, from: u64, item: LongEdge, by_length: bool) {
+    let hole = from
+    while hole > 0 && is_later(heap[(hole - 1) / 2], item, by_length) {
+        heap[hole] = heap[(hole - 1) / 2]
+        hole = (hole - 1) / 2
+    }
+    heap[hole] = item
+}
+
+priv fn push_edge(mut heap: Vec<LongEdge>, item: LongEdge, by_length: bool) {
+    heap.push(item)
+    let last = heap.len() - 1
+    sift_up(mut heap, last, item, by_length)
+}
+
+/// Takes the first one. There has to be one.
+priv fn pop_edge(mut heap: Vec<LongEdge>, by_length: bool) -> LongEdge {
+    let result = heap[0]
+    let n = heap.len() - 1
+    let item = heap[n]
+    heap.truncate(n)
+    if n == 0 {
+        return result
+    }
+    let hole: u64 = 0
+    while 2 * hole + 2 < n {
+        let child = 2 * hole + 2
+        if is_later(heap[child], heap[child - 1], by_length) {
+            child -= 1
+        }
+        heap[hole] = heap[child]
+        hole = child
+    }
+    if 2 * hole + 2 == n {
+        heap[hole] = heap[n - 1]
+        hole = n - 1
+    }
+    sift_up(mut heap, hole, item, by_length)
+    result
+}
+
+priv fn send_mesh(m: Mesh, values: [f64], output: u64, userdata: u64) needs { Meshes } {
+    Meshes.surface(output, userdata, m.faces.view_of(), m.v.view_of(), values, m.first_edge.view_of(), m.opposite.view_of(), m.boundary.view_of(), m.non_manifold.view_of())
+}
+
+/// Splits edges until none is longer than `max_length`, or than what the values of its vertices allow.
+/// `output` is a function like `Meshes.surface`.
+@export("bld_qflow_subdivide")
+pub fn subdivide(
+    faces: [[i32; 3]],
+    v: [[f64; 3]],
+    values: [f64],
+    first_edge: [i32],
+    opposite: [i32],
+    boundary: [i32],
+    non_manifold: [i32],
+    max_length: f64,
+    output: u64,
+    userdata: u64
+) {
+    let m = Mesh {
+        faces: copy_list(faces)
+        v: copy_list(v)
+        first_edge: copy_list(first_edge)
+        opposite: copy_list(opposite)
+        boundary: copy_list(boundary)
+        non_manifold: copy_list(non_manifold)
+    }
+    let limits = copy_list(values)
+    let limit = max_length * max_length
+    let heap: Vec<LongEdge> = []
+    for i in 0..opposite.len() {
+        let e = i.to_i32()
+        let f = faces[i / 3]
+        if non_manifold[f[i % 3].to_u64()] != 0 || non_manifold[f[(i + 1) % 3].to_u64()] != 0 {
+            continue
+        }
+        let length = edge_length(m, e)
+        if is_too_long(m, limits, e, length, limit) && (opposite[i] == -1 || opposite[i] > e) {
+            push_edge(mut heap, LongEdge { length, edge: e, rank: 0 }, true)
+        }
+    }
+    while heap.len() > 0 {
+        let edge = pop_edge(mut heap, true)
+        if edge_length(m, edge.edge) != edge.length {
+            continue
+        }
+        let s = split_edge(mut m, edge.edge)
+        // C++ wants the middle of both, but a comma instead of a plus only takes the last one.
+        limits.push(0.5 * limits[s.v1.to_u64()])
+        for f in [s.f[0], s.f[2], s.f[1], s.f[3]] {
+            if f == -1 {
+                continue
+            }
+            for i in 0..3 {
+                let e = f * 3 + i.to_i32()
+                let length = edge_length(m, e)
+                if is_too_long(m, limits, e, length, limit) {
+                    push_edge(mut heap, LongEdge { length, edge: e, rank: 0 }, true)
+                }
+            }
+        }
+    }
+    provide { std.Unsafe } {
+        provide { Meshes } { send_mesh(m, limits.view_of(), output, userdata) }
+    }
+}
+
+priv fn is_too_long(m: Mesh, limits: Vec<f64>, e: i32, length: f64, limit: f64) -> bool {
+    let f = m.faces[(e / 3).to_u64()]
+    let a = limits[f[(e % 3).to_u64()].to_u64()]
+    let b = limits[f[((e + 1) % 3).to_u64()].to_u64()]
+    let least = if b < a { b } else { a }
+    let most = limit * 0.75
+    length > limit || length > (if most < least { least } else { most })
+}
+
+// ---------------------------------------------------------------------------
+// Splitting edges that are too long on the grid.
+
+/// The space of a face, which its lengths are in: the directions of its first vertex at the start, turned
+/// `turns` times. `d` is how much further each edge is turned.
+@derive(Copy)
+priv struct FaceSpace {
+    q: [f64; 3]
+    n: [f64; 3]
+    turns: i32
+    d: [i32; 3]
+}
+
+/// The lengths of edges, both in the space of the edge and for each face.
+priv struct Grid {
+    lengths: Vec<[i32; 2]>
+    /// The vertices at the ends, the lowest first.
+    ends: Vec<[i32; 2]>
+    turns: Vec<[i32; 3]>
+    face_edges: Vec<[i32; 3]>
+    is_sharp: Vec<i32>
+    spaces: Vec<FaceSpace>
+    face_lengths: Vec<[i32; 2]>
+}
+
+@inline
+priv fn is_same_length(a: [i32; 2], b: [i32; 2]) -> bool { a[0] == b[0] && a[1] == b[1] }
+
+@inline
+priv fn longest(l: [i32; 2]) -> i32 { std.num.max(l[0].abs(), l[1].abs()) }
+
+@inline
+priv fn sorted_ends(a: i32, b: i32) -> [i32; 2] { if a > b { [b, a] } else { [a, b] } }
+
+/// Sets how the edges of a face turn, and from that their lengths.
+priv fn set_turns(mut g: Grid, m: Mesh, n: Vec<[f64; 3]>, q: Vec<[f64; 3]>, face: i32, d: [i32; 3]) {
+    let f = face.to_u64()
+    let s = g.spaces[f]
+    for j in 0..3 {
+        let a = m.faces[f][j]
+        let v = std.num.min(a, m.faces[f][(j + 1) % 3])
+        let t = match_turns(q[v.to_u64()], n[v.to_u64()], s.q, s.n)
+        let turns = s.turns + d[j] + (if a != v { 2 } else { 0 })
+        g.turns[f][j] = (turns + t.b - t.a + 4) % 4
+    }
+    g.spaces[f].d = d
+    for j in 0..3 {
+        g.lengths[g.face_edges[f][j].to_u64()] = turn_int(g.face_lengths[f * 3 + j], (4 - g.turns[f][j]) % 4)
+    }
+}
+
+/// Another face can have changed the length of an edge. Then this turns the edge until it fits again.
+priv fn fix_turns(mut g: Grid, face: i32) {
+    let f = face.to_u64()
+    for j in 0..3 {
+        let l = g.lengths[g.face_edges[f][j].to_u64()]
+        let wanted = g.face_lengths[f * 3 + j]
+        if !is_same_length(turn_int(l, g.turns[f][j]), wanted) {
+            let turns: i32 = 0
+            while turns < 4 && !is_same_length(turn_int(l, turns), wanted) {
+                turns += 1
+            }
+            g.spaces[f].d[j] = (g.spaces[f].d[j] + turns - g.turns[f][j]) % 4
+            g.turns[f][j] = turns
+        }
+    }
+}
+
+priv fn new_grid_edge(mut g: Grid, a: i32, b: i32) -> i32 {
+    g.ends.push(sorted_ends(a, b))
+    g.lengths.push([0, 0])
+    g.ends.len().to_i32() - 1
+}
+
+/// Splits edges until none is longer than `max_length` cells. Returns 0, or 1 when an edge of a face is
+/// still too long and 2 when another edge is. `surface`, `fields` and `grid` are functions like those of
+/// `Meshes`.
+@export("bld_qflow_subdivide_grid")
+pub fn subdivide_grid(
+    faces: [[i32; 3]],
+    v: [[f64; 3]],
+    normals: [[f64; 3]],
+    directions: [[f64; 3]],
+    positions: [[f64; 3]],
+    sizes: [[f64; 2]],
+    first_edge: [i32],
+    opposite: [i32],
+    boundary: [i32],
+    non_manifold: [i32],
+    lengths: [[i32; 2]],
+    ends: [[i32; 2]],
+    turns: [[i32; 3]],
+    face_edges: [[i32; 3]],
+    is_sharp: [i32],
+    max_length: i32,
+    surface: u64,
+    fields: u64,
+    grid: u64,
+    userdata: u64
+) -> i32 {
+    let m = Mesh {
+        faces: copy_list(faces)
+        v: copy_list(v)
+        first_edge: copy_list(first_edge)
+        opposite: copy_list(opposite)
+        boundary: copy_list(boundary)
+        non_manifold: copy_list(non_manifold)
+    }
+    let n = copy_list(normals)
+    let q = copy_list(directions)
+    let o = copy_list(positions)
+    let s = copy_list(sizes)
+    let g = Grid {
+        lengths: copy_list(lengths)
+        ends: copy_list(ends)
+        turns: copy_list(turns)
+        face_edges: copy_list(face_edges)
+        is_sharp: copy_list(is_sharp)
+        spaces: Vec.with_capacity(faces.len())
+        face_lengths: Vec.with_capacity(faces.len() * 3)
+    }
+    for i in 0..faces.len() {
+        let corner = faces[i][0].to_u64()
+        let space = FaceSpace { q: q[corner], n: n[corner], turns: 0, d: [0, 0, 0] }
+        let t: [i32; 3] = [0, 0, 0]
+        for j in 0..3 {
+            let e = face_edges[i][j].to_u64()
+            g.face_lengths.push(turn_int(lengths[e], turns[i][j]))
+            let x = ends[e][0].to_u64()
+            let fit = match_turns(q[x], n[x], space.q, space.n)
+            let wanted = (fit.b - fit.a + 4) % 4
+            if faces[i][j] == ends[e][1] {
+                wanted = (wanted + 2) % 4
+            }
+            t[j] = (turns[i][j] - wanted + 4) % 4
+        }
+        // What most of them have.
+        space.turns = if t[0] == t[1] || t[0] == t[2] { t[0] } else if t[1] == t[2] { t[1] } else { 0 }
+        space.d = [(t[0] - space.turns + 4) % 4, (t[1] - space.turns + 4) % 4, (t[2] - space.turns + 4) % 4]
+        g.spaces.push(space)
+    }
+
+    let heap: Vec<LongEdge> = []
+    for i in 0..opposite.len() {
+        let e = i.to_i32()
+        let f = faces[i / 3]
+        if non_manifold[f[i % 3].to_u64()] != 0 || non_manifold[f[(i + 1) % 3].to_u64()] != 0 {
+            continue
+        }
+        let l = longest(g.face_lengths[i])
+        if l > max_length && (opposite[i] == -1 || opposite[i] > e) {
+            push_edge(mut heap, LongEdge { length: edge_length(m, e), edge: e, rank: l }, false)
+        }
+    }
+
+    while heap.len() > 0 {
+        let edge = pop_edge(mut heap, false)
+        let e0 = edge.edge
+        if edge_length(m, e0) != edge.length || longest(g.face_lengths[e0.to_u64()]) < 2 {
+            continue
+        }
+        let x = split_edge(mut m, e0)
+        let is_boundary = x.e1 == -1
+        let a = x.v0.to_u64()
+        let b = x.v1.to_u64()
+        n.push(n[a])
+        q.push(q[a])
+        o.push(mul(add(o[a], o[b]), 0.5))
+        if s.len() > 0 {
+            s.push(s[a])
+        }
+        while g.turns.len() < m.faces.len() {
+            g.turns.push([0, 0, 0])
+            g.face_edges.push([0, 0, 0])
+            g.spaces.push(FaceSpace { q: [0.0; 3], n: [0.0; 3], turns: 0, d: [0, 0, 0] })
+            for _ in 0..3 {
+                g.is_sharp.push(0)
+                g.face_lengths.push([0, 0])
+            }
+        }
+
+        // The edges of the face, starting at the split one.
+        let f0 = x.f[0].to_u64()
+        let k0 = (e0 % 3).to_u64()
+        let k1 = (k0 + 1) % 3
+        let k2 = (k0 + 2) % 3
+        let old = g.face_edges[f0]
+        let id0 = old[k0]
+        g.ends[id0.to_u64()] = sorted_ends(x.v0, x.vn)
+        let id1 = new_grid_edge(mut g, x.vn, x.v1)
+        let id0p = new_grid_edge(mut g, x.vn, x.v0p)
+        let sharp0 = g.is_sharp[f0 * 3 + k0]
+        let sharp1 = g.is_sharp[f0 * 3 + k1]
+        let sharp2 = g.is_sharp[f0 * 3 + k2]
+        let l0 = g.face_lengths[f0 * 3 + k0]
+        let l1 = g.face_lengths[f0 * 3 + k1]
+        let l2 = g.face_lengths[f0 * 3 + k2]
+        let half: [i32; 2] = [l0[0] / 2, l0[1] / 2]
+        let d = g.spaces[f0].d
+        g.face_edges[f0] = [id0p, old[k2], id0]
+        g.is_sharp[f0 * 3] = 0
+        g.is_sharp[f0 * 3 + 1] = sharp2
+        g.is_sharp[f0 * 3 + 2] = sharp0
+        g.face_lengths[f0 * 3] = [l0[0] + l1[0] - half[0], l0[1] + l1[1] - half[1]]
+        g.face_lengths[f0 * 3 + 1] = l2
+        g.face_lengths[f0 * 3 + 2] = half
+        set_turns(mut g, m, n, q, x.f[0], [0, d[k2], d[k0]])
+
+        if !is_boundary {
+            let f1 = x.f[1].to_u64()
+            let f2 = x.f[2].to_u64()
+            let j0 = (x.e1 % 3).to_u64()
+            let j1 = (j0 + 1) % 3
+            let j2 = (j0 + 2) % 3
+            let other = g.face_edges[f1]
+            let sharp11 = g.is_sharp[f1 * 3 + j1]
+            let sharp12 = g.is_sharp[f1 * 3 + j2]
+            let m0 = g.face_lengths[f1 * 3 + j0]
+            let m1 = g.face_lengths[f1 * 3 + j1]
+            let m2 = g.face_lengths[f1 * 3 + j2]
+            let c = g.spaces[f1].d
+            // The same half, from the other side. C++ would search forever when they don't fit.
+            let t: i32 = 0
+            while t < 3 && !is_same_length(turn_int(l0, t), m0) {
+                t += 1
+            }
+            let start = turn_int(half, t)
+            let rest: [i32; 2] = [m0[0] - start[0], m0[1] - start[1]]
+            let id1p = new_grid_edge(mut g, x.vn, x.v1p)
+            g.is_sharp[f1 * 3] = sharp0
+            g.is_sharp[f1 * 3 + 1] = sharp11
+            g.is_sharp[f1 * 3 + 2] = 0
+            g.face_edges[f1] = [id0, other[j1], id1p]
+            g.face_lengths[f1 * 3] = start
+            g.face_lengths[f1 * 3 + 1] = m1
+            g.face_lengths[f1 * 3 + 2] = [m2[0] + rest[0], m2[1] + rest[1]]
+            set_turns(mut g, m, n, q, x.f[1], [c[j0], c[j1], 0])
+
+            g.spaces[f2] = g.spaces[f1]
+            g.is_sharp[f2 * 3] = 0
+            g.is_sharp[f2 * 3 + 1] = sharp12
+            g.is_sharp[f2 * 3 + 2] = sharp0
+            g.face_edges[f2] = [id1p, other[j2], id1]
+            g.face_lengths[f2 * 3] = [-m2[0] - rest[0], -m2[1] - rest[1]]
+            g.face_lengths[f2 * 3 + 1] = m2
+            g.face_lengths[f2 * 3 + 2] = rest
+            set_turns(mut g, m, n, q, x.f[2], [0, c[j2], c[j0]])
+        }
+
+        let f3 = x.f[3].to_u64()
+        g.spaces[f3] = g.spaces[f0]
+        g.is_sharp[f3 * 3] = sharp0
+        g.is_sharp[f3 * 3 + 1] = sharp1
+        g.is_sharp[f3 * 3 + 2] = 0
+        g.face_edges[f3] = [id1, old[k1], id0p]
+        g.face_lengths[f3 * 3] = [l0[0] - half[0], l0[1] - half[1]]
+        g.face_lengths[f3 * 3 + 1] = l1
+        g.face_lengths[f3 * 3 + 2] = [half[0] - (l0[0] + l1[0]), half[1] - (l0[1] + l1[1])]
+        set_turns(mut g, m, n, q, x.f[3], [d[k0], d[k1], 0])
+        for f in x.f {
+            if f != -1 {
+                fix_turns(mut g, f)
+            }
+        }
+        for f in [x.f[0], x.f[2], x.f[1], x.f[3]] {
+            if f == -1 {
+                continue
+            }
+            for i in 0..3 {
+                let e = f * 3 + i.to_i32()
+                let l = longest(g.face_lengths[e.to_u64()])
+                if l > max_length {
+                    push_edge(mut heap, LongEdge { length: edge_length(m, e), edge: e, rank: l }, false)
+                }
+            }
+        }
+    }
+    provide { std.Unsafe } {
+        provide { Meshes } {
+            send_mesh(m, [], surface, userdata)
+            Meshes.fields(fields, userdata, n.view_of(), q.view_of(), o.view_of(), s.view_of())
+            Meshes.grid(grid, userdata, g.lengths.view_of(), g.ends.view_of(), g.turns.view_of(), g.face_edges.view_of(), g.is_sharp.view_of())
+        }
+    }
+    for f in g.face_edges.view_of() {
+        for e in f {
+            if longest(g.lengths[e.to_u64()]) > 1 {
+                return 1
+            }
+        }
+    }
+    for l in g.lengths.view_of() {
+        if longest(l) > 1 {
+            return 2
+        }
+    }
+    0
+}

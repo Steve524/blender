@@ -1,0 +1,532 @@
+// SPDX-FileCopyrightText: 2005 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/draw/intern/draw_cache_impl_grease_pencil.cc@387541d1ae3c8518c8a321910515805b0be6c051
+// port-uses: source/blender/draw/engines/gpencil/gpencil_shader_shared.hh@c0d66fbe882c2d37d2969e95f2dd8776671a6490
+// port-uses: source/blender/draw/engines/gpencil/gpencil_defines.hh@864ec6877af71eec92f245c01729e0742fc7ff7c
+// port-uses: source/blender/blenlib/intern/math_base_inline.cc@ccc897c0bd5d3b4497a7b39fe5fea3f17304ac8e
+// port-uses: source/blender/makesdna/DNA_curves_types.h@d33bcef14e39eff7f837c6e77282e2d685bafdb1
+// port-uses: source/blender/makesdna/DNA_grease_pencil_types.h@b7b69dff0978f2de93f0d9bf600f0838eeeab5f5
+// port-uses: source/blender/blenkernel/BKE_curves.hh@861591824c955d4afe98d53ad6e471fa00e33c6b
+
+// Fills the buffers to draw the strokes.
+//
+// Each visible curve has a vertex for each point, one more if it is cyclic, and one before and after that are not
+// drawn. No parameter here is a slice of `bool`, since all of those are checked in each call.
+
+namespace blender.draw.gp
+
+@repr(C)
+@derive(Copy)
+pub struct Vert {
+    pub pos: blender.vec3.V3
+    /// Negative if the end cap isn't round.
+    pub radius: f32
+    /// -1 for vertices that aren't drawn.
+    pub material: i32
+    pub stroke: i32
+    /// Negative if the curve is cyclic.
+    pub point: i32
+    /// See `pack_shape`.
+    pub shape: i32
+    pub uv_fill: blender.geom.V2
+    pub u_stroke: f32
+    /// Negative if the start cap isn't round.
+    pub opacity: f32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Color {
+    pub c: [f32; 4]
+}
+
+@repr(C)
+@derive(Copy)
+pub struct ColorVert {
+    pub color: Color
+    pub fill: Color
+}
+
+/// From three coordinates to two, by columns.
+@repr(C)
+@derive(Copy)
+pub struct TextureMatrix {
+    pub x: blender.geom.V2
+    pub y: blender.geom.V2
+    pub z: blender.geom.V2
+    pub w: blender.geom.V2
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Tri {
+    pub v: [i32; 3]
+}
+
+/// Three vertices in the index buffer.
+@repr(C)
+@derive(Copy)
+pub struct IndexTri {
+    pub v: [u32; 3]
+}
+
+@inline(always)
+priv fn at(i: i32) -> u64 { i.to_i64().to_u64() }
+
+/// Many attributes have only one value for everything.
+@inline(always)
+priv fn value(values: [f32], i: u64) -> f32 { if values.len() == 1 { values[0] } else { values[i] } }
+
+@inline(always)
+priv fn material_of(materials: [i32], i: u64) -> i32 {
+    let material = if materials.len() == 1 { materials[0] } else { materials[i] }
+    // It can be negative, since it is an attribute.
+    if material < 0 { 0 } else { material % 255 }
+}
+
+@inline(always)
+priv fn to_byte(f: f32) -> i32 {
+    if f <= 0.0 { 0 } else if f > 1.0 - 0.5 / 255.0 { 255 } else { (255.0 * f + 0.5).to_i32() & 255 }
+}
+
+/// Starts with the aspect in 9 bits, the rotation in 9, the hardness in 8 and the corner type in 6.
+@overflow(wrap)
+priv fn pack_shape(rotation: f32, aspect: f32, softness: f32, miter_angle: f32) -> i32 needs { blender.libm.F32 } {
+    let normalized = if aspect > 1.0 { 1.0 / aspect } else { aspect }
+    // The default is 1, also for values that aren't valid.
+    if normalized <= 0.0 {
+        normalized = 1.0
+    }
+    let packed = to_byte(normalized)
+    if aspect > 1.0 {
+        packed = packed | 1 << 8
+    }
+    // It is between -90 and 90 degrees, so the cosine and the sign are enough.
+    packed = packed | to_byte(if rotation == 0.0 { 1.0 } else { blender.libm.F32.cos(rotation) }) << 9
+    if rotation < 0.0 {
+        packed = packed | 1 << 17
+    }
+    packed = packed | to_byte(1.0 - softness) << 18
+    if miter_angle <= 0.0 {
+        packed
+    } else if miter_angle >= std.f32.PI {
+        packed | 63 << 26
+    } else {
+        let miter = blender.imbuf.pixel.to_int((miter_angle.to_f64() / std.f64.PI).to_f32() * 62.0)
+        packed | (if miter < 1 { 1 } else if miter > 62 { 62 } else { miter }) << 26
+    }
+}
+
+/// How many radii fit in a segment, also a part of one. They touch each other and the taper of the segment.
+priv fn radii_in_segment(length: f32, r1: f32, r2: f32) -> f32 needs { blender.libm.F32 } {
+    let a = r2 - r1
+    if r1 <= 0.0 || length <= 0.0 || length == a {
+        return 0.0
+    }
+    // Nearly the same radius.
+    if a.abs() < 0.001 * length {
+        return length / r1
+    }
+    let e = (length + a) / (length - a)
+    let e_i = a / r1 + 1.0
+    // One dot is inside the other.
+    if e <= 0.0 || e_i <= 0.0 {
+        return 0.0
+    }
+    2.0 * blender.libm.F32.log(e_i) / blender.libm.F32.log(e)
+}
+
+/// What the texture coordinate along the stroke is.
+const ALONG_LENGTH: i8 = 0
+const ALONG_POINTS: i8 = 1
+const ONE_PER_POINT: i8 = 2
+const ALONG_RADII: i8 = 3
+
+
+/// Where the vertices of a curve are.
+@derive(Copy)
+priv struct Curve {
+    first_point: u64
+    points_num: u64
+    is_cyclic: bool
+    /// The one before the first point.
+    start: i32
+    verts_num: u64
+}
+
+@inline(always)
+priv fn curve_of(offsets: [i32], cyclic: [u8], starts: [i32], curve: u64) -> Curve {
+    let first = at(offsets[curve])
+    let points_num = at(offsets[curve + 1]) - first
+    let is_cyclic = cyclic[curve] != 0 && points_num > 2
+    Curve {
+        first_point: first, points_num, is_cyclic, start: starts[curve],
+        verts_num: points_num + 2 + (if is_cyclic { 1 } else { 0 })
+    }
+}
+
+/// Finds where the vertices of each visible curve start, and returns where they end. `starts` of other curves
+/// don't change. `points_num` is the number of drawn vertices.
+priv fn count_verts(offsets: [i32], cyclic: [u8], visible: [i32], first: i32, mut starts: [i32], mut points_num: i32) -> i32 {
+    let end = first
+    for curve in visible {
+        starts[at(curve)] = end
+        let c = curve_of(offsets, cyclic, starts, at(curve))
+        end += c.verts_num.to_i32()
+        points_num += c.verts_num.to_i32() - 2
+    }
+    end
+}
+
+/// Tells for each curve what its fill is, or -1, and the first curve of the fill.
+priv fn find_fills(
+    fill_ids: [i32], fill_offsets: [i32], fill_curves: [i32], mut fills: [i32], mut first_curves: [i32]
+) {
+    for i in 0..fills.len() {
+        fills[i] = -1
+        first_curves[i] = i.to_i32()
+    }
+    let fill: u64 = 0
+    for i in 0..fills.len() {
+        if (if fill_ids.len() == 1 { fill_ids[0] } else { fill_ids[i] }) == 0 || fills[i] != -1 {
+            continue
+        }
+        let first = at(fill_offsets[fill])
+        for k in first..at(fill_offsets[fill + 1]) {
+            fills[at(fill_curves[k])] = fill.to_i32()
+            first_curves[at(fill_curves[k])] = fill_curves[first]
+        }
+        fill += 1
+    }
+}
+
+@inline(always)
+priv fn TextureMatrix.point(m: TextureMatrix, p: blender.vec3.V3) -> blender.geom.V2 {
+    m.x.scale(p.x).add(m.y.scale(p.y)).add(m.z.scale(p.z)).add(m.w)
+}
+
+@inline(always)
+priv fn to_object(m: blender.vec3.M4, p: blender.vec3.V3) -> blender.vec3.V3 {
+    blender.vec3.V3 {
+        x: p.x * m.x.x + p.y * m.y.x + p.z * m.z.x + m.w.x,
+        y: p.x * m.x.y + p.y * m.y.y + p.z * m.z.y + m.w.y,
+        z: p.x * m.x.z + p.y * m.y.z + p.z * m.z.z + m.w.z
+    }
+}
+
+/// The fill color with both opacities packed in the last channel.
+@inline(always)
+priv fn pack_fill(color: Color, opacity: f32) -> Color {
+    let c = color.c
+    c[3] = blender.imbuf.pixel.to_int(c[3] * 10000.0).to_f32() * 10.0 + opacity
+    Color { c }
+}
+
+/// Fills in the vertices of the curves `visible`. The verts are all of the buffer.
+@export("bld_draw_grease_pencil_strokes")
+pub fn export_strokes(
+    visible: [i32],
+    offsets: [i32],
+    cyclic: [u8],
+    starts: [i32],
+    first_curves: [i32],
+    transform: blender.vec3.M4,
+    positions: [blender.vec3.V3],
+    lengths: [f32],
+    radii: [f32],
+    opacities: [f32],
+    rotations: [f32],
+    miter_angles: [f32],
+    colors: [Color],
+    start_caps: [i8],
+    end_caps: [i8],
+    softness: [f32],
+    aspects: [f32],
+    u_translations: [f32],
+    u_scales: [f32],
+    placements: [i8],
+    materials: [i32],
+    fill_colors: [Color],
+    fill_opacities: [f32],
+    texture_matrices: [TextureMatrix],
+    mut verts: [Vert],
+    mut vert_colors: [ColorVert]
+) {
+    provide { std.Unsafe } {
+        provide { blender.libm.F32 } {
+            for k in 0..visible.len() {
+                let i = at(visible[k])
+                let c = curve_of(offsets, cyclic, starts, i)
+                let first_curve = at(first_curves[i])
+                // The lengths have one more for each curve before.
+                let first_length = c.first_point + i
+                let has_round_start = (if start_caps.len() == 1 { start_caps[0] } else { start_caps[i] }) == 0
+                let has_round_end = (if end_caps.len() == 1 { end_caps[0] } else { end_caps[i] }) == 0
+                let u_translation = value(u_translations, i)
+                let u_scale = value(u_scales, i)
+                let placement = placements[i]
+                let soft = value(softness, i)
+                let aspect = value(aspects, i)
+                let material = material_of(materials, first_curve)
+                let fill = pack_fill(
+                    if fill_colors.len() == 1 { fill_colors[0] } else { fill_colors[first_curve] },
+                    value(fill_opacities, first_curve)
+                )
+                let matrix = texture_matrices[k]
+                let stroke = starts[first_curve]
+                let first_vert = at(c.start)
+                let last_vert = first_vert + c.verts_num - 1
+
+                // Not drawn, and each one has the index of the other.
+                verts[first_vert].material = -1
+                verts[first_vert].stroke = last_vert.to_i32()
+                verts[last_vert].material = -1
+                verts[last_vert].stroke = c.start
+
+                // Most points have the same shape as the one before.
+                let shape: i32 = 0
+                let shape_rotation: f32 = 0.0
+                let shape_miter: f32 = 0.0
+                let radii_num: f32 = 0.0
+                for j in 0..c.verts_num - 2 {
+                    // The last one of a cyclic curve is the first point again.
+                    let point = c.first_point + (if j == c.points_num { 0 } else { j })
+                    let p = to_object(transform, positions[point])
+                    let radius = value(radii, point)
+                    let opacity = value(opacities, point)
+                    let rotation = value(rotations, point)
+                    let miter = value(miter_angles, point)
+                    if j == 0 || rotation != shape_rotation || miter != shape_miter {
+                        shape = pack_shape(rotation, aspect, soft, miter)
+                        shape_rotation = rotation
+                        shape_miter = miter
+                    }
+
+                    let u_stroke: f32 = 0.0
+                    if placement == ALONG_LENGTH {
+                        u_stroke = u_scale * (if j > 0 { lengths[first_length + j - 1] } else { 0.0 }) + u_translation
+                    } else if placement == ALONG_POINTS {
+                        u_stroke = u_scale * j.to_f32() + u_translation
+                    } else if placement == ONE_PER_POINT {
+                        u_stroke = (j.to_i32() + blender.imbuf.pixel.to_int(u_translation)).to_f32()
+                    } else {
+                        if j > 0 {
+                            let length = lengths[first_length + j - 1]
+                                - (if j > 1 { lengths[first_length + j - 2] } else { 0.0 })
+                            radii_num += radii_in_segment(length, value(radii, c.first_point + j - 1), radius)
+                        }
+                        u_stroke = radii_num + u_translation
+                    }
+
+                    let vert = first_vert + 1 + j
+                    let positive = if radius < 0.0 { 0.0 } else { radius }
+                    verts[vert] = Vert {
+                        pos: p,
+                        radius: positive * (if has_round_end { 1.0 } else { -1.0 }),
+                        material,
+                        stroke,
+                        point: if c.is_cyclic { -(vert.to_i32()) } else { vert.to_i32() },
+                        shape,
+                        uv_fill: matrix.point(p),
+                        u_stroke,
+                        opacity: opacity * (if has_round_start { 1.0 } else { -1.0 })
+                    }
+                    vert_colors[vert] = ColorVert {
+                        color: if colors.len() == 1 { colors[0] } else { colors[point] }, fill
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Fills in the vertices where the fill of the curve `first_curve` crosses itself. Doesn't change what isn't used.
+@export("bld_draw_grease_pencil_intersections")
+pub fn export_intersections(
+    first_vert: i32,
+    stroke: i32,
+    material: i32,
+    transform: blender.vec3.M4,
+    matrix: TextureMatrix,
+    color: Color,
+    opacity: f32,
+    points: [blender.vec3.V3],
+    mut verts: [Vert],
+    mut vert_colors: [ColorVert]
+) {
+    let fill = pack_fill(color, opacity)
+    for i in 0..points.len() {
+        let p = to_object(transform, points[i])
+        verts[i].pos = p
+        verts[i].point = first_vert + i.to_i32()
+        verts[i].stroke = stroke
+        verts[i].material = if material < 0 { 0 } else { material % 255 }
+        verts[i].u_stroke = 0.0
+        verts[i].uv_fill = matrix.point(p)
+        vert_colors[i].fill = fill
+    }
+}
+
+@export("bld_draw_grease_pencil_count_verts")
+pub fn export_count_verts(
+    offsets: [i32], cyclic: [u8], visible: [i32], first: i32, mut starts: [i32], mut points_num: i32
+) -> i32 {
+    count_verts(offsets, cyclic, visible, first, mut starts, mut points_num)
+}
+
+@export("bld_draw_grease_pencil_find_fills")
+pub fn export_find_fills(
+    fill_ids: [i32], fill_offsets: [i32], fill_curves: [i32], mut fills: [i32], mut first_curves: [i32]
+) {
+    find_fills(fill_ids, fill_offsets, fill_curves, mut fills, mut first_curves)
+}
+
+/// Tells the shader that a vertex is one of a stroke, not of a fill.
+const STROKE_BIT: i32 = 1 << 30
+/// The lower bits are for the corner of the stroke.
+const ID_SHIFT: i32 = 2
+
+/// Fills in the triangles of the visible curves: two for each drawn vertex, after those of the fill if it is the
+/// first curve of one. Returns how many there are.
+///
+/// Fill `i` has the curves `fill_curves[fill_offsets[i]..fill_offsets[i + 1]]`. `fills` can be empty. The points of
+/// `tris` are counted from the first curve of the fill. Negative ones are where the fill crosses itself, those are at
+/// `crossings_start` plus `crossing_offsets`, that can be empty.
+@export("bld_draw_grease_pencil_tris")
+@overflow(wrap)
+pub fn export_tris(
+    visible: [i32],
+    offsets: [i32],
+    cyclic: [u8],
+    starts: [i32],
+    fills: [i32],
+    first_curves: [i32],
+    fill_offsets: [i32],
+    fill_curves: [i32],
+    tri_offsets: [i32],
+    tris: [Tri],
+    crossings_start: i32,
+    crossing_offsets: [i32],
+    mut out: [IndexTri]
+) -> i32 {
+    let count: u64 = 0
+    // The index of the vertex for each point of a fill.
+    let fill_verts: Vec<u32> = Vec.new()
+    for curve in visible {
+        let i = at(curve)
+        if tri_offsets.len() > 0 && fills.len() > 0 && fills[i] != -1 && first_curves[i] == curve {
+            let fill = at(fills[i])
+            fill_verts.clear()
+            for k in at(fill_offsets[fill])..at(fill_offsets[fill + 1]) {
+                let c = at(fill_curves[k])
+                let first = starts[c] + 1
+                for j in 0..offsets[c + 1] - offsets[c] {
+                    fill_verts.push(((first + j) << ID_SHIFT).to_u32())
+                }
+            }
+            let crossings = crossings_start + (if crossing_offsets.len() > 0 { crossing_offsets[fill] } else { 0 })
+            for k in at(tri_offsets[fill])..at(tri_offsets[fill + 1]) {
+                let t = IndexTri { v: [0, 0, 0] }
+                for j in 0u64..3 {
+                    let point = tris[k].v[j]
+                    t.v[j] = if point < 0 {
+                        ((crossings - (point + 1)) << ID_SHIFT).to_u32()
+                    } else {
+                        fill_verts[at(point)]
+                    }
+                }
+                out[count] = t
+                count += 1
+            }
+        }
+        let c = curve_of(offsets, cyclic, starts, i)
+        for j in 0..c.verts_num - 2 {
+            let v = (((c.start + 1 + j.to_i32()) << ID_SHIFT) | STROKE_BIT).to_u32()
+            out[count] = IndexTri { v: [v, v + 1, v + 2] }
+            out[count + 1] = IndexTri { v: [v + 2, v + 1, v + 3] }
+            count += 2
+        }
+    }
+    count.to_i32()
+}
+
+/// Ends a line in the index buffer.
+const RESTART: u32 = 0xffffffff
+
+/// Fills in the indices of the lines of curves `from..to`, from their first vertex. `offsets` are the indices of the
+/// curves, with one to end the line. `shifts` is how many other vertices are before the curves. Those of onion skins
+/// aren't drawn.
+@export("bld_draw_grease_pencil_wire_lines")
+pub fn export_wire_lines(
+    from: u64, to: u64, offsets: [i32], cyclic: [u8], is_onion: [u8], shifts: [i32], mut out: [u32]
+) {
+    for curve in from..to {
+        let first = at(offsets[curve])
+        let end = at(offsets[curve + 1]) - 1
+        // There are two vertices more for each curve before, and one of this one.
+        let shift = curve + 1 + at(shifts[curve])
+        for i in first..end {
+            out[i] = if is_onion[curve] != 0 { RESTART } else { (i + shift).to_u32() }
+        }
+        if cyclic[curve] != 0 && is_onion[curve] == 0 {
+            out[end - 1] = (first + shift).to_u32()
+        }
+        out[end] = RESTART
+    }
+}
+
+/// Fills in the indices of the points of the visible curves, for lines with `is_line`. Returns how many there are.
+@export("bld_draw_grease_pencil_point_indices")
+pub fn export_point_indices(
+    visible: [i32], offsets: [i32], cyclic: [u8], is_line: bool, shift: i32, mut out: [u32]
+) -> i32 {
+    let count: u64 = 0
+    for curve in visible {
+        let first = offsets[at(curve)]
+        for point in first..offsets[at(curve) + 1] {
+            out[count] = (point + shift).to_u32()
+            count += 1
+        }
+        if is_line {
+            if cyclic[at(curve)] != 0 {
+                out[count] = (first + shift).to_u32()
+                count += 1
+            }
+            out[count] = RESTART
+            count += 1
+        }
+    }
+    count.to_i32()
+}
+
+const POLY: i8 = 1
+const BEZIER: i8 = 2
+
+/// The corners of curves `from..to` at their evaluated points. Others are smooth, so they don't change. The offsets
+/// of Bezier curves have one more for each curve before.
+@export("bld_draw_grease_pencil_corners")
+pub fn export_corners(
+    from: u64,
+    to: u64,
+    types: [i8],
+    offsets: [i32],
+    eval_offsets: [i32],
+    bezier_offsets: [i32],
+    miter_angles: [f32],
+    mut out: [f32]
+) {
+    for curve in from..to {
+        let first = at(offsets[curve])
+        let first_eval = at(eval_offsets[curve])
+        let type = if types.len() == 1 { types[0] } else { types[curve] }
+        if type != POLY && type != BEZIER {
+            continue
+        }
+        for i in 0..at(offsets[curve + 1]) - first {
+            let point = if type == BEZIER { at(bezier_offsets[first + curve + i]) } else { i }
+            out[first_eval + point] = value(miter_angles, first + i)
+        }
+    }
+}
