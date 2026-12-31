@@ -1,0 +1,126 @@
+// SPDX-FileCopyrightText: 2011 Tobias Pfaff, Nils Thuerey
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// port-of: extern/mantaflow/preprocessed/plugin/secondaryparticles.cpp@7a1d8224d94be888fee731ccae97f9590a031564
+
+// Finds where a liquid makes spray, foam and bubbles, for the Mantaflow solver.
+//
+// secondaryparticles.shim.cc calls this for a range of cells, from several threads. It keeps the functions that add,
+// move and remove the particles, and the older versions of this one, which Blender doesn't use.
+
+namespace blender.manta_secondaryparticles
+
+/// The limits of the potentials. Below the first number a potential is 0, and above the second one it is 1.
+@repr(C)
+@derive(Copy)
+pub struct Limits {
+    air: [f32; 2]
+    crest: [f32; 2]
+    energy: [f32; 2]
+}
+
+@inline(always)
+fn limited(x: f32, limits: [f32; 2]) -> f32 {
+    let high = if limits[1] < x { limits[1] } else { x }
+    let low = if limits[0] < x { limits[0] } else { x }
+    (high - low) / (limits[1] - limits[0])
+}
+
+/// Whether a length is as good as 1. Then C++ doesn't change the vector.
+@inline(always)
+fn is_one(l: f32) -> bool { (l.to_f64() - 1.0).abs() < blender.manta.EPSILON.to_f64() }
+
+/// `norm`, for a length that is known.
+@inline(always)
+fn norm_of(l: f32) -> f32 { if l <= blender.manta.EPSILON { 0.0 } else if is_one(l) { 1.0 } else { l } }
+
+/// `normalized`, for a length that is known.
+@inline(always)
+fn normalized_by(v: blender.manta.Vec3, l: f32) -> blender.manta.Vec3 {
+    if is_one(l) {
+        v
+    } else if l > blender.manta.EPSILON {
+        v.times(1.0 / l)
+    } else {
+        blender.manta.vec3(0.0, 0.0, 0.0)
+    }
+}
+
+@inline(always)
+fn minus(
+    a: blender.manta.Vec3, b: blender.manta.Vec3
+) -> blender.manta.Vec3 { blender.manta.vec3(a.x - b.x, a.y - b.y, a.z - b.z) }
+
+/// For each fluid cell, finds how much air it traps, whether it is the crest of a wave, how fast it is, and how many
+/// of the cells around it are fluid. Compares it to the cells up to `radius` away.
+@export("bld_secondaryparticles_potentials")
+pub fn potentials(
+    r: blender.manta.Range, mut air: [f32], mut crest: [f32], mut energy: [f32], mut ratio: [f32], flags: [i32]
+    vel: [blender.manta.Vec3]
+    normals: [blender.manta.Vec3], limits: Limits, scale: f32, kind: i32, skip: i32
+) {
+    let s = r.size
+    // C++ uses the border of the range as the radius.
+    let radius = r.border
+    let reach = (radius.to_f64() * (if s.is_3d() { 1.732 } else { 1.414 })).to_f32()
+    let last_z = if s.is_3d() { s.z - 2 } else { 0 }
+    let first_z: i32 = if s.is_3d() { 1 } else { 0 }
+    for k in r.first_z()..r.end_z() {
+        let z0 = if k - radius > first_z { k - radius } else { first_z }
+        let z1 = if k + radius < last_z { k + radius } else { last_z }
+        for j in r.first_y()..r.end_y() {
+            let y0 = if j - radius > 1 { j - radius } else { 1 }
+            let y1 = if j + radius < s.y - 2 { j + radius } else { s.y - 2 }
+            for i in r.border..r.max_x {
+                let at = s.index(i, j, k)
+                if flags[at] & kind == 0 {
+                    continue
+                }
+                let p = blender.manta.vec3(scale * i.to_f32(), scale * j.to_f32(), scale * k.to_f32())
+                let v = blender.manta.centered(vel, s, at).times(scale)
+                let n = blender.manta.normalized(normals[at])
+                let x0 = if i - radius > 1 { i - radius } else { 1 }
+                let x1 = if i + radius < s.x - 2 { i + radius } else { s.x - 2 }
+                let trapped: f32 = 0.0
+                let bend: f32 = 0.0
+                let fluid: i32 = 0
+                let all: i32 = 0
+                for x in x0..x1 + 1 {
+                    for y in y0..y1 + 1 {
+                        for z in z0..z1 + 1 {
+                            let c = s.index(x, y, z)
+                            let flag = flags[c]
+                            if c == at || flag & skip != 0 {
+                                continue
+                            }
+                            all += 1
+                            if flag & kind != 0 {
+                                fluid += 1
+                            }
+                            let d = minus(
+                                p, blender.manta.vec3(scale * x.to_f32(), scale * y.to_f32(), scale * z.to_f32())
+                            )
+                            let dl = blender.manta.length(d)
+                            let direction = normalized_by(d, dl)
+                            let near = 1.0 - norm_of(dl) / reach
+                            let w = minus(v, blender.manta.centered(vel, s, c).times(scale))
+                            let wl = blender.manta.length(w)
+                            trapped += norm_of(wl) * (1.0 - blender.manta.dot(normalized_by(w, wl), direction)) * near
+                            if blender.manta.dot(direction, n) < 0.0 {
+                                bend += (1.0 - blender.manta.dot(n, blender.manta.normalized(normals[c]))) * near
+                            }
+                        }
+                    }
+                }
+                ratio[at] = fluid.to_f32() / all.to_f32()
+                air[at] = limited(trapped, limits.air)
+                // Without this, the border of the scene would be a crest.
+                crest[at] = if blender.manta.dot(
+                    blender.manta.normalized(v), n
+                ).to_f64() >= 0.6 { limited(bend, limits.crest) } else { 0.0 }
+                energy[at] = limited(62.5 * blender.manta.dot(v, v), limits.energy)
+            }
+        }
+    }
+}

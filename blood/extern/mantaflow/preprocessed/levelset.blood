@@ -1,0 +1,145 @@
+// SPDX-FileCopyrightText: 2011 Tobias Pfaff, Nils Thuerey
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// port-of: extern/mantaflow/preprocessed/levelset.cpp@c4fecace7ca45dfa14cada217b2f0b7833f04cee
+
+// Shapes as the distance to their surface, for the Mantaflow solver.
+//
+// levelset.shim.cc calls these. It keeps the class, the mesh, and what Blender doesn't use.
+
+namespace blender.manta_levelset
+
+/// Removes the inside of another shape. If there are flags, only in cells with one of the flags in `kind`.
+@export("bld_levelset_subtract")
+pub fn subtract(mut phi: [f32], other: [f32], flags: [i32], kind: i32) {
+    for i in 0..phi.len() {
+        if flags.len() > 0 && flags[i] & kind == 0 {
+            continue
+        }
+        if other[i] < 0.0 {
+            phi[i] = -other[i]
+        }
+    }
+}
+
+/// Writes -0.5 for fluid and 0.5 for the rest. With `fill_walls`, obstacles count as fluid.
+@export("bld_levelset_from_flags")
+pub fn from_flags(mut phi: [f32], flags: [i32], fill_walls: bool) {
+    let kind = if fill_walls { blender.manta.FLUID | blender.manta.OBSTACLE } else { blender.manta.FLUID }
+    for i in 0..phi.len() {
+        phi[i] = if flags[i] & kind != 0 { -0.5 } else { 0.5 }
+    }
+}
+
+/// Fills all cells that can't be reached from the sides of the grid. With `outside`, this looks for cells outside of the
+/// shape, or else for ones inside. `visited` and `stack` have room for all cells, and `visited` starts with zeros.
+@export("bld_levelset_flood_fill")
+pub fn flood_fill(
+    s: blender.manta.Size, mut phi: [f32], mut visited: [i32], mut stack: [i32], value: f32, outside: bool, border: i32
+) {
+    let first_z: i32 = if s.is_3d() { border } else { 0 }
+    let last_z: i32 = if s.is_3d() { s.z - 1 - border } else { 0 }
+    let last_x = s.x - 1 - border
+    let last_y = s.y - 1 - border
+    let count: u64 = 0
+    for k in first_z..last_z + 1 {
+        for j in border..last_y + 1 {
+            for i in border..last_x + 1 {
+                let is_side = i == border || i == last_x || j == border || j == last_y
+                    || (s.is_3d() && (k == border || k == last_z))
+                if is_side {
+                    count = visit(phi, mut visited, mut stack, count, s.index(i, j, k), outside)
+                }
+            }
+        }
+    }
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    while count > 0 {
+        count -= 1
+        let at = stack[count].to_u64()
+        let cell = stack[count]
+        let i = cell % s.x
+        let j = cell / s.x % s.y
+        let k = cell / s.x / s.y
+        if i > border {
+            count = visit(phi, mut visited, mut stack, count, at - 1, outside)
+        }
+        if i < last_x {
+            count = visit(phi, mut visited, mut stack, count, at + 1, outside)
+        }
+        if j > border {
+            count = visit(phi, mut visited, mut stack, count, at - row, outside)
+        }
+        if j < last_y {
+            count = visit(phi, mut visited, mut stack, count, at + row, outside)
+        }
+        if k > first_z {
+            count = visit(phi, mut visited, mut stack, count, at - slab, outside)
+        }
+        if k < last_z {
+            count = visit(phi, mut visited, mut stack, count, at + slab, outside)
+        }
+    }
+    for k in first_z..last_z + 1 {
+        for j in border..last_y + 1 {
+            for i in border..last_x + 1 {
+                let at = s.index(i, j, k)
+                if visited[at] == 0 && is_wanted(phi[at], outside) {
+                    phi[at] = value
+                }
+            }
+        }
+    }
+}
+
+@inline(always)
+fn is_wanted(d: f32, outside: bool) -> bool { if outside { !(d < 0.0) } else { !(d >= 0.0) } }
+
+/// Puts a cell on the stack if this looks for it and it is new. Returns the new size of the stack.
+@inline(always)
+fn visit(phi: [f32], mut visited: [i32], mut stack: [i32], count: u64, at: u64, outside: bool) -> u64 {
+    if visited[at] != 0 || !is_wanted(phi[at], outside) {
+        return count
+    }
+    visited[at] = 1
+    stack[count] = at.to_i32()
+    count + 1
+}
+
+/// Finds the case for marching cubes: a bit for each corner of a cube that is not inside. Writes 0 if the surface
+/// doesn't go through the cube, or if a distance is not above `invalid`.
+@export("bld_levelset_find_cases")
+pub fn find_cases(r: blender.manta.Range, phi: [f32], mut cases: [i32], invalid: f32) {
+    let s = r.size
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    let width = s.x.to_u64() - 1
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            let a = s.index(0, j, k)
+            let c = a + slab
+            find_row(
+                phi[a..a + width + 1], phi[a + row..a + row + width + 1], phi[c..c + width + 1]
+                phi[c + row..c + row + width + 1], mut cases[a..a + width], invalid
+            )
+        }
+    }
+}
+
+/// `p`, `q`, `u` and `v` are the rows of corners.
+fn find_row(p: [f32], q: [f32], u: [f32], v: [f32], mut cases: [i32], invalid: f32) {
+    for i in 0..cases.len() {
+        let all = corner(p[i], 1, invalid) | corner(p[i + 1], 2, invalid) | corner(q[i + 1], 4, invalid)
+            | corner(q[i], 8, invalid) | corner(u[i], 16, invalid) | corner(u[i + 1], 32, invalid)
+            | corner(v[i + 1], 64, invalid) | corner(v[i], 128, invalid)
+        cases[i] = if all >= 255 { 0 } else { all }
+    }
+}
+
+/// The bit of a corner, or a larger one if its distance is not valid.
+@inline(always)
+fn corner(d: f32, bit: i32, invalid: f32) -> i32 {
+    (if -d < 1e-4 { bit } else { 0 }) | (if d <= invalid { 256 } else { 0 })
+}

@@ -1,0 +1,386 @@
+// SPDX-FileCopyrightText: 2011 Tobias Pfaff, Nils Thuerey
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// port-of: extern/mantaflow/preprocessed/fastmarch.cpp@ca8154fd63cc5ff41b57343445ab9a1b9c03ff0b
+
+// Continues the flow and distances into cells that don't have them, for the Mantaflow solver.
+//
+// fastmarch.shim.cc calls each function here for a range of cells, from several threads. It keeps the fast marching
+// with a heap, which Blender doesn't use.
+
+namespace blender.manta_fastmarch
+
+// Each function that spreads values fills the cells next to layer number `layer`, with the mean of the cells in it.
+// They become the next layer. Cells that are not in a layer are 0.
+
+/// The cells next to a cell: next and before on x, y and z.
+@inline(always)
+fn cells_beside(at: u64, row: u64, slab: u64) -> [u64; 6] {
+    [at + 1, at - 1, at + row, at - row, at + slab, at - slab]
+}
+
+@inline(always)
+fn sides(s: blender.manta.Size) -> u64 { if s.is_3d() { 6 } else { 4 } }
+
+@inline(always)
+fn mark_faces_on<A: blender.manta.Axis>(r: blender.manta.Range, flags: [i32], mut layers: [i32], skip_obstacles: bool) {
+    let s = r.size
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let at = s.index(i, j, k)
+                let here = flags[at]
+                let before = flags[at - A.step(s)]
+                if (here | before) & blender.manta.FLUID != 0 && !(
+                    skip_obstacles && (here | before) & blender.manta.OBSTACLE != 0
+                ) {
+                    layers[at] = 1
+                }
+            }
+        }
+    }
+}
+
+/// Marks the faces of fluid cells as the first layer.
+@export("bld_fastmarch_mark_faces")
+pub fn mark_faces(r: blender.manta.Range, flags: [i32], mut layers: [i32], skip_obstacles: bool, axis: i32) {
+    if axis == 0 {
+        mark_faces_on<blender.manta.X>(r, flags, mut layers, skip_obstacles)
+    } else if axis == 1 {
+        mark_faces_on<blender.manta.Y>(r, flags, mut layers, skip_obstacles)
+    } else {
+        mark_faces_on<blender.manta.Z>(r, flags, mut layers, skip_obstacles)
+    }
+}
+
+@inline(always)
+fn spread_faces_on<A: blender.manta.Axis>(
+    r: blender.manta.Range, mut vel: [blender.manta.Vec3], mut layers: [i32], layer: i32
+) {
+    let s = r.size
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let at = s.index(i, j, k)
+                if layers[at] != 0 {
+                    continue
+                }
+                let cells = cells_beside(at, row, slab)
+                let count: i32 = 0
+                let sum: f32 = 0.0
+                for n in 0..sides(s) {
+                    if layers[cells[n]] == layer {
+                        sum += A.of(vel[cells[n]])
+                        count += 1
+                    }
+                }
+                if count > 0 {
+                    layers[at] = layer + 1
+                    vel[at] = A.with(vel[at], sum / count.to_f32())
+                }
+            }
+        }
+    }
+}
+
+@export("bld_fastmarch_spread_faces")
+pub fn spread_faces(r: blender.manta.Range, mut vel: [blender.manta.Vec3], mut layers: [i32], layer: i32, axis: i32) {
+    if axis == 0 {
+        spread_faces_on<blender.manta.X>(r, mut vel, mut layers, layer)
+    } else if axis == 1 {
+        spread_faces_on<blender.manta.Y>(r, mut vel, mut layers, layer)
+    } else {
+        spread_faces_on<blender.manta.Z>(r, mut vel, mut layers, layer)
+    }
+}
+
+@inline(always)
+fn start_weights_on<A: blender.manta.Axis>(r: blender.manta.Range, mut weights: [blender.manta.Vec3]) {
+    let s = r.size
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let at = s.index(i, j, k)
+                if A.of(weights[at]) > 0.0 {
+                    weights[at] = A.with(weights[at], 1.0)
+                }
+            }
+        }
+    }
+}
+
+/// Turns weights into the first layer.
+@export("bld_fastmarch_start_weights")
+pub fn start_weights(r: blender.manta.Range, mut weights: [blender.manta.Vec3], axis: i32) {
+    if axis == 0 {
+        start_weights_on<blender.manta.X>(r, mut weights)
+    } else if axis == 1 {
+        start_weights_on<blender.manta.Y>(r, mut weights)
+    } else {
+        start_weights_on<blender.manta.Z>(r, mut weights)
+    }
+}
+
+@inline(always)
+fn spread_weighted_on<A: blender.manta.Axis>(
+    r: blender.manta.Range, mut vel: [blender.manta.Vec3], mut weights: [blender.manta.Vec3], layer: i32
+) {
+    let own = layer.to_f32()
+    let next = (layer + 1).to_f32()
+    let s = r.size
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let at = s.index(i, j, k)
+                if A.of(weights[at]) != 0.0 {
+                    continue
+                }
+                let cells = cells_beside(at, row, slab)
+                let count: i32 = 0
+                let sum: f32 = 0.0
+                for n in 0..sides(s) {
+                    if A.of(weights[cells[n]]) == own {
+                        sum += A.of(vel[cells[n]])
+                        count += 1
+                    }
+                }
+                if count > 0 {
+                    weights[at] = A.with(weights[at], next)
+                    vel[at] = A.with(vel[at], sum / count.to_f32())
+                }
+            }
+        }
+    }
+}
+
+/// Like `spread_faces`, with the layers in a component of the weights.
+@export("bld_fastmarch_spread_weighted")
+pub fn spread_weighted(
+    r: blender.manta.Range, mut vel: [blender.manta.Vec3], mut weights: [blender.manta.Vec3], layer: i32, axis: i32
+) {
+    if axis == 0 {
+        spread_weighted_on<blender.manta.X>(r, mut vel, mut weights, layer)
+    } else if axis == 1 {
+        spread_weighted_on<blender.manta.Y>(r, mut vel, mut weights, layer)
+    } else {
+        spread_weighted_on<blender.manta.Z>(r, mut vel, mut weights, layer)
+    }
+}
+
+/// Copies the velocity to the cells at the border from the ones next to them. Flow into obstacles becomes 0.
+@export("bld_fastmarch_spread_to_border")
+pub fn spread_to_border(
+    r: blender.manta.Range, flags: [i32], mut vel: [blender.manta.Vec3], old: [blender.manta.Vec3]
+) {
+    let s = r.size
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            let is_whole = j == 0 || j == s.y - 1 || (s.is_3d() && (k == 0 || k == s.z - 1))
+            let i: i32 = 0
+            while i < s.x {
+                if !is_whole && i > 0 && i < s.x - 1 {
+                    i = s.x - 1
+                }
+                let at = s.index(i, j, k)
+                let is_obstacle = flags[at] & blender.manta.OBSTACLE != 0
+                let v = blender.manta.vec3(0.0, 0.0, 0.0)
+                let count: f32 = 0.0
+                if i == 0 || i == s.x - 1 {
+                    v = old[if i == 0 { at + 1 } else { at - 1 }]
+                    if is_obstacle && (if i == 0 { v.x < 0.0 } else { v.x > 0.0 }) {
+                        v.x = 0.0
+                    }
+                    count += 1.0
+                }
+                if j == 0 || j == s.y - 1 {
+                    v = old[if j == 0 { at + row } else { at - row }]
+                    if is_obstacle && (if j == 0 { v.y < 0.0 } else { v.y > 0.0 }) {
+                        v.y = 0.0
+                    }
+                    count += 1.0
+                }
+                if s.is_3d() && (k == 0 || k == s.z - 1) {
+                    v = old[if k == 0 { at + slab } else { at - slab }]
+                    if is_obstacle && (if k == 0 { v.z < 0.0 } else { v.z > 0.0 }) {
+                        v.z = 0.0
+                    }
+                    count += 1.0
+                }
+                if count > 0.0 {
+                    vel[at] = blender.manta.vec3(v.x / count, v.y / count, v.z / count)
+                }
+                i += 1
+            }
+        }
+    }
+}
+
+/// Removes the flow into obstacles, in the cells that are less than `depth` deep in them.
+@export("bld_fastmarch_remove_flow_into")
+pub fn remove_flow_into(r: blender.manta.Range, mut vel: [blender.manta.Vec3], phi: [f32], depth: f32) {
+    let s = r.size
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let at = s.index(i, j, k)
+                let d = phi[at]
+                if d > 0.0 || d < -depth {
+                    continue
+                }
+                let n = blender.manta.vec3(
+                    phi[at + 1] - phi[at - 1], phi[at + row] - phi[at - row], phi[at + slab] - phi[at - slab]
+                )
+                let v = vel[at]
+                if blender.manta.dot(n, v) < 0.0 {
+                    let m = blender.manta.normalized(n)
+                    let l = blender.manta.dot(m, v)
+                    vel[at] = blender.manta.vec3(v.x - m.x * l, v.y - m.y * l, v.z - m.z * l)
+                }
+            }
+        }
+    }
+}
+
+/// Marks the cells that don't change as the first layer: the ones outside if `inside`, or the ones inside.
+@export("bld_fastmarch_mark_known")
+pub fn mark_known(r: blender.manta.Range, phi: [f32], mut layers: [i32], inside: bool) {
+    let s = r.size
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let at = s.index(i, j, k)
+                if if inside { phi[at] > 0.0 } else { phi[at] < 0.0 } {
+                    layers[at] = 1
+                }
+            }
+        }
+    }
+}
+
+/// Marks the cells next to the first layer as the second one.
+@export("bld_fastmarch_mark_second")
+pub fn mark_second(r: blender.manta.Range, mut layers: [i32]) {
+    let s = r.size
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let at = s.index(i, j, k)
+                if layers[at] != 0 {
+                    continue
+                }
+                let is_beside = layers[at + 1] == 1 || layers[at - 1] == 1 || layers[at + row] == 1
+                    || layers[at - row] == 1 || (s.is_3d() && (layers[at + slab] == 1 || layers[at - slab] == 1))
+                if is_beside {
+                    layers[at] = 2
+                }
+            }
+        }
+    }
+}
+
+/// Fills the next layer of a grid. `step` is added to the distance for each layer.
+@export("bld_fastmarch_spread_real")
+pub fn spread_real(r: blender.manta.Range, mut values: [f32], mut layers: [i32], layer: i32, step: f32) {
+    let s = r.size
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let at = s.index(i, j, k)
+                if layers[at] != 0 {
+                    continue
+                }
+                let cells = cells_beside(at, row, slab)
+                let count: i32 = 0
+                let sum: f32 = 0.0
+                for n in 0..sides(s) {
+                    if layers[cells[n]] == layer {
+                        sum += values[cells[n]]
+                        count += 1
+                    }
+                }
+                if count > 0 {
+                    layers[at] = layer + 1
+                    values[at] = sum / count.to_f32() + step
+                }
+            }
+        }
+    }
+}
+
+@export("bld_fastmarch_spread_vec3")
+pub fn spread_vec3(r: blender.manta.Range, mut values: [blender.manta.Vec3], mut layers: [i32], layer: i32) {
+    let s = r.size
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let at = s.index(i, j, k)
+                if layers[at] != 0 {
+                    continue
+                }
+                let cells = cells_beside(at, row, slab)
+                let count: i32 = 0
+                let sum = blender.manta.vec3(0.0, 0.0, 0.0)
+                for n in 0..sides(s) {
+                    if layers[cells[n]] == layer {
+                        sum = sum.plus(values[cells[n]])
+                        count += 1
+                    }
+                }
+                if count > 0 {
+                    let f = count.to_f32()
+                    layers[at] = layer + 1
+                    // C++ adds a 0 here, which turns -0 into 0.
+                    values[at] = blender.manta.vec3(sum.x / f + 0.0, sum.y / f + 0.0, sum.z / f + 0.0)
+                }
+            }
+        }
+    }
+}
+
+/// Sets the cells that are not in a layer.
+@export("bld_fastmarch_fill_real")
+pub fn fill_real(r: blender.manta.Range, mut values: [f32], layers: [i32], value: f32) {
+    let s = r.size
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let at = s.index(i, j, k)
+                if layers[at] == 0 {
+                    values[at] = value
+                }
+            }
+        }
+    }
+}
+
+@export("bld_fastmarch_clear_vec3")
+pub fn clear_vec3(r: blender.manta.Range, mut values: [blender.manta.Vec3], layers: [i32]) {
+    let s = r.size
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let at = s.index(i, j, k)
+                if layers[at] == 0 {
+                    values[at] = blender.manta.vec3(0.0, 0.0, 0.0)
+                }
+            }
+        }
+    }
+}

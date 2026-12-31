@@ -1,0 +1,421 @@
+// SPDX-FileCopyrightText: 2011 Tobias Pfaff, Nils Thuerey
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// port-of: extern/mantaflow/preprocessed/plugin/viscosity.cpp@a9e1985336ef06ae3e77e95a3af01c205b2fe0aa
+// port-uses: extern/mantaflow/preprocessed/general.h@8bf1c2e25de8e510f04baa8ea1ae836b20a05768
+
+// Thick liquids, for the Mantaflow solver: how much liquid is in each cell, and the equations for the velocity.
+//
+// viscosity.shim.cc calls each function here, for most of them for a range of cells from several threads. It leaves
+// solving the equations to conjugategrad.cpp.
+
+namespace blender.manta_viscosity
+
+// -----------------------------------------------------------------------------
+// How much of a cell is liquid, from the distance to the surface at its corners.
+
+/// The part of a tetrahedron where only the first corner has another sign.
+@inline(always)
+fn corner_part(a: f32, b: f32, c: f32, d: f32) -> f32 { a * a * a / ((a - b) * (a - c) * (a - d)) }
+
+/// The part of a tetrahedron where the first two corners have another sign.
+@inline(always)
+fn wedge_part(p: f32, q: f32, r: f32, s: f32) -> f32 {
+    let a = p / (p - r)
+    let b = p / (p - s)
+    let c = q / (q - s)
+    let d = q / (q - r)
+    a * b * (1.0 - d) + b * (1.0 - c) * d + c * d
+}
+
+fn tetrahedron(p: f32, q: f32, r: f32, s: f32) -> f32 {
+    // Sorts them, with the same steps as C++.
+    let a = p
+    let b = q
+    let c = r
+    let d = s
+    if a > b {
+        let t = a
+        a = b
+        b = t
+    }
+    if c > d {
+        let t = c
+        c = d
+        d = t
+    }
+    if a > c {
+        let t = a
+        a = c
+        c = t
+    }
+    if b > d {
+        let t = b
+        b = d
+        d = t
+    }
+    if b > c {
+        let t = b
+        b = c
+        c = t
+    }
+    if d <= 0.0 {
+        1.0
+    } else if c <= 0.0 {
+        1.0 - corner_part(d, c, b, a)
+    } else if b <= 0.0 {
+        wedge_part(a, b, c, d)
+    } else if a <= 0.0 {
+        corner_part(a, b, c, d)
+    } else {
+        0.0
+    }
+}
+
+/// The part of a cube that is liquid: the mean of both ways to split it into five tetrahedra. The numbers in the
+/// names are the place of the corner on each axis.
+@inline(always)
+fn cube(
+    p000: f32, p100: f32, p010: f32, p110: f32, p001: f32, p101: f32, p011: f32, p111: f32
+) -> f32 {
+    // Far from the surface, all tetrahedra are full or empty.
+    let is_full = p000 <= 0.0 && p100 <= 0.0 && p010 <= 0.0 && p110 <= 0.0 && p001 <= 0.0 && p101 <= 0.0
+        && p011 <= 0.0 && p111 <= 0.0
+    if is_full {
+        return 1.0
+    }
+    let is_empty = p000 > 0.0 && p100 > 0.0 && p010 > 0.0 && p110 > 0.0 && p001 > 0.0 && p101 > 0.0
+        && p011 > 0.0 && p111 > 0.0
+    if is_empty {
+        return 0.0
+    }
+    let sum = tetrahedron(p000, p001, p101, p011)
+        + tetrahedron(p000, p101, p100, p110)
+        + tetrahedron(p000, p010, p011, p110)
+        + tetrahedron(p101, p011, p111, p110)
+        + 2.0 * tetrahedron(p000, p011, p101, p110)
+        + tetrahedron(p100, p101, p001, p111)
+        + tetrahedron(p100, p001, p000, p010)
+        + tetrahedron(p100, p110, p111, p010)
+        + tetrahedron(p001, p111, p011, p010)
+        + 2.0 * tetrahedron(p100, p111, p001, p010)
+    sum / 12.0
+}
+
+/// Writes how much liquid there is in the cells of a grid with twice the size of `phi`.
+@export("bld_viscosity_estimate_volumes")
+pub fn estimate_volumes(
+    r: blender.manta.Range, mut volumes: [f32], phi: [f32], phi_size: blender.manta.Size, start: blender.manta.Vec3
+    dx: f32
+) {
+    let s = r.size
+    let offset = 0.5 * dx
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let x = start.x + i.to_f32() * 0.5
+                let y = start.y + j.to_f32() * 0.5
+                let z = start.z + k.to_f32() * 0.5
+                let x0 = x + -offset
+                let y0 = y + -offset
+                let z0 = z + -offset
+                let x1 = x + offset
+                let y1 = y + offset
+                let z1 = z + offset
+                volumes[s.index(i, j, k)] = cube(
+                    blender.manta.around(phi_size, blender.manta.vec3(x0, y0, z0)).of(phi)
+                    blender.manta.around(phi_size, blender.manta.vec3(x1, y0, z0)).of(phi)
+                    blender.manta.around(phi_size, blender.manta.vec3(x0, y1, z0)).of(phi)
+                    blender.manta.around(phi_size, blender.manta.vec3(x1, y1, z0)).of(phi)
+                    blender.manta.around(phi_size, blender.manta.vec3(x0, y0, z1)).of(phi)
+                    blender.manta.around(phi_size, blender.manta.vec3(x1, y0, z1)).of(phi)
+                    blender.manta.around(phi_size, blender.manta.vec3(x0, y1, z1)).of(phi)
+                    blender.manta.around(phi_size, blender.manta.vec3(x1, y1, z1)).of(phi)
+                )
+            }
+        }
+    }
+}
+
+/// The mean of 8 cells of the larger grid.
+@inline(always)
+fn mean(from: [f32], s: blender.manta.Size, i: i32, j: i32, k: i32) -> f32 {
+    let a = s.index(i, j, k)
+    let row = s.x.to_u64()
+    let b = a + s.stride_z.to_u64()
+    let near = 0.0 + from[a] + from[a + 1] + from[a + row] + from[a + row + 1]
+    (near + from[b] + from[b + 1] + from[b + row] + from[b + row + 1]) / 8.0
+}
+
+/// Collects how much liquid there is around the center of each cell, its faces, and its edges.
+@export("bld_viscosity_collect_volumes")
+pub fn collect_volumes(
+    r: blender.manta.Range, mut center: [f32], mut face_x: [f32], mut face_y: [f32], mut face_z: [f32]
+    mut edge_x: [f32]
+    mut edge_y: [f32], mut edge_z: [f32], from: [f32], from_size: blender.manta.Size
+) {
+    let s = r.size
+    let f = from_size
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let at = s.index(i, j, k)
+                let x = 2 * i
+                let y = 2 * j
+                let z = 2 * k
+                center[at] = mean(from, f, x, y, z)
+                if i >= 1 {
+                    face_x[at] = mean(from, f, x - 1, y, z)
+                }
+                if j >= 1 {
+                    face_y[at] = mean(from, f, x, y - 1, z)
+                }
+                if k >= 1 {
+                    face_z[at] = mean(from, f, x, y, z - 1)
+                }
+                if j >= 1 && k >= 1 {
+                    edge_x[at] = mean(from, f, x, y - 1, z - 1)
+                }
+                if i >= 1 && k >= 1 {
+                    edge_y[at] = mean(from, f, x - 1, y, z - 1)
+                }
+                if i >= 1 && j >= 1 {
+                    edge_z[at] = mean(from, f, x - 1, y - 1, z)
+                }
+            }
+        }
+    }
+}
+
+/// Marks each face as fluid, or as an obstacle if there is one on any side.
+@export("bld_viscosity_update_faces")
+pub fn update_faces(r: blender.manta.Range, flags: [i32], mut state_x: [i32], mut state_y: [i32], mut state_z: [i32]) {
+    let s = r.size
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let at = s.index(i, j, k)
+                let is_free = flags[at] & blender.manta.OBSTACLE == 0
+                let x = is_free && i > 0 && flags[at - 1] & blender.manta.OBSTACLE == 0
+                let y = is_free && j > 0 && flags[at - row] & blender.manta.OBSTACLE == 0
+                let z = is_free && k > 0 && flags[at - slab] & blender.manta.OBSTACLE == 0
+                state_x[at] = if x { blender.manta.FLUID } else { blender.manta.OBSTACLE }
+                state_y[at] = if y { blender.manta.FLUID } else { blender.manta.OBSTACLE }
+                state_z[at] = if z { blender.manta.FLUID } else { blender.manta.OBSTACLE }
+            }
+        }
+    }
+}
+
+/// Writes the new velocity to the faces, and 0 to obstacles.
+@export("bld_viscosity_apply_velocities")
+pub fn apply_velocities(
+    r: blender.manta.Range, mut vel: [blender.manta.Vec3], state_x: [i32], state_y: [i32], state_z: [i32], x: [f32]
+    y: [f32], z: [f32]
+) {
+    let s = r.size
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let at = s.index(i, j, k)
+                vel[at].x = if state_x[at] == blender.manta.FLUID { x[at] } else { 0.0 }
+                vel[at].y = if state_y[at] == blender.manta.FLUID { y[at] } else { 0.0 }
+                if s.is_3d() {
+                    vel[at].z = if state_z[at] == blender.manta.FLUID { z[at] } else { 0.0 }
+                }
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// The equations. There is one for the velocity on each axis, with the values around it and on the other axes.
+
+/// Adds a face to the equation: its factor if it is fluid, or its velocity to the right side if not.
+@inline(always)
+fn add_face(mut factors: [f32], at: u64, state: i32, vel: f32, factor: f32, rhs: f32) -> f32 {
+    if state == blender.manta.FLUID {
+        factors[at] = factors[at] + factor
+        rhs
+    } else {
+        rhs - vel * factor
+    }
+}
+
+/// How strong each side pulls: next and before on x, y and z.
+@derive(Copy)
+struct Pull {
+    x1: f32
+    x0: f32
+    y1: f32
+    y0: f32
+    z1: f32
+    z0: f32
+}
+
+/// How strong the sides pull at a face on axis `A`. The volumes are the ones in the center of the cells, and at the
+/// edges. C++ adds the values in another order for each axis.
+trait Sides {
+    fn pull(at: u64, row: u64, slab: u64, v: [f32], center: [f32], x: [f32], y: [f32], z: [f32], factor: f32) -> Pull
+}
+
+@inline(always)
+fn mean4(v: [f32], a: u64, b: u64, c: u64, d: u64) -> f32 { 0.25 * (v[a] + v[b] + v[c] + v[d]) }
+
+impl Sides for blender.manta.X {
+    @inline(always)
+    fn pull(at: u64, row: u64, slab: u64, v: [f32], center: [f32], x: [f32], y: [f32], z: [f32], factor: f32) -> Pull {
+        let b = at - 1
+        Pull {
+            x1: 2.0 * factor * v[at] * center[at]
+            x0: 2.0 * factor * v[b] * center[b]
+            y1: factor * mean4(v, b + row, b, at + row, at) * z[at + row]
+            y0: factor * mean4(v, b, b - row, at, at - row) * z[at]
+            z1: factor * mean4(v, b + slab, b, at + slab, at) * y[at + slab]
+            z0: factor * mean4(v, b, b - slab, at, at - slab) * y[at]
+        }
+    }
+}
+
+impl Sides for blender.manta.Y {
+    @inline(always)
+    fn pull(at: u64, row: u64, slab: u64, v: [f32], center: [f32], x: [f32], y: [f32], z: [f32], factor: f32) -> Pull {
+        let b = at - row
+        Pull {
+            x1: factor * mean4(v, b, b + 1, at, at + 1) * z[at + 1]
+            x0: factor * mean4(v, b, b - 1, at, at - 1) * z[at]
+            y1: 2.0 * factor * v[at] * center[at]
+            y0: 2.0 * factor * v[b] * center[b]
+            z1: factor * mean4(v, b, b + slab, at, at + slab) * x[at + slab]
+            z0: factor * mean4(v, b, b - slab, at, at - slab) * x[at]
+        }
+    }
+}
+
+impl Sides for blender.manta.Z {
+    @inline(always)
+    fn pull(at: u64, row: u64, slab: u64, v: [f32], center: [f32], x: [f32], y: [f32], z: [f32], factor: f32) -> Pull {
+        let b = at - slab
+        Pull {
+            x1: factor * mean4(v, at, b, at + 1, b + 1) * y[at + 1]
+            x0: factor * mean4(v, at, b, at - 1, b - 1) * y[at]
+            y1: factor * mean4(v, at, b, at + row, b + row) * x[at + row]
+            y0: factor * mean4(v, at, b, at - row, b - row) * x[at]
+            z1: 2.0 * factor * v[at] * center[at]
+            z0: 2.0 * factor * v[b] * center[b]
+        }
+    }
+}
+
+/// Picks the pull at both sides on an axis.
+@inline(always)
+fn Pull.next<A: blender.manta.Axis>(p: Pull) -> f32 { A.of(blender.manta.vec3(p.x1, p.y1, p.z1)) }
+
+@inline(always)
+fn Pull.before<A: blender.manta.Axis>(p: Pull) -> f32 { A.of(blender.manta.vec3(p.x0, p.y0, p.z0)) }
+
+/// Builds the equation for the velocity on axis `A`. `B` and `C` are the other axes.
+@inline(always)
+fn build<A: blender.manta.Axis + Sides, B: blender.manta.Axis, C: blender.manta.Axis>(
+    s: blender.manta.Size, factor: f32, state: [i32], state_b: [i32], state_c: [i32], vel: [blender.manta.Vec3]
+    viscosity: [f32], volume: [f32]
+    center: [f32], edge_x: [f32], edge_y: [f32], edge_z: [f32], mut rhs: [f32], mut diagonal: [f32]
+    mut next_x: [f32], mut next_y: [f32], mut next_z: [f32], mut last_x: [f32], mut last_y: [f32], mut last_z: [f32]
+    mut b1: [f32], mut b2: [f32], mut b3: [f32], mut b4: [f32], mut c1: [f32], mut c2: [f32], mut c3: [f32]
+    mut c4: [f32]
+) {
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    let first_z: i32 = if s.is_3d() { 1 } else { 0 }
+    let end_z: i32 = if s.is_3d() { s.z - 1 } else { 1 }
+    let a = blender.manta.Axis.step<A>(s)
+    let b = blender.manta.Axis.step<B>(s)
+    let c = blender.manta.Axis.step<C>(s)
+    for k in first_z..end_z {
+        for j in 1..s.y - 1 {
+            for i in 1..s.x - 1 {
+                let at = s.index(i, j, k)
+                if state[at] != blender.manta.FLUID {
+                    continue
+                }
+                let p = Sides.pull<A>(at, row, slab, viscosity, center, edge_x, edge_y, edge_z, factor)
+                diagonal[at] = volume[at] + p.x1 + p.x0 + p.y1 + p.y0 + p.z1 + p.z0
+
+                // The faces around this one on the same axis.
+                let v = volume[at] * blender.manta.Axis.of<A>(vel[at])
+                v = add_face(mut next_x, at, state[at + 1], blender.manta.Axis.of<A>(vel[at + 1]), -p.x1, v)
+                v = add_face(mut last_x, at, state[at - 1], blender.manta.Axis.of<A>(vel[at - 1]), -p.x0, v)
+                v = add_face(mut next_y, at, state[at + row], blender.manta.Axis.of<A>(vel[at + row]), -p.y1, v)
+                v = add_face(mut last_y, at, state[at - row], blender.manta.Axis.of<A>(vel[at - row]), -p.y0, v)
+                v = add_face(mut next_z, at, state[at + slab], blender.manta.Axis.of<A>(vel[at + slab]), -p.z1, v)
+                v = add_face(mut last_z, at, state[at - slab], blender.manta.Axis.of<A>(vel[at - slab]), -p.z0, v)
+
+                // The 4 faces next to it on each of the other axes.
+                let bn = p.next<B>()
+                let bl = p.before<B>()
+                v = add_face(mut b1, at, state_b[at + b], blender.manta.Axis.of<B>(vel[at + b]), -bn, v)
+                v = add_face(mut b2, at, state_b[at + b - a], blender.manta.Axis.of<B>(vel[at + b - a]), bn, v)
+                v = add_face(mut b3, at, state_b[at], blender.manta.Axis.of<B>(vel[at]), bl, v)
+                v = add_face(mut b4, at, state_b[at - a], blender.manta.Axis.of<B>(vel[at - a]), -bl, v)
+                let cn = p.next<C>()
+                let cl = p.before<C>()
+                v = add_face(mut c1, at, state_c[at + c], blender.manta.Axis.of<C>(vel[at + c]), -cn, v)
+                v = add_face(mut c2, at, state_c[at + c - a], blender.manta.Axis.of<C>(vel[at + c - a]), cn, v)
+                v = add_face(mut c3, at, state_c[at], blender.manta.Axis.of<C>(vel[at]), cl, v)
+                v = add_face(mut c4, at, state_c[at - a], blender.manta.Axis.of<C>(vel[at - a]), -cl, v)
+                rhs[at] = v
+            }
+        }
+    }
+}
+
+@export("bld_viscosity_build_x")
+pub fn build_x(
+    s: blender.manta.Size, factor: f32, state: [i32], state_b: [i32], state_c: [i32], vel: [blender.manta.Vec3]
+    viscosity: [f32], volume: [f32]
+    center: [f32], edge_x: [f32], edge_y: [f32], edge_z: [f32], mut rhs: [f32], mut diagonal: [f32]
+    mut next_x: [f32], mut next_y: [f32], mut next_z: [f32], mut last_x: [f32], mut last_y: [f32], mut last_z: [f32]
+    mut b1: [f32], mut b2: [f32], mut b3: [f32], mut b4: [f32], mut c1: [f32], mut c2: [f32], mut c3: [f32]
+    mut c4: [f32]
+) {
+    build<blender.manta.X, blender.manta.Y, blender.manta.Z>(
+        s, factor, state, state_b, state_c, vel, viscosity, volume, center, edge_x, edge_y, edge_z, mut rhs
+        mut diagonal, mut next_x, mut next_y, mut next_z, mut last_x, mut last_y, mut last_z, mut b1, mut b2, mut b3
+        mut b4, mut c1, mut c2, mut c3, mut c4
+    )
+}
+
+@export("bld_viscosity_build_y")
+pub fn build_y(
+    s: blender.manta.Size, factor: f32, state: [i32], state_b: [i32], state_c: [i32], vel: [blender.manta.Vec3]
+    viscosity: [f32], volume: [f32]
+    center: [f32], edge_x: [f32], edge_y: [f32], edge_z: [f32], mut rhs: [f32], mut diagonal: [f32]
+    mut next_x: [f32], mut next_y: [f32], mut next_z: [f32], mut last_x: [f32], mut last_y: [f32], mut last_z: [f32]
+    mut b1: [f32], mut b2: [f32], mut b3: [f32], mut b4: [f32], mut c1: [f32], mut c2: [f32], mut c3: [f32]
+    mut c4: [f32]
+) {
+    build<blender.manta.Y, blender.manta.X, blender.manta.Z>(
+        s, factor, state, state_b, state_c, vel, viscosity, volume, center, edge_x, edge_y, edge_z, mut rhs
+        mut diagonal, mut next_x, mut next_y, mut next_z, mut last_x, mut last_y, mut last_z, mut b1, mut b2, mut b3
+        mut b4, mut c1, mut c2, mut c3, mut c4
+    )
+}
+
+@export("bld_viscosity_build_z")
+pub fn build_z(
+    s: blender.manta.Size, factor: f32, state: [i32], state_b: [i32], state_c: [i32], vel: [blender.manta.Vec3]
+    viscosity: [f32], volume: [f32]
+    center: [f32], edge_x: [f32], edge_y: [f32], edge_z: [f32], mut rhs: [f32], mut diagonal: [f32]
+    mut next_x: [f32], mut next_y: [f32], mut next_z: [f32], mut last_x: [f32], mut last_y: [f32], mut last_z: [f32]
+    mut b1: [f32], mut b2: [f32], mut b3: [f32], mut b4: [f32], mut c1: [f32], mut c2: [f32], mut c3: [f32]
+    mut c4: [f32]
+) {
+    build<blender.manta.Z, blender.manta.X, blender.manta.Y>(
+        s, factor, state, state_b, state_c, vel, viscosity, volume, center, edge_x, edge_y, edge_z, mut rhs
+        mut diagonal, mut next_x, mut next_y, mut next_z, mut last_x, mut last_y, mut last_z, mut b1, mut b2, mut b3
+        mut b4, mut c1, mut c2, mut c3, mut c4
+    )
+}

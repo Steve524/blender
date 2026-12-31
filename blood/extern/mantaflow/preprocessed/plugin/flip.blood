@@ -1,0 +1,561 @@
+// SPDX-FileCopyrightText: 2011 Tobias Pfaff, Nils Thuerey
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// port-of: extern/mantaflow/preprocessed/plugin/flip.cpp@b82aa69003b591a1b18edbb0e1161d4656e9afee
+// port-uses: extern/mantaflow/helper/util/matrixbase.h@9875998f0be9a487754b9039dedb55eccd49a7fe
+// port-uses: extern/mantaflow/preprocessed/general.h@8bf1c2e25de8e510f04baa8ea1ae836b20a05768
+// port-uses: extern/mantaflow/preprocessed/particle.h@7e0c64e6d030c2f3c446e0df9d06ad82a276c46b
+
+// Liquids made of particles: marks the cells they are in, finds their surface, and moves velocities between them and
+// the grid, for the Mantaflow solver.
+//
+// flip.shim.cc calls most functions here for a range of cells or particles, from several threads. It keeps what adds
+// or removes particles, and what adds their velocities to the grid, which is not faster here.
+
+namespace blender.manta_flip
+
+@inline(always)
+fn filled(flag: i32) -> i32 { (flag | blender.manta.FLUID) & ~blender.manta.EMPTY }
+
+/// Replaces the fluid in each cell with air.
+@export("bld_flip_clear_fluid")
+pub fn clear_fluid(mut flags: [i32]) {
+    for at in 0..flags.len() {
+        if flags[at] & blender.manta.FLUID != 0 {
+            flags[at] = (flags[at] | blender.manta.EMPTY) & ~blender.manta.FLUID
+        }
+    }
+}
+
+/// Fills empty cells in obstacles that are between fluid and more obstacle.
+@export("bld_flip_fill_beside_obstacles")
+pub fn fill_beside_obstacles(r: blender.manta.Range, mut result: [i32], flags: [i32], phi: [f32]) {
+    let s = r.size
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let at = s.index(i, j, k)
+                if phi[at] > 0.0 || flags[at] & blender.manta.EMPTY == 0 {
+                    continue
+                }
+                if is_between(flags, phi, at, 1) || is_between(flags, phi, at, row)
+                    || (s.is_3d() && is_between(flags, phi, at, slab)) {
+                    result[at] = filled(flags[at])
+                }
+            }
+        }
+    }
+}
+
+@inline(always)
+fn is_between(flags: [i32], phi: [f32], at: u64, step: u64) -> bool {
+    (
+        flags[at - step] & blender.manta.FLUID != 0 && phi[at + step] <= 0.0
+    ) || (flags[at + step] & blender.manta.FLUID != 0 && phi[at - step] <= 0.0)
+}
+
+/// Fills the empty cells that have particles.
+@export("bld_flip_mark_fluid")
+pub fn mark_fluid(
+    s: blender.manta.Size, mut flags: [i32], particles: [blender.manta.Particle], kinds: [i32], exclude: i32
+) {
+    for n in 0..particles.len() {
+        if !blender.manta.is_used(particles, kinds, exclude, n) {
+            continue
+        }
+        let p = particles[n].pos
+        if s.has(p) {
+            let at = s.cell_at(p)
+            if flags[at] & blender.manta.EMPTY != 0 {
+                flags[at] = filled(flags[at])
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// The index: the particles of a cell are the ones from its number to the number of the next cell.
+
+/// Counts the particles in each cell, and returns how many are not in one.
+@export("bld_flip_count_particles")
+pub fn count_particles(s: blender.manta.Size, particles: [blender.manta.Particle], mut index: [i32]) -> i32 {
+    let outside: i32 = 0
+    for particle in particles {
+        if particle.flag & blender.manta.DELETED == 0 && s.has(particle.pos) {
+            let at = s.cell_at(particle.pos)
+            index[at] = index[at] + 1
+        } else {
+            outside += 1
+        }
+    }
+    outside
+}
+
+/// Turns the counts into the index and sorts the numbers of the particles by cell. `counter` starts with zeros.
+@export("bld_flip_sort_particles")
+pub fn sort_particles(
+    s: blender.manta.Size, particles: [blender.manta.Particle], mut index: [i32], mut counter: [i32], mut sorted: [i64]
+) {
+    let first: i32 = 0
+    for at in 0..index.len() {
+        let count = index[at]
+        index[at] = first
+        first += count
+    }
+    for n in 0..particles.len() {
+        let p = particles[n]
+        if p.flag & blender.manta.DELETED == 0 && s.has(p.pos) {
+            let at = s.cell_at(p.pos)
+            sorted[(index[at] + counter[at]).to_u64()] = n.to_i64()
+            counter[at] = counter[at] + 1
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// The surface.
+
+/// The cells up to a distance around a cell, that are in the grid.
+@derive(Copy)
+struct Box {
+    x0: i32
+    x1: i32
+    y0: i32
+    y1: i32
+    z0: i32
+    z1: i32
+}
+
+@inline(always)
+fn first(i: i32, radius: i32) -> i32 { if i > radius { i - radius } else { 0 } }
+
+@inline(always)
+fn last(i: i32, radius: i32, size: i32) -> i32 { if i + radius < size - 1 { i + radius } else { size - 1 } }
+
+@inline(always)
+fn Box.new(s: blender.manta.Size, i: i32, j: i32, k: i32, radius: i32) -> Box {
+    Box {
+        x0: first(i, radius)
+        x1: last(i, radius, s.x)
+        y0: first(j, radius)
+        y1: last(j, radius, s.y)
+        z0: if s.is_3d() { first(k, radius) } else { 0 }
+        z1: if s.is_3d() { last(k, radius, s.z) } else { 0 }
+    }
+}
+
+/// The place in the index of the first particle of a cell. The cell after the last one is fine too.
+@inline(always)
+fn first_in(index: [i32], sorted: [i64], at: u64) -> u64 {
+    if at < index.len() { index[at].to_u64() } else { sorted.len() }
+}
+
+/// Finds the distance to the nearest particle. Each one is a ball.
+@export("bld_flip_union_surface")
+pub fn union_surface(
+    r: blender.manta.Range, index: [i32], particles: [blender.manta.Particle], sorted: [i64], mut phi: [f32]
+    radius: f32, kinds: [i32]
+    exclude: i32
+) {
+    let s = r.size
+    let reach = radius.to_i32() + 1
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let center = blender.manta.vec3(i.to_f32() + 0.5, j.to_f32() + 0.5, k.to_f32() + 0.5)
+                let nearest = radius
+                let b = Box.new(s, i, j, k, reach)
+                for z in b.z0..b.z1 + 1 {
+                    for y in b.y0..b.y1 + 1 {
+                        // The particles in a row of cells are next to each other.
+                        let begin = first_in(index, sorted, s.index(b.x0, y, z))
+                        let end = first_in(index, sorted, s.index(b.x1, y, z) + 1)
+                        for n in begin..end {
+                            let source = sorted[n].to_u64()
+                            if kinds.len() > 0 && kinds[source] & exclude != 0 {
+                                continue
+                            }
+                            let p = particles[source].pos
+                            let d = blender.manta.norm(
+                                blender.manta.vec3(center.x - p.x, center.y - p.y, center.z - p.z)
+                            ) - radius
+                            if d < nearest {
+                                nearest = d
+                            }
+                        }
+                    }
+                }
+                phi[s.index(i, j, k)] = nearest
+            }
+        }
+    }
+}
+
+/// Finds the distance to a smoother surface, from the mean of the particles around each cell. Also writes the mean
+/// position and radius, if there are cells for them.
+@export("bld_flip_mean_surface")
+pub fn mean_surface(
+    r: blender.manta.Range, particles: [blender.manta.Particle], index: [i32], sorted: [i64], mut phi: [f32]
+    radius: f32, inverse: f32
+    kinds: [i32], exclude: i32, mut positions: [blender.manta.Vec3], mut radii: [f32]
+) {
+    let s = r.size
+    let reach = radius.to_i32() + 1
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let at = s.index(i, j, k)
+                let center = blender.manta.vec3(i.to_f32() + 0.5, j.to_f32() + 0.5, k.to_f32() + 0.5)
+                let weight: f32 = 0.0
+                let size: f32 = 0.0
+                let sum = blender.manta.vec3(0.0, 0.0, 0.0)
+                let b = Box.new(s, i, j, k, reach)
+                for z in b.z0..b.z1 + 1 {
+                    for y in b.y0..b.y1 + 1 {
+                        let begin = first_in(index, sorted, s.index(b.x0, y, z))
+                        let end = first_in(index, sorted, s.index(b.x1, y, z) + 1)
+                        for n in begin..end {
+                            let source = sorted[n].to_u64()
+                            if kinds.len() > 0 && kinds[source] & exclude != 0 {
+                                continue
+                            }
+                            let p = particles[source].pos
+                            let d = blender.manta.vec3(center.x - p.x, center.y - p.y, center.z - p.z)
+                            let near = 1.0 - (blender.manta.dot(d, d) * inverse).to_f64()
+                            let w: f32 = if near > 0.0 { near.to_f32() } else { 0.0 }
+                            weight += w
+                            size += radius * w
+                            sum = sum.plus(p.times(w))
+                        }
+                    }
+                }
+                let result = radius
+                if weight > blender.manta.EPSILON {
+                    size = size / weight
+                    sum = blender.manta.vec3(sum.x / weight, sum.y / weight, sum.z / weight)
+                    result = blender.manta.norm(
+                        blender.manta.vec3(center.x - sum.x, center.y - sum.y, center.z - sum.z)
+                    ) - size
+                    if positions.len() > 0 {
+                        positions[at] = sum
+                    }
+                    if radii.len() > 0 {
+                        radii[at] = size
+                    }
+                }
+                phi[at] = result
+            }
+        }
+    }
+}
+
+/// The mean of a cell and the ones next to it. `factor` is 1 divided by their number.
+@inline(always)
+fn mean_around(v: [f32], s: blender.manta.Size, at: u64, row: u64, slab: u64, factor: f32) -> f32 {
+    let flat = v[at] + v[at + 1] + v[at - 1] + v[at + row] + v[at - row]
+    if s.is_3d() { (flat + (v[at + slab] + v[at - slab])) * factor } else { flat * factor }
+}
+
+/// Smooths a grid. With `only_lower`, it only does so where the result is lower than what `result` has.
+@export("bld_flip_smooth")
+pub fn smooth(r: blender.manta.Range, from: [f32], mut result: [f32], factor: f32, only_lower: bool) {
+    let s = r.size
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let at = s.index(i, j, k)
+                let x = mean_around(from, s, at, row, slab, factor)
+                result[at] = if !only_lower || x < result[at] { x } else { from[at] }
+            }
+        }
+    }
+}
+
+@inline(always)
+fn half_change(v: [blender.manta.Vec3], at: u64, step: u64) -> blender.manta.Vec3 {
+    let a = v[at + step]
+    let b = v[at - step]
+    blender.manta.vec3(0.5 * (a.x - b.x), 0.5 * (a.y - b.y), 0.5 * (a.z - b.z))
+}
+
+fn cube_root(x: f32) -> f64 needs { blender.libm.F64 } { blender.libm.F64.pow(x.to_f64(), 1.0 / 3.0) }
+
+@inline(always)
+fn signed_root(x: f64) -> f32 needs { blender.libm.F64 } {
+    let r = x.to_f32()
+    if r < 0.0 { (-cube_root(-r)).to_f32() } else { cube_root(r).to_f32() }
+}
+
+/// The eigenvalues of a matrix, from its columns. C++ rounds some of the steps to float.
+fn eigenvalues(
+    x: blender.manta.Vec3, y: blender.manta.Vec3, z: blender.manta.Vec3
+) -> blender.manta.Vec3 needs { blender.libm.F64 } {
+    let b = -x.x - y.y - z.z
+    let c = x.x * (y.y + z.z) + y.y * z.z - z.y * y.z - y.x * x.y - z.x * x.z
+    let d = -x.x * (y.y * z.z - z.y * y.z) - x.z * (y.x * z.y - y.y * z.x) - x.y * (z.x * y.z - z.z * y.x)
+    let bd = b.to_f64()
+    let cd = c.to_f64()
+    let f = ((3.0 * cd - (b * b).to_f64()) / 3.0).to_f32()
+    let g = ((2.0 * bd * bd * bd - 9.0 * bd * cd + 27.0 * d.to_f64()) / 27.0).to_f32()
+    let h = ((g * g).to_f64() / 4.0 + (f * f * f).to_f64() / 27.0).to_f32()
+    if h > 0.0 {
+        let half = -g.to_f64() / 2.0
+        let root = h.sqrt().to_f64()
+        let s = signed_root(half + root)
+        let u = signed_root(half - root)
+        blender.manta.vec3(((s + u).to_f64() - bd / 3.0).to_f32(), 0.0, 0.0)
+    } else if h == 0.0 {
+        blender.manta.vec3((-cube_root(if d < 0.0 { -d } else { d })).to_f32(), 0.0, 0.0)
+    } else {
+        let i = ((g * g).to_f64() / 4.0 - h.to_f64()).sqrt().to_f32()
+        let j = cube_root(i).to_f32()
+        let k = blender.libm.F64.acos(-g.to_f64() / (2.0 * i.to_f64())).to_f32()
+        let m = blender.libm.F64.cos(k.to_f64() / 3.0).to_f32()
+        let n = (1.7320508075688772 * blender.libm.F64.sin(k.to_f64() / 3.0)).to_f32()
+        let p = (-bd / 3.0).to_f32()
+        blender.manta.vec3((2.0 * j.to_f64() * m.to_f64() + p.to_f64()).to_f32(), -j * (m + n) + p, -j * (m - n) + p)
+    }
+}
+
+/// Corrects the surface where the mean of the particles changes fast, which adds liquid between separate parts.
+fn correct_cells(
+    r: blender.manta.Range, mut phi: [f32], positions: [blender.manta.Vec3], radii: [f32], radius: f32, low: f32
+    high: f32
+) needs { blender.libm.F64 } {
+    let s = r.size
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let at = s.index(i, j, k)
+                if radii[at] <= blender.manta.EPSILON {
+                    continue
+                }
+                let e = eigenvalues(
+                    half_change(positions, at, 1), half_change(positions, at, row), half_change(positions, at, slab)
+                )
+                let most = if e.x < e.y { e.y } else { e.x }
+                if most < e.z {
+                    most = e.z
+                }
+                let correction: f32 = 1.0
+                if most >= low {
+                    let t = (high - most) / (high - low)
+                    correction = t * t * t - 3.0 * t * t + 3.0 * t
+                }
+                correction = correction.clamped(0.0, 1.0)
+                let p = positions[at]
+                let d = blender.manta.vec3(i.to_f32() + 0.5 - p.x, j.to_f32() + 0.5 - p.y, k.to_f32() + 0.5 - p.z)
+                let result = blender.manta.norm(d) - radii[at] * correction
+                phi[at] = if result > radius { radius } else { result }
+            }
+        }
+    }
+}
+
+@export("bld_flip_correct_surface")
+pub fn correct_surface(
+    r: blender.manta.Range, mut phi: [f32], positions: [blender.manta.Vec3], radii: [f32], radius: f32, low: f32
+    high: f32
+) {
+    provide { std.Unsafe } {
+        provide { blender.libm.F64 } {
+            correct_cells(r, mut phi, positions, radii, radius, low, high)
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Particles and grids. `begin` and `count` are the particles to work on.
+
+/// How a grid changes at a cell, or at the nearest cell that is not next to the border. Like in C++, x and y use the
+/// layer of the cell itself.
+@inline(always)
+fn gradient(v: [f32], s: blender.manta.Size, i: i32, j: i32, k: i32) -> blender.manta.Vec3 {
+    let a = inner(i, s.x)
+    let b = inner(j, s.y)
+    let at = s.index(a, b, k)
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    let c = s.index(a, b, inner(k, s.z))
+    let z: f32 = if s.is_3d() { v[c + slab] - v[c - slab] } else { 0.0 }
+    blender.manta.vec3(v[at + 1] - v[at - 1], v[at + row] - v[at - row], z)
+}
+
+@inline(always)
+fn inner(i: i32, size: i32) -> i32 {
+    let a = if i > size - 2 { size - 2 } else { i }
+    if a < 1 { 1 } else { a }
+}
+
+/// Moves particles that are closer to an obstacle than `limit`, or in it.
+@export("bld_flip_push_out")
+pub fn push_out(
+    s: blender.manta.Size, begin: u64, count: u64, mut particles: [blender.manta.Particle], phi: [f32], shift: f32
+    limit: f32, kinds: [i32]
+    exclude: i32
+) {
+    for n in begin..begin + count {
+        if !blender.manta.is_used(particles, kinds, exclude, n) {
+            continue
+        }
+        let p = particles[n].pos
+        if !s.has(p) {
+            continue
+        }
+        let d = blender.manta.around(s, p).of(phi)
+        if d < limit {
+            let g = gradient(phi, s, p.x.to_i32(), p.y.to_i32(), p.z.to_i32())
+            let l = blender.manta.length(g)
+            if l > blender.manta.EPSILON {
+                particles[n].pos = p.plus(blender.manta.normalized(g).times(limit - d + shift))
+            }
+        }
+    }
+}
+
+/// Divides by a sum of weights. Values with a smaller one than `least` become 0.
+@export("bld_flip_divide_real")
+pub fn divide_real(mut values: [f32], weights: [f32], least: f32) {
+    for at in 0..values.len() {
+        values[at] = divided(values[at], weights[at], least)
+    }
+}
+
+@export("bld_flip_divide_vec3")
+pub fn divide_vec3(mut values: [blender.manta.Vec3], weights: [f32], least: f32) {
+    for at in 0..values.len() {
+        let v = values[at]
+        let w = weights[at]
+        values[at] = blender.manta.vec3(divided(v.x, w, least), divided(v.y, w, least), divided(v.z, w, least))
+    }
+}
+
+@inline(always)
+fn divided(x: f32, weight: f32, least: f32) -> f32 {
+    if weight < least { 0.0 } else if weight != 0.0 { x / weight } else { x }
+}
+
+@inline(always)
+fn grid_to_particles<T: blender.manta.Value + std.Copy>(
+    s: blender.manta.Size, begin: u64, count: u64, particles: [blender.manta.Particle], grid: [T], mut values: [T]
+) {
+    for n in begin..begin + count {
+        if particles[n].flag & blender.manta.DELETED == 0 {
+            values[n] = blender.manta.around(s, particles[n].pos).of(grid)
+        }
+    }
+}
+
+@export("bld_flip_real_to_particles")
+pub fn real_to_particles(
+    s: blender.manta.Size, begin: u64, count: u64, particles: [blender.manta.Particle], grid: [f32], mut values: [f32]
+) {
+    grid_to_particles(s, begin, count, particles, grid, mut values)
+}
+
+@export("bld_flip_vec3_to_particles")
+pub fn vec3_to_particles(
+    s: blender.manta.Size, begin: u64, count: u64, particles: [blender.manta.Particle], grid: [blender.manta.Vec3]
+    mut values: [blender.manta.Vec3]
+) {
+    grid_to_particles(s, begin, count, particles, grid, mut values)
+}
+
+@export("bld_flip_mac_to_particles")
+pub fn mac_to_particles(
+    s: blender.manta.Size, begin: u64, count: u64, particles: [blender.manta.Particle], vel: [blender.manta.Vec3]
+    mut values: [blender.manta.Vec3], kinds: [i32]
+    exclude: i32
+) {
+    for n in begin..begin + count {
+        if blender.manta.is_used(particles, kinds, exclude, n) {
+            values[n] = blender.manta.interpolate_mac(vel, s, particles[n].pos)
+        }
+    }
+}
+
+/// Adds how the velocity of the grid changed to the particles. `ratio` is how much of their own velocity they keep.
+@export("bld_flip_update_velocity")
+pub fn update_velocity(
+    s: blender.manta.Size, begin: u64, count: u64, particles: [blender.manta.Particle], vel: [blender.manta.Vec3]
+    old_vel: [blender.manta.Vec3], mut values: [blender.manta.Vec3]
+    ratio: f32, kinds: [i32], exclude: i32
+) {
+    let rest = 1.0 - ratio.to_f64()
+    for n in begin..begin + count {
+        if !blender.manta.is_used(particles, kinds, exclude, n) {
+            continue
+        }
+        let cells = blender.manta.around_mac(s, particles[n].pos)
+        let v = cells.of(vel)
+        let old = cells.of(old_vel)
+        let x = values[n]
+        values[n] = blender.manta.vec3(
+            updated(x.x, v.x, old.x, ratio, rest), updated(x.y, v.y, old.y, ratio, rest)
+            updated(x.z, v.z, old.z, ratio, rest)
+        )
+    }
+}
+
+@inline(always)
+fn updated(x: f32, v: f32, old: f32, ratio: f32, rest: f64) -> f32 {
+    ratio * (x + (v - old)) + (rest * v.to_f64()).to_f32()
+}
+
+/// Takes the velocity from particles near the surface, and from the grid further in. Marks with -1 where the
+/// particles are used. `phi` can be empty.
+@export("bld_flip_combine_velocity")
+pub fn combine_velocity(
+    r: blender.manta.Range, mut vel: [blender.manta.Vec3], weights: [blender.manta.Vec3]
+    mut combined: [blender.manta.Vec3], phi: [f32], band: f32, limit: f32
+) {
+    let s = r.size
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let at = s.index(i, j, k)
+                let x = i.to_f32()
+                let y = j.to_f32()
+                let z = k.to_f32()
+                let v = vel[at]
+                let w = weights[at]
+                let c = combined[at]
+                if is_used_at(s, phi, band, blender.manta.vec3(x, y + 0.5, z + 0.5), w.x, limit) {
+                    c.x = v.x
+                    v.x = -1.0
+                } else {
+                    v.x = 0.0
+                }
+                if is_used_at(s, phi, band, blender.manta.vec3(x + 0.5, y, z + 0.5), w.y, limit) {
+                    c.y = v.y
+                    v.y = -1.0
+                } else {
+                    v.y = 0.0
+                }
+                if is_used_at(s, phi, band, blender.manta.vec3(x + 0.5, y + 0.5, z), w.z, limit) {
+                    c.z = v.z
+                    v.z = -1.0
+                } else {
+                    v.z = 0.0
+                }
+                vel[at] = v
+                combined[at] = c
+            }
+        }
+    }
+}
+
+@inline(always)
+fn is_used_at(s: blender.manta.Size, phi: [f32], band: f32, p: blender.manta.Vec3, weight: f32, limit: f32) -> bool {
+    if !(weight > limit) {
+        return false
+    }
+    phi.len() == 0 || !(blender.manta.around(s, p).of(phi) < -band)
+}

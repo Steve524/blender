@@ -1,0 +1,395 @@
+// SPDX-FileCopyrightText: 2011 Tobias Pfaff, Nils Thuerey
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// port-of: extern/mantaflow/preprocessed/grid.cpp@e0ea3830fae321ab3d44206b64d9eb340c449df4
+// port-uses: extern/mantaflow/preprocessed/general.h@8bf1c2e25de8e510f04baa8ea1ae836b20a05768
+
+// Simple math on whole grids, for the Mantaflow solver.
+//
+// grid.shim.cc calls most functions here for a part of the cells, from several threads. It keeps the grid classes, and
+// the functions that Blender doesn't use.
+
+namespace blender.manta_grid
+
+/// What a cell can have in it.
+trait Cell {
+    fn sum_of(a: Self, b: Self) -> Self
+    fn product_of(a: Self, b: Self) -> Self
+    /// Divides, or does nothing for 0.
+    fn over(a: Self, b: Self) -> Self
+    fn between(a: Self, low: Self, high: Self) -> Self
+    /// 0 if it is less than `least`.
+    fn unless_below(a: Self, least: Self) -> Self
+    fn lower_of(a: Self, b: Self) -> Self
+    fn higher_of(a: Self, b: Self) -> Self
+}
+
+impl Cell for i32 {
+    @overflow(wrap)
+    fn sum_of(a: i32, b: i32) -> i32 { a + b }
+    @overflow(wrap)
+    fn product_of(a: i32, b: i32) -> i32 { a * b }
+    @inline(always)
+    fn over(a: i32, b: i32) -> i32 { if b != 0 { a / b } else { a } }
+    @inline(always)
+    fn between(a: i32, low: i32, high: i32) -> i32 { if a < low { low } else if a > high { high } else { a } }
+    @inline(always)
+    fn unless_below(a: i32, least: i32) -> i32 { if a < least { 0 } else { a } }
+    @inline(always)
+    fn lower_of(a: i32, b: i32) -> i32 { if b < a { b } else { a } }
+    @inline(always)
+    fn higher_of(a: i32, b: i32) -> i32 { if a < b { b } else { a } }
+}
+
+impl Cell for f32 {
+    @inline(always)
+    fn sum_of(a: f32, b: f32) -> f32 { a + b }
+    @inline(always)
+    fn product_of(a: f32, b: f32) -> f32 { a * b }
+    @inline(always)
+    fn over(a: f32, b: f32) -> f32 { if b != 0.0 { a / b } else { a } }
+    @inline(always)
+    fn between(a: f32, low: f32, high: f32) -> f32 { if a < low { low } else if a > high { high } else { a } }
+    @inline(always)
+    fn unless_below(a: f32, least: f32) -> f32 { if a < least { 0.0 } else { a } }
+    @inline(always)
+    fn lower_of(a: f32, b: f32) -> f32 { if b < a { b } else { a } }
+    @inline(always)
+    fn higher_of(a: f32, b: f32) -> f32 { if a < b { b } else { a } }
+}
+
+impl Cell for blender.manta.Vec3 {
+    @inline(always)
+    fn sum_of(
+        a: blender.manta.Vec3, b: blender.manta.Vec3
+    ) -> blender.manta.Vec3 { blender.manta.vec3(a.x + b.x, a.y + b.y, a.z + b.z) }
+    @inline(always)
+    fn product_of(
+        a: blender.manta.Vec3, b: blender.manta.Vec3
+    ) -> blender.manta.Vec3 { blender.manta.vec3(a.x * b.x, a.y * b.y, a.z * b.z) }
+    @inline(always)
+    fn over(a: blender.manta.Vec3, b: blender.manta.Vec3) -> blender.manta.Vec3 { blender.manta.vec3(
+        Cell.over<f32>(a.x, b.x), Cell.over<f32>(a.y, b.y), Cell.over<f32>(a.z, b.z)
+    ) }
+    @inline(always)
+    fn between(a: blender.manta.Vec3, low: blender.manta.Vec3, high: blender.manta.Vec3) -> blender.manta.Vec3 {
+        blender.manta.vec3(
+            Cell.between<f32>(a.x, low.x, high.x), Cell.between<f32>(a.y, low.y, high.y)
+            Cell.between<f32>(a.z, low.z, high.z)
+        )
+    }
+    @inline(always)
+    fn unless_below(a: blender.manta.Vec3, least: blender.manta.Vec3) -> blender.manta.Vec3 {
+        blender.manta.vec3(
+            Cell.unless_below<f32>(a.x, least.x), Cell.unless_below<f32>(a.y, least.y)
+            Cell.unless_below<f32>(a.z, least.z)
+        )
+    }
+    // C++ replaces the vectors with their squared lengths.
+    @inline(always)
+    fn lower_of(a: blender.manta.Vec3, b: blender.manta.Vec3) -> blender.manta.Vec3 {
+        let x = Cell.lower_of<f32>(blender.manta.dot(a, a), blender.manta.dot(b, b))
+        blender.manta.vec3(x, x, x)
+    }
+    @inline(always)
+    fn higher_of(a: blender.manta.Vec3, b: blender.manta.Vec3) -> blender.manta.Vec3 {
+        let x = Cell.higher_of<f32>(blender.manta.dot(a, a), blender.manta.dot(b, b))
+        blender.manta.vec3(x, x, x)
+    }
+}
+
+@inline(always)
+fn add_to_all<T: Cell + std.Copy>(mut cells: [T], value: T) {
+    for i in 0..cells.len() {
+        cells[i] = Cell.sum_of<T>(cells[i], value)
+    }
+}
+
+@inline(always)
+fn multiply_all<T: Cell + std.Copy>(mut cells: [T], value: T) {
+    for i in 0..cells.len() {
+        cells[i] = Cell.product_of<T>(cells[i], value)
+    }
+}
+
+@inline(always)
+fn divide_all<T: Cell + std.Copy>(mut cells: [T], by: [T]) {
+    for i in 0..cells.len() {
+        cells[i] = Cell.over<T>(cells[i], by[i])
+    }
+}
+
+@inline(always)
+fn clamp_all<T: Cell + std.Copy>(mut cells: [T], low: T, high: T) {
+    for i in 0..cells.len() {
+        cells[i] = Cell.between<T>(cells[i], low, high)
+    }
+}
+
+@inline(always)
+fn stomp_all<T: Cell + std.Copy>(mut cells: [T], least: T) {
+    for i in 0..cells.len() {
+        cells[i] = Cell.unless_below<T>(cells[i], least)
+    }
+}
+
+/// Keeps the higher or lower value of two grids.
+@inline(always)
+fn join_all<T: Cell + std.Copy>(mut cells: [T], others: [T], keep_high: bool) {
+    if keep_high {
+        for i in 0..cells.len() {
+            cells[i] = Cell.higher_of<T>(cells[i], others[i])
+        }
+    } else {
+        for i in 0..cells.len() {
+            cells[i] = Cell.lower_of<T>(cells[i], others[i])
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// The cells at the border.
+
+/// Whether a place is up to `width` cells from the end of an axis.
+@inline(always)
+fn is_edge(i: i32, size: i32, width: i32) -> bool { i <= width || i >= size - 1 - width }
+
+/// The nearest place that is not at the edge.
+@inline(always)
+fn inner(i: i32, size: i32, width: i32) -> i32 {
+    if i >= size - 1 - width { size - 2 - width } else if i <= width { width + 1 } else { i }
+}
+
+/// Sets all cells up to `width` cells from the end of the grid.
+@inline(always)
+fn set_border<T: Cell + std.Copy>(r: blender.manta.Range, mut cells: [T], value: T, width: i32) {
+    let s = r.size
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            let is_whole = is_edge(j, s.y, width) || (s.is_3d() && is_edge(k, s.z, width))
+            let i: i32 = 0
+            while i < s.x {
+                if is_whole || is_edge(i, s.x, width) {
+                    cells[s.index(i, j, k)] = value
+                    i += 1
+                } else {
+                    // Goes on at the other side.
+                    i = s.x - 1 - width
+                }
+            }
+        }
+    }
+}
+
+/// Copies the nearest cells that are further in to the ones up to `width` cells from the end of the grid.
+@inline(always)
+fn extend_border<T: Cell + std.Copy>(r: blender.manta.Range, mut cells: [T], width: i32) {
+    let s = r.size
+    for k in r.first_z()..r.end_z() {
+        let from_k = if s.is_3d() { inner(k, s.z, width) } else { k }
+        for j in r.first_y()..r.end_y() {
+            let from_j = inner(j, s.y, width)
+            let is_whole = is_edge(j, s.y, width) || (s.is_3d() && is_edge(k, s.z, width))
+            let i: i32 = 0
+            while i < s.x {
+                if is_whole || is_edge(i, s.x, width) {
+                    cells[s.index(i, j, k)] = cells[s.index(inner(i, s.x, width), from_j, from_k)]
+                    i += 1
+                } else {
+                    i = s.x - 1 - width
+                }
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+
+/// The lowest and highest number.
+@repr(C)
+@derive(Copy)
+pub struct RealLimits {
+    pub low: f32
+    pub high: f32
+}
+
+@inline(always)
+fn RealLimits.add(l: RealLimits, x: f32) -> RealLimits {
+    RealLimits { low: if x < l.low { x } else { l.low }, high: if x > l.high { x } else { l.high } }
+}
+
+@export("bld_grid_limits_real")
+pub fn limits_real(values: [f32], start: RealLimits) -> RealLimits {
+    let l = [start, start, start, start, start, start, start, start]
+    let blocks = values.len() / 8
+    for n in 0..blocks {
+        let v = values[n * 8..n * 8 + 8]
+        for i in 0..8 {
+            l[i] = l[i].add(v[i])
+        }
+    }
+    let result = start
+    for i in 0..8 {
+        let part = l[i]
+        result = RealLimits {
+            low: if part.low < result.low { part.low } else { result.low }
+            high: if part.high > result.high { part.high } else { result.high }
+        }
+    }
+    for i in blocks * 8..values.len() {
+        result = result.add(values[i])
+    }
+    if result.low == 0.0 || result.high == 0.0 {
+        // C++ keeps the first of 0 and -0.
+        result = start
+        for v in values {
+            result = result.add(v)
+        }
+    }
+    result
+}
+
+/// The limits of the squared lengths.
+@export("bld_grid_limits_vec3")
+pub fn limits_vec3(values: [blender.manta.Vec3], start: RealLimits) -> RealLimits {
+    let result = start
+    for v in values {
+        result = result.add(blender.manta.dot(v, v))
+    }
+    result
+}
+
+@export("bld_grid_vec3_to_reals")
+pub fn vec3_to_reals(from: [blender.manta.Vec3], mut x: [f32], mut y: [f32], mut z: [f32]) {
+    for i in 0..from.len() {
+        let v = from[i]
+        x[i] = v.x
+        y[i] = v.y
+        z[i] = v.z
+    }
+}
+
+@export("bld_grid_reals_to_vec3")
+pub fn reals_to_vec3(x: [f32], y: [f32], z: [f32], mut result: [blender.manta.Vec3]) {
+    for i in 0..result.len() {
+        result[i] = blender.manta.vec3(x[i], y[i], z[i])
+    }
+}
+
+/// Marks cells as fluid or empty from the distance to the surface. Leaves out obstacles, outflow, and cells where the
+/// distance is not above `invalid`.
+@export("bld_grid_flags_from_distance")
+pub fn flags_from_distance(mut flags: [i32], phi: [f32], invalid: f32) {
+    for i in 0..flags.len() {
+        let flag = flags[i]
+        let d = phi[i]
+        if flag & (blender.manta.OBSTACLE | blender.manta.OUTFLOW) == 0 && !(d <= invalid) {
+            flags[i] = (flag & ~(blender.manta.EMPTY | blender.manta.FLUID)) | (
+                if d <= 0.0 { blender.manta.FLUID } else { blender.manta.EMPTY }
+            )
+        }
+    }
+}
+
+/// Writes the position of each cell, plus an offset.
+@export("bld_grid_reset_positions")
+pub fn reset_positions(r: blender.manta.Range, mut result: [blender.manta.Vec3], offset: blender.manta.Vec3) {
+    let s = r.size
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                result[s.index(i, j, k)] = blender.manta.vec3(
+                    i.to_f32() + offset.x, j.to_f32() + offset.y, k.to_f32() + offset.z
+                )
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// The functions above, for each kind of grid.
+
+@export("bld_grid_add_int")
+pub fn add_int(mut cells: [i32], value: i32) { add_to_all(mut cells, value) }
+
+@export("bld_grid_multiply_int")
+pub fn multiply_int(mut cells: [i32], value: i32) { multiply_all(mut cells, value) }
+
+@export("bld_grid_divide_int")
+pub fn divide_int(mut cells: [i32], by: [i32]) { divide_all(mut cells, by) }
+
+@export("bld_grid_clamp_int")
+pub fn clamp_int(mut cells: [i32], low: i32, high: i32) { clamp_all(mut cells, low, high) }
+
+@export("bld_grid_stomp_int")
+pub fn stomp_int(mut cells: [i32], least: i32) { stomp_all(mut cells, least) }
+
+@export("bld_grid_join_int")
+pub fn join_int(mut cells: [i32], others: [i32], keep_high: bool) { join_all(mut cells, others, keep_high) }
+
+@export("bld_grid_set_border_int")
+pub fn set_border_int(
+    r: blender.manta.Range, mut cells: [i32], value: i32, width: i32
+) { set_border(r, mut cells, value, width) }
+
+@export("bld_grid_extend_border_int")
+pub fn extend_border_int(r: blender.manta.Range, mut cells: [i32], width: i32) { extend_border(r, mut cells, width) }
+
+@export("bld_grid_add_real")
+pub fn add_real(mut cells: [f32], value: f32) { add_to_all(mut cells, value) }
+
+@export("bld_grid_multiply_real")
+pub fn multiply_real(mut cells: [f32], value: f32) { multiply_all(mut cells, value) }
+
+@export("bld_grid_divide_real")
+pub fn divide_real(mut cells: [f32], by: [f32]) { divide_all(mut cells, by) }
+
+@export("bld_grid_clamp_real")
+pub fn clamp_real(mut cells: [f32], low: f32, high: f32) { clamp_all(mut cells, low, high) }
+
+@export("bld_grid_stomp_real")
+pub fn stomp_real(mut cells: [f32], least: f32) { stomp_all(mut cells, least) }
+
+@export("bld_grid_join_real")
+pub fn join_real(mut cells: [f32], others: [f32], keep_high: bool) { join_all(mut cells, others, keep_high) }
+
+@export("bld_grid_set_border_real")
+pub fn set_border_real(
+    r: blender.manta.Range, mut cells: [f32], value: f32, width: i32
+) { set_border(r, mut cells, value, width) }
+
+@export("bld_grid_extend_border_real")
+pub fn extend_border_real(r: blender.manta.Range, mut cells: [f32], width: i32) { extend_border(r, mut cells, width) }
+
+@export("bld_grid_add_vec3")
+pub fn add_vec3(mut cells: [blender.manta.Vec3], value: blender.manta.Vec3) { add_to_all(mut cells, value) }
+
+@export("bld_grid_multiply_vec3")
+pub fn multiply_vec3(mut cells: [blender.manta.Vec3], value: blender.manta.Vec3) { multiply_all(mut cells, value) }
+
+@export("bld_grid_divide_vec3")
+pub fn divide_vec3(mut cells: [blender.manta.Vec3], by: [blender.manta.Vec3]) { divide_all(mut cells, by) }
+
+@export("bld_grid_clamp_vec3")
+pub fn clamp_vec3(
+    mut cells: [blender.manta.Vec3], low: blender.manta.Vec3, high: blender.manta.Vec3
+) { clamp_all(mut cells, low, high) }
+
+@export("bld_grid_stomp_vec3")
+pub fn stomp_vec3(mut cells: [blender.manta.Vec3], least: blender.manta.Vec3) { stomp_all(mut cells, least) }
+
+@export("bld_grid_join_vec3")
+pub fn join_vec3(
+    mut cells: [blender.manta.Vec3], others: [blender.manta.Vec3], keep_high: bool
+) { join_all(mut cells, others, keep_high) }
+
+@export("bld_grid_set_border_vec3")
+pub fn set_border_vec3(
+    r: blender.manta.Range, mut cells: [blender.manta.Vec3], value: blender.manta.Vec3, width: i32
+) { set_border(r, mut cells, value, width) }
+
+@export("bld_grid_extend_border_vec3")
+pub fn extend_border_vec3(
+    r: blender.manta.Range, mut cells: [blender.manta.Vec3], width: i32
+) { extend_border(r, mut cells, width) }
