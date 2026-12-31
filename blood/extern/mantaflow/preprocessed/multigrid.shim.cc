@@ -460,6 +460,17 @@ void GridMg::genCoraseGridOperator(int l)
   static_assert(offsetof(CoarseningPath, inUStencil) ==
                 offsetof(blender_manta_multigrid_Path, is_at_first));
   const blender_manta_multigrid_Level fine = LEVEL(l - 1), coarse = LEVEL(l);
+  std::vector<blender_manta_multigrid_Step> steps;
+  if (l == 1) {
+    steps.resize(mCoarseningPaths0.size());
+    bld_multigrid_prepare_paths(
+        &fine,
+        &coarse,
+        reinterpret_cast<const blender_manta_multigrid_Path *>(mCoarseningPaths0.data()),
+        mCoarseningPaths0.size(),
+        steps.data(),
+        steps.size());
+  }
   // for each coarse grid vertex V
   NumberKernel("knGenCoarseGridOperator", mx[l].size(), [&](const size_t begin, const size_t num) {
     if (l == 1) {
@@ -473,7 +484,9 @@ void GridMg::genCoraseGridOperator(int l)
           LIST(mA[l - 1]),
           LIST(mA[l]),
           reinterpret_cast<const blender_manta_multigrid_Path *>(mCoarseningPaths0.data()),
-          mCoarseningPaths0.size());
+          mCoarseningPaths0.size(),
+          steps.data(),
+          steps.size());
     }
     else {
       bld_multigrid_coarsen(&fine,

@@ -319,11 +319,41 @@ pub struct Path {
     is_at_first: bool
 }
 
+/// A path as distances between indices, for cells that are not at the border.
+@repr(C)
+@derive(Copy)
+pub struct Step {
+    coarse: i32
+    first: i32
+    second: i32
+    from: i32
+}
+
+/// Prepares the paths for the sizes of two levels.
+@export("bld_multigrid_prepare_paths")
+pub fn prepare_paths(fine: Level, coarse: Level, paths: [Path], mut steps: [Step]) {
+    for i in 0..paths.len() {
+        let p = paths[i]
+        let first = p.ux + fine.x * (p.uy + fine.y * p.uz)
+        let second = p.wx + fine.x * (p.wy + fine.y * p.wz)
+        steps[i] = Step {
+            coarse: p.nx + coarse.x * (p.ny + coarse.y * p.nz)
+            first
+            second
+            from: (if p.is_at_first { first } else { second }) * fine.numbers + p.fine_number
+        }
+    }
+}
+
+/// Whether all paths from a cell stay in both grids.
+@inline(always)
+fn is_inner(v: i32, coarse: i32, fine: i32) -> bool { v >= 1 && v < coarse - 1 && v * 2 + 2 < fine }
+
 /// Builds the matrix of level 1 from the base level.
 @export("bld_multigrid_coarsen_base")
 pub fn coarsen_base(
     fine: Level, coarse: Level, begin: u64, count: u64, fine_kinds: [u8], kinds: [u8], fine_matrix: [f32]
-    mut matrix: [f32], paths: [Path]
+    mut matrix: [f32], paths: [Path], steps: [Step]
 ) {
     let numbers = coarse.numbers.to_u64()
     let fine_numbers = fine.numbers.to_u64()
@@ -336,6 +366,23 @@ pub fn coarsen_base(
         }
         for i in 0..numbers {
             matrix[at * numbers + i] = 0.0
+        }
+        if is_inner(v.x, coarse.x, fine.x) && is_inner(v.y, coarse.y, fine.y)
+            && (!coarse.is_3d || is_inner(v.z, coarse.z, fine.z)) {
+            let own = at.to_i32()
+            let twice = fine.index(v.x * 2, v.y * 2, v.z * 2).to_i32()
+            for i in 0..paths.len() {
+                let t = steps[i]
+                if kinds[(own + t.coarse).to_u64()] == INACTIVE || fine_kinds[(twice + t.first).to_u64()] == INACTIVE
+                    || fine_kinds[(twice + t.second).to_u64()] == INACTIVE {
+                    continue
+                }
+                let p = paths[i]
+                let to = at * numbers + p.coarse_number.to_u64()
+                let from = (twice * fine.numbers + t.from).to_u64()
+                matrix[to] = matrix[to] + p.first_weight * fine_matrix[from] * p.second_weight
+            }
+            continue
         }
         for p in paths {
             let nx = v.x + p.nx
