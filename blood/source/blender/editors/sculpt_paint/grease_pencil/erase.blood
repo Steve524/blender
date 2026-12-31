@@ -1,0 +1,654 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/editors/sculpt_paint/grease_pencil/erase.cc@b4dbe223efab9c610d0ca141ebe394e50583a846
+// port-uses: source/blender/editors/grease_pencil/intern/grease_pencil_geom.cc@0c858708801194412fc188b6a089d79923fe87a8
+// port-uses: source/blender/editors/include/ED_grease_pencil.hh@442cc0f08e6b44fe46f718e6f40ad77a0c5f916b
+// port-uses: source/blender/blenlib/intern/math_geom.cc@18e763eadcaa9fb8e9cdccab7c145f61647707d0
+
+// The eraser is a circle, or several rings around the same point if it is soft.
+
+namespace blender.gp.erase
+
+@repr(C)
+@derive(Copy)
+pub struct Ring {
+    pub radius: f32
+    pub squared_radius: i64
+    pub opacity: f32
+    /// Points inside are removed.
+    pub is_hard: bool
+}
+
+/// Where a ring crosses the segment after a point.
+@repr(C)
+@derive(Copy)
+pub struct Crossing {
+    /// Not between 0 and 1 if there is none. 2 sorts them to the end.
+    pub factor: f32
+    /// 1 if the curve leaves the ring there. Not a `bool`, since all of those are checked in each call.
+    pub is_leaving: u8
+    pub ring: i32
+}
+
+const OUTSIDE: i32 = 0
+const ENTERING: i32 = 1
+const LEAVING: i32 = 2
+const INSIDE: i32 = 3
+
+/// The smallest ring that a point is in, or -1.
+@repr(C)
+@derive(Copy)
+pub struct PointRing {
+    pub ring: i32
+    pub side: i32
+}
+
+/// A new point. Same as the C++ `PointTransferData`.
+@repr(C)
+@derive(Copy)
+pub struct Transfer {
+    pub src: i32
+    pub src_next: i32
+    pub factor: f32
+    /// These are `bool` in C++.
+    pub is_src: u8
+    pub is_cut: u8
+    pub opacity: f32
+}
+
+extern service Caller {
+    @indirect
+    fn points(fp: u64, userdata: u64, points: [Transfer])
+}
+
+@inline(always)
+priv fn at(i: i32) -> u64 { i.to_i64().to_u64() }
+
+@inline(always)
+priv fn mix(a: f32, b: f32, t: f32) -> f32 { a * (1.0 - t) + b * t }
+
+@inline(always)
+priv fn round(a: f32) -> f32 {
+    let whole = a.trunc()
+    if (a - whole).abs() >= 0.5 { whole + (if a < 0.0 { -1.0 } else { 1.0 }) } else { whole }
+}
+
+/// Like `int64_t(f)` on x86.
+@inline(always)
+priv fn to_i64(f: f32) -> i64 { if f.abs() < 9.0e18 { f.to_i64() } else { std.i64.MIN } }
+
+/// A pixel. Points outside of the view are so far away that their numbers wrap around, like in C++.
+@derive(Copy)
+priv struct Pixel {
+    x: i32
+    y: i32
+}
+
+@inline(always)
+priv fn pixel_of(p: blender.geom.V2) -> Pixel {
+    Pixel {
+        x: blender.imbuf.pixel.to_int((p.x + 0.5).floor()),
+        y: blender.imbuf.pixel.to_int((p.y + 0.5).floor())
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Pixel.sub(a: Pixel, b: Pixel) -> Pixel { Pixel { x: a.x - b.x, y: a.y - b.y } }
+
+@inline(always)
+@overflow(wrap)
+priv fn Pixel.dot(a: Pixel, b: Pixel) -> i32 { a.x * b.x + a.y * b.y }
+
+/// Rounded down.
+@inline(always)
+priv fn Pixel.length(a: Pixel) -> i64 {
+    let squared = a.dot(a)
+    if squared < 0 { std.i32.MIN.to_i64() } else { squared.to_f64().sqrt().to_i64() }
+}
+
+/// How the segment between two points and a ring meet.
+@derive(Copy)
+priv struct Meeting {
+    /// How many crossings there are on the segment. Only then the factors mean something.
+    num: i32
+    factor0: f32
+    factor1: f32
+    side: i32
+    next_side: i32
+}
+
+const APART: Meeting = Meeting { num: 0, factor0: -1.0, factor1: -1.0, side: OUTSIDE, next_side: OUTSIDE }
+
+/// Works with whole numbers, to not depend on rounding.
+@overflow(wrap)
+priv fn meet(point: Pixel, next: Pixel, center: Pixel, squared_radius: i64) -> Meeting {
+    let along = next.sub(point)
+    let to_point = point.sub(center)
+    let a = along.dot(along).to_i64()
+    let b = (2i32 * to_point.dot(along)).to_i64()
+    let c = to_point.dot(to_point).to_i64() - squared_radius
+    let length = along.length()
+
+    // Where the line crosses the ring, in pixels from the first point.
+    let first: i64 = 0
+    let last: i64 = 0
+    if a == 0 {
+        // Without a direction, there are still two crossings if the point is inside.
+        let d = -4i64 * c
+        if d <= 0 {
+            return APART
+        }
+        let root = d.to_f32().sqrt()
+        first = to_i64(round(root / 2.0))
+        last = to_i64(round(-root / 2.0))
+    } else {
+        let d = b * b - 4i64 * a * c
+        // With only one crossing it just touches the line.
+        if d <= 0 {
+            return APART
+        }
+        let root = d.to_f32().sqrt()
+        let double_a = 2.0 * a.to_f32()
+        first = to_i64(round(((-b).to_f32() + root) / double_a * length.to_f32()))
+        last = to_i64(round(((-b).to_f32() - root) / double_a * length.to_f32()))
+    }
+    if first > last {
+        let t = first
+        first = last
+        last = t
+    }
+
+    let is_first_on = first > 0 && first < length
+    let is_last_on = last > 0 && last < length
+    let is_first_before = first <= 0
+    let is_last_before = last <= 0
+    let m = Meeting {
+        num: 0,
+        factor0: first.to_f32() / length.to_f32(),
+        factor1: last.to_f32() / length.to_f32(),
+        side: if first == 0 { ENTERING } else if last == 0 { LEAVING } else { INSIDE },
+        next_side: if first == length { ENTERING } else if last == length { LEAVING } else { INSIDE }
+    }
+    if !is_first_on && !is_last_on {
+        // Both are on the same side of the segment, or the whole segment is inside.
+        return if is_first_before == is_last_before { APART } else { m }
+    }
+    if is_first_on && is_last_on {
+        m.num = 2
+        m.side = OUTSIDE
+        m.next_side = OUTSIDE
+        return m
+    }
+    // Only the point on the side of the other crossing is inside.
+    m.num = 1
+    let is_other_before = if is_first_on { is_last_before } else { is_first_before }
+    if is_other_before {
+        m.next_side = OUTSIDE
+    } else {
+        m.side = OUTSIDE
+    }
+    if is_last_on {
+        let t = m.factor0
+        m.factor0 = m.factor1
+        m.factor1 = t
+    }
+    m
+}
+
+@inline(always)
+priv fn is_in(side: i32) -> bool { side == INSIDE || side == LEAVING }
+
+/// Stores the crossings after the ones that are already there, and gives how many there are then.
+@inline(always)
+priv fn store(m: Meeting, ring: u64, first: u64, stored: u64, mut crossings: [Crossing]) -> u64 {
+    if m.num == 0 {
+        return stored
+    }
+    let i = first + stored
+    crossings[i] = Crossing { factor: m.factor0, is_leaving: if m.factor0 > m.factor1 { 1 } else { 0 }, ring: ring.to_i32() }
+    if m.num == 1 {
+        return stored + 1
+    }
+    crossings[i + 1] = Crossing { factor: m.factor1, is_leaving: 1, ring: ring.to_i32() }
+    stored + 2
+}
+
+/// Finds the rings that the points are in and all crossings, for the curves `from..to`. There is room for two
+/// crossings with each ring for each point. The rings must be sorted by their size.
+priv fn find_crossings(
+    from: u64,
+    to: u64,
+    offsets: [i32],
+    cyclic: [bool],
+    positions: [blender.geom.V2],
+    mouse: blender.geom.V2,
+    rings: [Ring],
+    mut point_rings: [PointRing],
+    mut crossings: [Crossing]
+) {
+    let center = pixel_of(mouse)
+    let slots = rings.len() * 2
+    for curve in from..to {
+        let first = at(offsets[curve])
+        let end = at(offsets[curve + 1])
+        if end <= first {
+            continue
+        }
+        let last = end - 1
+        let first_pixel = pixel_of(positions[first])
+        if first == last {
+            // It is not going to be split, so the boundary doesn't matter.
+            let offset = center.sub(first_pixel)
+            let distance = offset.dot(offset).to_i64()
+            for k in 0..rings.len() {
+                if point_rings[first].ring == -1 && distance <= rings[k].squared_radius {
+                    point_rings[first] = PointRing { ring: k.to_i32(), side: INSIDE }
+                }
+            }
+            continue
+        }
+        let pixel = first_pixel
+        for i in first..last {
+            let next = pixel_of(positions[i + 1])
+            let stored: u64 = 0
+            for k in 0..rings.len() {
+                let m = meet(pixel, next, center, rings[k].squared_radius)
+                if point_rings[i].ring == -1 && is_in(m.side) {
+                    point_rings[i] = PointRing { ring: k.to_i32(), side: m.side }
+                }
+                if i + 1 == last && point_rings[last].ring == -1 && is_in(m.next_side) {
+                    point_rings[last] = PointRing { ring: k.to_i32(), side: m.next_side }
+                }
+                stored = store(m, k, i * slots, stored, mut crossings)
+            }
+            pixel = next
+        }
+        if cyclic[curve] {
+            let stored: u64 = 0
+            for k in 0..rings.len() {
+                let m = meet(pixel, first_pixel, center, rings[k].squared_radius)
+                stored = store(m, k, last * slots, stored, mut crossings)
+            }
+        }
+    }
+}
+
+/// The new points of curves that can't be erased.
+priv fn keep_curve(first: i32, end: i32, opacities: [f32], mut out: Vec<Transfer>) {
+    for i in first..end {
+        let next = if i + 1 == end { first } else { i + 1 }
+        out.push(Transfer { src: i, src_next: next, factor: 0.0, is_src: 1, is_cut: 0, opacity: opacities[at(i)] })
+    }
+}
+
+/// Cuts the curves at the crossings, and removes everything inside.
+priv fn erase_hard(
+    from: u64, to: u64, offsets: [i32], is_locked: [bool], opacities: [f32], point_rings: [PointRing], crossings: [Crossing]
+) -> Vec<Transfer> {
+    // Room for a few crossings.
+    let out: Vec<Transfer> = Vec.with_capacity(at(offsets[to] - offsets[from]) + 64)
+    for curve in from..to {
+        let first = offsets[curve]
+        let end = offsets[curve + 1]
+        if is_locked[curve] {
+            keep_curve(first, end, opacities, mut out)
+            continue
+        }
+        for i in first..end {
+            let next = if i + 1 == end { first } else { i + 1 }
+            let side = point_rings[at(i)].side
+            if side != INSIDE {
+                out.push(Transfer { src: i, src_next: next, factor: 0.0, is_src: 1, is_cut: if side == LEAVING { 1 } else { 0 }, opacity: 0.0 })
+            }
+            for k in at(i) * 2..at(i) * 2 + 2 {
+                let c = crossings[k]
+                if !(c.factor > 0.0 && c.factor < 1.0) {
+                    break
+                }
+                out.push(Transfer { src: i, src_next: next, factor: c.factor, is_src: 0, is_cut: c.is_leaving, opacity: 0.0 })
+            }
+        }
+    }
+    out
+}
+
+/// Makes the points under the rings more transparent, and removes the ones inside hard rings. The crossings of
+/// each point must be sorted. `strengths` is how strong the eraser is at each point.
+priv fn erase_soft(
+    from: u64,
+    to: u64,
+    offsets: [i32],
+    is_locked: [bool],
+    opacities: [f32],
+    strengths: [f32],
+    rings: [Ring],
+    point_rings: [PointRing],
+    crossings: [Crossing]
+) -> Vec<Transfer> {
+    let slots = rings.len() * 2
+    // Room for a few crossings.
+    let out: Vec<Transfer> = Vec.with_capacity(at(offsets[to] - offsets[from]) + 64)
+    for curve in from..to {
+        let first = offsets[curve]
+        let end = offsets[curve + 1]
+        if is_locked[curve] {
+            keep_curve(first, end, opacities, mut out)
+            continue
+        }
+        for i in first..end {
+            let next = if i + 1 == end { first } else { i + 1 }
+            let before = out.len()
+            let in_ring = point_rings[at(i)]
+            let is_hard = in_ring.ring != -1 && rings[at(in_ring.ring)].is_hard
+            if !(is_hard && in_ring.side == INSIDE) {
+                let opacity = opacities[at(i)] - strengths[at(i)]
+                out.push(Transfer {
+                    src: i, src_next: next, factor: 0.0, is_src: 1,
+                    is_cut: if is_hard && in_ring.side == LEAVING { 1 } else { 0 },
+                    opacity: if opacity < 0.0 { 0.0 } else if 1.0 < opacity { 1.0 } else { opacity }
+                })
+            }
+            for k in at(i) * slots..at(i) * slots + slots {
+                let c = crossings[k]
+                if !(c.factor > 0.0 && c.factor < 1.0) {
+                    break
+                }
+                let ring = rings[at(c.ring)]
+                let is_cut = c.is_leaving != 0 && ring.is_hard
+                let old = mix(opacities[at(i)], opacities[at(next)], c.factor)
+                let opacity = if ring.opacity < old { ring.opacity } else { old }
+                // One cut is enough.
+                let num = out.len()
+                if is_cut && num > before && out[num - 1].is_cut != 0 {
+                    out.truncate(num - 1)
+                }
+                out.push(Transfer {
+                    src: i, src_next: next, factor: c.factor, is_src: 0, is_cut: if is_cut { 1 } else { 0 },
+                    opacity: if 0.0 < opacity { opacity } else { 0.0 }
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Points with less than this are transparent.
+const TRANSPARENT: f32 = 0.05
+const RING_DISTANCE: i64 = 2
+
+/// The opacity at the rings is a curve. This makes as few rings as possible for it, from `strengths` at every
+/// second pixel. Gives how many there are.
+priv fn make_rings(strengths: [f32], mut rings: [Ring]) -> u64 {
+    let num = strengths.len()
+    for i in 0..num {
+        let radius = (i.to_i64() + 1) * RING_DISTANCE
+        rings[i] = Ring {
+            radius: radius.to_f32(),
+            squared_radius: radius * radius,
+            opacity: (1.0 - strengths[i].to_f64()).to_f32(),
+            is_hard: false
+        }
+    }
+
+    // Remove transparent ones, except the outer one.
+    let count: u64 = 0
+    for i in 0..num {
+        let ring = rings[i]
+        let is_transparent = ring.opacity < TRANSPARENT
+        if i + 1 == num {
+            ring.is_hard = is_transparent
+        } else {
+            let next = rings[i + 1]
+            let is_next_transparent = next.opacity < TRANSPARENT
+            if is_transparent == is_next_transparent {
+                if is_transparent {
+                    continue
+                }
+            } else {
+                // Move it to where the limit is, to not remove more between the rings.
+                let t = (TRANSPARENT - ring.opacity) / (next.opacity - ring.opacity)
+                let radius = to_i64(round(mix(ring.radius, next.radius, t)))
+                ring = Ring {
+                    radius: radius.to_f32(), squared_radius: radius * radius, opacity: TRANSPARENT, is_hard: !is_next_transparent
+                }
+            }
+        }
+        rings[count] = ring
+        count += 1
+    }
+
+    // Remove the ones that are nearly on a line between others.
+    let is_removed: Vec<bool> = Vec.filled(count, false)
+    let ranges: Vec<Span> = Vec.new()
+    ranges.push(Span { first: 0, end: count })
+    while ranges.len() > 0 {
+        let r = ranges[ranges.len() - 1]
+        ranges.truncate(ranges.len() - 1)
+        if r.end < r.first + 3 {
+            continue
+        }
+        let a = rings[r.first]
+        let b = rings[r.end - 1]
+        let farthest = Farthest { distance: -1.0, index: 0 }
+        for i in r.first + 1..r.end - 1 {
+            let t = (rings[i].radius - a.radius) / (b.radius - a.radius)
+            farthest.add((rings[i].opacity - mix(a.opacity, b.opacity, t)).abs(), i)
+        }
+        split_range(r, farthest, 0.1, mut ranges, mut is_removed[0..count])
+    }
+    let kept: u64 = 0
+    for i in 0..count {
+        if !is_removed[i] {
+            rings[kept] = rings[i]
+            kept += 1
+        }
+    }
+    kept
+}
+
+// The Ramer Douglas Peucker algorithm.
+
+@derive(Copy)
+priv struct Span {
+    first: u64
+    end: u64
+}
+
+@derive(Copy)
+priv struct Farthest {
+    distance: f32
+    index: u64
+}
+
+@inline(always)
+priv fn Farthest.add(mut f: Farthest, distance: f32, index: u64) {
+    if distance > f.distance {
+        f.distance = distance
+        f.index = index
+    }
+}
+
+/// Either all between the ends are close enough to be removed, or both sides of the farthest are looked at too.
+priv fn split_range(r: Span, farthest: Farthest, epsilon: f32, mut ranges: Vec<Span>, mut is_removed: [bool]) {
+    if farthest.distance > epsilon {
+        ranges.push(Span { first: r.first, end: farthest.index + 1 })
+        ranges.push(Span { first: farthest.index, end: r.end })
+    } else {
+        for i in r.first + 1..r.end - 1 {
+            is_removed[i] = true
+        }
+    }
+}
+
+/// C++ gets the runs of new points from an index mask, that splits them there.
+const MASK_SEGMENT_SIZE: u64 = 16384
+
+/// Finds new points that can be removed without changing the opacity much.
+priv fn simplify(
+    positions: [blender.vec3.V3], opacities: [f32], is_new: [bool], epsilon: f32, mut is_removed: [bool]
+) {
+    let ranges: Vec<Span> = Vec.new()
+    let i: u64 = 0
+    while i < is_new.len() {
+        if !is_new[i] {
+            i += 1
+            continue
+        }
+        let start = i
+        i += 1
+        while i < is_new.len() && is_new[i] && i % MASK_SEGMENT_SIZE != 0 {
+            i += 1
+        }
+        // The first and last points of curves are never new.
+        for k in start - 1..i + 1 {
+            is_removed[k] = false
+        }
+        ranges.push(Span { first: start - 1, end: i + 1 })
+        while ranges.len() > 0 {
+            let r = ranges[ranges.len() - 1]
+            ranges.truncate(ranges.len() - 1)
+            if r.end < r.first + 3 {
+                continue
+            }
+            let a = positions[r.first]
+            let length = positions[r.end - 1].sub(a).length()
+            let farthest = Farthest { distance: -1.0, index: 0 }
+            for k in r.first + 1..r.end - 1 {
+                let distance: f32 = 0.0
+                if !(length.to_f64() < 1.0e-6) {
+                    let t = positions[k].sub(a).length() / length
+                    distance = (opacities[k] - mix(opacities[r.first], opacities[r.end - 1], t)).abs()
+                }
+                farthest.add(distance, k)
+            }
+            split_range(r, farthest, epsilon, mut ranges, mut is_removed)
+        }
+    }
+}
+
+/// `dist_to_line_segment_v2`
+priv fn segment_distance(p: blender.geom.V2, a: blender.geom.V2, b: blender.geom.V2) -> f32 {
+    let along = b.sub(a)
+    let squared = along.dot(along)
+    let factor = if squared == 0.0 { 0.0 } else { along.dot(p.sub(a)) / squared }
+    let closest = if factor <= 0.0 {
+        a
+    } else if factor >= 1.0 {
+        b
+    } else {
+        blender.geom.v2(a.x + along.x * factor, a.y + along.y * factor)
+    }
+    closest.sub(p).length()
+}
+
+/// If any part of a curve is in the circle.
+@export("bld_grease_pencil_erase_touches")
+pub fn export_touches(positions: [blender.geom.V2], cyclic: bool, mouse: blender.geom.V2, radius: f32) -> bool {
+    let num = positions.len()
+    if num == 0 {
+        return false
+    }
+    if num == 1 {
+        return positions[0].sub(mouse).length() < radius
+    }
+    for i in 1..num {
+        if segment_distance(mouse, positions[i - 1], positions[i]) < radius {
+            return true
+        }
+    }
+    cyclic && segment_distance(mouse, positions[0], positions[num - 1]) < radius
+}
+
+@export("bld_grease_pencil_erase_find_crossings")
+pub fn export_find_crossings(
+    from: u64,
+    to: u64,
+    offsets: [i32],
+    cyclic: [bool],
+    positions: [blender.geom.V2],
+    mouse: blender.geom.V2,
+    rings: [Ring],
+    mut point_rings: [PointRing],
+    mut crossings: [Crossing]
+) {
+    find_crossings(from, to, offsets, cyclic, positions, mouse, rings, mut point_rings, mut crossings)
+}
+
+/// For the curves `from..to`. `done` is a pointer to a function that gets the new points, see `Caller`.
+@export("bld_grease_pencil_erase_hard")
+pub fn export_erase_hard(
+    from: u64, to: u64, offsets: [i32], is_locked: [bool], opacities: [f32], point_rings: [PointRing], crossings: [Crossing], done: u64, userdata: u64
+) {
+    let points = erase_hard(from, to, offsets, is_locked, opacities, point_rings, crossings)
+    provide { std.Unsafe } {
+        provide { Caller } { Caller.points(done, userdata, points) }
+    }
+}
+
+@export("bld_grease_pencil_erase_soft")
+pub fn export_erase_soft(
+    from: u64,
+    to: u64,
+    offsets: [i32],
+    is_locked: [bool],
+    opacities: [f32],
+    strengths: [f32],
+    rings: [Ring],
+    point_rings: [PointRing],
+    crossings: [Crossing],
+    done: u64,
+    userdata: u64
+) {
+    let points = erase_soft(from, to, offsets, is_locked, opacities, strengths, rings, point_rings, crossings)
+    provide { std.Unsafe } {
+        provide { Caller } { Caller.points(done, userdata, points) }
+    }
+}
+
+/// `rings` needs room for as many as there are strengths. Gives how many there are.
+@export("bld_grease_pencil_erase_make_rings")
+pub fn export_make_rings(strengths: [f32], mut rings: [Ring]) -> i32 { make_rings(strengths, mut rings).to_i32() }
+
+/// Sets the opacity of new points and if it changed. All but `points` and `src_opacities` are only for a part of
+/// them, from `from`.
+@export("bld_grease_pencil_erase_set_opacities")
+pub fn export_set_opacities(
+    from: u64, points: [Transfer], src_opacities: [f32], mut opacities: [f32], mut is_modified: [bool]
+) {
+    for i in 0..opacities.len() {
+        let p = points[from + i]
+        opacities[i] = p.opacity
+        if p.is_src == 0 || p.opacity != src_opacities[at(p.src)] {
+            is_modified[i] = true
+        }
+    }
+}
+
+/// Marks the new points of the curves `from..to`, except at their ends.
+@export("bld_grease_pencil_erase_mark_new")
+pub fn export_mark_new(from: u64, to: u64, offsets: [i32], points: [Transfer], mut is_new: [bool]) {
+    for curve in from..to {
+        let first = at(offsets[curve])
+        let end = at(offsets[curve + 1])
+        if end <= first {
+            continue
+        }
+        is_new[first] = false
+        is_new[end - 1] = false
+        for i in first + 1..end {
+            if i + 1 < end {
+                is_new[i] = is_new[i] || points[i].is_src == 0
+            }
+        }
+    }
+}
+
+@export("bld_grease_pencil_erase_simplify")
+pub fn export_simplify(
+    positions: [blender.vec3.V3], opacities: [f32], is_new: [bool], epsilon: f32, mut is_removed: [bool]
+) {
+    simplify(positions, opacities, is_new, epsilon, mut is_removed)
+}
