@@ -95,8 +95,27 @@ struct BloodCurve {
 };
 
 /**
- * Calls the function with the indices of some strokes, the first point of the first one, and the
- * weights from that point on. Only a few strokes at a time, so that the copies stay small.
+ * Calls the function with the indices of some strokes. Only a few at a time, so that the copies
+ * stay small.
+ */
+template<typename Fn>
+void blood_foreach_batches(const IndexMask &mask, const int64_t grain_size, const Fn &fn)
+{
+  constexpr int64_t batch_size = 512;
+  threading::parallel_for(mask.index_range(), grain_size, [&](const IndexRange range) {
+    Array<int, 64> strokes(std::min(batch_size, range.size()));
+    for (int64_t start = range.start(); start < range.one_after_last(); start += batch_size) {
+      const IndexMask batch = mask.slice(
+          start, std::min(batch_size, range.one_after_last() - start));
+      MutableSpan<int> batch_strokes = strokes.as_mutable_span().take_front(batch.size());
+      batch.to_indices(batch_strokes);
+      fn(batch_strokes.as_span());
+    }
+  });
+}
+
+/**
+ * The same, with the first point of the first stroke, and the weights from that point on.
  */
 template<typename Fn>
 void blood_foreach_strokes(const IndexMask &mask,
@@ -105,30 +124,15 @@ void blood_foreach_strokes(const IndexMask &mask,
                            const int64_t grain_size,
                            const Fn &fn)
 {
-  constexpr int64_t batch_size = 512;
-  threading::parallel_for(mask.index_range(), grain_size, [&](const IndexRange range) {
-    Array<int, 64> strokes;
-    Array<float, 512> values;
-    for (int64_t start = range.start(); start < range.one_after_last(); start += batch_size) {
-      const IndexMask batch = mask.slice(
-          start, std::min(batch_size, range.one_after_last() - start));
-      if (strokes.size() != batch.size()) {
-        strokes.reinitialize(batch.size());
-      }
-      batch.to_indices(strokes.as_mutable_span());
-      const IndexRange points = IndexRange::from_begin_end(offsets[strokes.first()],
-                                                           offsets[strokes.last() + 1]);
-      if (values.size() < points.size()) {
-        values.reinitialize(points.size());
-      }
-      MutableSpan<float> batch_weights = values.as_mutable_span().take_front(points.size());
-      /* This writes to the index of each point, so let the array start before the buffer. The
-       * compressed version is slower, because it has a virtual call for each vertex weight. */
-      weights.materialize(points,
-                          MutableSpan(batch_weights.data() - points.start(),
-                                      points.one_after_last()));
-      fn(strokes.as_span(), int(points.start()), batch_weights.as_span());
-    }
+  blood_foreach_batches(mask, grain_size, [&](const Span<int> strokes) {
+    const IndexRange points = IndexRange::from_begin_end(offsets[strokes.first()],
+                                                         offsets[strokes.last() + 1]);
+    Array<float, 1024> values(points.size());
+    /* This writes to the index of each point, so let the array start before the buffer. The
+     * compressed version is slower, because it has a virtual call for each vertex weight. */
+    weights.materialize(points,
+                        MutableSpan(values.data() - points.start(), points.one_after_last()));
+    fn(strokes, int(points.start()), values.as_span());
   });
 }
 
@@ -138,4 +142,8 @@ void blood_foreach_strokes(const IndexMask &mask,
   &(curve).mapping, \
       reinterpret_cast<const blender_mod_grease_pencil_CurvePoint *>((curve).table.data()), \
       size_t((curve).table.size())
+/* As bytes, for calls that get the flags of all strokes many times. Blood checks a slice of `bool` in
+ * each call. */
+#define BLOOD_FLAGS(span) \
+  reinterpret_cast<const uint8_t *>((span).data()), size_t((span).size())
 #define BLOOD_COLORS(span) blood_colors((span).data()), size_t((span).size())
