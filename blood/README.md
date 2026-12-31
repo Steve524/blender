@@ -20,7 +20,8 @@ in the shim wherever one exists, so no `CMakeLists.txt` needs editing to add a p
 ## Get upstream changes
 
 About 17 upstream commits a week change a file that has a port. A port doesn't change by itself, so make the
-same change in it, then check that Blender still gives exactly the same results as the C++ code. These steps need no other knowledge.
+same change in it, then check that Blender still gives exactly the same results as the C++ code. These steps
+need no other knowledge.
 
 Run everything in the top folder of the repository. On Windows, use the "x64 Native Tools Command Prompt for
 VS 2022", so CMake finds the compiler.
@@ -28,6 +29,7 @@ VS 2022", so CMake finds the compiler.
 ### 1. Merge
 
 ```sh
+git remote add upstream https://github.com/blender/blender.git  # Only the first time.
 git switch -c sync main
 git fetch upstream main
 git merge upstream/main
@@ -63,8 +65,8 @@ cmake -S . -B ../build_cpp -G Ninja -DCMAKE_BUILD_TYPE=Release -DWITH_GTESTS=ON 
 cmake -S . -B ../build_blood -G Ninja -DCMAKE_BUILD_TYPE=Release -DWITH_GTESTS=ON -DWITH_BLOOD=ON
 ```
 
-First run only the checks for what changed. If test files are missing, this stops and shows the command that
-downloads them.
+First run only the checks for what changed. If files are missing, this stops and shows the
+command that downloads them.
 
 ```sh
 python tools/blood/compare.py ../build_cpp ../build_blood --since main
@@ -86,8 +88,9 @@ Commit when it ends with `All good`. If it doesn't:
 | It says | What to do |
 |---|---|
 | `The build failed` | Fix the errors it lists. A shim that doesn't compile often needs the same change as its C++ file. |
-| `DIFFERENT` | Compare C++ with itself: `compare.py ../build_cpp ../build_cpp mesh`. If the same case differs there, C++ is random and Blood is fine. It may take a few tries. If it never differs, the port is wrong. |
-| `failed in both builds` | The check is out of date because Blender changed, or an option is off in both builds. The line number is in `tools/blood/checks/`. For `tests` it is upstream's problem. |
+| `DIFFERENT` | Compare C++ with itself: `compare.py ../build_cpp ../build_cpp mesh`. If the same case differs there, it says nothing about Blood: C++ itself is random, so take the case out of the check or make it stable. It may take a few tries to see that. If it never differs, the port is wrong. |
+| `in both builds: ... FAILED` | The check is out of date because Blender changed, or an option is off in both builds. The line number is in `tools/blood/checks/`. For `tests` it is upstream's problem, and doesn't stop `All good`. |
+| `in both builds: ... ERROR` | The program crashed, hung or ran nothing, so it checked nothing. Look in its log. |
 | `refused by Blood` | A shim passed something that Blood doesn't allow, see "Rules that bite". |
 
 Blood refuses a bad call by returning zero, which is easy to miss. If a result is different and you can't see why,
@@ -98,6 +101,10 @@ add `--log-traps` to list the refused calls. It rebuilds all shims.
 - Each check is a Blender script in `tools/blood/checks/`. A port only counts as checked if one of them uses it.
 - `CHECKS` in `port.py` says which checks belong to a port. It goes by folder and file name. Nobody has measured
   yet that each check really reaches its ports, so don't skip the full run.
+- No check uses these ports: drawing meshes in the viewport (`mesh_extractors`, `gpu_vertex_format_normals`),
+  painting on textures (`pbvh_pixels_copy`), the scopes of the video editor (`sequencer_scopes`) and `md4c`.
+  Try those by hand.
+- `tools/blood/compare_test.py` tests that a crashed or empty program can't pass. Run it after changing `compare.py`.
 - If a port copies constants or helpers from another upstream file, name that file in a `port-uses` line, written
   like `port-of`. `stale` then catches changes there too.
 - New upstream files build as C++ until someone ports them. `port.py status` shows progress.

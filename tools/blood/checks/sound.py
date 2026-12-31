@@ -14,7 +14,7 @@ import bpy
 import numpy as np
 
 sys.path.append(str(Path(__file__).parent))
-from common import TMP, case, digest, editor, require, set_all
+from common import TMP, case, digest, editor, new_file, require, set_all
 
 uniform, choice = random.uniform, random.choice
 RATES = ((44100, 1, 2), (48000, 2, 2), (22050, 2, 2), (96000, 1, 3), (8000, 1, 1), (32000, 2, 4), (48000, 6, 2))
@@ -95,7 +95,7 @@ def written(echo):
         sound = sound.echo(0.2, 0.5, 0.5)
     result = []
     for index, kind in enumerate((aud.FORMAT_U8, aud.FORMAT_S16, aud.FORMAT_S24, aud.FORMAT_S32, aud.FORMAT_FLOAT64)):
-        path = TMP / f"written{index}.wav"
+        path = new_file(f"written{index}.wav")
         sound.write(str(path), 44100, 2, kind, aud.CONTAINER_WAV, aud.CODEC_PCM, 0, 1000)
         result.append(without_time(path.read_bytes()))
         require(len(result[-1]) > 100000)
@@ -156,7 +156,7 @@ def mixdown(channels, rate, kinds):
                 bpy.ops.sequencer.retiming_segment_speed_set(speed=choice((60, 150, 200)))
     result = []
     for kind, accuracy in (('S16', 1024), ('S24', 256), ('F32', 1024)):
-        path = TMP / f"mixdown_{kind}.wav"
+        path = new_file(f"mixdown_{kind}.wav")
         bpy.ops.sound.mixdown(filepath=str(path), container='WAV', codec='PCM', format=kind, accuracy=accuracy,
                               check_existing=False)
         result.append(without_time(path.read_bytes()))
