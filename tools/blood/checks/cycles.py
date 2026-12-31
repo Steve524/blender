@@ -57,6 +57,7 @@ def renders(build, variants):
     build()
     result = {}
     for name, settings in variants.items():
+        use_cycles(4)  # Undoes the settings of the variant before.
         set_all(bpy.context.scene.cycles, settings)
         result[name] = render()
         require(moved(before, result[name]) and np.isfinite(result[name]).all())

@@ -179,6 +179,13 @@ def set_all(target, values):
         setattr(target, name, value)
 
 
+def new_file(name):
+    """A path in the temporary folder. Removes the file of an earlier case, so nobody can read that by mistake."""
+    path = TMP / name
+    path.unlink(missing_ok=True)
+    return path
+
+
 def uniform(low, high, count=3):
     return [random.uniform(low, high) for _ in range(count)]
 
@@ -257,7 +264,7 @@ def render(width=160, height=90, **kwargs):
     settings.image_settings.exr_codec = 'NONE'
     settings.dither_intensity = 0
     set_all(settings, kwargs)
-    settings.filepath = str(TMP / "render.exr")
+    settings.filepath = str(new_file("render.exr"))
     bpy.ops.render.render(write_still=True)
     image = bpy.data.images.load(settings.filepath, check_existing=False)
     image.colorspace_settings.name = 'Non-Color'
@@ -282,4 +289,5 @@ def use_cycles(samples=1):
     scene.cycles.debug_bvh_layout = 'BVH2'
     scene.render.engine = 'CYCLES'
     set_all(scene.cycles, dict(
-        device='CPU', samples=samples, seed=3, use_denoising=False, use_adaptive_sampling=False, max_bounces=3))
+        device='CPU', samples=samples, seed=3, use_denoising=False, use_adaptive_sampling=False, max_bounces=3,
+        use_light_tree=True, debug_use_spatial_splits=False, debug_bvh_time_steps=0, debug_use_hair_bvh=True))

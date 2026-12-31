@@ -21,6 +21,7 @@ Commands:
 """
 
 import argparse
+import functools
 import re
 import subprocess
 import sys
@@ -34,9 +35,15 @@ CODE = {
     ".metal", ".mm", ".msl", ".bsl", ".osl", ".py",
 }
 SKIP = ("blood/", "tools/blood/")
+# Upstream files that have a few lines of ours, which swap in the ports.
+HOOKS = (
+    "CMakeLists.txt", "build_files/cmake/macros.cmake", "intern/cycles/cmake/macros.cmake",
+    "extern/audaspace/CMakeLists.txt",
+)
 
 # The checks in `tools/blood/checks/` that use the ports whose path starts like this. The first match counts.
-# `tests` are the C++ tests. Ports that match nothing are used everywhere, so they need all checks.
+# `tests` are the C++ tests. Ports that match nothing need all checks: they are used everywhere, or no check is
+# known to use them.
 CHECKS = (
     ("extern/audaspace", "sound"),
     ("extern/bullet2", "simulation mesh"),
@@ -48,6 +55,7 @@ CHECKS = (
     ("intern/itasc", "deform"),
     ("intern/sky", "cycles"),
     ("source/blender/blenkernel/intern/collision", "simulation"),
+    ("source/blender/blenkernel/intern/curve_mapping", "compositor sculpt sequencer simulation sound"),
     ("source/blender/blenkernel/intern/curve", "deform tests"),
     ("source/blender/blenkernel/intern/dynamicpaint", "simulation"),
     ("source/blender/blenkernel/intern/image_gen", "misc"),
@@ -58,6 +66,7 @@ CHECKS = (
     ("source/blender/blenkernel/intern/ocean", "mesh"),
     ("source/blender/blenkernel/intern/particle", "simulation"),
     ("source/blender/blenkernel/intern/path_templates", "text tests"),
+    ("source/blender/blenkernel/intern/pbvh_pixels", "all"),
     ("source/blender/blenkernel/intern/softbody", "simulation"),
     ("source/blender/blenkernel/intern/subdiv", "mesh sculpt"),
     ("source/blender/blenkernel/intern/unit", "text tests"),
@@ -66,7 +75,7 @@ CHECKS = (
     ("source/blender/blentranslation", "text"),
     ("source/blender/bmesh", "mesh"),
     ("source/blender/compositor", "compositor"),
-    ("source/blender/draw", "grease_pencil"),
+    ("source/blender/draw/intern/draw_cache_impl_grease_pencil", "grease_pencil"),
     ("source/blender/editors/grease_pencil", "grease_pencil"),
     ("source/blender/editors/sculpt_paint/grease_pencil", "grease_pencil"),
     ("source/blender/editors/sculpt_paint", "sculpt"),
@@ -74,7 +83,7 @@ CHECKS = (
     ("source/blender/editors/uvedit", "mesh"),
     ("source/blender/freestyle", "mesh"),
     ("source/blender/geometry", "geometry_nodes mesh tests"),
-    ("source/blender/gpu", "grease_pencil tests"),
+    ("source/blender/gpu/shader_tool", "grease_pencil tests"),
     ("source/blender/imbuf", "misc sequencer files tests"),
     ("source/blender/io", "files tests"),
     ("source/blender/modifiers", "mesh"),
@@ -103,6 +112,7 @@ def upstream_blobs() -> dict[str, str]:
     return blobs
 
 
+@functools.cache
 def stamps() -> list[tuple[Path, str, str, str]]:
     """Every (port, kind, upstream path, blob id) stamp under `blood/`."""
     return [
@@ -112,12 +122,16 @@ def stamps() -> list[tuple[Path, str, str, str]]:
     ]
 
 
-def checks_for(path: str) -> list[str]:
-    """The checks to run after a change to a file: a port, its shim, its upstream file or a check."""
-    path = path.removeprefix("blood/")
-    if path.startswith("tools/blood/checks/") and not path.endswith("/common.py"):
-        return [Path(path).stem]
-    return next((checks for prefix, checks in CHECKS if path.startswith(prefix)), "all").split()
+def checks_for(path: str) -> set[str]:
+    """The checks to run after a change to a file: a port, a file beside it, an upstream file or a check."""
+    if path in HOOKS:
+        return {"all"}
+    if path.startswith("tools/blood/checks/") and path.endswith(".py") and not path.endswith("/common.py"):
+        return {Path(path).stem}
+    # An upstream file needs the checks of each port that copies from it.
+    ports = {port.relative_to(ROOT).as_posix() for port, _, upstream, _ in stamps() if upstream == path}
+    return {name for item in ports or {path} for name in next(
+        (checks for prefix, checks in CHECKS if item.removeprefix("blood/").startswith(prefix)), "all").split()}
 
 
 def line_count(path: str) -> int:
@@ -168,7 +182,8 @@ def cmd_stale(_args: argparse.Namespace) -> int:
     stale = [(port, path) for port, _, path, blob in stamps() if blobs.get(path) != blob]
     for port, path in stale:
         what = "changed" if path in blobs else "deleted or renamed"
-        print(f"{port.relative_to(ROOT).as_posix()}: {path} {what}\n    checks: {' '.join(checks_for(path))}")
+        name = port.relative_to(ROOT).as_posix()
+        print(f"{name}: {path} {what}\n    checks: {' '.join(sorted(checks_for(name)))}")
     bad = unstamped()
     for port in bad:
         print(f"{port.relative_to(ROOT).as_posix()}: missing or misspelled port-of line")
@@ -195,6 +210,7 @@ def cmd_stamp(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
+    sys.stdout.reconfigure(encoding="utf-8")  # Windows can't print every character of a diff otherwise.
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(required=True)

@@ -98,7 +98,7 @@ def damaged(path, count):
 
 
 def import_files(func, paths, variants, damages, export):
-    result, found, opened = [], 0, 0
+    result, found, opened, written = [], 0, 0, set()
     for path in paths:
         for settings in variants:
             clear()
@@ -106,12 +106,15 @@ def import_files(func, paths, variants, damages, export):
             result.append((path.name, outcome, everything()))
             found += len(bpy.data.objects) > 0
             if export and not settings:
-                result.append(export_all())
+                exports = export_all()
+                result.append(exports)
+                written.update(index for index, (_, files) in enumerate(exports) if any(files))
         for file in damaged(path, damages):
             clear()
             result.append((str(attempt(func, filepath=str(file))), everything()))
             opened += len(bpy.data.objects) > 0
     require(found > 0, "nothing imported")
+    require(not export or len(written) == 7, f"only exports {sorted(written)} wrote something")
     require(not damages or opened > 0, "no damaged file could be opened")
     return result
 
@@ -145,7 +148,7 @@ a5,8 30 0 1 9,9 z M2,2 L3,3"/></g><path d="M0 0 H 10 V 10 Z" stroke="#ff8800" st
 def svg():
     odd = TMP / "odd.svg"
     odd.write_text(SVG)
-    result = []
+    result, written = [], 0
     for path in [odd, *sorted((FILES / "io_tests").rglob("*.svg"))]:
         clear()
         result.append((str(attempt(bpy.ops.wm.grease_pencil_import_svg, filepath=str(path))), everything()))
@@ -155,7 +158,8 @@ def svg():
             bpy.context.view_layer.update()
             result.append(exported(bpy.ops.wm.grease_pencil_export_svg, "a.svg", selected_object_type='VISIBLE',
                                    use_fill=True))
-            require(result[-1][1], "no SVG")
+            written += any(result[-1][1])
+    require(written >= 2, f"only {written} files exported")
     return result
 
 

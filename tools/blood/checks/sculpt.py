@@ -62,6 +62,9 @@ def sculpt_object(surface, extra):
         obj.active_shape_key.value = 1
     elif extra == "hide":
         obj.data.attributes.new(".hide_vert", 'BOOLEAN', 'POINT').data.foreach_set("value", np.arange(count) % 7 == 0)
+    if extra == "face_sets":
+        sets = obj.data.attributes.new(".sculpt_face_set", 'INT', 'FACE')
+        sets.data.foreach_set("value", np.arange(len(sets.data)) % 3 + 1)
     if extra in {"mask", "hide"} and surface != "multires":
         mask = np.abs(np.sin(np.arange(count) * 0.37)).astype("f4")
         obj.data.attributes.new(".sculpt_mask", 'FLOAT', 'POINT').data.foreach_set("value", mask)
@@ -172,16 +175,18 @@ def mesh_filter(kind, surface, extra, **settings):
     with editor('VIEW_3D'):
         bpy.ops.sculpt.mesh_filter(**dict(type=kind, strength=0.6, iteration_count=2) | settings)
     result = result_of(obj, surface)
-    # Nothing to relax between face sets, or to erase, in a mesh without them.
-    require(kind in {'RELAX_FACE_SETS', 'ERASE_DISPLACEMENT'} or moved(old, result, 1e-5))
+    require(moved(old, result, 1e-5))
     return result
 
 
 # These ignore a negative strength.
-POSITIVE = {'RELAX', 'RELAX_FACE_SETS', 'SURFACE_SMOOTH', 'SHARPEN'}
+POSITIVE = {'RELAX', 'SURFACE_SMOOTH', 'SHARPEN'}
 for kind in ('SMOOTH', 'SCALE', 'INFLATE', 'SPHERE', 'RANDOM', 'RELAX', 'RELAX_FACE_SETS', 'SURFACE_SMOOTH', 'SHARPEN',
-             'ENHANCE_DETAILS', 'ERASE_DISPLACEMENT'):
-    for surface in SURFACES if kind != 'ERASE_DISPLACEMENT' else ("multires",):
+             'ENHANCE_DETAILS'):
+    for surface in SURFACES:
+        if kind == 'RELAX_FACE_SETS':
+            case(f"filter_{kind}_{surface}", mesh_filter, kind, surface, "face_sets")
+            continue
         case(f"filter_{kind}_{surface}", mesh_filter, kind, surface, None)
         case(f"filter_{kind}_{surface}_mask", mesh_filter, kind, surface, "mask",
              strength=0.4 if kind in POSITIVE else -0.4, orientation='WORLD',

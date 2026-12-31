@@ -35,24 +35,29 @@ CHECKS = sorted(p.stem for p in (ROOT / "tools/blood/checks").glob("*.py") if p.
 # With more threads, C++ adds up floats in a different order on every run.
 ONE_THREAD = {"sculpt", "sequencer", "simulation"}
 TIMEOUT = 1800
-# The parts of `tests/files` that the checks and C++ tests read.
+# Files that Git LFS may not have downloaded. The second part is only for the `files` check and the C++ tests.
+BLENDER_FILES = ["assets", "release/datafiles"]
 TEST_FILES = [f"tests/files/{folder}" for folder in (
     "animation", "blenfont", "depsgraph", "imbuf_io", "io_tests/fbx", "io_tests/obj", "io_tests/ply", "io_tests/stl",
     "io_tests/svg", "modeling/geometry_nodes/import", "modifier_stack", "sequence_editing", "usd")]
+EMPTY_TESTS = {"libmv_resect_test"}  # Upstream's program without any test in it.
 EXE = ".exe" if os.name == "nt" else ""
 
 RESULT = re.compile(r"RES (\S+) ([0-9a-f]{16}|FAILED .*)")
-TEST_RESULT = re.compile(r"\[ +(OK|FAILED) +\] (\w[\w/]*\.[\w/]+)")
+TEST_RESULT = re.compile(r"\[ +(OK|FAILED|SKIPPED) +\] (\w[\w/]*\.[\w/]+)")
 TRAP_MARK = "/* Logs refused calls. */"
 TRAP_LOGGER = TRAP_MARK + """
 #ifdef __cplusplus
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 extern "C++" {
 inline void blood_log_trap(const char *name)
 {
   const char *path = getenv("BLOOD_TRAP_LOG");
   if (const int code = path ? blood_last_trap_code() : 0) {
+    static std::mutex mutex;
+    const std::lock_guard lock(mutex);
     if (FILE *file = fopen(path, "a")) {
       fprintf(file, "%s: %d %s\\n", name, code, blood_last_trap_msg());
       fclose(file);
@@ -62,13 +67,13 @@ inline void blood_log_trap(const char *name)
 """
 
 
-def require_test_files() -> None:
+def require_files(folders: list[str]) -> None:
     """Git LFS leaves small placeholders until someone asks for the real files."""
-    for folder in TEST_FILES:
-        for path in (ROOT / folder).rglob("*.*"):
-            if path.is_file() and path.stat().st_size < 200 and b"git-lfs.github.com" in path.read_bytes():
-                sys.exit(f"{path} isn't downloaded yet. Run this first:\n"
-                         f"    git lfs pull --include \"{','.join(TEST_FILES)}\"")
+    for folder in folders:
+        paths = [path for path in (ROOT / folder).rglob("*") if path.is_file()]
+        if not paths or any(p.stat().st_size < 200 and b"git-lfs.github.com" in p.read_bytes() for p in paths):
+            sys.exit(f"The files in {folder} aren't downloaded yet. Run this first:\n"
+                     f"    git lfs pull --include \"{','.join(folders)}\"")
 
 
 class Build:
@@ -80,17 +85,12 @@ class Build:
         self.options = dict(re.findall(r"^([A-Z]\w+):\w+=(.*)$", cache.read_text(encoding="utf-8"), re.M))
         self.source = Path(self.options["CMAKE_HOME_DIRECTORY"]).resolve()
         self.with_blood = self.options.get("WITH_BLOOD") in {"ON", "TRUE", "1"}
+        # Visual Studio and others like it make a folder per configuration.
+        self.config = "Release" if re.search("Visual Studio|Multi-Config|Xcode",
+                                             self.options["CMAKE_GENERATOR"]) else ""
+        self.bin = Path(self.options["CMAKE_INSTALL_PREFIX"].replace("${BUILD_TYPE}", self.config)).resolve()
         self.logs = self.folder / "blood_compare"
         self.logs.mkdir(exist_ok=True)
-
-    def bin(self) -> Path:
-        """The folder with Blender. Visual Studio adds one per configuration."""
-        prefix = self.options["CMAKE_INSTALL_PREFIX"]
-        folders = [Path(prefix.replace("${BUILD_TYPE}", name)) for name in ("", "Release")] + [self.folder / "bin"]
-        for path in folders:
-            if (path / f"blender{EXE}").exists():
-                return path
-        sys.exit(f"There is no Blender in {folders[0]}. Build the `install` target first.")
 
     def make(self, target: str) -> None:
         print(f"Building {self.folder} ({target})", flush=True)
@@ -107,9 +107,11 @@ class Build:
 
     def run(self, command: list, name: str) -> tuple[str, int]:
         """Runs a program without the user's own settings. Returns what it printed, and its exit code."""
-        env = dict(os.environ, BLOOD_TRAP_LOG=str(self.logs / f"{name}.traps"), PYTHONUTF8="1")
+        # Variables like `BLENDER_USER_CONFIG` would win from the temporary folder below.
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("BLENDER_")}
+        env |= {"BLOOD_TRAP_LOG": str(self.logs / f"{name}.traps"), "PYTHONUTF8": "1"}
         if os.name == "nt":  # The C++ tests need the libraries of the installed Blender.
-            env["PATH"] = os.pathsep.join((str(self.bin()), str(self.bin() / "blender.shared"), env["PATH"]))
+            env["PATH"] = os.pathsep.join((str(self.bin), str(self.bin / "blender.shared"), env["PATH"]))
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as settings:
             env["BLENDER_USER_RESOURCES"] = settings
             try:
@@ -153,24 +155,27 @@ def run_check(build: Build, name: str) -> dict[str, str]:
     threads = ["--threads", "1"] if name in ONE_THREAD else []
     script = ROOT / "tools/blood/checks" / f"{name}.py"
     output, code = build.run([
-        build.bin() / f"blender{EXE}", "--background", *threads, "--factory-startup",
+        build.bin / f"blender{EXE}", "--background", *threads, "--factory-startup",
         "--python-exit-code", "1", "--python", script], f"{name}.{build.label}")
     results = dict(RESULT.findall(output))
     if code or not results:
-        results["(whole_check)"] = f"FAILED Blender stopped early, exit code {code}"
+        results["(whole_check)"] = f"ERROR Blender stopped early, exit code {code}"
     return results
 
 
 def test_suites(build: Build) -> list[tuple[Path, str]]:
     """Every suite in the C++ tests. Each runs on its own, so one crash can't hide the rest."""
-    folders = [build.folder / "bin/tests", build.folder / "bin/tests/Release"]
-    programs = [p for folder in folders for p in sorted(folder.glob(f"*_test{EXE}")) if "performance" not in p.name]
+    folder = build.folder / "bin/tests" / build.config
+    programs = [p for p in sorted(folder.glob(f"*_test{EXE}")) if "performance" not in p.name]
     if not programs:
         sys.exit(f"{build.folder} has no C++ tests. Configure it with -DWITH_GTESTS=ON.")
     suites = []
     for program in programs:
-        output, _ = build.run([program, "--gtest_list_tests", *TEST_ARGS], f"tests.{program.stem}.{build.label}")
-        suites += [(program, suite) for suite in re.findall(r"^(\w[\w/]*)\.(?:\s|$)", output, re.M)]
+        output, code = build.run([program, "--gtest_list_tests", *TEST_ARGS], f"tests.{program.stem}.{build.label}")
+        found = re.findall(r"^(\w[\w/]*)\.(?:\s|$)", output, re.M)
+        if code or not found and program.stem not in EMPTY_TESTS:
+            sys.exit(f"{program} doesn't list its tests, exit code {code}. Nothing was compared.")
+        suites += [(program, suite) for suite in found]
     return suites
 
 
@@ -181,8 +186,9 @@ def run_suite(build: Build, program: Path, suite: str) -> dict[str, str]:
     name = f"tests.{program.stem}.{suite.replace('/', '_')}.{build.label}"
     output, code = build.run([program, f"--gtest_filter={suite}.*", *TEST_ARGS], name)
     results = {f"{program.stem}:{test}": result for result, test in TEST_RESULT.findall(output)}
-    if code not in {0, 1}:
-        results[f"{program.stem}:{suite}"] = f"FAILED crashed, exit code {code}"
+    # The last line is missing if the program stopped early, whatever its exit code is.
+    if code not in {0, 1} or not results or "[  PASSED  ]" not in output:
+        results[f"{program.stem}:{suite}"] = f"ERROR stopped early or ran nothing, exit code {code}"
     return results
 
 
@@ -190,7 +196,7 @@ def report(name: str, first: dict[str, str], second: dict[str, str], traps: list
     """Prints one line for a check, and more only if something is wrong. Returns true if all is well."""
     cases = sorted(first.keys() | second.keys())
     differ = [case for case in cases if first.get(case) != second.get(case)]
-    failed = [case for case in cases if case not in differ and first[case].startswith("FAILED")]
+    failed = [case for case in cases if case not in differ and first[case].startswith(("FAILED", "ERROR"))]
     verdict = f"DIFFERENT in {len(differ)} of {len(cases)}" if differ else f"identical, {len(cases)} cases"
     print(f"{name:<18} {verdict}")
     for case in differ[:20]:
@@ -198,12 +204,13 @@ def report(name: str, first: dict[str, str], second: dict[str, str], traps: list
     if len(differ) > 20:
         print(f"    and {len(differ) - 20} more")
     for case in failed[:20]:
-        print(f"    failed in both builds: {case} {first[case][7:]}")
+        print(f"    in both builds: {case} {first[case]}")
     for trap in sorted(set(traps))[:20]:
         print(f"    refused by Blood, {traps.count(trap)} times: {trap}")
     sys.stdout.flush()
-    # A test that also fails in C++ is upstream's. A check that fails in both isn't checking anything.
-    return not differ and not traps and (not failed or name == "tests")
+    # A C++ test that fails in both builds is upstream's problem. Anything else that fails didn't check anything.
+    tolerated = name == "tests" and all(first[case].startswith("FAILED") for case in failed)
+    return bool(cases) and not differ and not traps and (not failed or tolerated)
 
 
 def choose_checks(wanted: list[str], since: str | None) -> list[str]:
@@ -222,11 +229,12 @@ def choose_checks(wanted: list[str], since: str | None) -> list[str]:
         changed += port.git("ls-files", "--others", "--exclude-standard").splitlines()
         ported = {path for _, _, path, _ in port.stamps()}
         for path in changed:
-            if path.endswith((".blood", ".shim.cc")) or path.startswith("tools/blood/checks/") or path in ported:
+            ours = path.startswith(("blood/", "tools/blood/checks/")) and not path.endswith(".md")
+            if ours or path in ported or path in port.HOOKS:
                 names.update(port.checks_for(path))
     if "all" in names or not (wanted or since):
         names = known
-    return sorted(names)
+    return sorted(names & known)
 
 
 def main() -> int:
@@ -247,8 +255,7 @@ def main() -> int:
         return 0
     print("Checks:", *names)
 
-    if {"files", "tests"} & set(names):
-        require_test_files()
+    require_files(BLENDER_FILES + (TEST_FILES if {"files", "tests"} & set(names) else []))
     cpp, blood = Build(args.build_cpp, "cpp"), Build(args.build_blood, "blood")
     if cpp.with_blood:
         parser.error("the first build folder must have WITH_BLOOD=OFF")
@@ -257,10 +264,21 @@ def main() -> int:
         blood.label = "cpp_again"
     elif not blood.with_blood:
         parser.error("the second build folder must have WITH_BLOOD=ON")
-    if not args.no_build:
-        for build in (cpp, blood):
-            if build.source != ROOT:
-                parser.error(f"{build.folder} was built from {build.source}, not from {ROOT}")
+    elif cpp.bin == blood.bin:
+        parser.error(f"both builds install to {cpp.bin}, so one would overwrite the other")
+
+    problems = [f"{build.folder} was built from {build.source}, not from {ROOT}"
+                for build in {cpp.folder: cpp, blood.folder: blood}.values() if build.source != ROOT]
+    for name in sorted(cpp.options.keys() | blood.options.keys()):
+        values = cpp.options.get(name), blood.options.get(name)
+        if name.startswith(("WITH_", "CMAKE_BUILD_TYPE")) and name != "WITH_BLOOD" and values[0] != values[1]:
+            problems.append(f"{name} is {values[0]} in one build and {values[1]} in the other")
+    if args.no_build:
+        for problem in ["the builds are used as they are, and may be out of date", *problems]:
+            print(f"WARNING: {problem}")
+    elif problems:
+        parser.error("; ".join(problems))
+    else:
         cpp.make("install")
         if blood.with_blood:
             set_trap_logging(blood, args.log_traps)
@@ -268,14 +286,18 @@ def main() -> int:
 
     builds = (cpp, blood)
     for build in builds:
+        if not (build.bin / f"blender{EXE}").exists():
+            sys.exit(f"There is no Blender in {build.bin}. Build the `install` target first.")
+    for build in builds:
         for old in build.logs.glob("*.traps"):
             old.unlink()
+    suites = [test_suites(build) if "tests" in names else [] for build in builds]
     good = True
     with ThreadPoolExecutor(args.jobs) as pool:
         # Each check has a list of programs to run in each build. They all run at once, the reports come in order.
         work = {name: [[pool.submit(run_check, build, name)] for build in builds] for name in names if name != "tests"}
         if "tests" in names:
-            work["tests"] = [[pool.submit(run_suite, build, *s) for s in test_suites(build)] for build in builds]
+            work["tests"] = [[pool.submit(run_suite, build, *s) for s in found] for build, found in zip(builds, suites)]
         for name, sides in work.items():
             first, second = ({k: v for future in side for k, v in future.result().items()} for side in sides)
             traps = [t for p in blood.logs.glob(f"{name}.*traps") for t in p.read_text(errors="replace").splitlines()]
