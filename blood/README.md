@@ -47,11 +47,14 @@ python tools/blood/port.py stale
 
 This lists the ports whose upstream file changed, and the checks to run for each. For every port on the list:
 
-1. See what changed upstream since the port was written. This can be several commits together:
-   `python tools/blood/port.py diff blood/.../file.blood`
+1. See what changed upstream since the port was written: `python tools/blood/port.py diff blood/.../file.blood`
+   This can be several commits together, where a cleanup may hide a fix. `git log -p -5 -- source/.../file.cc`
+   shows them one by one, with the reasons.
 2. Make the same change in the port. Calculations are in `file.blood`, the rest is in `file.shim.cc` beside it.
    If only comments, the C++ style or names inside the file changed, there is nothing to do. Names in quotes do
    count, such as those of GPU shaders and their inputs. A wrong one still compiles.
+   A call to another function counts too, even with the same arguments: `interpf` and `math::interpolate` take
+   theirs in opposite order.
 3. Record that the port is up to date: `python tools/blood/port.py stamp blood/.../file.blood`
 
 Go on when it says `0 stale`. If a file was deleted or renamed, change the path in the `port-of` line and move the
