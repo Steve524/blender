@@ -5,7 +5,7 @@
 // port-of: source/blender/modifiers/intern/MOD_meshdeform.cc@a9c75764e0589e5c1c9c8ead66c69dd60f4c1594
 // port-uses: source/blender/makesdna/DNA_modifier_types.h@d97b2a2b7bd5a0ab84f6529bd580ce2687602295
 
-// The C++ side owns the bind data, splits the vertices over threads, and does dynamic binding.
+// The C++ side owns the bind data, and splits the vertices over threads.
 
 namespace blender.mesh_deform
 
@@ -20,10 +20,23 @@ pub struct Influence {
     pub weight: f32
 }
 
+/// `MDefCell`: the influences in one cell of the grid.
+@repr(C)
+@derive(Copy)
+pub struct Cell {
+    pub offset: i32
+    pub num: i32
+}
+
 @repr(C)
 @derive(Copy)
 pub struct Settings {
+    pub to_cage: blender.mod_math.M4
     pub from_cage: blender.mod_math.M3
+    /// The grid, for `deform_dynamic`.
+    pub grid_min: blender.mod_math.V3
+    pub cell_width: f32
+    pub grid_size: i32
     pub defgrp_invert: bool
 }
 
@@ -69,6 +82,60 @@ pub fn deform(s: Settings, first: u64, offsets: [i32], influences: [Influence], 
     }
 }
 
+/// One axis of the grid: the weights of the cell and the next one, and their places in the grid.
+@derive(Copy)
+priv struct Axis {
+    weight0: f32
+    weight1: f32
+    at0: i32
+    at1: i32
+}
+
+@inline(always)
+priv fn axis(v: f32, min: f32, width: f32, size: i32, stride: i32) -> Axis {
+    let g = (v - min - width * 0.5) / width
+    let cell = blender.mod_math.to_int(g).to_f32()
+    Axis {
+        weight0: 1.0 - (g - cell),
+        weight1: g - cell,
+        at0: blender.mod_math.clamp_i(blender.mod_math.to_int(cell), 0, size - 1) * stride,
+        at1: blender.mod_math.clamp_i(blender.mod_math.to_int(cell + 1.0), 0, size - 1) * stride,
+    }
+}
+
+/// Like `deform`, but interpolates between the 8 cells of a grid around each vertex. Only for
+/// vertices with `inside` set. `cage` has the coordinates one after the other, and one more
+/// number at the end, so that four can be loaded at once.
+pub fn deform_dynamic(s: Settings, inside: [i32], cells: [Cell], influences: [Influence], cage: [f32], weights: [f32], mut positions: [blender.mod_math.V3]) {
+    for i in 0..positions.len() {
+        let fac = factor(s, weights, i)
+        if inside[i] == 0 || (weights.len() > 0 && fac <= 0.0) {
+            continue
+        }
+        let co = s.to_cage.apply(positions[i])
+        let x = axis(co.x, s.grid_min.x, s.cell_width, s.grid_size, 1)
+        let y = axis(co.y, s.grid_min.y, s.cell_width, s.grid_size, s.grid_size)
+        let z = axis(co.z, s.grid_min.z, s.cell_width, s.grid_size, s.grid_size * s.grid_size)
+        let sum = std.simd.f32x4.splat(0.0)
+        let total: f32 = 0.0
+        for c in 0u32..8 {
+            let wx = if c & 1 != 0 { x.weight1 } else { x.weight0 }
+            let wy = if c & 2 != 0 { y.weight1 } else { y.weight0 }
+            let wz = if c & 4 != 0 { z.weight1 } else { z.weight0 }
+            let at = (if c & 1 != 0 { x.at1 } else { x.at0 }) + (if c & 2 != 0 { y.at1 } else { y.at0 }) + (if c & 4 != 0 { z.at1 } else { z.at0 })
+            let weight = wx * wy * wz
+            let cell = cells[at.to_u64()]
+            for f in influences[cell.offset.to_u64()..(cell.offset + cell.num).to_u64()] {
+                let w = weight * f.weight
+                sum = std.simd.f32x4.add(sum, std.simd.f32x4.mul(std.simd.f32x4.load_slice(cage, f.vertex.to_u64() * 3), std.simd.f32x4.splat(w)))
+                total += w
+            }
+        }
+        let r = std.simd.f32x4.to_array(sum)
+        positions[i] = Sum { co: blender.mod_math.V3 { x: r[0], y: r[1], z: r[2] }, weight: total }.apply(s, fac, positions[i])
+    }
+}
+
 pub fn count_influences(weights: [f32]) -> i32 {
     let n: i32 = 0
     for w in weights {
@@ -110,6 +177,11 @@ pub fn export_cage_offsets(bind_mat: blender.mod_math.M4, bind_positions: [blend
 @export("bld_mesh_deform_deform")
 pub fn export_deform(s: Settings, first: u64, offsets: [i32], influences: [Influence], cage: [blender.mod_math.V3], weights: [f32], mut positions: [blender.mod_math.V3]) {
     deform(s, first, offsets, influences, cage, weights, mut positions)
+}
+
+@export("bld_mesh_deform_deform_dynamic")
+pub fn export_deform_dynamic(s: Settings, inside: [i32], cells: [Cell], influences: [Influence], cage: [f32], weights: [f32], mut positions: [blender.mod_math.V3]) {
+    deform_dynamic(s, inside, cells, influences, cage, weights, mut positions)
 }
 
 @export("bld_mesh_deform_count_influences")

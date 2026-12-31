@@ -143,94 +143,8 @@ static void update_depsgraph(ModifierData *md, const ModifierUpdateDepsgraphCont
 static_assert(sizeof(MDefInfluence) == sizeof(blender_mesh_deform_Influence));
 static_assert(offsetof(MDefInfluence, weight) == offsetof(blender_mesh_deform_Influence, weight));
 
-static float meshdeform_dynamic_bind(MeshDeformModifierData *mmd, float (*dco)[3], float vec[3])
-{
-  MDefCell *cell;
-  MDefInfluence *inf;
-  float gridvec[3], dvec[3], ivec[3], wx, wy, wz;
-  float weight, cageweight, totweight, *cageco;
-  int i, j, a, x, y, z, size;
-#if BLI_HAVE_SSE2
-  __m128 co = _mm_setzero_ps();
-#else
-  float co[3] = {0.0f, 0.0f, 0.0f};
-#endif
-
-  totweight = 0.0f;
-  size = mmd->dyngridsize;
-
-  for (i = 0; i < 3; i++) {
-    gridvec[i] = (vec[i] - mmd->dyncellmin[i] - mmd->dyncellwidth * 0.5f) / mmd->dyncellwidth;
-    ivec[i] = int(gridvec[i]);
-    dvec[i] = gridvec[i] - ivec[i];
-  }
-
-  for (i = 0; i < 8; i++) {
-    if (i & 1) {
-      x = ivec[0] + 1;
-      wx = dvec[0];
-    }
-    else {
-      x = ivec[0];
-      wx = 1.0f - dvec[0];
-    }
-
-    if (i & 2) {
-      y = ivec[1] + 1;
-      wy = dvec[1];
-    }
-    else {
-      y = ivec[1];
-      wy = 1.0f - dvec[1];
-    }
-
-    if (i & 4) {
-      z = ivec[2] + 1;
-      wz = dvec[2];
-    }
-    else {
-      z = ivec[2];
-      wz = 1.0f - dvec[2];
-    }
-
-    CLAMP(x, 0, size - 1);
-    CLAMP(y, 0, size - 1);
-    CLAMP(z, 0, size - 1);
-
-    a = x + y * size + z * size * size;
-    weight = wx * wy * wz;
-
-    cell = &mmd->dyngrid[a];
-    inf = mmd->dyninfluences + cell->offset;
-    for (j = 0; j < cell->influences_num; j++, inf++) {
-      cageco = dco[inf->vertex];
-      cageweight = weight * inf->weight;
-#if BLI_HAVE_SSE2
-      {
-        __m128 cageweight_r = _mm_set1_ps(cageweight);
-        /* This will load one extra element, this is ok because
-         * we ignore that part of register anyway.
-         */
-        __m128 cageco_r = _mm_loadu_ps(cageco);
-        co = _mm_add_ps(co, _mm_mul_ps(cageco_r, cageweight_r));
-      }
-#else
-      co[0] += cageweight * cageco[0];
-      co[1] += cageweight * cageco[1];
-      co[2] += cageweight * cageco[2];
-#endif
-      totweight += cageweight;
-    }
-  }
-
-#if BLI_HAVE_SSE2
-  copy_v3_v3(vec, reinterpret_cast<float *>(&co));
-#else
-  copy_v3_v3(vec, co);
-#endif
-
-  return totweight;
-}
+static_assert(sizeof(MDefCell) == sizeof(blender_mesh_deform_Cell));
+static_assert(offsetof(MDefCell, influences_num) == offsetof(blender_mesh_deform_Cell, num));
 
 static void meshdeformModifier_do(ModifierData *md,
                                   const ModifierEvalContext *ctx,
@@ -310,9 +224,7 @@ static void meshdeformModifier_do(ModifierData *md,
   }
 
   /* setup deformation data */
-  /* We allocate 1 element extra to make it possible to
-   * load the values to SSE registers, which are float4.
-   */
+  /* One element extra, so that Blood can load four numbers at once. */
   Array<float3> dco_buffer(cage_verts_num + 1);
   zero_v3(dco_buffer[cage_verts_num]);
   MutableSpan<float3> dco = dco_buffer.as_mutable_span().take_front(cage_verts_num);
@@ -325,42 +237,34 @@ static void meshdeformModifier_do(ModifierData *md,
       BLOOD_V3(dco));
 
   MOD_get_vgroup(ob, mesh, mmd->defgrp_name, &dvert, &defgrp_index);
-  const bool invert_vgroup = (mmd->flag & MOD_MDEF_INVERT_VGROUP) != 0;
+
+  blender_mesh_deform_Settings settings = {};
+  settings.to_cage = blood_m4(cagemat);
+  settings.from_cage = blood_m3(icagemat);
+  settings.grid_min = blood_vec(mmd->dyncellmin);
+  settings.cell_width = mmd->dyncellwidth;
+  settings.grid_size = mmd->dyngridsize;
+  settings.defgrp_invert = (mmd->flag & MOD_MDEF_INVERT_VGROUP) != 0;
 
   if (mmd->flag & MOD_MDEF_DYNAMIC_BIND) {
+    const int64_t cells_num = int64_t(mmd->dyngridsize) * mmd->dyngridsize * mmd->dyngridsize;
     threading::parallel_for(IndexRange(verts_num), 256, [&](const IndexRange range) {
-      for (const int64_t i : range) {
-        if (!mmd->dynverts[i]) {
-          continue;
-        }
-        float fac = 1.0f;
-        if (dvert) {
-          fac = BKE_defvert_find_weight(&dvert[i], defgrp_index);
-          if (invert_vgroup) {
-            fac = 1.0f - fac;
-          }
-          if (fac <= 0.0f) {
-            continue;
-          }
-        }
-        /* transform coordinate into cage's local space */
-        float co[3];
-        mul_v3_m4v3(co, cagemat, vertexCos[i]);
-        const float totweight = meshdeform_dynamic_bind(
-            mmd, reinterpret_cast<float (*)[3]>(dco.data()), co);
-        if (totweight > 0.0f) {
-          mul_v3_fl(co, fac / totweight);
-          mul_m3_v3(icagemat, co);
-          add_v3_v3(vertexCos[i], co);
-        }
-      }
+      const Array<float> weights = vgroup_weights(dvert, defgrp_index, range);
+      bld_mesh_deform_deform_dynamic(
+          &settings,
+          mmd->dynverts + range.start(),
+          size_t(range.size()),
+          reinterpret_cast<const blender_mesh_deform_Cell *>(mmd->dyngrid),
+          size_t(cells_num),
+          reinterpret_cast<const blender_mesh_deform_Influence *>(mmd->dyninfluences),
+          size_t(mmd->influences_num),
+          &dco_buffer[0].x,
+          size_t(cage_verts_num) * 3 + 1,
+          BLOOD_SPAN(weights),
+          BLOOD_COORDS(vertexCos + range.start(), range.size()));
     });
     return;
   }
-
-  blender_mesh_deform_Settings settings = {};
-  settings.from_cage = blood_m3(icagemat);
-  settings.defgrp_invert = invert_vgroup;
 
   const Span<MDefInfluence> influences(mmd->bindinfluences,
                                        mmd->bindoffsets ? mmd->bindoffsets[verts_num] : 0);
