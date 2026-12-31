@@ -37,12 +37,14 @@ const ASSIGN_MUL: u8 = '3'
 priv fn class_of(classes: [u8], c: u8) -> u8 { if c < 0x80 { classes[c.to_u64()] } else { CLASS_NONE } }
 
 /// The characters of a block that begin a token, and that end one or its space.
+@derive(Copy)
 priv struct Block {
     starts: u64
     ends: u64
 }
 
 /// What the character before a block was, as the lowest bit.
+@derive(Copy)
 priv struct Previous {
     word: u64
     multi: u64
@@ -339,16 +341,16 @@ priv fn lookup_or_add(text: [u8], start: u64, size: u64, mut items: [u64], mut u
         let at = index.to_u64()
         let item = items[at]
         if item & 0xffffffffffff0000 == head {
-            let same = true
-            for w in 0..words {
+            let same = for w in 0..words {
                 let x = if is_safe { std.bytes.load_u64_le(text, start + w * 8) } else { load_end(text, start + w * 8) }
                 if w + 1 == words {
                     x &= last_mask
                 }
                 if items[at + 1 + w] != x {
-                    same = false
-                    break
+                    break false
                 }
+            } else {
+                true
             }
             if same {
                 return index

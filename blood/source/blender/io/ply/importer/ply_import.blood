@@ -10,6 +10,7 @@ namespace blender.io.ply_header
 
 /// What a line of the header says.
 @repr(C)
+@derive(Copy)
 pub struct Line {
     kind: i32
     /// `PlyFormatType` of a format, or `PlyDataTypes` of a property.

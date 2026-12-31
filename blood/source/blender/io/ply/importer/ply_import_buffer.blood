@@ -14,6 +14,7 @@ pub extern service Input {
 
 /// Where in the buffer the reading is.
 @repr(C)
+@derive(Copy)
 pub struct State {
     ctx: u64
     /// The address of `Input.read`.
@@ -29,6 +30,7 @@ pub struct State {
 
 /// A line in the buffer, without the newline characters.
 @repr(C)
+@derive(Copy)
 pub struct Line {
     start: u64
     end: u64
