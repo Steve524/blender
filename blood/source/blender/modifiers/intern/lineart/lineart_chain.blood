@@ -9,6 +9,10 @@
 // port-uses: source/blender/blenlib/intern/math_geom.cc@18e763eadcaa9fb8e9cdccab7c145f61647707d0
 // port-uses: source/blender/blenlib/intern/math_vector.cc@e9e556092168708ac542509aa097be61785fc2a5
 // port-uses: source/blender/makesdna/DNA_lineart_types.h@1db99a2c6ee8b14292d09998371164fdcf6d2adb
+// port-uses: source/blender/makesdna/DNA_listBase.h@1313d2005f0bf5445ff32b4067e05a33878287a0
+// port-uses: source/blender/modifiers/intern/lineart/lineart_cpu.cc@ba1ee76368c0156947375e651908d3fff8875686
+// port-uses: source/blender/modifiers/intern/lineart/lineart_intern.hh@741e21b08dc62fbcdce36e191b7cc3721149b967
+// port-uses: source/blender/modifiers/intern/lineart/lineart_util.cc@7409e330873738c4d091e88ec65470ee7b6e98ce
 // port-uses: source/blender/modifiers/intern/lineart/MOD_lineart.hh@11ae2aa38a15e50ce2ed2c3817b91fa414928db1
 
 // Connects the visible edges of Line Art to chains, which become strokes.
