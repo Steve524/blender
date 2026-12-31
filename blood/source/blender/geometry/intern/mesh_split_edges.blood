@@ -38,7 +38,7 @@ priv fn bit(bits: [u64], i: i32) -> bool {
 /// The number of set bits before bit `i`. `ranks` has the number of set bits before each integer.
 @inline
 @overflow(wrap)
-priv fn rank(bits: [u64], ranks: [i32], i: i32) -> i32 {
+pub fn rank(bits: [u64], ranks: [i32], i: i32) -> i32 {
     let word = (i >> 6).to_u64()
     let below: u64 = (1 << (i & 63).to_u64()) - 1
     ranks[word] + (bits[word] & below).popcount().to_i32()
