@@ -218,19 +218,35 @@ priv fn collide_tris(a: [blender.vec3.V3; 3], b: [blender.vec3.V3; 3], culling: 
     }
 
     let best = FAR
+    let on_b = blender.geom3.closest_on_tri4(blender.geom3.corners4(a), b)
+    let distances = blender.geom3.distances4(on_b, blender.geom3.corners4(a))
     for i in 0..3 {
-        let co = blender.geom3.closest_on_tri(a[i], b[0], b[1], b[2])
-        closer(mut best, a[i], co, co, a[i])
+        if distances[i] < best.distance {
+            best = Contact { distance: distances[i], a: a[i], b: on_b.lane(i), vec: best.vec }
+        }
     }
+    let on_a = blender.geom3.closest_on_tri4(blender.geom3.corners4(b), a)
+    distances = blender.geom3.distances4(on_a, blender.geom3.corners4(b))
     for i in 0..3 {
-        let co = blender.geom3.closest_on_tri(b[i], a[0], a[1], a[2])
-        closer(mut best, co, b[i], co, b[i])
+        if distances[i] < best.distance {
+            best = Contact { distance: distances[i], a: on_a.lane(i), b: b[i], vec: best.vec }
+        }
     }
     if !hit.found {
+        let edges = blender.geom3.edges4(b)
         for i in 0..3 {
-            for j in 0..3 {
-                let co = blender.geom3.closest_on_segments(a[i], a[next(i)], b[j], b[next(j)])
-                closer(mut best, co.a, co.b, co.a, co.b)
+            if blender.geom3.closest_on_edges(a[i], a[next(i)], edges) is .Some(co) {
+                distances = blender.geom3.distances4(co.a, co.b)
+                for j in 0..3 {
+                    if distances[j] < best.distance {
+                        best = Contact { distance: distances[j], a: co.a.lane(j), b: co.b.lane(j), vec: best.vec }
+                    }
+                }
+            } else {
+                for j in 0..3 {
+                    let co = blender.geom3.closest_on_segments(a[i], a[next(i)], b[j], b[next(j)])
+                    closer(mut best, co.a, co.b, co.a, co.b)
+                }
             }
         }
     }
