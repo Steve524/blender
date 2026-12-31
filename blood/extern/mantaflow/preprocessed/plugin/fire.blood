@@ -1,0 +1,110 @@
+// SPDX-FileCopyrightText: 2011 Tobias Pfaff, Nils Thuerey
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// port-of: extern/mantaflow/preprocessed/plugin/fire.cpp@f907bdf050407864c385a220f819844fb1d635d9
+
+// Burns fuel, for the Mantaflow solver.
+//
+// fire.shim.cc calls each function here for a range of cells, from several threads.
+
+namespace blender.manta_fire
+
+/// How smoke and heat come from fuel.
+@repr(C)
+@derive(Copy)
+pub struct Burn {
+    rate: f32
+    smoke: f32
+    ignition: f32
+    max_heat: f32
+    dt: f32
+    color: blender.manta.Vec3
+}
+
+@inline(always)
+fn mixed(old: f32, color: f32, smoke: f32, factor: f32) -> f32 { (old + color * smoke) * factor }
+
+/// Burns fuel in each cell. Grids that are not used are empty.
+fn burn_cells(
+    r: blender.manta.Range, mut fuel: [f32], mut density: [f32], mut react: [f32], mut red: [f32], mut green: [f32]
+    mut blue: [f32], mut heat: [f32], b: Burn
+) needs { blender.libm.F32 } {
+    let s = r.size
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let at = s.index(i, j, k)
+                let old = fuel[at]
+                let old_smoke = density[at]
+                let left = old - b.rate * b.dt
+                if left < 0.0 {
+                    left = 0.0
+                }
+                fuel[at] = left
+                let flame: f32 = 0.0
+                if old > blender.manta.EPSILON {
+                    let reaction = react[at] * (left / old)
+                    react[at] = reaction
+                    flame = blender.libm.F32.pow(reaction, 0.5)
+                } else {
+                    react[at] = 0.0
+                }
+                let base: f32 = if old < 1.0 { ((1.0 - old.to_f64()) * 0.5).to_f32() } else { 0.0 }
+                let smoke = (base + 0.5) * (old - left) * 0.1 * b.smoke
+                let now = old_smoke + smoke
+                density[at] = now
+                if heat.len() > 0 && flame != 0.0 {
+                    heat[at] = (1.0 - flame) * b.ignition + flame * b.max_heat
+                }
+                if smoke > blender.manta.EPSILON {
+                    let factor = now / (old_smoke + smoke)
+                    if red.len() > 0 {
+                        red[at] = mixed(red[at], b.color.x, smoke, factor)
+                    }
+                    if green.len() > 0 {
+                        green[at] = mixed(green[at], b.color.y, smoke, factor)
+                    }
+                    if blue.len() > 0 {
+                        blue[at] = mixed(blue[at], b.color.z, smoke, factor)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Writes how bright the flame is.
+fn update_cells(r: blender.manta.Range, react: [f32], mut flame: [f32]) needs { blender.libm.F32 } {
+    let s = r.size
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let at = s.index(i, j, k)
+                let x = react[at]
+                flame[at] = if x > 0.0 { blender.libm.F32.pow(x, 0.5) } else { 0.0 }
+            }
+        }
+    }
+}
+
+@export("bld_fire_burn")
+pub fn burn(
+    r: blender.manta.Range, mut fuel: [f32], mut density: [f32], mut react: [f32], mut red: [f32], mut green: [f32]
+    mut blue: [f32], mut heat: [f32], b: Burn
+) {
+    provide { std.Unsafe } {
+        provide { blender.libm.F32 } {
+            burn_cells(r, mut fuel, mut density, mut react, mut red, mut green, mut blue, mut heat, b)
+        }
+    }
+}
+
+@export("bld_fire_update_flame")
+pub fn update_flame(r: blender.manta.Range, react: [f32], mut flame: [f32]) {
+    provide { std.Unsafe } {
+        provide { blender.libm.F32 } {
+            update_cells(r, react, mut flame)
+        }
+    }
+}
