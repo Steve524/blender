@@ -1,0 +1,90 @@
+// SPDX-FileCopyrightText: 2013 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/nodes/composite/nodes/node_composite_plane_track_deform.cc@53facda16acae4e74369b73ff65022efcaae6658
+
+// For motion blur there is a projection for each step, and the result is their average.
+
+namespace blender.nodes.composite.plane_track_deform
+
+/// The part of each pixel that shows the image.
+pub fn mask(
+    steps: [blender.nodes.composite.sample.Homography],
+    size: blender.nodes.composite.Size,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    for row in 0..size.row_count(rows, 1) {
+        let v = ((first_row + row).to_f32() + 0.5) / size.height.to_f32()
+        for x in 0..size.width {
+            let u = (x.to_f32() + 0.5) / size.width.to_f32()
+            let sum: f32 = 0.0
+            for h in steps {
+                let p = h.project(u, v)
+                let at = p.position()
+                if p.z != 0.0 && at.x >= 0.0 && at.y >= 0.0 && at.x <= 1.0 && at.y <= 1.0 {
+                    sum += 1.0
+                }
+            }
+            rows[size.index(x, row)] = sum / steps.len().to_f32()
+        }
+    }
+}
+
+/// Projects the image, and multiplies it with the mask.
+pub fn deform(
+    image: [f32],
+    image_size: blender.nodes.composite.Size,
+    plane_mask: [f32],
+    steps: [blender.nodes.composite.sample.Homography],
+    size: blender.nodes.composite.Size,
+    first_row: i32,
+    mut rows: [f32]
+) needs { blender.libm.F32 } {
+    for row in 0..size.row_count(rows, 4) {
+        let y = first_row + row
+        let v = (y.to_f32() + 0.5) / size.height.to_f32()
+        for x in 0..size.width {
+            let u = (x.to_f32() + 0.5) / size.width.to_f32()
+            let sum = blender.nodes.composite.zero()
+            for h in steps {
+                let p = h.project(u, v)
+                if p.z != 0.0 {
+                    let c = blender.nodes.composite.sample.sample_projected(image, image_size, h, p, size)
+                    sum = blender.nodes.composite.add(sum, c)
+                }
+            }
+            let average = blender.nodes.composite.divide(sum, steps.len().to_f32())
+            let c = blender.nodes.composite.scale(average, plane_mask[size.index(x, y)])
+            blender.nodes.composite.store(mut rows, size.index(x, row), c)
+        }
+    }
+}
+
+@export("bld_node_plane_track_deform_mask")
+pub fn export_mask(
+    steps: [blender.nodes.composite.sample.Homography],
+    size: blender.nodes.composite.Size,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    mask(steps, size, first_row, mut rows)
+}
+
+@export("bld_node_plane_track_deform")
+pub fn export_deform(
+    image: [f32],
+    image_size: blender.nodes.composite.Size,
+    plane_mask: [f32],
+    steps: [blender.nodes.composite.sample.Homography],
+    size: blender.nodes.composite.Size,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    provide { std.Unsafe } {
+        provide { blender.libm.F32 } {
+            deform(image, image_size, plane_mask, steps, size, first_row, mut rows)
+        }
+    }
+}
