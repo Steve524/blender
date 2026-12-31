@@ -1,0 +1,56 @@
+// SPDX-FileCopyrightText: 2006 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/nodes/composite/nodes/node_composite_displace.cc@7699268ea879689981cf4d93378f75255e04489f
+
+namespace blender.nodes.composite.displace
+
+@repr(C)
+@derive(Copy)
+pub struct Displace {
+    pub size: blender.nodes.composite.Size
+    pub image_size: blender.nodes.composite.Size
+    pub pixel_size: [f32; 2]
+    pub mode: blender.nodes.composite.sample.Mode
+}
+
+/// Where the color of a pixel comes from. The pixel can be outside the image.
+@inline(always)
+priv fn Displace.source(o: Displace, offsets: [f32], x: i32, y: i32) -> blender.nodes.composite.sample.Vec2 {
+    let at = o.size.closest(x, y) * 2
+    let width = o.size.width.to_f32()
+    let height = o.size.height.to_f32()
+    blender.nodes.composite.sample.Vec2 {
+        x: (x.to_f32() + 0.5) / width - offsets[at] * o.pixel_size[0] / width,
+        y: (y.to_f32() + 0.5) / height - offsets[at + 1] * o.pixel_size[1] / height
+    }
+}
+
+/// Moves each pixel by the offset that `offsets` has for it, in two channels.
+pub fn displace(image: [f32], offsets: [f32], o: Displace, first_row: i32, mut rows: [f32]) needs { blender.libm.F32 } {
+    for row in 0..o.size.row_count(rows, 4) {
+        let y = first_row + row
+        for x in 0..o.size.width {
+            let at = o.source(offsets, x, y)
+            let c = if o.mode.interpolation == blender.nodes.composite.sample.ANISOTROPIC {
+                // The gradients are the differences in blocks of 2x2 pixels, like on the GPU.
+                let left = x - x % 2
+                let lower = y - y % 2
+                let dx = o.source(offsets, left + 1, y).sub(o.source(offsets, left, y))
+                let dy = o.source(offsets, x, lower + 1).sub(o.source(offsets, x, lower))
+                blender.nodes.composite.sample.anisotropic(image, o.image_size, at, dx, dy, false)
+            } else {
+                blender.nodes.composite.sample.sample(image, o.image_size, at, o.mode)
+            }
+            blender.nodes.composite.store(mut rows, o.size.index(x, row), c)
+        }
+    }
+}
+
+@export("bld_node_displace")
+pub fn export_displace(image: [f32], offsets: [f32], o: Displace, first_row: i32, mut rows: [f32]) {
+    provide { std.Unsafe } {
+        provide { blender.libm.F32 } { displace(image, offsets, o, first_row, mut rows) }
+    }
+}
