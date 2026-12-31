@@ -140,6 +140,107 @@ inline void fill_matrix(Mat3 *a,
   });
 }
 
+/** What #calculate_springs passes on. */
+struct SpringContext {
+  const blender_mass_spring_Settings *settings;
+  float (*atan2_fn)(float, float);
+};
+
+/** `CHUNK` in `SIM_mass_spring.blood`. */
+constexpr int64_t springs_per_chunk = 256;
+
+/* `SpringCallbacks` in `SIM_mass_spring.blood`. The matrices of springs come after those of the
+ * vertices. */
+
+inline void calculate_springs(const uint64_t context_ptr,
+                              blender_implicit_SpringForces *forces,
+                              const size_t springs_num,
+                              Mat3 *dfdx,
+                              const size_t /*dfdx_num*/,
+                              Mat3 *dfdv,
+                              const size_t /*dfdv_num*/,
+                              uint32_t *chunk_sizes,
+                              const size_t chunks_num,
+                              const uint64_t *springs,
+                              const size_t /*springs_num*/,
+                              const Vec3 *x,
+                              const size_t verts_num,
+                              const Vec3 *v,
+                              const size_t /*v_num*/)
+{
+  const SpringContext &context = *reinterpret_cast<const SpringContext *>(uintptr_t(context_ptr));
+  threading::parallel_for(IndexRange(int64_t(chunks_num)), 2, [&](const IndexRange range) {
+    for (const int64_t chunk : range) {
+      const int64_t start = chunk * springs_per_chunk;
+      const size_t n = size_t(std::min(springs_per_chunk, int64_t(springs_num) - start));
+      chunk_sizes[chunk] = bld_mass_spring_calculate_springs(context.settings,
+                                                             uint64_t(context.atan2_fn),
+                                                             forces + start,
+                                                             n,
+                                                             dfdx + verts_num + start,
+                                                             n,
+                                                             dfdv + verts_num + start,
+                                                             n,
+                                                             springs + start,
+                                                             n,
+                                                             x,
+                                                             verts_num,
+                                                             v,
+                                                             verts_num);
+    }
+  });
+}
+
+inline void add_springs(Vec3 *f,
+                        const size_t verts_num,
+                        Mat3 *dfdx,
+                        const size_t matrices_num,
+                        Mat3 *dfdv,
+                        const size_t /*dfdv_num*/,
+                        const uint32_t *starts,
+                        const size_t starts_num,
+                        const uint32_t *parts,
+                        const size_t parts_num,
+                        const blender_implicit_SpringForces *forces,
+                        const size_t springs_num,
+                        const uint32_t *chunk_starts,
+                        const size_t chunks_num)
+{
+  const size_t blocks_num = matrices_num - verts_num;
+  threading::parallel_for(IndexRange(int64_t(verts_num)), 256, [&](const IndexRange range) {
+    const size_t i = size_t(range.start());
+    const size_t n = size_t(range.size());
+    bld_mass_spring_add_springs(i,
+                                f + i,
+                                n,
+                                dfdx + i,
+                                n,
+                                dfdv + i,
+                                n,
+                                starts,
+                                starts_num,
+                                parts,
+                                parts_num,
+                                forces,
+                                springs_num,
+                                chunk_starts,
+                                chunks_num,
+                                dfdx + verts_num,
+                                blocks_num,
+                                dfdv + verts_num,
+                                blocks_num);
+  });
+}
+
+inline blender_mass_spring_SpringFns spring_fns(const SpringContext &context)
+{
+  blender_mass_spring_SpringFns fns = {};
+  fns.calculate = uint64_t(&calculate_springs);
+  fns.add = uint64_t(&add_springs);
+  fns.context = uint64_t(&context);
+  return fns;
+}
+
 }  // namespace solver_parallel
 
 inline blender_implicit_ParallelFns solver_parallel_fns()
