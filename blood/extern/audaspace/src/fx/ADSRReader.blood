@@ -1,0 +1,95 @@
+// SPDX-FileCopyrightText: 2009-2016 Jörg Müller
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// port-of: extern/audaspace/src/fx/ADSRReader.cpp@6499b55468e255c586ab640c556a5c570ef0d2d0
+// port-uses: extern/audaspace/include/fx/ADSRReader.h@a9ec076a1c54d68f6644f6cd288b793f9659d0b4
+
+/// Changes the volume of a sound like that of an instrument: it gets loud (attack), then a bit less (decay),
+/// stays there (sustain), and goes away in the end (release).
+namespace blender.aud_adsr
+
+@repr(C)
+@derive(Copy)
+pub struct Envelope {
+    attack: f32
+    decay: f32
+    sustain: f32
+    release: f32
+    /// The volume now.
+    level: f32
+    state: i32
+}
+
+// `ADSRState`.
+const DONE: i32 = 0
+const ATTACK: i32 = 1
+const DECAY: i32 = 2
+const SUSTAIN: i32 = 3
+const RELEASE: i32 = 4
+
+/// Goes to a state, or to the one after it when it takes no time.
+@export("bld_aud_adsr_start")
+pub fn start(state: i32, mut e: Envelope) {
+    e.state = state
+    if state == ATTACK {
+        e.level = 0.0
+        if e.attack <= 0.0 {
+            start(DECAY, mut e)
+        }
+    } else if state == DECAY {
+        if e.decay <= 0.0 {
+            start(SUSTAIN, mut e)
+            return
+        }
+        if e.level > 1.0 {
+            e.level = 1.0 - (e.level - 1.0) * e.attack / e.decay * (1.0 - e.sustain)
+        }
+        if e.level <= e.sustain {
+            start(SUSTAIN, mut e)
+        }
+    } else if state == SUSTAIN {
+        e.level = e.sustain
+    } else if state == RELEASE && e.release <= 0.0 {
+        start(DONE, mut e)
+    }
+}
+
+/// Changes the volume of samples. Returns the number of frames until the sound is over.
+@export("bld_aud_adsr")
+pub fn apply(channels: u64, rate: f64, mut e: Envelope, mut samples: [f32]) -> u64 {
+    let length = samples.len() / channels
+    let i: u64 = 0
+    while i < length {
+        if e.state == SUSTAIN {
+            // Nothing changes from here on.
+            for k in i * channels..samples.len() {
+                samples[k] = samples[k] * e.level
+            }
+            return length
+        }
+        for c in 0..channels {
+            samples[i * channels + c] = samples[i * channels + c] * e.level
+        }
+        if e.state == ATTACK {
+            e.level = (e.level.to_f64() + (1.0 / e.attack).to_f64() / rate).to_f32()
+            if e.level >= 1.0 {
+                start(DECAY, mut e)
+            }
+        } else if e.state == DECAY {
+            e.level = (e.level.to_f64() - ((1.0 - e.sustain) / e.decay).to_f64() / rate).to_f32()
+            if e.level <= e.sustain {
+                start(SUSTAIN, mut e)
+            }
+        } else if e.state == RELEASE {
+            e.level = (e.level.to_f64() - (e.sustain / e.release).to_f64() / rate).to_f32()
+            if e.level <= 0.0 {
+                start(DONE, mut e)
+            }
+        } else {
+            return i
+        }
+        i += 1
+    }
+    length
+}
