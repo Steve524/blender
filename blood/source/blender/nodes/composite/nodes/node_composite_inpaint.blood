@@ -1,0 +1,128 @@
+// SPDX-FileCopyrightText: 2006 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/nodes/composite/nodes/node_composite_inpaint.cc@d121b31637fff691adabe5cab2962f7c22c381f8
+// port-uses: source/blender/compositor/algorithms/COM_algorithm_jump_flooding.hh@64060e6201141359da3a1547f644ffbd5be5d9b2
+
+namespace blender.nodes.composite.inpaint
+
+/// Pixels with less alpha than this get painted.
+const OPAQUE: f32 = 1.0 - 1e-3
+
+/// Marks the opaque pixels next to transparent ones, for `jump_flooding`. The values are pairs: the
+/// position of the pixel, or -1 for the others.
+pub fn find_boundary(input: [f32], size: blender.nodes.composite.Size, first_row: i32, mut rows: [i32]) {
+    let width = size.width.to_u64()
+    for i in 0..rows.len() / 2 {
+        let x = (i % width).to_i32()
+        let y = first_row + (i / width).to_i32()
+        let is_boundary = false
+        if input[size.index(x, y) * 4 + 3] >= OPAQUE {
+            for j in -1i32..2 {
+                for k in -1i32..2 {
+                    if (j != 0 || k != 0) && input[size.closest(x + k, y + j) * 4 + 3] < OPAQUE {
+                        is_boundary = true
+                    }
+                }
+            }
+        }
+        rows[i * 2] = if is_boundary { x } else { -1 }
+        rows[i * 2 + 1] = if is_boundary { y } else { -1 }
+    }
+}
+
+/// Fills transparent pixels with the color of the closest boundary pixel. Also gives the distance to it,
+/// and how much to blur there.
+pub fn fill(
+    input: [f32],
+    size: blender.nodes.composite.Size,
+    boundary: [i32],
+    max_distance: i32,
+    first_row: i32,
+    mut colors: [f32],
+    mut distances: [f32],
+    mut radii: [f32]
+) {
+    let most = max_distance.to_f32()
+    for row in 0..size.row_count(distances, 1) {
+        let y = first_row + row
+        for x in 0..size.width {
+            let at = size.index(x, y)
+            let out = size.index(x, row)
+            let c = blender.nodes.composite.color_at(input, at)
+            let alpha = blender.nodes.composite.alpha_of(c)
+            if alpha >= OPAQUE {
+                blender.nodes.composite.store(mut colors, out, c)
+                distances[out] = 0.0
+                radii[out] = 0.0
+                continue
+            }
+            let bx = boundary[at * 2]
+            let by = boundary[at * 2 + 1]
+            let dx = x.to_f32() - bx.to_f32()
+            let dy = y.to_f32() - by.to_f32()
+            let distance = (dx * dx + dy * dy).sqrt()
+            distances[out] = distance
+            // Far pixels aren't painted, so they don't need the blur.
+            radii[out] = if distance > most * 2.0 {
+                0.0
+            } else {
+                (blender.nodes.composite.min(most, distance).to_f64() / 1.4142135623730951).to_f32()
+            }
+            let closest = blender.nodes.composite.color_at(input, size.closest(bx, by))
+            blender.nodes.composite.store(mut colors, out, blender.nodes.composite.mix(closest, c, alpha))
+        }
+    }
+}
+
+/// Puts the blurred colors behind the transparent pixels, up to the distance.
+pub fn combine(input: [f32], painted: [f32], distances: [f32], max_distance: i32, mut output: [f32]) {
+    let most = max_distance.to_f32()
+    for i in 0..distances.len() {
+        let c = blender.nodes.composite.color_at(input, i)
+        let alpha = blender.nodes.composite.alpha_of(c)
+        let result = if alpha >= OPAQUE || distances[i] > most {
+            c
+        } else {
+            let mixed = blender.nodes.composite.mix(blender.nodes.composite.color_at(painted, i), c, alpha)
+            blender.nodes.composite.with_alpha(mixed, 1.0)
+        }
+        blender.nodes.composite.store(mut output, i, result)
+    }
+}
+
+@export("bld_node_inpaint_find_boundary")
+pub fn export_find_boundary(
+    input: [f32],
+    size: blender.nodes.composite.Size,
+    first_row: i32,
+    mut rows: [i32]
+) {
+    find_boundary(input, size, first_row, mut rows)
+}
+
+@export("bld_node_inpaint_fill")
+pub fn export_fill(
+    input: [f32],
+    size: blender.nodes.composite.Size,
+    boundary: [i32],
+    max_distance: i32,
+    first_row: i32,
+    mut colors: [f32],
+    mut distances: [f32],
+    mut radii: [f32]
+) {
+    fill(input, size, boundary, max_distance, first_row, mut colors, mut distances, mut radii)
+}
+
+@export("bld_node_inpaint_combine")
+pub fn export_combine(
+    input: [f32],
+    painted: [f32],
+    distances: [f32],
+    max_distance: i32,
+    mut output: [f32]
+) {
+    combine(input, painted, distances, max_distance, mut output)
+}
