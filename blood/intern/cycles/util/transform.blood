@@ -1,0 +1,59 @@
+// SPDX-FileCopyrightText: 2011-2022 Blender Foundation
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// port-of: intern/cycles/util/transform.h@881c2c3837ae4ef3b6182b82a8b61bed4d4728e6
+
+/// Cycles' affine transforms.
+namespace cycles.transform
+
+/// `packed_float3` in C++.
+@repr(C)
+@derive(Copy)
+pub struct P3 {
+    x: f32
+    y: f32
+    z: f32
+}
+
+@inline(always)
+pub fn P3.load(p: P3) -> simd<f32, 4> { std.simd.f32x4.from_array([p.x, p.y, p.z, 0.0]) }
+
+/// Three rows.
+@repr(C)
+@derive(Copy)
+pub struct Transform {
+    x: cycles.boundbox.V4
+    y: cycles.boundbox.V4
+    z: cycles.boundbox.V4
+}
+
+/// The columns of a transform, for many points.
+@derive(Copy)
+pub struct Columns {
+    x: simd<f32, 4>
+    y: simd<f32, 4>
+    z: simd<f32, 4>
+    w: simd<f32, 4>
+}
+
+@inline(always)
+pub fn Transform.columns(t: Transform) -> Columns {
+    Columns {
+        x: std.simd.f32x4.from_array([t.x.x, t.y.x, t.z.x, 0.0])
+        y: std.simd.f32x4.from_array([t.x.y, t.y.y, t.z.y, 0.0])
+        z: std.simd.f32x4.from_array([t.x.z, t.y.z, t.z.z, 0.0])
+        w: std.simd.f32x4.from_array([t.x.w, t.y.w, t.z.w, 1.0])
+    }
+}
+
+/// `transform_point`.
+@inline(always)
+pub fn Columns.point(t: Columns, p: simd<f32, 4>) -> simd<f32, 4> {
+    let x = std.simd.f32x4.splat(std.simd.f32x4.lane(p, 0))
+    let y = std.simd.f32x4.splat(std.simd.f32x4.lane(p, 1))
+    let z = std.simd.f32x4.splat(std.simd.f32x4.lane(p, 2))
+    let r = std.simd.f32x4.add(std.simd.f32x4.mul(z, t.z), t.w)
+    r = std.simd.f32x4.add(std.simd.f32x4.mul(y, t.y), r)
+    std.simd.f32x4.add(std.simd.f32x4.mul(x, t.x), r)
+}
