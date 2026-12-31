@@ -205,6 +205,7 @@ priv fn beautify(edges_num: u64, flag: i32, method: i32, callbacks: Callbacks) n
 // C++ interface.
 
 /// `edges_num` is how many edges can rotate. The callbacks get their index.
+/// `method` is 0 to compare areas, or 1 to compare angles.
 @export("bld_bmesh_beautify_fill")
 pub fn c_fill(edges_num: i32, flag: i32, method: i32, callbacks: Callbacks) {
     if edges_num > 0 {
@@ -213,13 +214,5 @@ pub fn c_fill(edges_num: i32, flag: i32, method: i32, callbacks: Callbacks) {
                 beautify(edges_num.to_u64(), flag, method, callbacks)
             }
         }
-    }
-}
-
-/// `method` is 0 to compare areas, or 1 to compare angles.
-@export("bld_bmesh_beautify_cost")
-pub fn c_cost(quad: Quad, flag: i32, method: i32) -> f32 {
-    provide { blender.libm.F32 } {
-        cost(quad, flag, method)
     }
 }

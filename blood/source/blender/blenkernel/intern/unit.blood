@@ -1445,25 +1445,6 @@ pub fn write(
     }
 }
 
-/// Applies the scale of the scene. Focal lengths and wavelengths don't depend on it.
-@export("bld_unit_scale")
-pub fn scale(system: i32, scale_length: f32, type: i32, value: f64) -> f64 {
-    if system == 0 {
-        return value
-    }
-    let s = scale_length.to_f64()
-    provide { std.Unsafe } {
-        provide { blender.libm.F64 } {
-            return match type {
-                LENGTH | VELOCITY | ACCELERATION => value * s
-                AREA | POWER => value * blender.libm.F64.pow(s, 2.0)
-                VOLUME | MASS => value * blender.libm.F64.pow(s, 3.0)
-                _ => value
-            }
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Units in expressions.
 

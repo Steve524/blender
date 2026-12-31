@@ -196,7 +196,27 @@ size_t BKE_unit_value_as_string_scaled(MutableCStr str,
 
 double BKE_unit_value_scale(const UnitSettings &settings, const int unit_type, double value)
 {
-  return bld_unit_scale(settings.system, settings.scale_length, unit_type, value);
+  /* As in the upstream file, a call to Blood would take longer than this. */
+  if (settings.system == USER_UNIT_NONE) {
+    /* Never apply scale_length when not using a unit setting! */
+    return value;
+  }
+
+  switch (unit_type) {
+    case B_UNIT_LENGTH:
+    case B_UNIT_VELOCITY:
+    case B_UNIT_ACCELERATION:
+      return value * double(settings.scale_length);
+    case B_UNIT_AREA:
+    case B_UNIT_POWER:
+      return value * pow(settings.scale_length, 2);
+    case B_UNIT_VOLUME:
+    case B_UNIT_MASS:
+      return value * pow(settings.scale_length, 3);
+    default:
+      /* Camera focal lengths and wavelengths don't depend on the scale of the scene. */
+      return value;
+  }
 }
 
 /** \} */
