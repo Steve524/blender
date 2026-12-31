@@ -198,6 +198,25 @@ pub struct Block {
     pub column: u32
 }
 
+/// A block that adds to a vertex, and the vertex it is multiplied with.
+@repr(C)
+@derive(Copy)
+pub struct Entry {
+    block: u32
+    vert: u32
+}
+
+/// Where the blocks are for each vertex, so that threads can each multiply their own vertices.
+priv struct Layout {
+    /// The blocks this was made for. They are mostly the same in every step.
+    blocks: Vec<Block>
+    /// Two items per vertex: the start of the entries below the diagonal, and of those above it.
+    /// The last item is the end.
+    starts: Vec<u32>
+    /// In the order of the blocks for each vertex, because the order changes how sums are rounded.
+    entries: Vec<Entry>
+}
+
 pub struct Solver {
     /// Local coordinate transform.
     pub tfm: Vec<Mat3>
@@ -230,7 +249,9 @@ pub struct Solver {
     r: Vec<Vec3>
     c: Vec<Vec3>
     q: Vec<Vec3>
-    tmp: Vec<Vec3>
+    dots: Vec<f32>
+    lower: Vec<Vec3>
+    layout: Layout
 }
 
 @repr(C)
@@ -242,20 +263,35 @@ pub struct SolverResult {
 }
 
 pub extern service SolverCallbacks {
-    /// Calls `bld_implicit_mul_lower` and `bld_implicit_mul_upper` at the same time.
-    @indirect fn mul_parallel(
+    // These call the functions named after them for parts of the vertices, on several threads.
+    @indirect fn multiply(
         fp: u64,
-        mut lower: [Vec3],
-        mut upper: [Vec3],
+        mut out: [Vec3],
+        mut dots: [f32],
+        starts: [u32],
+        entries: [Entry],
         matrix: [Mat3],
-        blocks: [Block],
-        v: [Vec3]
+        v: [Vec3],
+        filter: [Mat3]
     );
+    @indirect fn advance(fp: u64, mut dv: [Vec3], mut r: [Vec3], mut dots: [f32], c: [Vec3], q: [Vec3], alpha: f32);
+    @indirect fn next_direction(fp: u64, mut c: [Vec3], r: [Vec3], filter: [Mat3], beta: f32);
+    @indirect fn fill_matrix(fp: u64, mut a: [Mat3], dfdx: [Mat3], dfdv: [Mat3], mass: [f32], dt: f32);
     /// `atan2f` of the C library. Blood's own rounds differently now and then, which would change simulations.
     @indirect fn atan2(fp: u64, y: f32, x: f32) -> f32;
 }
 
-/// Use two threads for matrices with more vertices than this.
+/// Addresses for `SolverCallbacks`.
+@repr(C)
+@derive(Copy)
+pub struct ParallelFns {
+    pub multiply: u64
+    pub advance: u64
+    pub next_direction: u64
+    pub fill_matrix: u64
+}
+
+/// Use threads for more vertices than this.
 const PARALLEL_LIMIT: u64 = 1024
 
 pub fn Solver.create(verts: u64, springs: u64) -> Solver {
@@ -280,7 +316,9 @@ pub fn Solver.create(verts: u64, springs: u64) -> Solver {
         r: Vec.filled(verts, ZERO3),
         c: Vec.filled(verts, ZERO3),
         q: Vec.filled(verts, ZERO3),
-        tmp: Vec.filled(verts, ZERO3),
+        dots: Vec.filled(verts, 0.0),
+        lower: Vec.filled(verts, ZERO3),
+        layout: Layout { blocks: [], starts: [], entries: [] },
     }
 }
 
@@ -308,42 +346,84 @@ priv fn Solver.to_root_m(d: Solver, i: u64, m: Mat3) -> Mat3 {
 // -----------------------------------------------------------------------------
 // Conjugate gradient.
 
-/// The part of a matrix product below the diagonal, by using its blocks transposed.
-priv fn mul_lower(mut out: [Vec3], matrix: [Mat3], blocks: [Block], v: [Vec3]) {
-    let num = out.len()
-    for i in 0..num {
-        out[i] = ZERO3
+priv fn Layout.matches(l: Layout, blocks: [Block]) -> bool {
+    if l.blocks.len() != blocks.len() || l.starts.len() == 0 {
+        return false
     }
-    let springs = matrix[num..num + blocks.len()]
     for i in 0..blocks.len() {
-        let b = blocks[i]
-        let to = b.column.to_u64()
-        out[to] = add(out[to], m_columns(springs[i], v[b.row.to_u64()]))
+        if l.blocks[i].row != blocks[i].row || l.blocks[i].column != blocks[i].column {
+            return false
+        }
+    }
+    true
+}
+
+priv fn Layout.new(blocks: [Block], verts: u64) -> Layout {
+    // Count the entries, then use the counts to find where each one goes.
+    let starts: Vec<u32> = Vec.filled(verts * 2 + 1, 0)
+    for b in blocks {
+        starts[b.column.to_u64() * 2 + 1] += 1
+        starts[b.row.to_u64() * 2 + 2] += 1
+    }
+    for i in 0..verts * 2 {
+        starts[i + 1] += starts[i]
+    }
+    let next = starts.clone()
+    let entries: Vec<Entry> = Vec.filled(blocks.len() * 2, Entry { block: 0, vert: 0 })
+    for i in 0..blocks.len() {
+        let row = blocks[i].row
+        let column = blocks[i].column
+        // The block is used transposed below the diagonal.
+        let below = column.to_u64() * 2
+        entries[next[below].to_u64()] = Entry { block: i.to_u32(), vert: row }
+        next[below] += 1
+        let above = row.to_u64() * 2 + 1
+        entries[next[above].to_u64()] = Entry { block: i.to_u32(), vert: column }
+        next[above] += 1
+    }
+    Layout { blocks: blocks.to_vec(), starts, entries }
+}
+
+/// `out = matrix * v`, for the vertices from `first`. If there is a filter, it is applied to the result, and
+/// `dots` gets the dot products with `v`.
+priv fn multiply(
+    first: u64,
+    mut out: [Vec3],
+    mut dots: [f32],
+    starts: [u32],
+    entries: [Entry],
+    matrix: [Mat3],
+    v: [Vec3],
+    filter: [Mat3]
+) {
+    let springs = matrix[v.len()..matrix.len()]
+    for i in 0..out.len() {
+        let vert = first + i
+        let above = starts[vert * 2 + 1].to_u64()
+        let lower = ZERO3
+        for e in entries[starts[vert * 2].to_u64()..above] {
+            lower = add(lower, m_columns(springs[e.block.to_u64()], v[e.vert.to_u64()]))
+        }
+        let upper = add(ZERO3, m_rows(matrix[vert], v[vert]))
+        for e in entries[above..starts[vert * 2 + 2].to_u64()] {
+            upper = add(upper, m_rows(springs[e.block.to_u64()], v[e.vert.to_u64()]))
+        }
+        let sum = add(lower, upper)
+        if filter.len() != 0 {
+            sum = m_columns(filter[vert], sum)
+            dots[i] = dot(v[vert], sum)
+        }
+        out[i] = sum
     }
 }
 
-/// The part of a matrix product on and above the diagonal.
-priv fn mul_upper(mut out: [Vec3], matrix: [Mat3], blocks: [Block], v: [Vec3]) {
+/// The same for all vertices on one thread, which only has to read the matrix once.
+/// Returns the sum of the dot products.
+priv fn multiply_all(mut out: [Vec3], mut lower: [Vec3], matrix: [Mat3], blocks: [Block], v: [Vec3], filter: [Mat3]) -> f32 {
     let num = out.len()
-    let diagonal = matrix[0..num]
-    for i in 0..num {
-        out[i] = add(ZERO3, m_rows(diagonal[i], v[i]))
-    }
-    let springs = matrix[num..num + blocks.len()]
-    for i in 0..blocks.len() {
-        let b = blocks[i]
-        let to = b.row.to_u64()
-        out[to] = add(out[to], m_rows(springs[i], v[b.column.to_u64()]))
-    }
-}
-
-/// Both parts, reading the matrix once.
-priv fn mul_both(mut lower: [Vec3], mut upper: [Vec3], matrix: [Mat3], blocks: [Block], v: [Vec3]) {
-    let num = lower.len()
-    let diagonal = matrix[0..num]
     for i in 0..num {
         lower[i] = ZERO3
-        upper[i] = add(ZERO3, m_rows(diagonal[i], v[i]))
+        out[i] = add(ZERO3, m_rows(matrix[i], v[i]))
     }
     let springs = matrix[num..num + blocks.len()]
     for i in 0..blocks.len() {
@@ -352,35 +432,69 @@ priv fn mul_both(mut lower: [Vec3], mut upper: [Vec3], matrix: [Mat3], blocks: [
         let c = b.column.to_u64()
         let m = springs[i]
         lower[c] = add(lower[c], m_columns(m, v[r]))
-        upper[r] = add(upper[r], m_rows(m, v[c]))
+        out[r] = add(out[r], m_rows(m, v[c]))
     }
-}
-
-/// `out = matrix * v`
-priv fn mul_matrix(parallel_fn: u64, mut out: [Vec3], mut tmp: [Vec3], matrix: [Mat3], blocks: [Block], v: [Vec3]) needs { SolverCallbacks } {
-    if out.len() > PARALLEL_LIMIT {
-        SolverCallbacks.mul_parallel(parallel_fn, mut out, mut tmp, matrix, blocks, v)
-    } else {
-        mul_both(mut out, mut tmp, matrix, blocks, v)
-    }
-    for i in 0..out.len() {
-        out[i] = add(out[i], tmp[i])
-    }
-}
-
-priv fn dot_all(a: [Vec3], b: [Vec3]) -> f32 {
     let sum: f32 = 0.0
+    if filter.len() == 0 {
+        for i in 0..num {
+            out[i] = add(lower[i], out[i])
+        }
+    } else {
+        for i in 0..num {
+            let q = m_columns(filter[i], add(lower[i], out[i]))
+            out[i] = q
+            sum += dot(v[i], q)
+        }
+    }
+    sum
+}
+
+/// Moves the solution along `c`. `dots` gets the squares of the new `r`.
+priv fn advance(mut dv: [Vec3], mut r: [Vec3], mut dots: [f32], c: [Vec3], q: [Vec3], alpha: f32) {
+    for i in 0..dv.len() {
+        dv[i] = madd(dv[i], c[i], alpha)
+        let new = madd(r[i], q[i], -alpha)
+        r[i] = new
+        dots[i] = dot(new, new)
+    }
+}
+
+priv fn next_direction(mut c: [Vec3], r: [Vec3], filter: [Mat3], beta: f32) {
+    for i in 0..c.len() {
+        c[i] = m_columns(filter[i], madd(r[i], c[i], beta))
+    }
+}
+
+/// `a = mass - dfdv * dt - dfdx * dt * dt`. `mass` only has the items on the diagonal.
+priv fn fill_matrix(mut a: [Mat3], dfdx: [Mat3], dfdv: [Mat3], mass: [f32], dt: f32) {
+    let dt2 = dt * dt
     for i in 0..a.len() {
-        sum += dot(a[i], b[i])
+        let p = dfdv[i]
+        let q = dfdx[i]
+        let m = Mat3 {
+            a: add(mul(p.a, dt), mul(q.a, dt2)),
+            b: add(mul(p.b, dt), mul(q.b, dt2)),
+            c: add(mul(p.c, dt), mul(q.c, dt2)),
+        }
+        a[i] = m_sub(if i < mass.len() { m_mul(IDENTITY, mass[i]) } else { ZERO33 }, m)
+    }
+}
+
+/// In order, because threads would round differently.
+priv fn sum(values: [f32]) -> f32 {
+    let sum: f32 = 0.0
+    for v in values {
+        sum += v
     }
     sum
 }
 
 /// Solves `d.a * d.dv = d.b`.
-priv fn solve_filtered(parallel_fn: u64, mut d: Solver) -> SolverResult needs { SolverCallbacks } {
+priv fn solve_filtered(fns: ParallelFns, mut d: Solver) -> SolverResult needs { SolverCallbacks } {
     let limit: i32 = 100
     let epsilon: f32 = 0.01
     let num = d.x.len()
+    let parallel = num > PARALLEL_LIMIT
 
     // `d0 = filter(B)^T * P * filter(B)`
     let bnorm2: f32 = 0.0
@@ -392,7 +506,11 @@ priv fn solve_filtered(parallel_fn: u64, mut d: Solver) -> SolverResult needs { 
     let delta_target = epsilon * epsilon * bnorm2
 
     // `r = filter(B - A * dV)`, `c = filter(P^-1 * r)` and `delta = r^T * c`
-    mul_matrix(parallel_fn, mut slice(mut d.q), mut slice(mut d.tmp), d.a, d.blocks, d.dv)
+    if parallel {
+        SolverCallbacks.multiply(fns.multiply, mut slice(mut d.q), mut d.dots.items.view_of_mut(), d.layout.starts, d.layout.entries, d.a, d.dv, [])
+    } else {
+        let _ = multiply_all(mut slice(mut d.q), mut slice(mut d.lower), d.a, d.blocks, d.dv, [])
+    }
     let delta_new: f32 = 0.0
     for i in 0..num {
         let r = m_columns(d.s[i], sub(d.b[i], d.q[i]))
@@ -404,27 +522,34 @@ priv fn solve_filtered(parallel_fn: u64, mut d: Solver) -> SolverResult needs { 
 
     let iterations: i32 = 0
     while delta_new > delta_target && iterations < limit {
-        mul_matrix(parallel_fn, mut slice(mut d.q), mut slice(mut d.tmp), d.a, d.blocks, d.c)
         let cq: f32 = 0.0
-        for i in 0..num {
-            let q = m_columns(d.s[i], d.q[i])
-            d.q[i] = q
-            cq += dot(d.c[i], q)
+        if parallel {
+            SolverCallbacks.multiply(fns.multiply, mut slice(mut d.q), mut d.dots.items.view_of_mut(), d.layout.starts, d.layout.entries, d.a, d.c, d.s)
+            cq = sum(d.dots)
+        } else {
+            cq = multiply_all(mut slice(mut d.q), mut slice(mut d.lower), d.a, d.blocks, d.c, d.s)
         }
         let alpha = delta_new / cq
 
         let delta_old = delta_new
-        delta_new = 0.0
-        for i in 0..num {
-            d.dv[i] = madd(d.dv[i], d.c[i], alpha)
-            let r = madd(d.r[i], d.q[i], -alpha)
-            d.r[i] = r
-            delta_new += dot(r, r)
+        if parallel {
+            SolverCallbacks.advance(fns.advance, mut slice(mut d.dv), mut slice(mut d.r), mut d.dots.items.view_of_mut(), d.c, d.q, alpha)
+            delta_new = sum(d.dots)
+        } else {
+            delta_new = 0.0
+            for i in 0..num {
+                d.dv[i] = madd(d.dv[i], d.c[i], alpha)
+                let r = madd(d.r[i], d.q[i], -alpha)
+                d.r[i] = r
+                delta_new += dot(r, r)
+            }
         }
 
         let beta = delta_new / delta_old
-        for i in 0..num {
-            d.c[i] = m_columns(d.s[i], madd(d.r[i], d.c[i], beta))
+        if parallel {
+            SolverCallbacks.next_direction(fns.next_direction, mut slice(mut d.c), d.r, d.s, beta)
+        } else {
+            next_direction(mut slice(mut d.c), d.r, d.s, beta)
         }
         iterations += 1
     }
@@ -442,26 +567,25 @@ priv fn slice(mut v: Vec<Vec3>) -> [Vec3] {
     v.items.view_of_mut()
 }
 
-pub fn Solver.solve_velocities(mut d: Solver, parallel_fn: u64, dt: f32) -> SolverResult needs { SolverCallbacks } {
+pub fn Solver.solve_velocities(mut d: Solver, fns: ParallelFns, dt: f32) -> SolverResult needs { SolverCallbacks } {
     let num = d.x.len()
     let dt2 = dt * dt
-    for i in 0..d.a.len() {
-        let p = d.dfdv[i]
-        let q = d.dfdx[i]
-        let m = Mat3 {
-            a: add(mul(p.a, dt), mul(q.a, dt2)),
-            b: add(mul(p.b, dt), mul(q.b, dt2)),
-            c: add(mul(p.c, dt), mul(q.c, dt2)),
+    if num > PARALLEL_LIMIT {
+        if !d.layout.matches(d.blocks) {
+            d.layout = Layout.new(d.blocks, num)
         }
-        d.a[i] = if i < num { m_sub(m_mul(IDENTITY, d.mass[i]), m) } else { m_sub(ZERO33, m) }
+        SolverCallbacks.fill_matrix(fns.fill_matrix, mut d.a.items.view_of_mut(), d.dfdx, d.dfdv, d.mass, dt)
+        SolverCallbacks.multiply(fns.multiply, mut slice(mut d.q), mut d.dots.items.view_of_mut(), d.layout.starts, d.layout.entries, d.dfdx, d.v, [])
+    } else {
+        fill_matrix(mut d.a.items.view_of_mut(), d.dfdx, d.dfdv, d.mass, dt)
+        let _ = multiply_all(mut slice(mut d.q), mut slice(mut d.lower), d.dfdx, d.blocks, d.v, [])
     }
-    mul_matrix(parallel_fn, mut slice(mut d.q), mut slice(mut d.tmp), d.dfdx, d.blocks, d.v)
     for i in 0..num {
         d.b[i] = add(mul(d.f[i], dt), mul(d.q[i], dt2))
     }
 
     // Conjugate gradient algorithm to solve Ax=b.
-    let result = solve_filtered(parallel_fn, mut d)
+    let result = solve_filtered(fns, mut d)
 
     // Advance velocities.
     for i in 0..num {
@@ -1041,23 +1165,44 @@ pub fn c_free(data: u64) {
     std.hot.box_drop<Solver>(data)
 }
 
-@export("bld_implicit_mul_lower")
-pub fn c_mul_lower(mut out: [Vec3], matrix: [Mat3], blocks: [Block], v: [Vec3]) {
-    mul_lower(mut out, matrix, blocks, v)
+// The parts of `SolverCallbacks`. `first` is the index of the first vertex in the parameters that change.
+
+@export("bld_implicit_multiply")
+pub fn c_multiply(
+    first: u64,
+    mut out: [Vec3],
+    mut dots: [f32],
+    starts: [u32],
+    entries: [Entry],
+    matrix: [Mat3],
+    v: [Vec3],
+    filter: [Mat3]
+) {
+    multiply(first, mut out, mut dots, starts, entries, matrix, v, filter)
 }
 
-@export("bld_implicit_mul_upper")
-pub fn c_mul_upper(mut out: [Vec3], matrix: [Mat3], blocks: [Block], v: [Vec3]) {
-    mul_upper(mut out, matrix, blocks, v)
+@export("bld_implicit_advance")
+pub fn c_advance(mut dv: [Vec3], mut r: [Vec3], mut dots: [f32], c: [Vec3], q: [Vec3], alpha: f32) {
+    advance(mut dv, mut r, mut dots, c, q, alpha)
+}
+
+@export("bld_implicit_next_direction")
+pub fn c_next_direction(mut c: [Vec3], r: [Vec3], filter: [Mat3], beta: f32) {
+    next_direction(mut c, r, filter, beta)
+}
+
+@export("bld_implicit_fill_matrix")
+pub fn c_fill_matrix(mut a: [Mat3], dfdx: [Mat3], dfdv: [Mat3], mass: [f32], dt: f32) {
+    fill_matrix(mut a, dfdx, dfdv, mass, dt)
 }
 
 @export("bld_implicit_solve_velocities")
-pub fn c_solve_velocities(data: u64, parallel_fn: u64, dt: f32) -> SolverResult {
+pub fn c_solve_velocities(data: u64, fns: ParallelFns, dt: f32) -> SolverResult {
     let d = std.hot.box_take<Solver>(data)
     let result = SolverResult { status: 0, iterations: 0, error: 0.0 }
     provide { std.Unsafe } {
         provide { SolverCallbacks } {
-            result = d.solve_velocities(parallel_fn, dt)
+            result = d.solve_velocities(fns, dt)
         }
     }
     std.hot.box_put(data, move d)

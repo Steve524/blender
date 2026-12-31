@@ -6,6 +6,7 @@
 
 /* Shared by the C++ sides of the Blood files in this folder. */
 
+#include <algorithm>
 #include <cstdint>
 
 #include "BLI_task.hh"
@@ -38,25 +39,116 @@ inline const Mat3 *mat3_ptr(const float (*m)[3])
   return reinterpret_cast<const Mat3 *>(m);
 }
 
-/** `SolverCallbacks.mul_parallel` in `implicit_blender.blood`. */
-inline void solver_mul_parallel(Vec3 *lower,
-                                const size_t lower_num,
-                                Vec3 *upper,
-                                const size_t upper_num,
-                                const Mat3 *matrix,
-                                const size_t matrix_num,
-                                const blender_implicit_Block *blocks,
-                                const size_t blocks_num,
-                                const Vec3 *v,
-                                const size_t v_num)
+/** `SolverCallbacks` in `implicit_blender.blood`, which split the vertices over threads. */
+namespace solver_parallel {
+
+using Entry = blender_implicit_Entry;
+constexpr int64_t grain_size = 512;
+
+inline void multiply(Vec3 *out,
+                     const size_t num,
+                     float *dots,
+                     const size_t /*dots_num*/,
+                     const uint32_t *starts,
+                     const size_t starts_num,
+                     const Entry *entries,
+                     const size_t entries_num,
+                     const Mat3 *matrix,
+                     const size_t matrix_num,
+                     const Vec3 *v,
+                     const size_t v_num,
+                     const Mat3 *filter,
+                     const size_t filter_num)
 {
-  threading::parallel_invoke(
-      [&]() {
-        bld_implicit_mul_lower(lower, lower_num, matrix, matrix_num, blocks, blocks_num, v, v_num);
-      },
-      [&]() {
-        bld_implicit_mul_upper(upper, upper_num, matrix, matrix_num, blocks, blocks_num, v, v_num);
-      });
+  threading::parallel_for(IndexRange(num), grain_size, [&](const IndexRange range) {
+    bld_implicit_multiply(range.start(),
+                          out + range.start(),
+                          range.size(),
+                          dots + range.start(),
+                          range.size(),
+                          starts,
+                          starts_num,
+                          entries,
+                          entries_num,
+                          matrix,
+                          matrix_num,
+                          v,
+                          v_num,
+                          filter,
+                          filter_num);
+  });
+}
+
+inline void advance(Vec3 *dv,
+                    const size_t num,
+                    Vec3 *r,
+                    const size_t /*r_num*/,
+                    float *dots,
+                    const size_t /*dots_num*/,
+                    const Vec3 *c,
+                    const size_t /*c_num*/,
+                    const Vec3 *q,
+                    const size_t /*q_num*/,
+                    const float alpha)
+{
+  threading::parallel_for(IndexRange(num), grain_size, [&](const IndexRange range) {
+    const int64_t i = range.start();
+    const size_t n = range.size();
+    bld_implicit_advance(dv + i, n, r + i, n, dots + i, n, c + i, n, q + i, n, alpha);
+  });
+}
+
+inline void next_direction(Vec3 *c,
+                           const size_t num,
+                           const Vec3 *r,
+                           const size_t /*r_num*/,
+                           const Mat3 *filter,
+                           const size_t /*filter_num*/,
+                           const float beta)
+{
+  threading::parallel_for(IndexRange(num), grain_size, [&](const IndexRange range) {
+    const int64_t i = range.start();
+    const size_t n = range.size();
+    bld_implicit_next_direction(c + i, n, r + i, n, filter + i, n, beta);
+  });
+}
+
+inline void fill_matrix(Mat3 *a,
+                        const size_t num,
+                        const Mat3 *dfdx,
+                        const size_t /*dfdx_num*/,
+                        const Mat3 *dfdv,
+                        const size_t /*dfdv_num*/,
+                        const float *mass,
+                        const size_t mass_num,
+                        const float dt)
+{
+  threading::parallel_for(IndexRange(num), grain_size * 4, [&](const IndexRange range) {
+    const size_t i = range.start();
+    const size_t n = range.size();
+    const size_t mass_start = std::min(i, mass_num);
+    bld_implicit_fill_matrix(a + i,
+                             n,
+                             dfdx + i,
+                             n,
+                             dfdv + i,
+                             n,
+                             mass + mass_start,
+                             std::min(n, mass_num - mass_start),
+                             dt);
+  });
+}
+
+}  // namespace solver_parallel
+
+inline blender_implicit_ParallelFns solver_parallel_fns()
+{
+  blender_implicit_ParallelFns fns = {};
+  fns.multiply = uint64_t(&solver_parallel::multiply);
+  fns.advance = uint64_t(&solver_parallel::advance);
+  fns.next_direction = uint64_t(&solver_parallel::next_direction);
+  fns.fill_matrix = uint64_t(&solver_parallel::fill_matrix);
+  return fns;
 }
 
 }  // namespace blender

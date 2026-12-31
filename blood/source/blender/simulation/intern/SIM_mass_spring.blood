@@ -621,13 +621,13 @@ pub fn c_effector_forces(solver: u64, tris: [blender.implicit.Tri], winds: [blen
 
 /// Adds the forces of springs, and calculates new velocities.
 @export("bld_mass_spring_solve_velocities")
-pub fn c_solve_velocities(solver: u64, p: Settings, springs: u64, dt: f32, parallel_fn: u64, atan2_fn: u64) -> blender.implicit.SolverResult {
+pub fn c_solve_velocities(solver: u64, p: Settings, springs: u64, dt: f32, fns: blender.implicit.ParallelFns, atan2_fn: u64) -> blender.implicit.SolverResult {
     let d = std.hot.box_take<blender.implicit.Solver>(solver)
     let result = blender.implicit.SolverResult { status: 0, iterations: 0, error: 0.0 }
     provide { std.Unsafe } {
         provide { blender.implicit.SolverCallbacks } {
             spring_forces(mut d, p, springs, atan2_fn)
-            result = d.solve_velocities(parallel_fn, dt)
+            result = d.solve_velocities(fns, dt)
         }
     }
     std.hot.box_put(solver, move d)
