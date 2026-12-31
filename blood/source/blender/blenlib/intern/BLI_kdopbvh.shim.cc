@@ -19,6 +19,8 @@
 #include "BLI_task.hh"
 #include "BLI_vector.hh"
 
+#include "../BLI_kdopbvh_blood.hh"
+
 namespace blender {
 
 static bool upstream_update_node(
@@ -93,7 +95,11 @@ bool BLI_bvhtree_update_node(
   }
   /* Only keep the points, in the place of the bounds. #BLI_bvhtree_update_tree calculates all
    * bounds at once. Until then a query would read these points as if they were bounds, but the
-   * header already forbids that: it says to call #BLI_bvhtree_update_tree after updating nodes. */
+   * header already forbids that: it says to call #BLI_bvhtree_update_tree after updating nodes.
+   *
+   * So this isn't safe for a tree that several threads update or search at the same time. Cloth
+   * only uses it for its own trees. Those of colliders are shared by all cloths, and use
+   * #BLI_bvhtree_update_triangles. */
   const size_t floats_num = size_t(numpoints) * 3;
   memcpy(node.bv, co, sizeof(float) * floats_num);
   if (co_moving) {
@@ -101,6 +107,19 @@ bool BLI_bvhtree_update_node(
   }
   node.main_axis = char(points_num);
   return true;
+}
+
+static void update_branches(BVHTree *tree)
+{
+  const size_t nodes_num = size_t(tree->leaf_num) + size_t(tree->branch_num);
+  const size_t tree_type = size_t(tree->tree_type);
+  bld_kdopbvh_update_branches(uint64_t(tree->nodearray),
+                              tree_type,
+                              size_t(tree->leaf_num),
+                              reinterpret_cast<const uint64_t *>(tree->nodechild),
+                              nodes_num * tree_type,
+                              tree->nodebv,
+                              nodes_num * BOUNDS_NUM);
 }
 
 void BLI_bvhtree_update_tree(BVHTree *tree)
@@ -116,15 +135,46 @@ void BLI_bvhtree_update_tree(BVHTree *tree)
                              tree->nodebv + range.first() * BOUNDS_NUM,
                              size_t(range.size()) * BOUNDS_NUM);
   });
-  const size_t nodes_num = size_t(tree->leaf_num) + size_t(tree->branch_num);
-  const size_t tree_type = size_t(tree->tree_type);
-  bld_kdopbvh_update_branches(uint64_t(tree->nodearray),
-                              tree_type,
-                              size_t(tree->leaf_num),
-                              reinterpret_cast<const uint64_t *>(tree->nodechild),
-                              nodes_num * tree_type,
-                              tree->nodebv,
-                              nodes_num * BOUNDS_NUM);
+  update_branches(tree);
+}
+
+void BLI_bvhtree_update_triangles(BVHTree *tree,
+                                  const float (*positions)[3],
+                                  const float (*positions_moving)[3],
+                                  const int3 *tris,
+                                  const int tris_num)
+{
+  BLI_assert(tree->axis == BOUNDS_NUM);
+  const int leafs_num = std::min(tris_num, tree->leaf_num);
+  if (leafs_num <= 0) {
+    return;
+  }
+  /* All points of a leaf, first those in `positions`. */
+  const size_t floats_num = positions_moving ? 18 : 9;
+  constexpr int64_t chunk_size = 128;
+  threading::parallel_for(IndexRange(leafs_num), 2048, [&](const IndexRange range) {
+    float points[chunk_size * 18];
+    for (int64_t start = range.first(); start < range.one_after_last(); start += chunk_size) {
+      const int64_t num = std::min(chunk_size, range.one_after_last() - start);
+      for (int64_t i = 0; i < num; i++) {
+        float *leaf_points = points + size_t(i) * floats_num;
+        for (int corner = 0; corner < 3; corner++) {
+          const int vert = tris[start + i][corner];
+          copy_v3_v3(leaf_points + corner * 3, positions[vert]);
+          if (positions_moving) {
+            copy_v3_v3(leaf_points + 9 + corner * 3, positions_moving[vert]);
+          }
+        }
+      }
+      bld_kdopbvh_set_leafs(tree->epsilon,
+                            points,
+                            size_t(num) * floats_num,
+                            floats_num,
+                            tree->nodebv + start * BOUNDS_NUM,
+                            size_t(num) * BOUNDS_NUM);
+    }
+  });
+  update_branches(tree);
 }
 
 /** \} */

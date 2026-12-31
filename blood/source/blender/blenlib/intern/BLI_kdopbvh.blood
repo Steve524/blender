@@ -78,29 +78,55 @@ priv fn store_range(r: Range4, mut bv: [f32], at: u64) {
     std.simd.f32x4.store_slice(std.simd.f32x4.from_array([lo[2], hi[2], lo[3], hi[3]]), mut bv, at + 4)
 }
 
-/// Replaces the points that wait in `bv` with their bounds.
-@inline(always)
-priv fn leaf_bounds(points_num: u64, epsilon: f32, mut bv: [f32]) {
-    let a = range_of_points(bv[0..points_num * 3], 0, epsilon)
-    let b = range_of_points(bv[0..points_num * 3], 1, epsilon)
-    let c = range_of_points(bv[0..points_num * 3], 2, epsilon)
-    let d = range_of_points(bv[0..points_num * 3], 3, epsilon)
-    store_range(a, mut bv, 0)
-    store_range(b, mut bv, 8)
-    store_range(c, mut bv, 16)
-    bv[24] = std.simd.f32x4.lane(d.lo, 0)
-    bv[25] = std.simd.f32x4.lane(d.hi, 0)
+/// All bounds of a leaf. The last three axes of `d` aren't used.
+@derive(Copy)
+priv struct LeafBounds {
+    a: Range4
+    b: Range4
+    c: Range4
+    d: Range4
 }
 
-/// Calculates the bounds of each leaf that has points waiting.
+@inline(always)
+priv fn bounds_of_points(points: [f32], epsilon: f32) -> LeafBounds {
+    LeafBounds {
+        a: range_of_points(points, 0, epsilon),
+        b: range_of_points(points, 1, epsilon),
+        c: range_of_points(points, 2, epsilon),
+        d: range_of_points(points, 3, epsilon),
+    }
+}
+
+@inline(always)
+priv fn LeafBounds.store(l: LeafBounds, mut bv: [f32]) {
+    store_range(l.a, mut bv, 0)
+    store_range(l.b, mut bv, 8)
+    store_range(l.c, mut bv, 16)
+    bv[24] = std.simd.f32x4.lane(l.d.lo, 0)
+    bv[25] = std.simd.f32x4.lane(l.d.hi, 0)
+}
+
+/// Replaces the points that wait in the bounds of each leaf with its real bounds.
 @export("bld_kdopbvh_update_leafs")
 pub fn update_leafs(epsilon: f32, mut leafs: [BvhNode], mut bounds: [f32]) {
     for i in 0..leafs.len() {
         let points_num = leafs[i].main_axis.to_u64()
         if points_num != 0 {
             leafs[i].main_axis = 0
-            leaf_bounds(points_num, epsilon, mut bounds[i * BOUNDS..(i + 1) * BOUNDS])
+            let at = i * BOUNDS
+            let leaf = bounds_of_points(bounds[at..at + points_num * 3], epsilon)
+            leaf.store(mut bounds[at..at + BOUNDS])
         }
+    }
+}
+
+/// Sets the bounds of leafs from their points. Each leaf has `floats_num` items in `points`.
+/// Other threads may be reading the bounds, so this only writes finished ones.
+@export("bld_kdopbvh_set_leafs")
+pub fn set_leafs(epsilon: f32, points: [f32], floats_num: u64, mut bounds: [f32]) {
+    for i in 0..bounds.len() / BOUNDS {
+        let leaf = bounds_of_points(points[i * floats_num..(i + 1) * floats_num], epsilon)
+        leaf.store(mut bounds[i * BOUNDS..(i + 1) * BOUNDS])
     }
 }
 
