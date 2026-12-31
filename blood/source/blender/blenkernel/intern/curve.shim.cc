@@ -1153,11 +1153,6 @@ static const blender_curve_CurvePoint *to_blood(const BPoint *points)
   return reinterpret_cast<const blender_curve_CurvePoint *>(points);
 }
 
-static const blender_curve_CurveBezt *to_blood(const BezTriple *points)
-{
-  return reinterpret_cast<const blender_curve_CurveBezt *>(points);
-}
-
 static blender_curve_CurveBezt *to_blood(BezTriple *points)
 {
   return reinterpret_cast<blender_curve_CurveBezt *>(points);

@@ -15,8 +15,7 @@ import numpy as np
 sys.path.append(str(Path(__file__).parent))
 from common import (
     add, attributes, case, coords, editor, evaluated, evaluated_mesh, modifier, moved, object_mode, positions,
-    primitive,
-    require, require_distinct, set_all, uniform, weights)
+    primitive, require, require_curve_type, require_distinct, set_all, uniform, weights, with_and_without)
 
 
 def grease_pencil():
@@ -172,6 +171,18 @@ case("armature_other", armature_other)
 case("armature_constraint", armature_constraint)
 
 
+def automatic_weights():
+    obj, rig = primitive("monkey"), armature()
+    obj.select_set(True)
+    bpy.ops.object.parent_set(type='ARMATURE_AUTO')
+    weights_of = [[(group.group, group.weight) for group in vert.groups] for vert in obj.data.vertices]
+    require(len({group for groups in weights_of for group, _ in groups}) == 3, "no weights")
+    return weights_of, coords(obj)
+
+
+case("automatic_weights", automatic_weights)
+
+
 # --- Curves ---
 
 def random_spline(curve, kind, count):
@@ -279,8 +290,7 @@ def extrude_curves(kind, cyclic):
     sizes = [random.choice((1, 2, 3, 8, 20)) for _ in range(30)]
     curves.add_curves(sizes)
     curves.attributes["position"].data.foreach_set("vector", uniform(-1, 1, sum(sizes) * 3))
-    if kind != 'POLY':
-        curves.set_types(type=kind)
+    curves.set_types(type=kind)
     if cyclic:
         curves.attributes.new("cyclic", 'BOOLEAN', 'CURVE').data.foreach_set("value", [i % 2 == 0 for i in range(30)])
     curves.attributes.new("weight", 'FLOAT', 'POINT').data.foreach_set("value", uniform(0, 1, sum(sizes)))
@@ -291,6 +301,7 @@ def extrude_curves(kind, cyclic):
     bpy.ops.curves.extrude()
     object_mode()
     require(len(curves.points) > sum(sizes))
+    require_curve_type(attributes(curves), kind)
     return attributes(curves), [curve.points_length for curve in curves.curves]
 
 
@@ -333,7 +344,7 @@ case("bevel_profiles", profiles)
 
 # --- Inverse kinematics ---
 
-def inverse_kinematics(kind, **settings):
+def inverse_kinematics(kind, constraint={}, limits=False, pole=False, **settings):
     rig = add(bpy.data.armatures.new("armature"))
     bpy.ops.object.mode_set(mode='EDIT')
     parent = None
@@ -350,7 +361,14 @@ def inverse_kinematics(kind, **settings):
     rig.pose.ik_solver = kind
     if settings:
         set_all(rig.pose.ik_param, settings)
-    rig.pose.bones["bone4"].constraints.new('IK').target = target
+    goal = rig.pose.bones["bone4"].constraints.new('IK')
+    set_all(goal, dict(target=target) | constraint)
+    if pole:
+        goal.pole_target, goal.pole_angle = add(None, "pole", (3, 1, 2)), 0.4
+    if limits:
+        set_all(rig.pose.bones["bone1"], dict(use_ik_limit_x=True, ik_min_x=-0.2, ik_max_x=0.3, lock_ik_z=True))
+        set_all(rig.pose.bones["bone2"], dict(use_ik_limit_y=True, use_ik_limit_z=True, ik_stiffness_x=0.5,
+                                              ik_stretch=0.3))
     result = []
     for frame in range(1, 41):
         bpy.context.scene.frame_set(frame)
@@ -360,6 +378,9 @@ def inverse_kinematics(kind, **settings):
 
 
 case("ik", inverse_kinematics, 'LEGACY')
+for name, settings in {"pole": dict(pole=True), "limits": dict(limits=True),
+                       "rotation": dict(constraint=dict(use_rotation=True))}.items():
+    case(f"ik_{name}", with_and_without, inverse_kinematics, settings, 'LEGACY')
 for solver in ('SDLS', 'DLS'):
     for mode in ('ANIMATION', 'SIMULATION'):
         case(f"itasc_{solver}_{mode}", inverse_kinematics, 'ITASC', solver=solver, mode=mode)

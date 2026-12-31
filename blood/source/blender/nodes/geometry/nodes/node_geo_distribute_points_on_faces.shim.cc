@@ -365,7 +365,7 @@ static void compute_normal_outputs(const Mesh &mesh,
 }
 
 static void compute_legacy_normal_outputs(const Mesh &mesh,
-                                          const Span<float3> bary_coords,
+                                          const Span<float3> /*bary_coords*/,
                                           const Span<int> tri_indices,
                                           MutableSpan<float3> r_normals)
 {

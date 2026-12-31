@@ -14,7 +14,8 @@ from mathutils import Matrix
 
 sys.path.append(str(Path(__file__).parent))
 from common import (
-    add, add_camera, attributes, case, changed, editor, evaluated, modifier, moved, render, require, set_all)
+    add, add_camera, attributes, case, changed, editor, evaluated, modifier, moved, object_mode, render, require,
+    require_curve_type, set_all)
 
 uniform, choice = random.uniform, random.choice
 
@@ -220,6 +221,77 @@ for kind, variants in MODIFIERS.items():
                 if (kind, index, shape, use_group) not in UNSTABLE:
                     case(f"{kind}_{index}_{shape}{'_group' if use_group else ''}", modified, kind, settings, sizes,
                          use_group)
+
+
+# --- Between keyframes, and other tools ---
+
+def edited(tool, **settings):
+    """The strokes before and after a tool that changes all of them."""
+    obj = add_strokes()
+    before = strokes(obj)
+    bpy.ops.object.mode_set(mode='EDIT')
+    with editor('VIEW_3D'):
+        bpy.ops.grease_pencil.select_all(action='SELECT')
+        getattr(bpy.ops.grease_pencil, tool)(**settings)
+    object_mode()
+    return before, strokes(obj)
+
+
+def subdivided():
+    before, after = edited("stroke_subdivide", number_cuts=3)
+    sizes = [pair for (_, old), (_, new) in zip(before, after) for pair in zip(old, new)]
+    require(all(new >= old + 3 * (old - 1) for old, new in sizes) and any(new > old for old, new in sizes))
+    return after
+
+
+def converted(kind):
+    _, after = edited("set_curve_type", type=kind)
+    for values, _ in after:
+        require_curve_type(values, kind)
+    return after
+
+
+def interpolated(kind):
+    """Fills in the frames between two drawings."""
+    pencil = bpy.data.grease_pencils.new("pencil")
+    obj = add(pencil)
+    layer = pencil.layers.new("layer")
+    for frame in (1, 10):
+        sizes = [random.randint(2, 30) for _ in range(6)]
+        fill_drawing(layer.frames.new(frame).drawing, sizes, frame == 10)
+        bpy.context.scene.frame_set(frame)
+        bpy.ops.object.mode_set(mode='EDIT')
+        with editor('VIEW_3D'):
+            bpy.ops.grease_pencil.select_all(action='SELECT')
+            bpy.ops.grease_pencil.set_curve_type(type=kind)  # This also makes handles.
+        object_mode()
+    bpy.context.scene.frame_set(4)
+    bpy.ops.object.mode_set(mode='EDIT')
+    with editor('VIEW_3D'):
+        bpy.ops.grease_pencil.interpolate_sequence(step=2, layers='ALL', type='SINE', smooth_factor=0.3, smooth_steps=2)
+    object_mode()
+    require(len(layer.frames) > 3, "no frames in between")
+    result = strokes(obj)
+    for values, _ in result:
+        require_curve_type(values, kind)
+    if kind != 'BEZIER':
+        # C++ adds handles to these strokes too, but never fills them in, so they are random.
+        for values, _ in result:
+            for name in ("handle_left", "handle_right", "handle_type_left", "handle_type_right"):
+                values.pop(name, None)
+    return [frame.frame_number for frame in layer.frames], result
+
+
+for kind in ('POLY', 'CATMULL_ROM', 'BEZIER'):
+    case(f"interpolate_{kind}", interpolated, kind)
+case("subdivide", subdivided)
+for kind in ('CATMULL_ROM', 'BEZIER', 'NURBS'):
+    case(f"curve_type_{kind}", converted, kind)
+for index, settings in enumerate((dict(start_factor=0.3, end_factor=0.4),
+                                  dict(mode='ABSOLUTE', start_length=0.2, end_length=0.3),
+                                  dict(start_factor=0.5, use_curvature=True, point_density=40, segment_influence=0.5),
+                                  dict(start_factor=-0.2, end_factor=-0.3))):
+    case(f"length_{index}", modified, 'LENGTH', settings, STROKES["full"], False)
 
 
 # --- Drawing ---

@@ -7,7 +7,8 @@ Helpers for the checks, which `tools/blood/compare.py` runs inside Blender.
 
 A check calls `case` once per feature. Each case starts in an empty scene, uses a ported feature,
 and returns everything that came out. `case` prints a hash of it: `RES <name> <hash>`.
-A case must also `require` that the feature did something, so it can't pass by doing nothing.
+A case must also `require` that the feature did something, so it can't pass by doing nothing. If something else in the
+scene has an effect too, use `with_and_without`.
 """
 
 import hashlib
@@ -83,6 +84,17 @@ def require(condition, message="no effect"):
         raise AssertionError(message)
 
 
+def with_and_without(func, feature, *args, **shared):
+    """The result of `func` with the settings in `feature`. Fails if it's the same without them, in an equal scene."""
+    state, results = random.getstate(), []
+    for settings in ({}, feature):
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        random.setstate(state)
+        results.append(func(*args, **shared | settings))
+    require(changed(*results))
+    return results[1]
+
+
 def require_distinct(results, allowed_equal=0):
     """Fails if two of the results, a dictionary, are the same. Then a setting had no effect."""
     names = {}
@@ -117,6 +129,15 @@ def attributes(data):
             values = read(attribute.data, *VALUES[attribute.data_type])
         result[attribute.name] = (attribute.domain, attribute.data_type, values)
     return result
+
+
+CURVE_TYPES = ('CATMULL_ROM', 'POLY', 'BEZIER', 'NURBS')
+
+
+def require_curve_type(data, kind):
+    """`data` has the `attributes` of curves. Without a type, they are Catmull-Rom."""
+    types = data["curve_type"][2] if "curve_type" in data else [0]
+    require(set(types) == {CURVE_TYPES.index(kind)}, f"not {kind}")
 
 
 def mesh_data(mesh):

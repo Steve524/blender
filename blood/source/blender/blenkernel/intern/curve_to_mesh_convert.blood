@@ -1,0 +1,620 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenkernel/intern/curve_to_mesh_convert.cc@81462f85b3b86777525ea3f392796fd3830dedb5
+// port-uses: source/blender/blenlib/BLI_math_matrix.hh@fd1323318a926538dc9c5910d78ca85fa08827cb
+// port-uses: source/blender/blenkernel/BKE_curves.hh@861591824c955d4afe98d53ad6e471fa00e33c6b
+
+// Sweeps every profile curve along every main curve. Creating the mesh, copying attributes to it,
+// and the threading are in the C++ shim.
+
+namespace blender.curve_to_mesh
+
+/// The combinations of main and profile curves to work on. Results are only for these.
+@repr(C)
+@derive(Copy)
+pub struct Part {
+    pub start: u64
+    pub end: u64
+    /// Close the ends of tubes.
+    pub fill_caps: bool
+}
+
+/// One profile along one main curve.
+@derive(Copy)
+priv struct Sweep {
+    main: blender.curve_math.Range
+    profile: blender.curve_math.Range
+    main_cyclic: bool
+    profile_cyclic: bool
+    /// Number of points.
+    rings: i32
+    ring_size: i32
+    /// Number of edges. Two points only have one, also when cyclic.
+    main_segments: i32
+    profile_segments: i32
+    caps: bool
+}
+
+@inline
+priv fn segments(points: i32, cyclic: bool) -> i32 { if cyclic && points > 1 { points } else { points - 1 } }
+
+@inline(always)
+@overflow(wrap)
+priv fn Sweep.new(
+    main: blender.curve_math.Range,
+    profile: blender.curve_math.Range,
+    main_cyclic: bool,
+    profile_cyclic: bool,
+    fill_caps: bool
+) -> Sweep {
+    let rings = main.len().to_i32()
+    let ring_size = profile.len().to_i32()
+    let profile_segments = segments(ring_size, profile_cyclic)
+    Sweep {
+        main: main,
+        profile: profile,
+        main_cyclic: main_cyclic,
+        profile_cyclic: profile_cyclic,
+        rings: rings,
+        ring_size: ring_size,
+        main_segments: if rings == 0 { 0 } else { segments(rings, main_cyclic && rings > 2) },
+        profile_segments: profile_segments,
+        caps: fill_caps && !main_cyclic && profile_cyclic && profile_segments > 2
+    }
+}
+
+/// The curves of a combination. All profiles of a main curve come after each other.
+@derive(Copy)
+priv struct Pair {
+    main: u64
+    profile: u64
+}
+
+@inline
+priv fn Pair.new(i: u64, profiles: u64) -> Pair { Pair { main: i / profiles, profile: i % profiles } }
+
+/// Goes to the next combination. A division for each of them would be slow.
+@inline(always)
+priv fn Pair.advance(mut p: Pair, profiles: u64) {
+    p.profile += 1
+    if p.profile == profiles {
+        p.profile = 0
+        p.main += 1
+    }
+}
+
+@inline(always)
+priv fn Pair.sweep(
+    p: Pair,
+    main_offsets: [i32],
+    profile_offsets: [i32],
+    main_cyclic: [u8],
+    profile_cyclic: [u8],
+    fill_caps: bool
+) -> Sweep {
+    Sweep.new(
+        blender.curve_math.range_of(main_offsets, p.main),
+        blender.curve_math.range_of(profile_offsets, p.profile),
+        main_cyclic[p.main] != 0,
+        profile_cyclic[p.profile] != 0,
+        fill_caps
+    )
+}
+
+@inline
+priv fn Sweep.is_empty(s: Sweep) -> bool { s.rings == 0 || s.ring_size == 0 }
+
+// ---------------------------------------------------------------------------------------------
+// Offsets
+
+/// The same for a single profile with one point, which gives no faces. This is how curves become
+/// loose edges, so there can be many short ones.
+@overflow(wrap)
+priv fn wire_offsets(
+    main_offsets: [i32],
+    main_cyclic: [u8],
+    mut verts: [i32],
+    mut edges: [i32],
+    mut main_indices: [i32]
+) {
+    let n = main_cyclic.len()
+    if main_offsets.len() != n + 1 || verts.len() != n + 1 || edges.len() != n + 1 || main_indices.len() != n {
+        return
+    }
+    let edge: i32 = 0
+    let start = main_offsets[0]
+    for i in 0..n {
+        let end = main_offsets[i + 1]
+        verts[i] = start
+        edges[i] = edge
+        main_indices[i] = i.to_i32()
+        let points = end - start
+        // NURBS curves can have no evaluated points.
+        if points > 0 {
+            edge += points - if main_cyclic[i] != 0 && points > 2 { 0 } else { 1 }
+        }
+        start = end
+    }
+    verts[n] = start
+    edges[n] = edge
+}
+
+/// Writes the edges of those, from curve `start`. They all follow each other.
+@overflow(wrap)
+priv fn write_wires(main_offsets: [i32], main_cyclic: [u8], start: u64, end: u64, mut edges: [[i32; 2]]) {
+    if main_offsets.len() <= end || main_cyclic.len() < end {
+        return
+    }
+    let at = 0u64
+    let vert = main_offsets[start]
+    for i in start..end {
+        let first = vert
+        let last = main_offsets[i + 1] - 1
+        while vert < last && at < edges.len() {
+            edges[at] = [vert, vert + 1]
+            vert += 1
+            at += 1
+        }
+        if main_cyclic[i] != 0 && last - first > 1 {
+            edges[at] = [last, first]
+            at += 1
+        }
+        vert = last + 1
+    }
+}
+
+/// Where the elements of every combination start in the mesh, and which curves it has.
+@export("bld_curve_to_mesh_offsets")
+@overflow(wrap)
+pub fn export_offsets(
+    main_offsets: [i32],
+    profile_offsets: [i32],
+    main_cyclic: [u8],
+    profile_cyclic: [u8],
+    fill_caps: bool,
+    mut verts: [i32],
+    mut edges: [i32],
+    mut faces: [i32],
+    mut corners: [i32],
+    mut main_indices: [i32],
+    mut profile_indices: [i32]
+) {
+    let profiles = profile_cyclic.len()
+    let total = main_indices.len()
+    if verts.len() <= total || edges.len() <= total || faces.len() <= total || corners.len() <= total {
+        return
+    }
+    if profile_indices.len() != total {
+        return
+    }
+    if profiles == 1 && profile_offsets[1] - profile_offsets[0] == 1 {
+        wire_offsets(main_offsets, main_cyclic, mut verts, mut edges, mut main_indices)
+        for i in 0..total {
+            faces[i] = 0
+            corners[i] = 0
+            profile_indices[i] = 0
+        }
+        faces[total] = 0
+        corners[total] = 0
+        return
+    }
+    let vert: i32 = 0
+    let edge: i32 = 0
+    let face: i32 = 0
+    let corner: i32 = 0
+    let pair = Pair { main: 0, profile: 0 }
+    for i in 0..total {
+        verts[i] = vert
+        edges[i] = edge
+        faces[i] = face
+        corners[i] = corner
+        main_indices[i] = pair.main.to_i32()
+        profile_indices[i] = pair.profile.to_i32()
+        let s = pair.sweep(main_offsets, profile_offsets, main_cyclic, profile_cyclic, fill_caps)
+        pair.advance(profiles)
+        if s.is_empty() {
+            continue
+        }
+        let tube_faces = s.main_segments * s.profile_segments
+        vert += s.rings * s.ring_size
+        // One ring for every point of the main curve, and lines along it for every point of the
+        // profile.
+        edge += s.rings * s.profile_segments + s.main_segments * s.ring_size
+        // The tube has quads. Each cap is a single face.
+        face += tube_faces + if s.caps { 2 } else { 0 }
+        corner += tube_faces * 4 + if s.caps { s.profile_segments * 2 } else { 0 }
+    }
+    verts[total] = vert
+    edges[total] = edge
+    faces[total] = face
+    corners[total] = corner
+}
+
+// ---------------------------------------------------------------------------------------------
+// Topology
+
+/// Index of the first element of each kind.
+@derive(Copy)
+priv struct First {
+    vert: i32
+    edge: i32
+    corner: i32
+}
+
+/// Writes the lines along the main curve, and then the rings.
+@overflow(wrap)
+priv fn Sweep.write_edges(s: Sweep, first: First, mut edges: [[i32; 2]]) {
+    if s.ring_size == 1 {
+        let vert = first.vert
+        for i in 0..edges.len() {
+            edges[i] = [vert, vert + 1]
+            vert += 1
+        }
+        if s.main_segments == s.rings && s.rings > 0 {
+            // The edge that closes the curve.
+            edges[edges.len() - 1] = [vert - 1, first.vert]
+        }
+        return
+    }
+    let at = 0u64
+    for i in 0..s.ring_size {
+        let vert = first.vert + i
+        for ring in 0..s.main_segments {
+            let next = if ring + 1 == s.rings { first.vert + i } else { vert + s.ring_size }
+            edges[at] = [vert, next]
+            vert += s.ring_size
+            at += 1
+        }
+    }
+    let ring_start = first.vert
+    for ring in 0..s.rings {
+        for i in 0..s.profile_segments {
+            let next = if i + 1 == s.ring_size { 0 } else { i + 1 }
+            edges[at] = [ring_start + i, ring_start + next]
+            at += 1
+        }
+        ring_start += s.ring_size
+    }
+}
+
+@inline(always)
+priv fn put_quad(values: [i32; 4], mut corners: [i32]) {
+    corners[0] = values[0]
+    corners[1] = values[1]
+    corners[2] = values[2]
+    corners[3] = values[3]
+}
+
+/// Writes the quads of the tube, and then the caps.
+@overflow(wrap)
+priv fn Sweep.write_faces(
+    s: Sweep,
+    first: First,
+    mut corner_verts: [i32],
+    mut corner_edges: [i32],
+    mut face_offsets: [i32]
+) {
+    let ring_edges = first.edge + s.ring_size * s.main_segments
+    let face = 0u64
+    let corner = 0u64
+    for ring in 0..s.main_segments {
+        let next_ring = if ring + 1 == s.rings { 0 } else { ring + 1 }
+        let vert = first.vert + s.ring_size * ring
+        let next_vert = first.vert + s.ring_size * next_ring
+        let edge = ring_edges + s.profile_segments * ring
+        let next_edge = ring_edges + s.profile_segments * next_ring
+        for i in 0..s.profile_segments {
+            let next = if i + 1 == s.ring_size { 0 } else { i + 1 }
+            face_offsets[face] = first.corner + corner.to_i32()
+            put_quad([vert + i, vert + next, next_vert + next, next_vert + i], mut corner_verts[corner..corner + 4])
+            let side = first.edge + s.main_segments * i + ring
+            let next_side = first.edge + s.main_segments * next + ring
+            put_quad([edge + i, next_side, next_edge + i, side], mut corner_edges[corner..corner + 4])
+            face += 1
+            corner += 4
+        }
+    }
+    if !s.caps {
+        return
+    }
+    let size = s.profile_segments
+    face_offsets[face] = first.corner + corner.to_i32()
+    face_offsets[face + 1] = first.corner + corner.to_i32() + size
+    let last_vert = first.vert + s.ring_size * (s.rings - 1)
+    let last_edge = ring_edges + size * (s.rings - 1)
+    for i in 0..size {
+        // The first cap goes around the other way, so that it points outwards.
+        let back = size - i - 1
+        let at = corner + i.to_u64()
+        corner_verts[at] = first.vert + back
+        corner_edges[at] = ring_edges + if back == 0 { size - 1 } else { back - 1 }
+        corner_verts[at + size.to_u64()] = last_vert + i
+        corner_edges[at + size.to_u64()] = last_edge + i
+    }
+}
+
+@export("bld_curve_to_mesh_topology")
+@overflow(wrap)
+pub fn export_topology(
+    part: Part,
+    main_offsets: [i32],
+    profile_offsets: [i32],
+    main_cyclic: [u8],
+    profile_cyclic: [u8],
+    vert_offsets: [i32],
+    edge_offsets: [i32],
+    face_offsets: [i32],
+    corner_offsets: [i32],
+    mut edges: [[i32; 2]],
+    mut corner_verts: [i32],
+    mut corner_edges: [i32],
+    mut result_faces: [i32]
+) {
+    if profile_cyclic.len() == 1 && profile_offsets[1] - profile_offsets[0] == 1 {
+        write_wires(main_offsets, main_cyclic, part.start, part.end, mut edges)
+        return
+    }
+    let edge_start = edge_offsets[part.start].to_u64()
+    let face_start = face_offsets[part.start].to_u64()
+    let corner_start = corner_offsets[part.start].to_u64()
+    if vert_offsets.len() <= part.end || edge_offsets.len() <= part.end {
+        return
+    }
+    let profiles = profile_cyclic.len()
+    let pair = Pair.new(part.start, profiles)
+    for i in part.start..part.end {
+        let s = pair.sweep(main_offsets, profile_offsets, main_cyclic, profile_cyclic, part.fill_caps)
+        pair.advance(profiles)
+        if s.is_empty() {
+            continue
+        }
+        let first = First { vert: vert_offsets[i], edge: edge_offsets[i], corner: corner_offsets[i] }
+        let edge = blender.curve_math.range_of(edge_offsets, i)
+        s.write_edges(first, mut edges[edge.start - edge_start..edge.end - edge_start])
+        if s.ring_size == 1 {
+            continue
+        }
+        let face = blender.curve_math.range_of(face_offsets, i)
+        let corner = blender.curve_math.range_of(corner_offsets, i)
+        s.write_faces(
+            first,
+            mut corner_verts[corner.start - corner_start..corner.end - corner_start],
+            mut corner_edges[corner.start - corner_start..corner.end - corner_start],
+            mut result_faces[face.start - face_start..face.end - face_start]
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Positions
+
+/// The columns of the matrix that moves a profile to a point of the main curve.
+@derive(Copy)
+priv struct Frame {
+    x: [f32; 3]
+    y: [f32; 3]
+    z: [f32; 3]
+    position: [f32; 3]
+}
+
+@inline
+priv fn Frame.new(position: [f32; 3], tangent: [f32; 3], normal: [f32; 3]) -> Frame {
+    Frame {
+        x: normal,
+        // The normal and tangent may not be orthogonal in case of custom normals.
+        y: blender.curve_math.normalize(blender.curve_math.cross(tangent, normal)),
+        z: tangent,
+        position: position
+    }
+}
+
+/// Stretches the profile at a corner, so that the tube keeps its width.
+@inline
+priv fn Frame.miter(f: Frame, previous: [f32; 3], next: [f32; 3], limit: f32) -> Frame {
+    let incoming = blender.curve_math.direction(blender.curve_math.sub(f.position, previous))
+    let outgoing = blender.curve_math.direction(blender.curve_math.sub(next, f.position))
+    if incoming.length < 1.0e-10 || outgoing.length < 1.0e-10 {
+        return f
+    }
+    let cosine = blender.curve_math.dot(incoming.unit, outgoing.unit)
+    if cosine >= 1.0 || cosine == -1.0 {
+        return f
+    }
+    let wanted = (2.0 / (1.0 + cosine)).sqrt()
+    let scale = if limit < wanted { limit } else { wanted }
+    let bisector = blender.curve_math.normalize(blender.curve_math.sub(outgoing.unit, incoming.unit))
+    let result = f
+    let along_x = (scale - 1.0) * blender.curve_math.dot(f.x, bisector)
+    let along_y = (scale - 1.0) * blender.curve_math.dot(f.y, bisector)
+    result.x = blender.curve_math.add(f.x, blender.curve_math.scale(bisector, along_x))
+    result.y = blender.curve_math.add(f.y, blender.curve_math.scale(bisector, along_y))
+    result
+}
+
+@inline(always)
+priv fn Frame.apply(f: Frame, p: [f32; 3]) -> [f32; 3] {
+    [
+        f.x[0] * p[0] + f.y[0] * p[1] + f.z[0] * p[2] + f.position[0],
+        f.x[1] * p[0] + f.y[1] * p[1] + f.z[1] * p[2] + f.position[1],
+        f.x[2] * p[0] + f.y[2] * p[1] + f.z[2] * p[2] + f.position[2]
+    ]
+}
+
+@inline
+priv fn Frame.apply_all(f: Frame, points: [[f32; 3]], mut result: [[f32; 3]]) {
+    for i in 0..result.len() {
+        result[i] = f.apply(points[i])
+    }
+}
+
+/// `scales` can be empty. `miter_limit` is the largest scale at corners, or zero to not stretch the
+/// profile there.
+@export("bld_curve_to_mesh_positions")
+pub fn export_positions(
+    part: Part,
+    main_offsets: [i32],
+    profile_offsets: [i32],
+    main_cyclic: [u8],
+    profile_cyclic: [u8],
+    main_positions: [[f32; 3]],
+    tangents: [[f32; 3]],
+    normals: [[f32; 3]],
+    scales: [f32],
+    profile_positions: [[f32; 3]],
+    miter_limit: f32,
+    mut positions: [[f32; 3]]
+) {
+    let at = 0u64
+    let profiles = profile_cyclic.len()
+    let pair = Pair.new(part.start, profiles)
+    for i in part.start..part.end {
+        let s = pair.sweep(main_offsets, profile_offsets, main_cyclic, profile_cyclic, part.fill_caps)
+        pair.advance(profiles)
+        if s.is_empty() {
+            continue
+        }
+        let points = main_positions[s.main.start..s.main.end]
+        let profile = profile_positions[s.profile.start..s.profile.end]
+        let last = points.len() - 1
+        for ring in 0..points.len() {
+            let point = s.main.start + ring
+            let frame = Frame.new(points[ring], tangents[point], normals[point])
+            if miter_limit != 0.0 && (s.main_cyclic || (ring != 0 && ring != last)) {
+                let previous = points[if ring == 0 { last } else { ring - 1 }]
+                let next = points[if ring == last { 0 } else { ring + 1 }]
+                frame = frame.miter(previous, next, miter_limit)
+            }
+            if scales.len() > 0 {
+                let scale = scales[point]
+                frame.x = blender.curve_math.scale(frame.x, scale)
+                frame.y = blender.curve_math.scale(frame.y, scale)
+                frame.z = blender.curve_math.scale(frame.z, scale)
+            }
+            frame.apply_all(profile, mut positions[at..at + profile.len()])
+            at += profile.len()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sharp edges and faces
+
+@inline
+priv fn fill(start: u64, size: i32, mut values: [u8]) {
+    for i in start..start + size.to_u64() {
+        values[i] = 1
+    }
+}
+
+/// Marks the caps as sharp.
+@export("bld_curve_to_mesh_sharp_caps")
+pub fn export_sharp_caps(
+    part: Part,
+    main_offsets: [i32],
+    profile_offsets: [i32],
+    main_cyclic: [u8],
+    profile_cyclic: [u8],
+    face_offsets: [i32],
+    mut sharp_faces: [u8]
+) {
+    let start = face_offsets[part.start].to_u64()
+    let profiles = profile_cyclic.len()
+    let pair = Pair.new(part.start, profiles)
+    for i in part.start..part.end {
+        let s = pair.sweep(main_offsets, profile_offsets, main_cyclic, profile_cyclic, part.fill_caps)
+        pair.advance(profiles)
+        if !s.is_empty() && s.caps {
+            let end = face_offsets[i + 1].to_u64() - start
+            sharp_faces[end - 2] = 1
+            sharp_faces[end - 1] = 1
+        }
+    }
+}
+
+/// Marks the first and last ring as sharp, for the caps.
+@export("bld_curve_to_mesh_sharp_ends")
+pub fn export_sharp_ends(
+    part: Part,
+    main_offsets: [i32],
+    profile_offsets: [i32],
+    main_cyclic: [u8],
+    profile_cyclic: [u8],
+    edge_offsets: [i32],
+    mut sharp_edges: [u8]
+) {
+    let start = edge_offsets[part.start].to_u64()
+    let profiles = profile_cyclic.len()
+    let pair = Pair.new(part.start, profiles)
+    for i in part.start..part.end {
+        let s = pair.sweep(main_offsets, profile_offsets, main_cyclic, profile_cyclic, part.fill_caps)
+        pair.advance(profiles)
+        if s.is_empty() || s.main_cyclic || !s.profile_cyclic {
+            continue
+        }
+        let rings = edge_offsets[i].to_u64() - start + (s.ring_size * s.main_segments).to_u64()
+        fill(rings, s.profile_segments, mut sharp_edges)
+        fill(rings + (s.profile_segments * (s.rings - 1)).to_u64(), s.profile_segments, mut sharp_edges)
+    }
+}
+
+@inline
+priv fn is_sharp(kind: i8) -> bool { kind == blender.curve_math.VECTOR || kind == blender.curve_math.FREE }
+
+/// Marks the lines along the main curve as sharp where the profile has a corner. This is only for
+/// Bezier profiles. `bezier_offsets` has the first evaluated point of each control point.
+@export("bld_curve_to_mesh_sharp_corners")
+pub fn export_sharp_corners(
+    part: Part,
+    main_offsets: [i32],
+    profile_offsets: [i32],
+    main_cyclic: [u8],
+    profile_cyclic: [u8],
+    edge_offsets: [i32],
+    profile_types: [i8],
+    control_offsets: [i32],
+    bezier_offsets: [i32],
+    types_left: [i8],
+    types_right: [i8],
+    mut sharp_edges: [u8]
+) {
+    let start = edge_offsets[part.start].to_u64()
+    let profiles = profile_cyclic.len()
+    let pair = Pair.new(part.start, profiles)
+    for i in part.start..part.end {
+        let curve = pair.profile
+        let s = pair.sweep(main_offsets, profile_offsets, main_cyclic, profile_cyclic, part.fill_caps)
+        pair.advance(profiles)
+        if s.is_empty() || profile_types[curve] != blender.curve_math.BEZIER {
+            continue
+        }
+        let edges = edge_offsets[i].to_u64() - start
+        let points = blender.curve_math.range_of(control_offsets, curve)
+        // As upstream, this counts an edge more for cyclic curves with two points.
+        let size = segments(s.rings, s.main_cyclic)
+        for point in points.start..points.end {
+            if is_sharp(types_left[point]) || is_sharp(types_right[point]) {
+                let evaluated = if point == points.start { 0 } else { bezier_offsets[point + curve] }
+                // With a single point in the profile, the extra edge is the first of the next
+                // combination. Upstream also writes it after the end of the mesh.
+                let first = edges + (size * evaluated).to_u64()
+                let end = first + size.to_u64()
+                for edge in first..if end < sharp_edges.len() { end } else { sharp_edges.len() } {
+                    sharp_edges[edge] = 1
+                }
+            }
+        }
+    }
+}
+
+test "curves without points have no wire edges" {
+    let main_offsets: [i32; 5] = [0, 0, 3, 3, 5]
+    let main_cyclic: [u8; 4] = [1, 1, 0, 1]
+    let verts: [i32; 5] = [-1; 5]
+    let edges: [i32; 5] = [-1; 5]
+    let main_indices: [i32; 4] = [-1; 4]
+    wire_offsets(main_offsets, main_cyclic, mut verts, mut edges, mut main_indices)
+    assert verts == [0, 0, 3, 3, 5]
+    assert edges == [0, 0, 3, 3, 4]
+}

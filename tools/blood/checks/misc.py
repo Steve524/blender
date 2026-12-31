@@ -8,9 +8,10 @@ import sys
 from pathlib import Path
 
 import bpy
+import numpy as np
 
 sys.path.append(str(Path(__file__).parent))
-from common import add, case, evaluated_mesh, noise_image, pixels, require, require_distinct
+from common import add, case, editor, evaluated_mesh, noise_image, pixels, require, require_distinct
 
 
 def image_scale(is_float):
@@ -30,6 +31,19 @@ def generated(is_float):
         image.generated_type = kind
         result[kind] = pixels(image)
     return require_distinct(result)
+
+
+def image_flip(is_float):
+    result = {}
+    for x, y in ((True, False), (False, True), (True, True)):
+        image = noise_image(97, 61, is_float=is_float)
+        before = pixels(image)
+        with editor('IMAGE_EDITOR', 'IMAGE_EDITOR'):
+            bpy.context.space_data.image = image
+            bpy.ops.image.flip(use_flip_x=x, use_flip_y=y)
+        result[x, y] = pixels(image)
+        require(not np.array_equal(before, result[x, y]))
+    return result
 
 
 def metaballs():
@@ -64,5 +78,6 @@ def drivers():
 for is_float in (False, True):
     case(f"image_scale_{is_float:d}", image_scale, is_float)
     case(f"image_generated_{is_float:d}", generated, is_float)
+    case(f"image_flip_{is_float:d}", image_flip, is_float)
 case("metaballs", metaballs)
 case("drivers", drivers)

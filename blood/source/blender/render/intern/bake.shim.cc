@@ -231,6 +231,11 @@ bool RE_bake_pixels_populate_from_objects(Mesh *me_low,
   if (!is_cage || is_custom_cage) {
     tris_low = mesh_calc_triangles(me_low, false, nullptr);
   }
+  if (!is_cage) {
+    /* C++ also calculates tangents here, which caches the face normals. #mesh_calc_triangles gives
+     * other last digits without that cache, and #RE_bake_normal_world_to_tangent calls it later. */
+    me_low->face_normals();
+  }
   if (is_cage) {
     tris_cage = mesh_calc_triangles(me_cage, false, nullptr);
   }
