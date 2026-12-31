@@ -1008,7 +1008,7 @@ static void render_result_disprect_to_full_resolution(Render *re)
 static void render_result_uncrop(Render *re)
 {
   /* when using border render with crop disabled, insert render result into
-   * full size with black pixels outside */
+   * full size with default pass values outside */
   if (re->result && (re->r.mode & R_BORDER)) {
     if ((re->r.mode & R_CROP) == 0) {
       RenderResult *rres;
@@ -1078,6 +1078,9 @@ static void do_render_compositor_scene(Render *re, Scene *sce, int cfra)
   Render *resc = RE_NewSceneRender(sce);
   int winx = re->winx, winy = re->winy;
 
+  const int orig_cfra = sce->r.cfra;
+  const float orig_subframe = sce->r.subframe;
+
   sce->r.cfra = cfra;
 
   BKE_scene_camera_switch_update(sce);
@@ -1100,6 +1103,11 @@ static void do_render_compositor_scene(Render *re, Scene *sce, int cfra)
   RE_display_share(resc, re);
 
   do_render_engine(resc);
+
+  /* Restore frame and matching camera. */
+  sce->r.cfra = orig_cfra;
+  sce->r.subframe = orig_subframe;
+  BKE_scene_camera_switch_update(sce);
 
   RE_display_free(resc);
 }
@@ -2073,6 +2081,9 @@ void RE_RenderFrame(Render *re,
     if (is_written) {
       render_callback_exec_id(re, re->main, &scene->id, BKE_CB_EVT_RENDER_WRITE);
     }
+  }
+  else {
+    G.is_break = true;
   }
 
   render_callback_exec_id(re,

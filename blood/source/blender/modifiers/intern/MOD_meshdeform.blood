@@ -1,0 +1,121 @@
+// SPDX-FileCopyrightText: 2005 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/modifiers/intern/MOD_meshdeform.cc@a9c75764e0589e5c1c9c8ead66c69dd60f4c1594
+// port-uses: source/blender/makesdna/DNA_modifier_types.h@d97b2a2b7bd5a0ab84f6529bd580ce2687602295
+
+// The C++ side owns the bind data, splits the vertices over threads, and does dynamic binding.
+
+namespace blender.mesh_deform
+
+/// Smaller weights are left out.
+const MIN_INFLUENCE: f32 = 0.00001
+
+/// `MDefInfluence`: how much a vertex follows one of the cage.
+@repr(C)
+@derive(Copy)
+pub struct Influence {
+    pub vertex: i32
+    pub weight: f32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Settings {
+    pub from_cage: blender.mod_math.M3
+    pub defgrp_invert: bool
+}
+
+/// How far each vertex of the cage moved since binding.
+pub fn cage_offsets(bind_mat: blender.mod_math.M4, bind_positions: [blender.mod_math.V3], mut positions: [blender.mod_math.V3]) {
+    for i in 0..positions.len() {
+        positions[i] = bind_mat.apply(positions[i]).sub(bind_positions[i])
+    }
+}
+
+@derive(Copy)
+priv struct Sum {
+    co: blender.mod_math.V3
+    weight: f32
+}
+
+/// The factor for one vertex, 0 or less for no change.
+@inline(always)
+priv fn factor(s: Settings, weights: [f32], i: u64) -> f32 {
+    if weights.len() == 0 { 1.0 } else if s.defgrp_invert { 1.0 - weights[i] } else { weights[i] }
+}
+
+@inline(always)
+priv fn Sum.apply(sum: Sum, s: Settings, fac: f32, co: blender.mod_math.V3) -> blender.mod_math.V3 {
+    if sum.weight > 0.0 { co.add(s.from_cage.apply(sum.co.scale(fac / sum.weight))) } else { co }
+}
+
+/// Moves the vertices from `first` on, with the influences of each one. `weights` belongs to
+/// those vertices, and can be empty.
+pub fn deform(s: Settings, first: u64, offsets: [i32], influences: [Influence], cage: [blender.mod_math.V3], weights: [f32], mut positions: [blender.mod_math.V3]) {
+    for i in 0..positions.len() {
+        let fac = factor(s, weights, i)
+        if weights.len() > 0 && fac <= 0.0 {
+            continue
+        }
+        let sum = Sum { co: blender.mod_math.ZERO, weight: 0.0 }
+        for k in offsets[first + i].to_u64()..offsets[first + i + 1].to_u64() {
+            let f = influences[k]
+            sum.co = sum.co.madd(cage[f.vertex.to_u64()], f.weight)
+            sum.weight += f.weight
+        }
+        positions[i] = sum.apply(s, fac, positions[i])
+    }
+}
+
+pub fn count_influences(weights: [f32]) -> i32 {
+    let n: i32 = 0
+    for w in weights {
+        if w > MIN_INFLUENCE {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Turns the table of weights of every vertex for every cage vertex into a list of influences.
+pub fn compact_influences(weights: [f32], cage_num: u64, mut offsets: [i32], mut influences: [Influence]) {
+    let n: u64 = 0
+    let verts_num = offsets.len() - 1
+    for v in 0..verts_num {
+        offsets[v] = n.to_i32()
+        let row = weights[v * cage_num..(v + 1) * cage_num]
+        let total: f32 = 0.0
+        for w in row {
+            if w > MIN_INFLUENCE {
+                total += w
+            }
+        }
+        for i in 0..row.len() {
+            if row[i] > MIN_INFLUENCE {
+                influences[n] = Influence { vertex: i.to_i32(), weight: row[i] / total }
+                n += 1
+            }
+        }
+    }
+    offsets[verts_num] = n.to_i32()
+}
+
+@export("bld_mesh_deform_cage_offsets")
+pub fn export_cage_offsets(bind_mat: blender.mod_math.M4, bind_positions: [blender.mod_math.V3], mut positions: [blender.mod_math.V3]) {
+    cage_offsets(bind_mat, bind_positions, mut positions)
+}
+
+@export("bld_mesh_deform_deform")
+pub fn export_deform(s: Settings, first: u64, offsets: [i32], influences: [Influence], cage: [blender.mod_math.V3], weights: [f32], mut positions: [blender.mod_math.V3]) {
+    deform(s, first, offsets, influences, cage, weights, mut positions)
+}
+
+@export("bld_mesh_deform_count_influences")
+pub fn export_count_influences(weights: [f32]) -> i32 { count_influences(weights) }
+
+@export("bld_mesh_deform_compact_influences")
+pub fn export_compact_influences(weights: [f32], cage_num: u64, mut offsets: [i32], mut influences: [Influence]) {
+    compact_influences(weights, cage_num, mut offsets, mut influences)
+}

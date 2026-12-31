@@ -1,0 +1,197 @@
+// SPDX-FileCopyrightText: 2005 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/modifiers/intern/MOD_normal_edit.cc@823ffed04f9626d577ef0bedee66dc89ea09e9bb
+// port-uses: source/blender/blenlib/BLI_utildefines.hh@f1f7ee15dbe7d07a438277c6004d6faed72689ed
+// port-uses: source/blender/blenlib/intern/math_geom_inline.cc@25f4363c4923c080ed957f174b2d03ccc9528733
+// port-uses: source/blender/blenlib/intern/math_rotation_c.cc@a1d3a91ed0b77bc40fbcc32f6e95ecd7eec4f7d7
+// port-uses: source/blender/blenlib/intern/math_vector.cc@e9e556092168708ac542509aa097be61785fc2a5
+// port-uses: source/blender/makesdna/DNA_modifier_types.h@d97b2a2b7bd5a0ab84f6529bd580ce2687602295
+
+// The C++ side calculates the current normals and stores the new ones.
+
+namespace blender.normal_edit
+
+const MIX_ADD: i32 = 1
+const MIX_SUB: i32 = 2
+const MIX_MUL: i32 = 3
+
+/// Copies the normals of the vertices to all corners.
+priv fn spread(vert_normals: Vec<blender.mod_math.V3>, corner_verts: [i32], mut normals: [blender.mod_math.V3]) {
+    for i in 0..corner_verts.len() {
+        normals[i] = vert_normals[corner_verts[i].to_u64()]
+    }
+}
+
+@inline(always)
+priv fn at_least(v: f32) -> f32 { if v < blender.mod_math.FLT_EPSILON { blender.mod_math.FLT_EPSILON } else { v } }
+
+/// The size of the mesh.
+priv fn extent(positions: [blender.mod_math.V3]) -> blender.mod_math.V3 {
+    let lo = blender.mod_math.V3 { x: 1.0e30, y: 1.0e30, z: 1.0e30 }
+    let hi = blender.mod_math.V3 { x: -1.0e30, y: -1.0e30, z: -1.0e30 }
+    for p in positions {
+        lo = blender.mod_math.V3 {
+            x: if p.x < lo.x { p.x } else { lo.x },
+            y: if p.y < lo.y { p.y } else { lo.y },
+            z: if p.z < lo.z { p.z } else { lo.z },
+        }
+        hi = blender.mod_math.V3 {
+            x: if hi.x < p.x { p.x } else { hi.x },
+            y: if hi.y < p.y { p.y } else { hi.y },
+            z: if hi.z < p.z { p.z } else { hi.z },
+        }
+    }
+    hi.sub(lo)
+}
+
+/// Normals like on an ellipsoid around the center. `offset` is added to all positions first. The
+/// size is that of the mesh if `has_size` is false.
+///
+/// At a vertex, the ellipsoid through it with the same proportions has the squared radii
+/// `x^2 + y^2 / m^2 + z^2 / n^2`, and the same times `m^2` and `n^2`, where `m` and `n` are the
+/// other sizes divided by the first. The normal is the position divided by those.
+pub fn radial(positions: [blender.mod_math.V3], corner_verts: [i32], offset: blender.mod_math.V3, size: blender.mod_math.V3, has_size: bool, mut normals: [blender.mod_math.V3]) {
+    let s = if has_size { size } else { extent(positions) }
+    s = if s.x == 0.0 && s.y == 0.0 && s.z == 0.0 {
+        blender.mod_math.V3 { x: 1.0, y: 1.0, z: 1.0 }
+    } else {
+        blender.mod_math.V3 { x: at_least(s.x), y: at_least(s.y), z: at_least(s.z) }
+    }
+    let m2 = s.y * s.y / (s.x * s.x)
+    let n2 = s.z * s.z / (s.x * s.x)
+    let vert_normals: Vec<blender.mod_math.V3> = Vec.with_capacity(positions.len())
+    for p in positions {
+        let co = p.add(offset)
+        let x2 = co.x * co.x
+        let y2 = co.y * co.y
+        let z2 = co.z * co.z
+        vert_normals.push(blender.mod_math.V3 {
+            x: co.x / (x2 + y2 / m2 + z2 / n2),
+            y: co.y / (m2 * x2 + y2 + m2 * z2 / n2),
+            z: co.z / (n2 * x2 + n2 * y2 / m2 + z2),
+        }.normalized())
+    }
+    spread(vert_normals, corner_verts, mut normals)
+}
+
+/// Normals that point to the target. `offset` is added to all positions first.
+pub fn directional(positions: [blender.mod_math.V3], corner_verts: [i32], offset: blender.mod_math.V3, target: blender.mod_math.V3, mut normals: [blender.mod_math.V3]) {
+    let vert_normals: Vec<blender.mod_math.V3> = Vec.with_capacity(positions.len())
+    for p in positions {
+        vert_normals.push(target.sub(p.add(offset)).normalized())
+    }
+    spread(vert_normals, corner_verts, mut normals)
+}
+
+/// `interp_v3_v3v3_slerp`. Not for opposite directions.
+priv fn slerp(a: blender.mod_math.V3, b: blender.mod_math.V3, t: f32) -> Option<blender.mod_math.V3> needs { blender.libm.F32 } {
+    let cos = a.dot(b)
+    if cos < -1.0 + blender.mod_math.FLT_EPSILON {
+        return .None
+    }
+    let wa = 1.0 - t
+    let wb = t
+    // Not for the same direction.
+    let eps: f32 = 1e-4
+    if cos.abs() < 1.0 - eps {
+        let omega = blender.libm.F32.acos(cos)
+        let sin = blender.libm.F32.sin(omega)
+        wa = blender.libm.F32.sin((1.0 - t) * omega) / sin
+        wb = blender.libm.F32.sin(t * omega) / sin
+    }
+    .Some(blender.mod_math.V3 { x: wa * a.x + wb * b.x, y: wa * a.y + wb * b.y, z: wa * a.z + wb * b.z })
+}
+
+/// `ortho_v3_v3`
+priv fn orthogonal(v: blender.mod_math.V3) -> blender.mod_math.V3 {
+    let x = v.x.abs()
+    let y = v.y.abs()
+    let z = v.z.abs()
+    if x > y && x > z {
+        blender.mod_math.V3 { x: -v.y - v.z, y: v.x, z: v.x }
+    } else if !(x > y) && y > z {
+        blender.mod_math.V3 { x: v.y, y: -v.x - v.z, z: v.y }
+    } else {
+        blender.mod_math.V3 { x: v.z, y: v.z, z: -v.x - v.y }
+    }
+}
+
+/// `interp_v3_v3v3_slerp_safe`: opposite directions go through any one in between.
+priv fn slerp_safe(a: blender.mod_math.V3, b: blender.mod_math.V3, t: f32) -> blender.mod_math.V3 needs { blender.libm.F32 } {
+    if slerp(a, b, t) is .Some(r) {
+        return r
+    }
+    let between = orthogonal(a).normalized()
+    if t < 0.5 { slerp(a, between, t * 2.0) ?? a } else { slerp(between, b, (t - 0.5) * 2.0) ?? b }
+}
+
+/// Mixes the new normals with the old ones. `vert_weights` can be empty.
+pub fn mix(mode: i32, factor: f32, limit: f32, vert_weights: [f32], corner_verts: [i32], old: [blender.mod_math.V3], mut normals: [blender.mod_math.V3]) needs { blender.libm.F32 } {
+    for i in 0..normals.len() {
+        let fac = if vert_weights.len() > 0 { vert_weights[corner_verts[i].to_u64()] * factor } else { factor }
+        let o = old[i]
+        let n = normals[i]
+        n = if mode == MIX_ADD {
+            n.add(o).normalized()
+        } else if mode == MIX_SUB {
+            n.sub(o).normalized()
+        } else if mode == MIX_MUL {
+            blender.mod_math.V3 { x: n.x * o.x, y: n.y * o.y, z: n.z * o.z }.normalized()
+        } else {
+            n
+        }
+        if limit < blender.mod_math.PI {
+            fac = blender.mod_math.min_ff(fac, limit / blender.mod_math.angle(n, o))
+        }
+        normals[i] = slerp_safe(o, n, fac)
+    }
+}
+
+/// Finds faces that look away from their new normals, which have to be flipped. Also puts the
+/// normals in the order of the flipped corners.
+pub fn find_flipped(face_offsets: [i32], face_normals: [blender.mod_math.V3], mut normals: [blender.mod_math.V3], mut flipped: [u8]) {
+    for face in 0..flipped.len() {
+        let start = face_offsets[face].to_u64()
+        let end = face_offsets[face + 1].to_u64()
+        let sum = blender.mod_math.ZERO
+        for i in start..end {
+            sum = sum.add(normals[i])
+        }
+        flipped[face] = 0
+        if sum.normalize() == 0.0 || !(face_normals[face].dot(sum) < 0.0) {
+            continue
+        }
+        flipped[face] = 1
+        let a = start + 1
+        let b = end - 1
+        while a < b {
+            let tmp = normals[a]
+            normals[a] = normals[b]
+            normals[b] = tmp
+            a += 1
+            b -= 1
+        }
+    }
+}
+
+@export("bld_normal_edit_radial")
+pub fn export_radial(positions: [blender.mod_math.V3], corner_verts: [i32], offset: blender.mod_math.V3, size: blender.mod_math.V3, has_size: bool, mut normals: [blender.mod_math.V3]) {
+    radial(positions, corner_verts, offset, size, has_size, mut normals)
+}
+
+@export("bld_normal_edit_directional")
+pub fn export_directional(positions: [blender.mod_math.V3], corner_verts: [i32], offset: blender.mod_math.V3, target: blender.mod_math.V3, mut normals: [blender.mod_math.V3]) {
+    directional(positions, corner_verts, offset, target, mut normals)
+}
+
+@export("bld_normal_edit_mix")
+pub fn export_mix(mode: i32, factor: f32, limit: f32, vert_weights: [f32], corner_verts: [i32], old: [blender.mod_math.V3], mut normals: [blender.mod_math.V3]) {
+    provide { blender.libm.F32 } { mix(mode, factor, limit, vert_weights, corner_verts, old, mut normals) }
+}
+
+@export("bld_normal_edit_find_flipped")
+pub fn export_find_flipped(face_offsets: [i32], face_normals: [blender.mod_math.V3], mut normals: [blender.mod_math.V3], mut flipped: [u8]) {
+    find_flipped(face_offsets, face_normals, mut normals, mut flipped)
+}

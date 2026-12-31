@@ -1,0 +1,116 @@
+// SPDX-FileCopyrightText: 2024 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-uses: source/blender/blenlib/BLI_hash_c.hh@9690cebd010e0cced7ea1c22f719571bf519ee88
+// port-uses: source/blender/blenlib/BLI_math_vector.hh@efae354f17f64ace2a1e02b7425aec06a12cfc17
+// port-uses: source/blender/blenlib/intern/math_color.cc@116e869f64a4ea73f64d4f9585b7040ad3ff2da4
+
+/// What the ports of the Grease Pencil modifiers share.
+///
+/// `offsets` are the point offsets of all strokes. `strokes` are the indices of the strokes to
+/// change, in ascending order. `weights` are per point.
+namespace blender.mod_grease_pencil
+
+/// A linear color.
+@repr(C)
+@derive(Copy)
+pub struct Color {
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub a: f32
+}
+
+/// The custom curve of a modifier. A `curve` of 0 is for none.
+@repr(C)
+@derive(Copy)
+pub struct Influence {
+    pub curve_fn: u64
+    pub curve: u64
+}
+
+/// The factor at point `i` of a stroke. A stroke of one point uses the start of the curve.
+@inline(always)
+pub fn Influence.factor(s: Influence, i: i32, num: i32) -> f32 needs { blender.mod_math.Curve } {
+    if s.curve == 0 {
+        return 1.0
+    }
+    let at: f32 = if num >= 2 { i.to_f32() / (num - 1).to_f32() } else { 0.0 }
+    blender.mod_math.Curve.evaluate(s.curve_fn, s.curve, at)
+}
+
+/// `math::normalize`, which does not round like `normalize_v3`.
+@inline(always)
+pub fn unit(v: blender.mod_math.V3) -> blender.mod_math.V3 {
+    let d = v.dot(v)
+    if d > 1.0e-35 {
+        let len = d.sqrt()
+        blender.mod_math.V3 { x: v.x / len, y: v.y / len, z: v.z / len }
+    } else {
+        blender.mod_math.ZERO
+    }
+}
+
+/// `math::interpolate`
+@inline(always)
+pub fn mix(a: f32, b: f32, t: f32) -> f32 { a * (1.0 - t) + b * t }
+
+/// `math::max(v, 0.0f)`
+@inline(always)
+pub fn not_negative(v: f32) -> f32 { if v < 0.0 { 0.0 } else { v } }
+
+/// `BLI_hash_int_2d`
+@overflow(wrap)
+pub fn hash_2d(x: u32, y: u32) -> u32 {
+    let start: u32 = 0xdeadbeef + 21
+    let a = start + x
+    let b = start + y
+    let c = start
+    c = (c ^ b) - b.rotate_left(14)
+    a = (a ^ c) - c.rotate_left(11)
+    b = (b ^ a) - a.rotate_left(25)
+    c = (c ^ b) - b.rotate_left(16)
+    a = (a ^ c) - c.rotate_left(4)
+    b = (b ^ a) - a.rotate_left(14)
+    (c ^ b) - b.rotate_left(24)
+}
+
+/// `BLI_hash_int_01`
+@inline(always)
+pub fn hash_unit(k: u32) -> f32 { hash_2d(k, 0).to_f32() * 2.3283064365386962890625e-10 }
+
+/// `rgb_to_hsv`
+pub fn hsv(color: Color) -> blender.mod_math.V3 {
+    let (r, g, b) = (color.r, color.g, color.b)
+    let k: f32 = 0.0
+    if g < b {
+        let t = g
+        g = b
+        b = t
+        k = -1.0
+    }
+    let min_gb = b
+    if r < g {
+        let t = r
+        r = g
+        g = t
+        k = -0.333333343267440796 - k
+        min_gb = blender.mod_math.min_ff(g, b)
+    }
+    let chroma = r - min_gb
+    blender.mod_math.V3 { x: (k + (g - b) / (6.0 * chroma + 1.0e-20)).abs(), y: chroma / (r + 1.0e-20), z: r }
+}
+
+/// `hsv_to_rgb`
+pub fn rgb(c: blender.mod_math.V3, alpha: f32) -> Color {
+    let r = blender.mod_math.clamp_f((c.x * 6.0 - 3.0).abs() - 1.0, 0.0, 1.0)
+    let g = blender.mod_math.clamp_f(2.0 - (c.x * 6.0 - 2.0).abs(), 0.0, 1.0)
+    let b = blender.mod_math.clamp_f(2.0 - (c.x * 6.0 - 4.0).abs(), 0.0, 1.0)
+    Color {
+        r: ((r - 1.0) * c.y + 1.0) * c.z,
+        g: ((g - 1.0) * c.y + 1.0) * c.z,
+        b: ((b - 1.0) * c.y + 1.0) * c.z,
+        a: alpha,
+    }
+}

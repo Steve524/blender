@@ -3,7 +3,10 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
 /* C++ side of `curve_bezier.blood`: threading, index masks, and the interpolation of attributes,
- * which is a template over all attribute types. */
+ * which is a template over all attribute types.
+ *
+ * The evaluated offsets and positions are the same as upstream. They run once for every curve, and
+ * with many short curves the calls to Blood made them slower. */
 
 #include <algorithm>
 
@@ -50,15 +53,34 @@ void calculate_evaluated_offsets(const Span<int8_t> handle_types_left,
                                  const int resolution,
                                  MutableSpan<int> evaluated_offsets)
 {
-  BLI_assert(evaluated_offsets.size() == handle_types_left.size() + 1);
-  bld_curve_bezier_evaluated_offsets(handle_types_left.data(),
-                                     handle_types_left.size(),
-                                     handle_types_right.data(),
-                                     handle_types_right.size(),
-                                     cyclic,
-                                     resolution,
-                                     evaluated_offsets.data(),
-                                     evaluated_offsets.size());
+  const int size = handle_types_left.size();
+  BLI_assert(evaluated_offsets.size() == size + 1);
+
+  evaluated_offsets.first() = 0;
+  if (size == 1) {
+    evaluated_offsets.last() = 1;
+    return;
+  }
+
+  const int points_per_segment = std::max(1, resolution);
+
+  int offset = 0;
+  for (const int i : IndexRange(size - 1)) {
+    evaluated_offsets[i] = offset;
+    offset += segment_is_vector(handle_types_left, handle_types_right, i) ? 1 : points_per_segment;
+  }
+
+  evaluated_offsets.last(1) = offset;
+  if (cyclic) {
+    offset += last_cyclic_segment_is_vector(handle_types_left, handle_types_right) ?
+                  1 :
+                  points_per_segment;
+  }
+  else {
+    offset++;
+  }
+
+  evaluated_offsets.last() = offset;
 }
 
 Insertion insert(const float3 &point_prev,
@@ -170,6 +192,30 @@ void calculate_auto_handles(const bool cyclic,
   });
 }
 
+template<typename T>
+void evaluate_segment_ex(
+    const T &point_0, const T &point_1, const T &point_2, const T &point_3, MutableSpan<T> result)
+{
+  BLI_assert(result.size() > 0);
+  const float inv_len = 1.0f / float(result.size());
+  const float inv_len_squared = inv_len * inv_len;
+  const float inv_len_cubed = inv_len_squared * inv_len;
+
+  const T rt1 = 3.0f * (point_1 - point_0) * inv_len;
+  const T rt2 = 3.0f * (point_0 - 2.0f * point_1 + point_2) * inv_len_squared;
+  const T rt3 = (point_3 - point_0 + 3.0f * (point_1 - point_2)) * inv_len_cubed;
+
+  T q0 = point_0;
+  T q1 = rt1 + rt2 + rt3;
+  T q2 = 2.0f * rt2 + 6.0f * rt3;
+  T q3 = 6.0f * rt3;
+  for (const int i : result.index_range()) {
+    result[i] = q0;
+    q0 += q1;
+    q1 += q2;
+    q2 += q3;
+  }
+}
 template<>
 void evaluate_segment(const float3 &point_0,
                       const float3 &point_1,
@@ -177,9 +223,7 @@ void evaluate_segment(const float3 &point_0,
                       const float3 &point_3,
                       MutableSpan<float3> result)
 {
-  BLI_assert(result.size() > 0);
-  const float3 points[4] = {point_0, point_1, point_2, point_3};
-  bld_curve_bezier_evaluate_segment(ConstFloat3(points), 4, data(result), result.size());
+  evaluate_segment_ex<float3>(point_0, point_1, point_2, point_3, result);
 }
 template<>
 void evaluate_segment(const float2 &point_0,
@@ -188,12 +232,7 @@ void evaluate_segment(const float2 &point_0,
                       const float2 &point_3,
                       MutableSpan<float2> result)
 {
-  BLI_assert(result.size() > 0);
-  using ConstFloat2 = const float (*)[2];
-  using Float2 = float (*)[2];
-  const float2 points[4] = {point_0, point_1, point_2, point_3};
-  bld_curve_bezier_evaluate_segment_2d(
-      ConstFloat2(points), 4, Float2(result.data()), result.size());
+  evaluate_segment_ex<float2>(point_0, point_1, point_2, point_3, result);
 }
 
 void calculate_evaluated_positions(const Span<float3> positions,
@@ -203,23 +242,49 @@ void calculate_evaluated_positions(const Span<float3> positions,
                                    MutableSpan<float3> evaluated_positions)
 {
   BLI_assert(evaluated_offsets.total_size() == evaluated_positions.size());
+  if (evaluated_offsets.total_size() == 1) {
+    evaluated_positions.first() = positions.first();
+    return;
+  }
+
+  /* Evaluate the first segment. */
+  evaluate_segment(positions.first(),
+                   handles_right.first(),
+                   handles_left[1],
+                   positions[1],
+                   evaluated_positions.slice(evaluated_offsets[0]));
+
   /* Give each task fewer segments as the resolution gets larger. */
   const int grain_size = std::max<int>(evaluated_positions.size() / positions.size() * 32, 1);
-  threading::parallel_for(positions.index_range(), grain_size, [&](const IndexRange range) {
-    MutableSpan<float3> result = evaluated_positions.slice(evaluated_offsets[range]);
-    bld_curve_bezier_evaluated_positions(data(positions),
-                                         positions.size(),
-                                         data(handles_left),
-                                         handles_left.size(),
-                                         data(handles_right),
-                                         handles_right.size(),
-                                         evaluated_offsets.data().data(),
-                                         evaluated_offsets.data().size(),
-                                         range.start(),
-                                         range.one_after_last(),
-                                         data(result),
-                                         result.size());
+  const IndexRange inner_segments = positions.index_range().drop_back(1).drop_front(1);
+  threading::parallel_for(inner_segments, grain_size, [&](IndexRange range) {
+    for (const int i : range) {
+      const IndexRange evaluated_range = evaluated_offsets[i];
+      if (evaluated_range.size() == 1) {
+        evaluated_positions[evaluated_range.first()] = positions[i];
+      }
+      else {
+        evaluate_segment(positions[i],
+                         handles_right[i],
+                         handles_left[i + 1],
+                         positions[i + 1],
+                         evaluated_positions.slice(evaluated_range));
+      }
+    }
   });
+
+  /* Evaluate the final cyclic segment if necessary. */
+  const IndexRange last_segment_points = evaluated_offsets[positions.index_range().last()];
+  if (last_segment_points.size() == 1) {
+    evaluated_positions.last() = positions.last();
+  }
+  else {
+    evaluate_segment(positions.last(),
+                     handles_right.last(),
+                     handles_left.first(),
+                     positions.first(),
+                     evaluated_positions.slice(last_segment_points));
+  }
 }
 
 template<typename T>

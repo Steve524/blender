@@ -287,7 +287,7 @@ pub fn c_shapes(
                 segments.push(0)
                 factors.push(0.0)
             }
-            blender.length_parameterize.c_at_lengths(lengths, sample_lengths, mut segments[0..num], mut factors[0..num])
+            blender.length_parameterize.sample_at_lengths(lengths, sample_lengths, mut segments[0..num], mut factors[0..num])
             if is_rotated {
                 mix_rotated_samples(points, segments, factors, rotation_between(guides_up[guide], up), weight, mut positions[start..end])
             } else {

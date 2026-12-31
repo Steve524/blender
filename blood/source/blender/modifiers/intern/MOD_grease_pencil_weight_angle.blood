@@ -1,0 +1,61 @@
+// SPDX-FileCopyrightText: 2024 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/modifiers/intern/MOD_grease_pencil_weight_angle.cc@36ebbaf4bdd3149757756ec1ee358da0edc7f870
+
+namespace blender.mod_grease_pencil_weight_angle
+
+@repr(C)
+@derive(Copy)
+pub struct Settings {
+    pub object_mat: blender.mod_math.M3
+    pub axis: blender.mod_math.V3
+    pub angle: f32
+    pub min_weight: f32
+    pub local_space: bool
+    pub invert: bool
+    pub multiply: bool
+}
+
+/// Sets the weights by the direction of the lines. `influence` is per point.
+pub fn weigh(s: Settings, offsets: [i32], strokes: [i32], influence: [f32], positions: [blender.mod_math.V3], mut weights: [f32]) needs { blender.libm.F32 } {
+    // The default is that Z is up.
+    let up = blender.mod_math.V3 { x: 0.0, y: 0.0, z: 1.0 }
+    let reference = blender.mod_math.rotate_normalized(up, s.axis, s.angle)
+    if s.local_space {
+        reference = s.object_mat.apply(reference)
+    }
+    reference = reference.on_plane(s.axis)
+    for stroke in strokes {
+        let first = offsets[stroke.to_u64()]
+        let end = offsets[stroke.to_u64() + 1]
+        if end - first == 1 {
+            weights[first.to_u64()] = 1.0
+            continue
+        }
+        for i in first + 1..end {
+            if influence[i.to_u64()] <= 0.0 {
+                continue
+            }
+            let line = s.object_mat.apply(positions[(i - 1).to_u64()]).sub(s.object_mat.apply(positions[i.to_u64()]))
+            let w = 1.0 - blender.libm.F32.sin(blender.mod_math.angle(reference, line.on_plane(s.axis)))
+            if s.invert {
+                w = 1.0 - w
+            }
+            if s.multiply {
+                w = weights[i.to_u64()] * w
+            }
+            weights[i.to_u64()] = blender.mod_math.clamp_f(w * influence[i.to_u64()], s.min_weight, 1.0)
+        }
+        // A stroke without points changes the next one, like in C++.
+        if first.to_u64() + 1 < weights.len() {
+            weights[first.to_u64()] = weights[first.to_u64() + 1]
+        }
+    }
+}
+
+@export("bld_gp_weight_angle")
+pub fn export_weigh(s: Settings, offsets: [i32], strokes: [i32], influence: [f32], positions: [blender.mod_math.V3], mut weights: [f32]) {
+    provide { blender.libm.F32 } { weigh(s, offsets, strokes, influence, positions, mut weights) }
+}

@@ -177,7 +177,7 @@ static void createFacepa(ExplodeModifierData *emd, ParticleSystemModifierData *p
   BLI_rng_free(rng);
 }
 
-struct CutData {
+struct ExplodeCutData {
   ExplodeModifierData *emd;
   Mesh *mesh;
   Mesh *result;
@@ -191,7 +191,7 @@ static void create_cut_mesh(const uint64_t userdata,
                             const blender_explode_CutFace *faces,
                             const size_t faces_num)
 {
-  CutData &data = *reinterpret_cast<CutData *>(userdata);
+  ExplodeCutData &data = *reinterpret_cast<ExplodeCutData *>(userdata);
   Mesh *mesh = data.mesh;
   const int totvert = mesh->verts_num;
   const int totface = mesh->totface_legacy;
@@ -254,7 +254,7 @@ static void create_cut_mesh(const uint64_t userdata,
 
 static Mesh *cutEdges(ExplodeModifierData *emd, Mesh *mesh)
 {
-  CutData data = {emd, mesh, nullptr};
+  ExplodeCutData data = {emd, mesh, nullptr};
   const Span<BloodFace> faces = blood_faces(mfaces_for_write(*mesh));
   bld_explode_cut_edges(BLOOD_SPAN(faces),
                         facepa_array(emd)->data(),
@@ -326,7 +326,8 @@ static void create_exploded_mesh(const uint64_t userdata,
   const float4x4 &object_mat = data.ctx->object->object_to_world();
   float4x4 object_inv;
   invert_m4_m4(object_inv.ptr(), object_mat.ptr());
-  blender_mod_math_M4 mat, inv;
+  blender_mod_math_M4 mat = {};
+  blender_mod_math_M4 inv = {};
   for (const int i : IndexRange(4)) {
     copy_v3_v3(&(&mat.x)[i].x, object_mat.ptr()[i]);
     copy_v3_v3(&(&inv.x)[i].x, object_inv.ptr()[i]);
@@ -391,7 +392,7 @@ static Mesh *explodeMesh(ExplodeModifierData *emd,
   settings.show_alive = (emd->flag & eExplodeFlag_Alive) != 0;
   settings.show_dead = (emd->flag & eExplodeFlag_Dead) != 0;
 
-  Array<blender_explode_Particle> particles(psys->totpart);
+  Array<blender_explode_Particle> particles(psys->totpart, blender_explode_Particle{});
   for (const int i : particles.index_range()) {
     const ParticleData &pa = psys->particles[i];
     particles[i] = {pa.alive, pa.time, pa.lifetime, pa.size};

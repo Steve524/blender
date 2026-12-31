@@ -16,6 +16,7 @@
 #  include <fftw3.h>
 #endif
 
+#include "BLI_array.hh"
 #include "BLI_array_utils.hh"
 #include "BLI_fftw.hh"
 #include "BLI_index_range.hh"
@@ -1663,10 +1664,13 @@ class GlareOperation : public NodeOperation {
     Result fog_glow_result = context().create_result(ResultType::Color);
     fog_glow_result.allocate_texture(highlights.domain());
 
-    /* For GPU, write the output to the exist highlights_buffer then upload to the result after,
-     * while for CPU, write to the result directly. */
+    /* For GPU, write the output to a buffer then upload to the result after, while for CPU, write
+     * to the result directly. Not to the existing highlights_buffer, as Blood doesn't allow the
+     * output to be the input. */
+    Array<float> gpu_output(this->context().use_gpu() ? highlights_pixels.size() : 0,
+                            NoInitialization());
     float *output = this->context().use_gpu() ?
-                        const_cast<float *>(highlights_buffer) :
+                        gpu_output.data() :
                         static_cast<float *>(fog_glow_result.cpu_data_for_write().data());
 
     /* Copy the result to the output. */
@@ -1689,8 +1693,8 @@ class GlareOperation : public NodeOperation {
 
     if (this->context().use_gpu()) {
       GPU_texture_update(fog_glow_result, GPU_DATA_FLOAT, output);
-      /* CPU writes to the output directly, so no need to free it. */
-      MEM_delete(output);
+      /* CPU reads the highlights directly, so no need to free them. */
+      MEM_delete(highlights_buffer);
     }
 
     fftwf_destroy_plan(forward_plan);
@@ -1894,7 +1898,12 @@ class GlareOperation : public NodeOperation {
     GPU_texture_filter_mode(kernel, true);
     kernel.bind_as_texture(shader, "input_tx");
 
-    downsampled_kernel.bind_as_image(shader, "output_img");
+    if (kernel.type() == ResultType::Float) {
+      downsampled_kernel.bind_as_image(shader, "output_float_img");
+    }
+    else {
+      downsampled_kernel.bind_as_image(shader, "output_float4_img");
+    }
 
     compute_dispatch_threads_at_least(shader, size);
 
@@ -1910,7 +1919,7 @@ class GlareOperation : public NodeOperation {
     if (kernel.type() == ResultType::Float) {
       return "compositor_glare_kernel_downsample_float";
     }
-    return "compositor_glare_kernel_downsample_color";
+    return "compositor_glare_kernel_downsample_float4";
   }
 
   const Result &get_kernel_input()

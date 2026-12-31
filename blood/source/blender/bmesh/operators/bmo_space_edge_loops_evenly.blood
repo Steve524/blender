@@ -74,7 +74,7 @@ pub fn c_measure(points: [blender.vec3.V3], mut knots: [f32], mut segments: [i32
         return
     }
     let step = knots[knots.len() - 1] / (if is_closed { num } else { num - 1 }).to_f32()
-    blender.length_parameterize.c_uniform(knots[1..], step, false, 0, mut segments, mut factors)
+    blender.length_parameterize.sample_uniform(knots[1..], step, mut segments, mut factors)
 }
 
 @export("bld_space_edge_loops_linear")

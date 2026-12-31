@@ -1,0 +1,249 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-uses: source/blender/blenlib/BLI_math_vector.hh@efae354f17f64ace2a1e02b7425aec06a12cfc17
+// port-uses: source/blender/blenlib/BLI_math_base.hh@22f34fc0206fdc5fb10d9179627d6fd98613fe0e
+// port-uses: source/blender/blenlib/BLI_length_parameterize.hh@b675911f8235af37a955aaaa20ed6badc9e4a5a5
+// port-uses: source/blender/blenlib/intern/length_parameterize.cc@f110560704e9dd14ea73c44866372d05b1b1706f
+// port-uses: source/blender/blenkernel/BKE_curves.hh@861591824c955d4afe98d53ad6e471fa00e33c6b
+// port-uses: source/blender/makesdna/DNA_curves_types.h@d33bcef14e39eff7f837c6e77282e2d685bafdb1
+
+/// Math shared by the ports of curve operations. Rounds like `BLI_math_vector.hh`, which divides
+/// where the older functions in `blender.geom` multiply by an inverse.
+namespace blender.curve_math
+
+// `CurveType`.
+pub const CATMULL_ROM: i8 = 0
+pub const POLY: i8 = 1
+pub const BEZIER: i8 = 2
+pub const NURBS: i8 = 3
+
+// `HandleType`.
+pub const FREE: i8 = 0
+pub const AUTO: i8 = 1
+pub const VECTOR: i8 = 2
+pub const ALIGN: i8 = 3
+
+// ---------------------------------------------------------------------------------------------
+// Vectors
+
+@inline(always)
+pub fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0] + b[0], a[1] + b[1], a[2] + b[2]] }
+
+@inline(always)
+pub fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+
+@inline(always)
+pub fn scale(a: [f32; 3], f: f32) -> [f32; 3] { [a[0] * f, a[1] * f, a[2] * f] }
+
+@inline(always)
+pub fn divide(a: [f32; 3], f: f32) -> [f32; 3] { [a[0] / f, a[1] / f, a[2] / f] }
+
+@inline(always)
+pub fn dot(a: [f32; 3], b: [f32; 3]) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+
+@inline(always)
+pub fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+@inline(always)
+pub fn length(a: [f32; 3]) -> f32 { dot(a, a).sqrt() }
+
+@inline(always)
+pub fn distance(a: [f32; 3], b: [f32; 3]) -> f32 { length(sub(a, b)) }
+
+/// Also true for NaN, as upstream.
+@inline(always)
+pub fn is_zero(a: [f32; 3]) -> bool { !(a[0].abs() > 0.0 || a[1].abs() > 0.0 || a[2].abs() > 0.0) }
+
+/// A direction, and how long the vector was. Both are zero for tiny vectors.
+@derive(Copy)
+pub struct Direction {
+    pub unit: [f32; 3]
+    pub length: f32
+}
+
+@inline(always)
+pub fn direction(a: [f32; 3]) -> Direction {
+    let squared = dot(a, a)
+    if squared > 1.0e-35 {
+        let length = squared.sqrt()
+        Direction { unit: divide(a, length), length: length }
+    } else {
+        Direction { unit: [0.0, 0.0, 0.0], length: 0.0 }
+    }
+}
+
+@inline(always)
+pub fn normalize(a: [f32; 3]) -> [f32; 3] { direction(a).unit }
+
+/// `a` at zero, `b` at one.
+@inline(always)
+pub fn interpolate(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let rest = 1.0 - t
+    [a[0] * rest + b[0] * t, a[1] * rest + b[1] * t, a[2] * rest + b[2] * t]
+}
+
+/// Zero when dividing by zero.
+@inline(always)
+pub fn safe_divide(a: f32, b: f32) -> f32 { if b != 0.0 { a / b } else { 0.0 } }
+
+/// Like a C++ cast on x86: the smallest value for anything that doesn't fit.
+@inline(always)
+pub fn to_int(x: f32) -> i32 { if x >= -2147483648.0 && x < 2147483648.0 { x.to_i32() } else { std.i32.MIN } }
+
+// ---------------------------------------------------------------------------------------------
+// Curves
+
+/// The curves of one part of a selection, and where the results of the first one start.
+@repr(C)
+@derive(Copy)
+pub struct Part {
+    /// Added to the indices of the curves.
+    pub base: u64
+    /// Index of the first result point.
+    pub dst_start: u64
+}
+
+/// The points of a curve, from its offsets.
+@derive(Copy)
+pub struct Range {
+    pub start: u64
+    pub end: u64
+}
+
+@inline(always)
+pub fn range_of(offsets: [i32], curve: u64) -> Range {
+    Range { start: offsets[curve].to_u64(), end: offsets[curve + 1].to_u64() }
+}
+
+/// The result points of a curve, for slices that start with the first one of the part.
+@inline(always)
+pub fn Part.range_of(p: Part, offsets: [i32], curve: u64) -> Range {
+    Range { start: offsets[curve].to_u64() - p.dst_start, end: offsets[curve + 1].to_u64() - p.dst_start }
+}
+
+@inline(always)
+pub fn Range.len(r: Range) -> u64 { r.end - r.start }
+
+/// `evaluated_lengths_for_curve` of a curve that isn't cyclic. There is one more value than segments for every curve before.
+/// Empty for curves with only one evaluated point.
+@inline(always)
+pub fn lengths_range(points: Range, curve: u64) -> Range {
+    let start = points.start + curve
+    Range { start: start, end: start + points.len() - 1 }
+}
+
+/// A position on a curve. At a factor of zero it is the point with the index, and at one the next.
+@derive(Copy)
+pub struct Sample {
+    pub index: u64
+    pub factor: f32
+}
+
+/// Segment and factor of samples that are evenly spaced along the accumulated lengths.
+///
+/// Fills the samples from `start`, for as many as there are in `indices`. `count` is the number of
+/// samples on the whole curve. `with_end` is for curves that aren't cyclic. `reverse` starts at
+/// the end.
+pub fn sample_uniform(
+    lengths: [f32],
+    with_end: bool,
+    reverse: bool,
+    count: u64,
+    start: u64,
+    mut indices: [i32],
+    mut factors: [f32]
+) {
+    let last = lengths.len() - 1
+    if count == 1 {
+        indices[0] = if reverse { last.to_i32() } else { 0 }
+        factors[0] = if reverse { 1.0 } else { 0.0 }
+        return
+    }
+    let total = lengths[last]
+    let step = total / (count - if with_end { 1u64 } else { 0u64 }).to_i32().to_f32()
+
+    // The segment of the last sample. Most often the next one is close.
+    let known = false
+    let segment = 0u64
+    let segment_start: f32 = 0.0
+    let inverse: f32 = 0.0
+    for at in 0..indices.len() {
+        let along = (start + at).to_i32().to_f32() * step
+        // The limits avoid issues with floating point accuracy.
+        let sample = if reverse {
+            let left = total - along
+            if 0.0 < left { left } else { 0.0 }
+        } else if along < total {
+            along
+        } else {
+            total
+        }
+        if known {
+            let factor = (sample - segment_start) * inverse
+            if factor >= 0.0 && factor < 1.0 {
+                indices[at] = segment.to_i32()
+                factors[at] = factor
+                continue
+            }
+        }
+        if sample >= total {
+            indices[at] = last.to_i32()
+            factors[at] = 1.0
+            continue
+        }
+        segment = upper_bound(lengths, sample)
+        if segment > last {
+            // The lengths are NaN. Upstream reads past the end here, and gets NaN too.
+            known = false
+            indices[at] = (if with_end { last + 1 } else { last }).to_i32()
+            factors[at] = std.f32.NAN
+            continue
+        }
+        segment_start = if segment == 0 { 0.0 } else { lengths[segment - 1] }
+        inverse = safe_divide(1.0, lengths[segment] - segment_start)
+        known = true
+        indices[at] = segment.to_i32()
+        factors[at] = (sample - segment_start) * inverse
+    }
+}
+
+/// Index of the first value that is larger. Halves like `std::upper_bound`, which matters for NaN.
+@inline
+priv fn upper_bound(values: [f32], x: f32) -> u64 {
+    let first = 0u64
+    let left = values.len()
+    while left > 0 {
+        let half = left / 2
+        if x < values[first + half] {
+            left = half
+        } else {
+            first += half + 1
+            left -= half + 1
+        }
+    }
+    first
+}
+
+/// `length_parameterize::interpolate` for values that are `size` floats each. The point after the
+/// last is the first.
+@inline(always)
+pub fn interpolate_floats(src: [f32], size: u64, indices: [i32], factors: [f32], mut dst: [f32]) {
+    let last = src.len() - size
+    for i in 0..indices.len() {
+        let point = indices[i].to_u64() * size
+        let from = if point < last { point } else { last }
+        let to = if from == last { 0u64 } else { from + size }
+        let t = factors[i]
+        let rest = 1.0 - t
+        let a = src[from..from + size]
+        let b = src[to..to + size]
+        let d = i * size
+        for k in 0..size {
+            dst[d + k] = a[k] * rest + b[k] * t
+        }
+    }
+}

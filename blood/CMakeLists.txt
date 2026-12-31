@@ -7,7 +7,7 @@
 
 find_program(BLOOD_EXECUTABLE blood HINTS "$ENV{LOCALAPPDATA}/Programs/Blood/bin" "$ENV{HOME}/.blood/bin")
 # Without `NO_CMAKE_PATH` the prebuilt libraries would offer their own SYCL-only Clang.
-find_program(BLOOD_CLANG clang HINTS "$ENV{ProgramFiles}/LLVM/bin" NO_CMAKE_PATH)
+find_program(BLOOD_CLANG NAMES clang clang-22 clang-21 clang-20 clang-19 clang-18 clang-17 clang-16 HINTS "$ENV{ProgramFiles}/LLVM/bin" NO_CMAKE_PATH)
 mark_as_advanced(BLOOD_EXECUTABLE BLOOD_CLANG)
 if(NOT BLOOD_EXECUTABLE OR NOT BLOOD_CLANG)
   message(FATAL_ERROR
@@ -33,6 +33,19 @@ set(_tools_dir ${EXECUTABLE_OUTPUT_PATH})
 if(GENERATOR_IS_MULTI_CONFIG)
   set(_tools_dir ${EXECUTABLE_OUTPUT_PATH}/$<CONFIG>)
 endif()
+set(_tests_dir ${TESTS_OUTPUT_DIR})
+if(UNIX AND NOT APPLE)
+  # Linux programs look in `lib` beside them instead, in the build and install folders alike.
+  # Blender only sets this up when it uses its prebuilt libraries.
+  string(APPEND _tools_dir "/lib")
+  string(APPEND _tests_dir "/lib")
+  set(CMAKE_SKIP_BUILD_RPATH FALSE PARENT_SCOPE)
+  foreach(_rpath CMAKE_BUILD_RPATH CMAKE_INSTALL_RPATH)
+    if(NOT "$ORIGIN/lib" IN_LIST ${_rpath})
+      set(${_rpath} ${${_rpath}} "$ORIGIN/lib" PARENT_SCOPE)
+    endif()
+  endforeach()
+endif()
 
 # Blood targets AVX2 by default. Blender itself only needs SSE4.2.
 set(_blood_env BLOOD_CC=${BLOOD_CLANG})
@@ -52,15 +65,24 @@ add_custom_command(
 )
 # Copies on every build, so a second Visual Studio configuration gets the library too.
 add_custom_target(blender_blood_build
-  COMMAND ${CMAKE_COMMAND} -E make_directory ${_tools_dir} ${TESTS_OUTPUT_DIR}
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${_tools_dir} ${_tests_dir}
   COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_library} ${_tools_dir}
-  COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_library} ${TESTS_OUTPUT_DIR}
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_library} ${_tests_dir}
   DEPENDS ${_outputs}
   VERBATIM
 )
 
 add_library(blender_blood INTERFACE)
 target_include_directories(blender_blood INTERFACE ${CMAKE_CURRENT_BINARY_DIR})
+if(UNIX AND NOT APPLE)
+  # Blood sets no SONAME. Say so, or programs would record this folder's path and only start from here.
+  add_library(blender_blood_shared SHARED IMPORTED GLOBAL)
+  set_target_properties(blender_blood_shared PROPERTIES
+    IMPORTED_LOCATION ${_library}
+    IMPORTED_NO_SONAME TRUE
+  )
+  set(_link_library blender_blood_shared)
+endif()
 target_link_libraries(blender_blood INTERFACE ${_link_library})
 add_dependencies(blender_blood blender_blood_build)
 
@@ -91,6 +113,9 @@ if(WIN32)
   install(FILES ${_library} DESTINATION ".")
 elseif(APPLE)
   install(FILES ${_library} DESTINATION "Blender.app/Contents/Resources/lib")
-else()
+elseif(WITH_INSTALL_PORTABLE)
   install(FILES ${_library} DESTINATION "lib")
+else()
+  # Beside `bin/blender`, where its `$ORIGIN/lib` points.
+  install(FILES ${_library} DESTINATION "bin/lib")
 endif()

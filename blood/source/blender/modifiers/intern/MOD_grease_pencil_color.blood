@@ -1,0 +1,70 @@
+// SPDX-FileCopyrightText: 2024 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/modifiers/intern/MOD_grease_pencil_color.cc@698d08732187038de01ba53088165344cf0bb8c7
+
+namespace blender.mod_grease_pencil_color
+
+@repr(C)
+@derive(Copy)
+pub struct Settings {
+    pub influence: blender.mod_grease_pencil.Influence
+    /// The hue is added, the saturation and value are multiplied.
+    pub hsv: blender.mod_math.V3
+}
+
+@inline(always)
+priv fn change(color: blender.mod_grease_pencil.Color, material: blender.mod_grease_pencil.Color, f: blender.mod_math.V3) -> blender.mod_grease_pencil.Color {
+    // When the alpha is zero, the material is used.
+    let from_material = color.a == 0.0 && material.a > 0.0
+    let c = blender.mod_grease_pencil.hsv(if from_material { material } else { color })
+    let hue = c.x + f.x + 0.5
+    c.x = hue - hue.floor()
+    c.y = blender.mod_math.clamp_f(c.y * f.y, 0.0, 1.0)
+    c.z = c.z * f.z
+    blender.mod_grease_pencil.rgb(c, if from_material { 1.0 } else { color.a })
+}
+
+/// `materials` has the color for each entry of `strokes`.
+pub fn change_points(
+    s: Settings,
+    offsets: [i32],
+    strokes: [i32],
+    materials: [blender.mod_grease_pencil.Color],
+    mut colors: [blender.mod_grease_pencil.Color],
+) needs { blender.mod_math.Curve } {
+    for n in 0..strokes.len() {
+        let first = offsets[strokes[n].to_u64()]
+        let num = offsets[strokes[n].to_u64() + 1] - first
+        for i in 0..num {
+            let p = first + i
+            colors[p.to_u64()] = change(colors[p.to_u64()], materials[n], s.hsv.scale(s.influence.factor(i, num)))
+        }
+    }
+}
+
+pub fn change_fills(s: Settings, strokes: [i32], materials: [blender.mod_grease_pencil.Color], mut colors: [blender.mod_grease_pencil.Color]) {
+    for n in 0..strokes.len() {
+        let i = strokes[n]
+        colors[i.to_u64()] = change(colors[i.to_u64()], materials[n], s.hsv)
+    }
+}
+
+@export("bld_gp_color_points")
+pub fn export_points(
+    s: Settings,
+    offsets: [i32],
+    strokes: [i32],
+    materials: [blender.mod_grease_pencil.Color],
+    mut colors: [blender.mod_grease_pencil.Color],
+) {
+    provide { std.Unsafe } {
+        provide { blender.mod_math.Curve } { change_points(s, offsets, strokes, materials, mut colors) }
+    }
+}
+
+@export("bld_gp_color_fills")
+pub fn export_fills(s: Settings, strokes: [i32], materials: [blender.mod_grease_pencil.Color], mut colors: [blender.mod_grease_pencil.Color]) {
+    change_fills(s, strokes, materials, mut colors)
+}

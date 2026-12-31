@@ -1,0 +1,120 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/geometry/intern/merge_curves.cc@85351c11e7bc611bcbdc275725ddc93c73fec372
+
+// Finding which curves are connected, their order, and the sizes of the results. Copying and
+// flipping attributes is in the C++ shim.
+
+namespace blender.merge_curves
+
+/// The curve that this one connects to, if there is one.
+@inline
+priv fn next_curve(connect_to: [i32], curve: u64) -> Option<u64> {
+    let next = connect_to[curve]
+    if next >= 0 && next.to_u64() < connect_to.len() { .Some(next.to_u64()) } else { .None }
+}
+
+/// Visits a curve and the ones that follow it, up to one that has been visited already.
+///
+/// Writes them to `sorted` from index `at`. Returns the index after the last one.
+priv fn visit_chain(connect_to: [i32], start: u64, at: u64, mut visited: [bool], mut sorted: [i32]) -> u64 {
+    let curve = start
+    let end = at
+    while !visited[curve] {
+        visited[curve] = true
+        sorted[end] = curve.to_i32()
+        end += 1
+        let .Some(next) = next_curve(connect_to, curve) else { break }
+        curve = next
+    }
+    end
+}
+
+/// Topological sorting that puts connected curves next to each other.
+@export("bld_merge_curves_sort")
+pub fn export_sort(connect_to: [i32], mut sorted: [i32]) {
+    let n = connect_to.len()
+    // Open chains start at curves that no other curve connects to.
+    let is_start = Vec.filled<bool>(n, true)
+    for curve in 0..n {
+        if next_curve(connect_to, curve) is .Some(next) {
+            is_start[next] = false
+        }
+    }
+
+    // Curves that follow a start must not be added before it, or it can lead to gaps.
+    let reachable = Vec.filled<bool>(n, false)
+    let count = 0u64
+    for curve in 0..n {
+        if is_start[curve] {
+            count = visit_chain(connect_to, curve, count, mut reachable, mut sorted)
+        }
+    }
+
+    // What isn't reachable is part of a cycle, which can start anywhere.
+    let visited = Vec.filled<bool>(n, false)
+    count = 0
+    for curve in 0..n {
+        if is_start[curve] || !reachable[curve] {
+            count = visit_chain(connect_to, curve, count, mut visited, mut sorted)
+        }
+    }
+}
+
+/// Finds the ranges of sorted curves that become one curve, and which results are cyclic.
+///
+/// Returns the number of results. `offsets` gets one value more than that.
+@export("bld_merge_curves_find_ranges")
+pub fn export_find_ranges(
+    connect_to: [i32],
+    sorted: [i32],
+    cyclic: [bool],
+    mut offsets: [i32],
+    mut result_cyclic: [bool]
+) -> u64 {
+    let n = sorted.len()
+    let positions = Vec.filled<u64>(n, 0)
+    for i in 0..n {
+        positions[sorted[i].to_u64()] = i
+    }
+
+    let count = 0u64
+    let start = 0u64
+    offsets[0] = 0
+    for i in 0..n {
+        let curve = sorted[i].to_u64()
+        let connected: Option<u64> = if next_curve(connect_to, curve) is .Some(next) {
+            .Some(positions[next])
+        } else {
+            .None
+        }
+        let to_start = false
+        if connected is .Some(to) {
+            if to == i + 1 {
+                // The chain goes on.
+                continue
+            }
+            to_start = to == start
+        }
+        // A single curve that isn't connected stays as it is. Others are cyclic if they connect
+        // to their start.
+        let is_chain = connected.is_some() || i != start
+        result_cyclic[count] = if is_chain { to_start } else { cyclic[curve] }
+        count += 1
+        offsets[count] = (i + 1).to_i32()
+        start = i + 1
+    }
+    count
+}
+
+/// The point offsets after joining, from those of the sorted curves.
+@export("bld_merge_curves_join_offsets")
+pub fn export_join_offsets(old_offsets: [i32], ranges: [i32], mut offsets: [i32]) {
+    // Without curves there are no offsets, but still one range value.
+    if offsets.is_empty() { return }
+    for i in 0..ranges.len() {
+        offsets[i] = old_offsets[ranges[i].to_u64()]
+    }
+}

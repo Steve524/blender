@@ -1,0 +1,1805 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenlib/intern/delaunay_2d.cc@87d48f40a62381d098d3b2078f93ea7940dddf72
+// port-uses: source/blender/blenlib/BLI_delaunay_2d.hh@4ce63a94b775f395df05b43d03c6bae9b55cb854
+// port-uses: source/blender/blenlib/BLI_hash.hh@a61fc760db7ff8789923fd16ae457a140dbbf5d8
+// port-uses: source/blender/blenlib/BLI_hash_tables.hh@6cdda8cf84181014d0c7d2681668db6a5cad4d87
+// port-uses: source/blender/blenlib/BLI_map.hh@72ef2e85f121a4c43b6232cd830e8a8aef3a9677
+// port-uses: source/blender/blenlib/BLI_math_vector.hh@efae354f17f64ace2a1e02b7425aec06a12cfc17
+// port-uses: source/blender/blenlib/BLI_probing_strategies.hh@88be37582ac67a6d068ac3701ee5318534b866e9
+// port-uses: source/blender/blenlib/intern/math_boolean.cc@96740edf548a9c3ecee8b6643d70b0006d1518b1
+// port-uses: source/blender/blenlib/intern/math_vec.cc@b5c36e87273714d8e8018a60b9dc8bf98f65dee5
+
+// Constrained Delaunay triangulation in 2D, for `double`. The exact version, for `mpq_class`, stays in C++.
+//
+// The data structure is an arrangement of vertices, edges and faces. Every edge has two `SymEdge`s, one per
+// direction, which make it easy to walk to neighbors. All parts refer to each other by index: the two
+// `SymEdge`s of edge `e` are `2 * e` and `2 * e + 1`, so the opposite of `se` is `se ^ 1`.
+
+namespace blender.delaunay
+
+const NIL: u32 = 0xffffffff
+
+// `CDT_output_type`
+const CDT_FULL: i32 = 0
+const CDT_INSIDE: i32 = 1
+const CDT_INSIDE_WITH_HOLES: i32 = 2
+const CDT_INSIDE_WITH_HOLES_NONZERO: i32 = 3
+const CDT_CONSTRAINTS: i32 = 4
+const CDT_CONSTRAINTS_VALID_BMESH: i32 = 5
+const CDT_CONSTRAINTS_VALID_BMESH_WITH_HOLES: i32 = 6
+const CDT_CONSTRAINTS_VALID_BMESH_WITH_HOLES_NONZERO: i32 = 7
+
+// `CDT_ids_needed_type`
+const CDT_ORIG_VERTS: i32 = 1
+const CDT_INTERSECTED_EDGES: i32 = 2
+const CDT_ORIG_EDGES: i32 = 4
+const CDT_ORIG_FACES: i32 = 8
+const CDT_CW_ORIG_FACES: i32 = 16
+
+/// The exact versions of the tests below, for points that are nearly on a line or circle.
+extern service Exact {
+    /// `points` holds the X and Y of 3 or 4 points.
+    @indirect fn sign(fp: u64, points: [f64]) -> i32
+}
+
+/// Gets the result.
+extern service Output {
+    @indirect
+    fn geometry(
+        fp: u64,
+        userdata: u64,
+        verts: [CdtPoint],
+        edges: [[i32; 2]],
+        face_offsets: [i32],
+        face_verts: [i32],
+        intersected_edges: [[u32; 2]]
+    )
+    /// The original ids of all vertices (`kind` 0), edges (1) or faces (2).
+    @indirect fn orig(fp: u64, userdata: u64, kind: i32, offsets: [i32], ids: [u32])
+}
+
+@repr(C)
+@derive(Copy)
+pub struct CdtPoint {
+    pub x: f64
+    pub y: f64
+}
+
+@inline(always)
+priv fn CdtPoint.sub(a: CdtPoint, b: CdtPoint) -> CdtPoint { CdtPoint { x: a.x - b.x, y: a.y - b.y } }
+
+@inline(always)
+priv fn CdtPoint.dot(a: CdtPoint, b: CdtPoint) -> f64 { a.x * b.x + a.y * b.y }
+
+@inline(always)
+priv fn distance_squared(a: CdtPoint, b: CdtPoint) -> f64 {
+    let d = a.sub(b)
+    d.dot(d)
+}
+
+@inline(always)
+priv fn interpolate(a: CdtPoint, b: CdtPoint, t: f64) -> CdtPoint {
+    CdtPoint { x: a.x * (1.0 - t) + b.x * t, y: a.y * (1.0 - t) + b.y * t }
+}
+
+@inline(always)
+priv fn sign(x: f64) -> i32 {
+    if x > 0.0 {
+        1
+    } else if x < 0.0 {
+        -1
+    } else {
+        0
+    }
+}
+
+// The first, fast step of Shewchuk's predicates. Only when that is not sure, C++ does the exact steps.
+
+const EPSILON: f64 = 1.1102230246251565e-16
+const CCW_ERROR: f64 = (3.0 + 16.0 * EPSILON) * EPSILON
+const ICC_ERROR: f64 = (10.0 + 96.0 * EPSILON) * EPSILON
+
+/// The functions that do the exact steps.
+@derive(Copy)
+priv struct Tests {
+    orient: u64
+    incircle: u64
+}
+
+@inline(never)
+priv fn Tests.orient_exact(t: Tests, a: CdtPoint, b: CdtPoint, c: CdtPoint) -> i32 needs { Exact } {
+    let points: [f64; 6] = [a.x, a.y, b.x, b.y, c.x, c.y]
+    Exact.sign(t.orient, points)
+}
+
+/// Positive when `a`, `b` and `c` are in counter-clockwise order, zero when on a line.
+@inline
+priv fn Tests.orient(t: Tests, a: CdtPoint, b: CdtPoint, c: CdtPoint) -> i32 needs { Exact } {
+    let left = (a.x - c.x) * (b.y - c.y)
+    let right = (a.y - c.y) * (b.x - c.x)
+    let det = left - right
+    let sum: f64 = 0.0
+    if left > 0.0 {
+        if right <= 0.0 {
+            return sign(det)
+        }
+        sum = left + right
+    } else if left < 0.0 {
+        if right >= 0.0 {
+            return sign(det)
+        }
+        sum = -left - right
+    } else {
+        return sign(det)
+    }
+    let bound = CCW_ERROR * sum
+    if det >= bound || -det >= bound {
+        return sign(det)
+    }
+    t.orient_exact(a, b, c)
+}
+
+@inline(never)
+priv fn Tests.incircle_exact(t: Tests, a: CdtPoint, b: CdtPoint, c: CdtPoint, d: CdtPoint) -> i32 needs { Exact } {
+    let points: [f64; 8] = [a.x, a.y, b.x, b.y, c.x, c.y, d.x, d.y]
+    Exact.sign(t.incircle, points)
+}
+
+/// True when `d` is inside of the circle through `a`, `b` and `c`.
+@inline
+priv fn Tests.in_circle(t: Tests, a: CdtPoint, b: CdtPoint, c: CdtPoint, d: CdtPoint) -> bool needs { Exact } {
+    let ad = a.sub(d)
+    let bd = b.sub(d)
+    let cd = c.sub(d)
+
+    let bdxcdy = bd.x * cd.y
+    let cdxbdy = cd.x * bd.y
+    let alift = ad.x * ad.x + ad.y * ad.y
+
+    let cdxady = cd.x * ad.y
+    let adxcdy = ad.x * cd.y
+    let blift = bd.x * bd.x + bd.y * bd.y
+
+    let adxbdy = ad.x * bd.y
+    let bdxady = bd.x * ad.y
+    let clift = cd.x * cd.x + cd.y * cd.y
+
+    let det = alift * (bdxcdy - cdxbdy) + blift * (cdxady - adxcdy) + clift * (adxbdy - bdxady)
+    let permanent = (bdxcdy.abs() + cdxbdy.abs()) * alift + (cdxady.abs() + adxcdy.abs()) * blift + (adxbdy.abs()
+        + bdxady.abs()) * clift
+    let bound = ICC_ERROR * permanent
+    if det > bound || -det > bound {
+        return det > 0.0
+    }
+    t.incircle_exact(a, b, c, d) > 0
+}
+
+/// True if `a`, `b` and `c` are in that order, assuming they are on a line and the order is that or `b`, `a`, `c`.
+priv fn in_line(a: CdtPoint, b: CdtPoint, c: CdtPoint) -> bool {
+    let ac = c.sub(a)
+    if b.sub(a).dot(ac) < 0.0 {
+        return false
+    }
+    c.sub(b).dot(ac) >= 0.0
+}
+
+// Sets of input ids, which keep the order in which ids were added. They are lists in one shared pool.
+// Sets are never freed on their own, and nearly always have less than three items.
+
+@derive(Copy)
+priv struct IdLink {
+    id: u32
+    next: u32
+}
+
+@derive(Copy)
+priv struct IdSet {
+    first: u32 = NIL
+    last: u32 = NIL
+    /// The highest id. Ids are mostly added from low to high, so this saves searching.
+    max: u32 = 0
+}
+
+@inline(always)
+priv fn IdSet.is_empty(s: IdSet) -> bool { s.first == NIL }
+
+priv fn push_id(mut pool: Vec<IdLink>, mut s: IdSet, id: u32) {
+    let link = pool.len().to_u32()
+    pool.push(IdLink { id, next: NIL })
+    if s.first == NIL {
+        s.first = link
+    } else {
+        pool[s.last.to_u64()].next = link
+    }
+    s.last = link
+    if id > s.max {
+        s.max = id
+    }
+}
+
+priv fn add_id(mut pool: Vec<IdLink>, mut s: IdSet, id: u32) {
+    if s.first != NIL && id <= s.max {
+        let i = s.first
+        while i != NIL {
+            let link = pool[i.to_u64()]
+            if link.id == id {
+                return
+            }
+            i = link.next
+        }
+    }
+    push_id(mut pool, mut s, id)
+}
+
+/// A new set with the same ids.
+priv fn copy_ids(mut pool: Vec<IdLink>, s: IdSet) -> IdSet {
+    let copy = IdSet {}
+    let i = s.first
+    while i != NIL {
+        let link = pool[i.to_u64()]
+        push_id(mut pool, mut copy, link.id)
+        i = link.next
+    }
+    copy
+}
+
+/// Is any id of `start..=end` in the set?
+priv fn has_id_in_range(pool: Vec<IdLink>, s: IdSet, start: u32, end: u32) -> bool {
+    let i = s.first
+    while i != NIL {
+        let link = pool[i.to_u64()]
+        if link.id >= start && link.id <= end {
+            return true
+        }
+        i = link.next
+    }
+    false
+}
+
+@derive(Copy)
+priv struct SymEdge {
+    /// Next one in the face, counter-clockwise. `NIL` when the edge is deleted.
+    next: u32
+    /// Next one around the vertex, counter-clockwise.
+    rot: u32
+    /// The vertex it starts at.
+    vert: u32
+    /// The face on the left side.
+    face: u32
+}
+
+@derive(Copy)
+priv struct Vert {
+    co: CdtPoint
+    /// Some edge attached to it.
+    symedge: u32
+    /// The vertex that this one was merged to, or -1.
+    merge_to: i32
+    visit: i32
+    /// If this is an intersection, which original edges were intersected? Else `NIL`.
+    intersected: [u32; 2]
+    ids: IdSet
+}
+
+@derive(Copy)
+priv struct Face {
+    /// Only valid during output.
+    symedge: u32
+    visit: i32
+    deleted: bool
+    hole: bool
+    ids: IdSet
+}
+
+/// A point on the path of a new constraint: either a vertex, or a fraction along an edge.
+///
+/// For a vertex, `lambda` is zero. `into` has the face that the path comes through, and is `NIL` when the path
+/// follows an edge. `out` has the face that the path leaves through, or is the edge it follows.
+///
+/// Else `into` is the edge that is crossed at `lambda`, and `vert` is set once that edge is split.
+@derive(Copy)
+priv struct Cross {
+    lambda: f64
+    vert: u32
+    into: u32
+    out: u32
+}
+
+/// Marks a `Cross` as removed.
+const REMOVED: f64 = -1.0
+
+priv struct Cdt {
+    verts: Vec<Vert>
+    symedges: Vec<SymEdge>
+    /// Per edge, which input edges it is part of. Not empty for each constrained edge.
+    edge_ids: Vec<IdSet>
+    /// Per edge, for detecting holes. With the even-odd rule, how many borders of input faces are on it. With the
+    /// non-zero rule, the sum of +1 or -1 for each of those, by direction.
+    edge_borders: Vec<i32>
+    faces: Vec<Face>
+    ids: Vec<IdLink>
+    outer_face: u32
+    input_verts_num: u64
+    /// Used for visiting things without having to clear their `visit`.
+    visit_count: i32
+    /// The ids of the edges of a face start at a multiple of this.
+    face_edge_offset: u32
+    epsilon: f64
+    needed_ids: i32
+    even_odd: bool
+    nonzero: bool
+    tests: Tests
+    /// The edges that make up the last added constraint. The first `SymEdge` of each.
+    path: Vec<u32>
+    crossings: Vec<Cross>
+}
+
+@inline(always)
+priv fn Cdt.next(c: Cdt, se: u32) -> u32 { c.symedges[se.to_u64()].next }
+
+@inline(always)
+priv fn Cdt.rot(c: Cdt, se: u32) -> u32 { c.symedges[se.to_u64()].rot }
+
+@inline(always)
+priv fn Cdt.prev(c: Cdt, se: u32) -> u32 { c.symedges[se.to_u64()].rot ^ 1 }
+
+/// The vertex that `se` starts at.
+@inline(always)
+priv fn Cdt.vert(c: Cdt, se: u32) -> u32 { c.symedges[se.to_u64()].vert }
+
+@inline(always)
+priv fn Cdt.face(c: Cdt, se: u32) -> u32 { c.symedges[se.to_u64()].face }
+
+@inline(always)
+priv fn Cdt.co(c: Cdt, v: u32) -> CdtPoint { c.verts[v.to_u64()].co }
+
+/// Where `se` starts.
+@inline(always)
+priv fn Cdt.start(c: Cdt, se: u32) -> CdtPoint { c.co(c.vert(se)) }
+
+/// Where `se` ends.
+@inline(always)
+priv fn Cdt.end(c: Cdt, se: u32) -> CdtPoint { c.co(c.vert(se ^ 1)) }
+
+@inline(always)
+priv fn Cdt.is_constrained(c: Cdt, se: u32) -> bool { !c.edge_ids[(se >> 1).to_u64()].is_empty() }
+
+@inline(always)
+priv fn Cdt.is_deleted(c: Cdt, edge: u64) -> bool { c.symedges[edge * 2].next == NIL }
+
+priv fn Cdt.add_vert(mut c: Cdt, co: CdtPoint) -> u32 {
+    let v = c.verts.len().to_u32()
+    c.verts.push(Vert { co, symedge: NIL, merge_to: -1, visit: 0, intersected: [NIL, NIL], ids: IdSet {} })
+    v
+}
+
+priv fn Cdt.add_face(mut c: Cdt, ids: IdSet) -> u32 {
+    let f = c.faces.len().to_u32()
+    c.faces.push(Face { symedge: NIL, visit: 0, deleted: false, hole: false, ids })
+    f
+}
+
+/// Adds an edge that is not connected to anything yet. Returns the `SymEdge` from `v1` to `v2`.
+priv fn Cdt.add_edge(mut c: Cdt, v1: u32, v2: u32, face_left: u32, face_right: u32) -> u32 {
+    let se = c.symedges.len().to_u32()
+    c.symedges.push(SymEdge { next: NIL, rot: NIL, vert: v1, face: face_left })
+    c.symedges.push(SymEdge { next: NIL, rot: NIL, vert: v2, face: face_right })
+    c.edge_ids.push(IdSet {})
+    c.edge_borders.push(0)
+    if c.verts[v1.to_u64()].symedge == NIL {
+        c.verts[v1.to_u64()].symedge = se
+    }
+    if c.verts[v2.to_u64()].symedge == NIL {
+        c.verts[v2.to_u64()].symedge = se ^ 1
+    }
+    se
+}
+
+@inline(always)
+priv fn Cdt.set_next(mut c: Cdt, se: u32, next: u32) { c.symedges[se.to_u64()].next = next }
+
+@inline(always)
+priv fn Cdt.set_rot(mut c: Cdt, se: u32, rot: u32) { c.symedges[se.to_u64()].rot = rot }
+
+/// Returns the `SymEdge` that goes from `v1` to `v2`, or `NIL`.
+priv fn Cdt.find_between(c: Cdt, v1: u32, v2: u32) -> u32 {
+    let start = c.verts[v1.to_u64()].symedge
+    let t = start
+    loop {
+        if c.vert(t ^ 1) == v2 {
+            return t
+        }
+        t = c.rot(t)
+        if t == start {
+            return NIL
+        }
+    }
+}
+
+/// Returns the `SymEdge` that starts at `v` and has face `f`, or `NIL`.
+priv fn Cdt.find_with_face(c: Cdt, v: u32, f: u32) -> u32 {
+    let start = c.verts[v.to_u64()].symedge
+    let t = start
+    loop {
+        if c.face(t) == f {
+            return t
+        }
+        t = c.rot(t)
+        if t == start {
+            return NIL
+        }
+    }
+}
+
+/// Adds an edge between the starts of `s1` and `s2`, which splits their face in two. The old face stays with
+/// `s1`, and `s2` gets a new one. They must not be next to each other. Returns the `SymEdge` from `s1` to `s2`.
+priv fn Cdt.add_diagonal(mut c: Cdt, s1: u32, s2: u32) -> u32 {
+    let old = c.face(s1)
+    let old_ids = c.faces[old.to_u64()].ids
+    let ids = copy_ids(mut c.ids, old_ids)
+    let new = c.add_face(ids)
+    let s1_prev = c.prev(s1)
+    let s2_prev = c.prev(s2)
+    let diag = c.add_edge(c.vert(s1), c.vert(s2), new, old)
+    c.set_next(diag, s2)
+    c.set_next(diag ^ 1, s1)
+    c.set_next(s2_prev, diag ^ 1)
+    c.set_next(s1_prev, diag)
+    c.set_rot(s1, diag)
+    c.set_rot(diag, s1_prev ^ 1)
+    c.set_rot(s2, diag ^ 1)
+    c.set_rot(diag ^ 1, s2_prev ^ 1)
+    let se = s2
+    while se != diag {
+        c.symedges[se.to_u64()].face = new
+        se = c.next(se)
+    }
+    diag
+}
+
+/// Adds an edge from the loose vertex `v` to the start of `se`.
+priv fn Cdt.add_vert_to_symedge(mut c: Cdt, v: u32, se: u32) -> u32 {
+    let se_rot = c.rot(se)
+    let face = c.face(se)
+    let new = c.add_edge(v, c.vert(se), face, face)
+    c.set_next(new, se)
+    c.set_next(new ^ 1, new)
+    c.set_rot(new, new)
+    c.set_rot(new ^ 1, se_rot)
+    c.set_rot(se, new ^ 1)
+    c.set_next(se_rot ^ 1, new ^ 1)
+    new
+}
+
+/// Connects the starts of `se1` and `se2`, which are on the border of two separate parts.
+priv fn Cdt.connect_separate_parts(mut c: Cdt, se1: u32, se2: u32) -> u32 {
+    let se1_rot = c.rot(se1)
+    let se2_rot = c.rot(se2)
+    let outer = c.outer_face
+    let new = c.add_edge(c.vert(se1), c.vert(se2), outer, outer)
+    c.set_next(new, se2)
+    c.set_next(new ^ 1, se1)
+    c.set_rot(new, se1_rot)
+    c.set_rot(new ^ 1, se2_rot)
+    c.set_rot(se1, new)
+    c.set_rot(se2, new ^ 1)
+    c.set_next(se1_rot ^ 1, new)
+    c.set_next(se2_rot ^ 1, new ^ 1)
+    new
+}
+
+/// Splits the edge of `se` at `lambda`. Returns the `SymEdge` of the new second half, that starts at the new vertex.
+@overflow(wrap)
+priv fn Cdt.split_edge(mut c: Cdt, se: u32, lambda: f64) -> u32 {
+    let sesym = se ^ 1
+    let end = c.vert(sesym)
+    let at = interpolate(c.start(se), c.co(end), lambda)
+    let sesym_prev = c.prev(sesym)
+    let se_next = c.next(se)
+    let v = c.add_vert(at)
+    let new = c.add_edge(v, end, c.face(se), c.face(sesym))
+    let newsym = new ^ 1
+    c.symedges[sesym.to_u64()].vert = v
+    c.set_next(se, new)
+    c.set_next(newsym, sesym)
+    c.set_next(new, se_next)
+    c.set_rot(new, sesym)
+    c.set_rot(sesym, new)
+    c.set_rot(se_next, newsym)
+    c.set_rot(newsym, sesym_prev ^ 1)
+    c.set_next(sesym_prev, newsym)
+    if c.verts[end.to_u64()].symedge == sesym {
+        c.verts[end.to_u64()].symedge = newsym
+    }
+    let edge = (se >> 1).to_u64()
+    let new_edge = (new >> 1).to_u64()
+    let edge_ids = c.edge_ids[edge]
+    c.edge_ids[new_edge] = copy_ids(mut c.ids, edge_ids)
+
+    // Both halves are on the borders that the whole edge was on. The new half has the direction of `se`, which can
+    // be the opposite of its edge.
+    let borders = c.edge_borders[edge]
+    c.edge_borders[new_edge] = if c.nonzero && se & 1 == 1 { -borders } else { borders }
+    new
+}
+
+/// Deletes the edge of `se`. The faces on both sides become one, which is the one of `se`, and the other face is
+/// marked as deleted.
+priv fn Cdt.delete_edge(mut c: Cdt, se: u32) {
+    let sesym = se ^ 1
+    let v1 = c.vert(se).to_u64()
+    let v2 = c.vert(sesym).to_u64()
+    let a_face = c.face(se)
+    let b_face = c.face(sesym)
+    let f = c.next(se)
+    let h = c.prev(se)
+    let i = c.next(sesym)
+    let j = c.prev(sesym)
+    let v1_isolated = i == se
+    let v2_isolated = f == sesym
+
+    if !v1_isolated {
+        c.set_next(h, i)
+        c.set_rot(i, h ^ 1)
+    }
+    if !v2_isolated {
+        c.set_next(j, f)
+        c.set_rot(f, j ^ 1)
+    }
+    let joins_faces = !v1_isolated && !v2_isolated && a_face != b_face
+    if joins_faces {
+        let k = i
+        while k != f {
+            c.symedges[k.to_u64()].face = a_face
+            k = c.next(k)
+        }
+    }
+
+    // If it was the representative edge of a vertex, fix that.
+    if v1_isolated {
+        c.verts[v1].symedge = NIL
+    } else if c.verts[v1].symedge == se {
+        c.verts[v1].symedge = i
+    }
+    if v2_isolated {
+        c.verts[v2].symedge = NIL
+    } else if c.verts[v2].symedge == sesym {
+        c.verts[v2].symedge = f
+    }
+
+    c.set_next(se, NIL)
+    c.set_rot(se, NIL)
+    c.set_next(sesym, NIL)
+    c.set_rot(sesym, NIL)
+    if joins_faces {
+        c.faces[b_face.to_u64()].deleted = true
+        if c.outer_face == b_face {
+            c.outer_face = a_face
+        }
+    } else if v1_isolated && v2_isolated {
+        // This was the last edge of the face. The outer face must never be deleted.
+        let a = a_face.to_u64()
+        if a_face != c.outer_face {
+            c.faces[a].deleted = true
+        } else if c.faces[a].symedge == se || c.faces[a].symedge == sesym {
+            c.faces[a].symedge = NIL
+        }
+    }
+}
+
+// The first triangulation, of only the points. This is the divide and conquer algorithm from the paper "Primitives
+// for the Manipulation of General Subdivision and the Computation of Voronoi Diagrams", by Guibas and Stolfi.
+
+@derive(Copy)
+priv struct Site {
+    co: CdtPoint
+    index: u32
+}
+
+/// Compares X, then Y, then the index.
+@inline(always)
+priv fn compare_sites(a: Site, b: Site) -> Ordering {
+    if a.co.x < b.co.x {
+        .Less
+    } else if a.co.x > b.co.x {
+        .Greater
+    } else if a.co.y < b.co.y {
+        .Less
+    } else if a.co.y > b.co.y {
+        .Greater
+    } else {
+        a.index.cmp(b.index)
+    }
+}
+
+/// Is `se` above `basel`?
+@inline(always)
+priv fn Cdt.is_above(c: Cdt, se: u32, basel: u32) -> bool needs { Exact } {
+    c.tests.orient(c.end(se), c.end(basel), c.start(basel)) > 0
+}
+
+/// Triangulates `sites`, which has at least two. Returns the `SymEdge` of the counter-clockwise convex hull at the
+/// left-most point, and the one of the clockwise convex hull at the right-most point.
+priv fn Cdt.triangulate_sites(mut c: Cdt, sites: [Site]) -> (u32, u32) needs { Exact } {
+    let n = sites.len()
+    if n <= 3 {
+        let outer = c.outer_face
+        let ea = c.add_edge(sites[0].index, sites[1].index, outer, outer)
+        c.set_next(ea, ea ^ 1)
+        c.set_next(ea ^ 1, ea)
+        c.set_rot(ea, ea)
+        c.set_rot(ea ^ 1, ea ^ 1)
+        if n == 2 {
+            return (ea, ea ^ 1)
+        }
+        let eb = c.add_vert_to_symedge(sites[2].index, ea ^ 1)
+        let orient = c.tests.orient(sites[0].co, sites[1].co, sites[2].co)
+        if orient > 0 {
+            let _ = c.add_diagonal(eb, ea)
+            return (ea, eb)
+        }
+        if orient < 0 {
+            let _ = c.add_diagonal(ea, eb)
+            return (c.rot(ea), c.rot(eb))
+        }
+        // On a line.
+        return (ea, eb)
+    }
+
+    // Do the left and right halves separately, then join them.
+    let half = n / 2
+    let (left_outer, left_inner) = c.triangulate_sites(sites[0..half])
+    let (right_inner, right_outer) = c.triangulate_sites(sites[half..n])
+
+    // Find the lower common tangent.
+    loop {
+        if c.tests.orient(c.start(right_inner), c.start(left_inner), c.end(left_inner)) > 0 {
+            left_inner = c.next(left_inner)
+        } else if c.tests.orient(c.start(left_inner), c.end(right_inner), c.start(right_inner)) > 0 {
+            right_inner = c.rot(right_inner ^ 1)
+        } else {
+            break
+        }
+    }
+
+    let basel = c.connect_separate_parts(c.next(right_inner ^ 1), left_inner)
+    if c.vert(left_inner) == c.vert(left_outer) {
+        left_outer = basel ^ 1
+    }
+    if c.vert(right_inner) == c.vert(right_outer) {
+        right_outer = basel
+    }
+
+    // Merge, from the bottom to the top.
+    loop {
+        let base_start = c.start(basel)
+        let base_end = c.end(basel)
+
+        let right = c.next(basel ^ 1)
+
+        // Find the first left point that the rising bubble meets, and delete the edges that fail the circle test.
+        let left = c.rot(basel ^ 1)
+        let left_valid = c.is_above(left, basel)
+        if left_valid {
+            while c.tests.in_circle(base_end, base_start, c.end(left), c.end(c.rot(left))) {
+                let t = c.rot(left)
+                c.delete_edge(left ^ 1)
+                left = t
+            }
+            left_valid = c.is_above(left, basel)
+        }
+        // The same for the right.
+        let right_valid = c.is_above(right, basel)
+        if right_valid {
+            while c.tests.in_circle(base_end, base_start, c.end(right), c.end(c.next(right ^ 1))) {
+                let t = c.next(right ^ 1)
+                c.delete_edge(right)
+                right = t
+            }
+            right_valid = c.is_above(right, basel)
+        }
+        // If both are not valid, this is the upper common tangent.
+        if !left_valid && !right_valid {
+            break
+        }
+        // The next cross edge goes to the left or the right point. If both are valid, the circle test decides.
+        if !left_valid || right_valid && c.tests.in_circle(c.end(left), c.start(left), c.start(right), c.end(right)) {
+            basel = c.add_diagonal(c.next(right), basel ^ 1)
+        } else {
+            basel = c.add_diagonal(c.next(basel ^ 1), left ^ 1)
+        }
+    }
+    (left_outer, right_outer)
+}
+
+/// Triangulates the vertices, without the constraints. Vertices at the same place get merged.
+priv fn Cdt.initial_triangulation(mut c: Cdt) needs { Exact } {
+    let n = c.verts.len()
+    if n <= 1 {
+        return
+    }
+    let sites = Vec.with_capacity<Site>(n)
+    for i in 0..n {
+        sites.push(Site { co: c.verts[i].co, index: i.to_u32() })
+    }
+    sites.sort_by { a, b => compare_sites(a, b) }
+
+    // Keep the first of equal sites.
+    let kept: u64 = 0
+    for i in 0..n {
+        let site = sites[i]
+        if kept > 0 {
+            let last = sites[kept - 1]
+            if site.co.x == last.co.x && site.co.y == last.co.y {
+                c.verts[site.index.to_u64()].merge_to = last.index.to_i32()
+                continue
+            }
+        }
+        sites[kept] = site
+        kept += 1
+    }
+    if kept >= 2 {
+        let _ = c.triangulate_sites(sites.view_of()[0..kept])
+    }
+}
+
+// Adding constraints.
+
+/// Triangulates the polygon on the left of `se`, which can have the same vertex more than once. See the paper "An
+/// Improved incremental algorithm for constructing restricted Delaunay triangulations", by Anglada.
+priv fn Cdt.retriangulate(mut c: Cdt, se: u32) needs { Exact } {
+    if c.face(se) == c.outer_face || c.face(se ^ 1) == c.outer_face {
+        return
+    }
+    let first = c.next(c.next(se))
+    // Three sides or less.
+    if first == se || c.next(first) == se {
+        return
+    }
+    // Make a triangle with `se` as base, and the best other vertex.
+    let a = c.start(se)
+    let b = c.end(se)
+    let best = first
+    let ss = c.next(first)
+    while ss != se {
+        if c.tests.in_circle(a, b, c.start(best), c.start(ss)) {
+            best = ss
+        }
+        ss = c.next(ss)
+    }
+    let va = c.vert(se)
+    let vb = c.vert(se ^ 1)
+    let vc = c.vert(best)
+    let bc = NIL
+    let ca = NIL
+    if c.find_between(vb, vc) == NIL {
+        bc = c.add_diagonal(c.next(se), best)
+    }
+    if c.find_between(vc, va) == NIL {
+        ca = c.add_diagonal(best, se)
+    }
+    if bc != NIL {
+        c.retriangulate(bc ^ 1)
+    }
+    if ca != NIL {
+        c.retriangulate(ca ^ 1)
+    }
+}
+
+/// The path from `crossings[at]` goes through vertex `v`. If it comes from a vertex, it follows `out` to get there.
+priv fn Cdt.cross_vert(mut c: Cdt, at: u64, v: u32, out: u32) {
+    let cd = c.crossings[at]
+    let into = NIL
+    if cd.lambda == 0.0 {
+        c.crossings[at].out = out
+    } else {
+        // One of the edges in the next triangle starts at `v`.
+        let se = cd.into ^ 1
+        if c.vert(se) != v {
+            se = c.next(se)
+            if c.vert(se) != v {
+                se = c.next(se)
+            }
+        }
+        into = se
+    }
+    c.crossings[at + 1] = Cross { lambda: 0.0, vert: v, into, out: NIL }
+}
+
+/// The path from `crossings[at]`, which is at `from`, crosses `t` on its way to `to`. That can still turn out to be
+/// at an end of `t`.
+priv fn Cdt.cross_edge(mut c: Cdt, at: u64, from: CdtPoint, to: CdtPoint, t: u32) {
+    let va = c.vert(t)
+    let vb = c.vert(t ^ 1)
+    let ca = c.next(c.next(t))
+    let cb = c.next(t) ^ 1
+    let a = c.co(va)
+    let b = c.co(vb)
+
+    // `isect_seg_seg`
+    let div = (b.x - a.x) * (to.y - from.y) - (b.y - a.y) * (to.x - from.x)
+    if div == 0.0 {
+        // On the same line.
+        if distance_squared(a, to) <= distance_squared(b, to) {
+            c.cross_vert(at, va, ca)
+        } else {
+            c.cross_vert(at, vb, cb)
+        }
+        return
+    }
+    let lambda = ((a.y - from.y) * (to.x - from.x) - (a.x - from.x) * (to.y - from.y)) / div
+    let mu = ((a.y - from.y) * (b.x - a.x) - (a.x - from.x) * (b.y - a.y)) / div
+    if lambda >= 0.0 && lambda <= 1.0 && mu >= 0.0 && mu <= 1.0 {
+        if lambda == 0.0 {
+            c.cross_vert(at, va, ca)
+            return
+        }
+        if lambda == 1.0 {
+            c.cross_vert(at, vb, cb)
+            return
+        }
+        if mu != 0.0 && mu != 1.0 {
+            let len = distance_squared(a, b).sqrt()
+            if lambda * len <= c.epsilon {
+                c.cross_vert(at, va, ca)
+                return
+            }
+            if (1.0 - lambda) * len <= c.epsilon {
+                c.cross_vert(at, vb, cb)
+                return
+            }
+        }
+        c.crossings[at + 1] = Cross { lambda, vert: NIL, into: t, out: NIL }
+        if c.crossings[at].lambda == 0.0 {
+            c.crossings[at].out = ca
+        }
+        return
+    }
+    // They don't cross, so it must be very near one end.
+    if lambda <= 0.5 {
+        c.cross_vert(at, va, ca)
+    } else {
+        c.cross_vert(at, vb, cb)
+    }
+}
+
+/// Finds what the path to `to` crosses after `crossings[at]`, which is a vertex. Looks around the vertex for the
+/// edge that the path follows, or the triangle that it goes through.
+priv fn Cdt.next_crossing_from_vert(mut c: Cdt, at: u64, to: CdtPoint) -> bool needs { Exact } {
+    let v = c.crossings[at].vert
+    let co = c.co(v)
+    let start = c.verts[v.to_u64()].symedge
+    let t = start
+    loop {
+        let a = c.end(t)
+        let orient = c.tests.orient(co, a, to)
+        if orient == 0 && in_line(co, a, to) {
+            c.cross_vert(at, c.vert(t ^ 1), t)
+            return true
+        }
+        if orient > 0 && c.face(t) != c.outer_face {
+            let side = c.next(t)
+            // When this is zero, the next edge will handle it.
+            if c.tests.orient(co, c.end(side), to) < 0 {
+                c.cross_edge(at, co, to, side)
+                return true
+            }
+        }
+        t = c.rot(t)
+        if t == start {
+            return false
+        }
+    }
+}
+
+/// Finds what the path to `to` crosses after `crossings[at]`, which is on an edge. That is one of the other two
+/// sides of the triangle after that edge, or the vertex between them.
+priv fn Cdt.next_crossing_from_edge(mut c: Cdt, at: u64, to: CdtPoint) needs { Exact } {
+    let cd = c.crossings[at]
+    let from = interpolate(c.start(cd.into), c.end(cd.into), cd.lambda)
+    let ac = c.next(cd.into ^ 1)
+    let vc = c.vert(ac ^ 1)
+    let orient = c.tests.orient(from, to, c.co(vc))
+    if orient < 0 {
+        c.cross_edge(at, from, to, c.next(ac))
+    } else if orient > 0 {
+        c.cross_edge(at, from, to, ac)
+    } else {
+        c.crossings[at + 1] = Cross { lambda: 0.0, vert: vc, into: c.next(ac), out: NIL }
+    }
+}
+
+/// Adds a constrained edge between two vertices. It becomes more than one edge when it goes through vertices or
+/// crosses other constraints. All of those get `id`, and are put in `path` in order.
+priv fn Cdt.add_edge_constraint(mut c: Cdt, v1: u32, v2: u32, id: u32) needs { Exact } {
+    c.path.clear()
+    if v1 == v2 {
+        return
+    }
+    let existing = c.find_between(v1, v2)
+    if existing != NIL {
+        c.tag_path(existing, id)
+        return
+    }
+
+    // Find everything on the way. The `out` of the last one is not known until the next one is found. The visited
+    // vertices are marked, to protect against infinite loops.
+    c.visit_count += 1
+    let visit = c.visit_count
+    let to = c.co(v2)
+    c.crossings.clear()
+    c.crossings.push(Cross { lambda: 0.0, vert: v1, into: NIL, out: NIL })
+    let last: u64 = 0
+    while c.crossings[last].vert != v2 {
+        c.crossings.push(Cross { lambda: 0.0, vert: NIL, into: NIL, out: NIL })
+        if c.crossings[last].lambda == 0.0 {
+            if !c.next_crossing_from_vert(last, to) {
+                return
+            }
+        } else {
+            c.next_crossing_from_edge(last, to)
+        }
+        last += 1
+        // Neither this nor visiting a vertex again should happen.
+        if last + 1 == 100_000 {
+            return
+        }
+        let cd = c.crossings[last]
+        if cd.lambda == 0.0 {
+            if c.verts[cd.vert.to_u64()].visit == visit {
+                return
+            }
+            c.verts[cd.vert.to_u64()].visit = visit
+        }
+    }
+    let n = last + 1
+
+    // When an edge is crossed right before one of its own vertices, go directly to that vertex.
+    for i in 2..n {
+        let cd = c.crossings[i]
+        if cd.lambda != 0.0 {
+            continue
+        }
+        let v = cd.vert
+        let j = i - 1
+        while j > 0 {
+            let before = c.crossings[j]
+            if before.lambda == 0.0 {
+                if before.vert != v {
+                    break
+                }
+            } else if c.vert(before.into) != v && c.vert(before.into ^ 1) != v {
+                break
+            }
+            c.crossings[j].lambda = REMOVED
+            j -= 1
+        }
+        if j < i - 1 {
+            // Fix the edges around the gap.
+            let before = c.crossings[j]
+            if before.lambda == 0.0 {
+                let se = c.find_between(before.vert, v)
+                if se == NIL {
+                    return
+                }
+                c.crossings[j].out = se
+                c.crossings[i].into = NIL
+            } else {
+                let se = c.find_with_face(v, c.face(before.into ^ 1))
+                if se == NIL {
+                    return
+                }
+                c.crossings[i].into = se
+            }
+        }
+    }
+
+    // Split the constrained edges that are crossed.
+    for i in 0..n {
+        let cd = c.crossings[i]
+        if cd.lambda != 0.0 && cd.lambda != REMOVED && c.is_constrained(cd.into) {
+            let v = c.vert(c.split_edge(cd.into, cd.lambda))
+            c.crossings[i].vert = v
+            if c.needed_ids & CDT_INTERSECTED_EDGES != 0 {
+                let first = c.edge_ids[(cd.into >> 1).to_u64()].first
+                c.verts[v.to_u64()].intersected = [c.ids[first.to_u64()].id, id]
+            }
+        }
+    }
+
+    // Remove the other edges that are crossed.
+    for i in 0..n {
+        let cd = c.crossings[i]
+        if cd.lambda != 0.0 && cd.lambda != REMOVED && !c.is_constrained(cd.into) {
+            c.delete_edge(cd.into)
+        }
+    }
+
+    // Insert the new edges.
+    let start = c.crossings[0].out
+    for i in 1..n {
+        let cd = c.crossings[i]
+        if cd.lambda == REMOVED {
+            continue
+        }
+        let t = NIL
+        let t_next = NIL
+        if cd.lambda != 0.0 {
+            if c.is_constrained(cd.into) {
+                t = c.verts[cd.vert.to_u64()].symedge
+                t_next = c.next(t ^ 1)
+            }
+        } else {
+            t = cd.into
+            t_next = cd.out
+            if t == NIL {
+                // The one before this is a vertex too, and there is an edge between them.
+                let j = i - 1
+                while j > 0 && c.crossings[j].lambda == REMOVED {
+                    j -= 1
+                }
+                c.tag_path(c.crossings[j].out, id)
+            }
+        }
+        if t != NIL {
+            let se = if c.vert(start ^ 1) == c.vert(t) { start & ~1 } else { c.add_diagonal(start, t) }
+            c.tag_path(se, id)
+            // Triangulate the gaps on both sides.
+            c.retriangulate(se)
+            c.retriangulate(se ^ 1)
+        }
+        if t_next != NIL {
+            start = t_next
+        }
+    }
+}
+
+/// Adds the edge of `se` to `path`, and `id` to that edge.
+priv fn Cdt.tag_path(mut c: Cdt, se: u32, id: u32) {
+    add_id(mut c.ids, mut c.edge_ids[(se >> 1).to_u64()], id)
+    c.path.push(se & ~1)
+}
+
+/// The vertex for input vertex `i`, or the one it was merged to.
+priv fn Cdt.resolve_vert(c: Cdt, i: i32) -> u32 {
+    let to = c.verts[i.to_u64()].merge_to
+    if to != -1 { to.to_u32() } else { i.to_u32() }
+}
+
+@inline(always)
+priv fn Cdt.is_input_vert(c: Cdt, i: i32) -> bool { i >= 0 && i.to_u64() < c.input_verts_num }
+
+priv fn Cdt.add_edge_constraints(mut c: Cdt, edges: [[i32; 2]]) needs { Exact } {
+    let use_ids = c.needed_ids & (CDT_ORIG_EDGES | CDT_INTERSECTED_EDGES) != 0
+    for i in 0..edges.len() {
+        let edge = edges[i]
+        // Ignore edges that are not valid.
+        if c.is_input_vert(edge[0]) && c.is_input_vert(edge[1]) {
+            c.add_edge_constraint(c.resolve_vert(edge[0]), c.resolve_vert(edge[1]), if use_ids { i.to_u32() } else { 0 })
+        }
+    }
+    c.face_edge_offset = edges.len().to_u32()
+}
+
+/// Adds `id` to all faces inside of an input face. `start` is on its border, with the inside on the left. Its
+/// border has the edge ids `edges_start..=edges_end`.
+priv fn Cdt.add_face_ids(mut c: Cdt, mut stack: Vec<u32>, start: u32, id: u32, edges_start: u32, edges_end: u32) {
+    c.visit_count += 1
+    let visit = c.visit_count
+    stack.clear()
+    stack.push(start)
+    while stack.len() > 0 {
+        let first = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        let face = c.face(first).to_u64()
+        if c.faces[face].visit == visit {
+            continue
+        }
+        c.faces[face].visit = visit
+        add_id(mut c.ids, mut c.faces[face].ids, id)
+        let se = c.next(first)
+        while se != first {
+            if c.faces[c.face(se ^ 1).to_u64()].visit != visit
+                && !has_id_in_range(c.ids, c.edge_ids[(se >> 1).to_u64()], edges_start, edges_end)
+            {
+                stack.push(se ^ 1)
+            }
+            se = c.next(se)
+        }
+    }
+}
+
+/// Counts the edges of `path`, which starts at `start`, as borders of an input face.
+@overflow(wrap)
+priv fn Cdt.count_borders(mut c: Cdt, start: u32) {
+    let v = start
+    for i in 0..c.path.len() {
+        let se = c.path[i]
+        let edge = (se >> 1).to_u64()
+        if c.vert(se) == v {
+            v = c.vert(se ^ 1)
+            c.edge_borders[edge] += 1
+        } else {
+            v = c.vert(se)
+            c.edge_borders[edge] += if c.nonzero { -1 } else { 1 }
+        }
+    }
+}
+
+/// Adds the edges of the input faces as constraints. Returns true when at least one was added.
+@overflow(wrap)
+priv fn Cdt.add_face_constraints(mut c: Cdt, offsets: [i32], face_verts: [i32], output: i32) -> bool needs { Exact } {
+    let faces_num: u64 = if offsets.len() > 0 { offsets.len() - 1 } else { 0 }
+    for f in 0..faces_num {
+        let size = (offsets[f + 1] - offsets[f]).to_u32()
+        if size > c.face_edge_offset {
+            c.face_edge_offset = size
+        }
+    }
+    let need_ids = c.needed_ids & CDT_ORIG_FACES != 0 || output == CDT_CONSTRAINTS_VALID_BMESH
+    let skip_clockwise = need_ids && c.needed_ids & CDT_CW_ORIG_FACES == 0 && output < CDT_CONSTRAINTS_VALID_BMESH
+
+    let added = false
+    // Not reset for each face, like in C++.
+    let border = NIL
+    let stack: Vec<u32> = []
+    for f in 0..faces_num {
+        let face: [i32] = face_verts[offsets[f].to_u64()..offsets[f + 1].to_u64()]
+        let size = face.len()
+        if size <= 2 {
+            continue
+        }
+        let area: f64 = 0.0
+        let edges_start = (f.to_u32() + 1) * c.face_edge_offset
+        for i in 0..size {
+            let i1 = face[i]
+            let i2 = face[if i + 1 == size { 0 } else { i + 1 }]
+            if !c.is_input_vert(i1) || !c.is_input_vert(i2) {
+                continue
+            }
+            added = true
+            let v1 = c.resolve_vert(i1)
+            let v2 = c.resolve_vert(i2)
+            if skip_clockwise {
+                let a = c.co(v1)
+                let b = c.co(v2)
+                area += a.x * b.y - a.y * b.x
+            }
+            // The id is always added, because `add_face_ids` needs it to stop at the border.
+            c.add_edge_constraint(v1, v2, edges_start + i.to_u32())
+            if c.path.len() > 0 {
+                border = c.path[0]
+                if c.vert(border) != v1 {
+                    border = border ^ 1
+                }
+                if c.even_odd || c.nonzero {
+                    c.count_borders(v1)
+                }
+            }
+        }
+        // Clockwise faces are most likely holes.
+        if border != NIL && need_ids && (!skip_clockwise || area >= 0.0) {
+            let id = if c.needed_ids & CDT_ORIG_FACES != 0 { f.to_u32() } else { 0 }
+            c.add_face_ids(mut stack, border, id, edges_start, edges_start + size.to_u32() - 1)
+        }
+    }
+    added
+}
+
+// Making the output.
+
+/// Deletes an edge, and keeps the `symedge` of the faces valid.
+priv fn Cdt.dissolve(mut c: Cdt, side: u32) {
+    let se = if c.face(side ^ 1) == c.outer_face { side ^ 1 } else { side }
+    let sesym = se ^ 1
+    let outer = c.outer_face.to_u64()
+    if c.faces[outer].symedge == se || c.faces[outer].symedge == sesym {
+        let after = c.next(c.next(se))
+        c.faces[outer].symedge = if after == se { NIL } else { after }
+    } else {
+        // The next one is the other half of this edge when the vertex there has no other edges.
+        let left = c.face(se).to_u64()
+        let right = c.face(sesym).to_u64()
+        let v1_isolated = c.next(sesym) == se
+        let v2_isolated = c.next(se) == sesym
+        if c.faces[left].symedge == se {
+            c.faces[left].symedge = if v2_isolated { c.prev(se) } else { c.next(se) }
+        }
+        if c.faces[right].symedge == sesym {
+            c.faces[right].symedge = if v1_isolated { c.prev(sesym) } else { c.next(sesym) }
+        }
+    }
+    c.delete_edge(se)
+}
+
+priv fn Cdt.remove_non_constraint_edges(mut c: Cdt) {
+    for e in 0..c.edge_ids.len() {
+        if !c.is_deleted(e) && c.edge_ids[e].is_empty() {
+            c.dissolve(e.to_u32() * 2)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct EdgeToSort {
+    len_squared: f64
+    /// The lowest vertex first.
+    v0: u32
+    v1: u32
+    symedge: u32
+}
+
+priv fn Cdt.vert_touches_face(c: Cdt, v: u32, f: u32) -> bool { c.find_with_face(v, f) != NIL }
+
+/// Will this face be in the output?
+@inline(always)
+priv fn Cdt.is_output_face(c: Cdt, f: u32, use_holes: bool) -> bool {
+    if use_holes { !c.faces[f.to_u64()].hole } else { !c.faces[f.to_u64()].ids.is_empty() }
+}
+
+/// Removes edges that are not constraints, but keeps enough of them for valid `BMesh` faces: without holes, and with
+/// each vertex and edge only once.
+///
+/// This starts with the shortest edges, ones with the same length go in the order of their vertices.
+priv fn Cdt.remove_edges_keep_valid_bmesh(mut c: Cdt, use_holes: bool) {
+    let edges: Vec<EdgeToSort> = []
+    for e in 0..c.edge_ids.len() {
+        if !c.is_deleted(e) && c.edge_ids[e].is_empty() {
+            let se = e.to_u32() * 2
+            let v0 = c.vert(se)
+            let v1 = c.vert(se ^ 1)
+            edges.push(
+                EdgeToSort {
+                    len_squared: distance_squared(c.co(v0), c.co(v1)),
+                    v0: if v0 < v1 { v0 } else { v1 },
+                    v1: if v0 < v1 { v1 } else { v0 },
+                    symedge: se,
+                }
+            )
+        }
+    }
+    edges.sort_by { a, b =>
+        if a.len_squared < b.len_squared {
+            .Less
+        } else if a.len_squared > b.len_squared {
+            .Greater
+        } else if a.v0 != b.v0 {
+            a.v0.cmp(b.v0)
+        } else {
+            a.v1.cmp(b.v1)
+        }
+    }
+    for i in 0..edges.len() {
+        let se = edges[i].symedge
+        let left = c.face(se)
+        let right = c.face(se ^ 1)
+        let dissolve = true
+        if left != c.outer_face && right != c.outer_face
+            && (c.is_output_face(left, use_holes) || c.is_output_face(right, use_holes))
+        {
+            // Is there another edge or vertex that touches both faces?
+            let end = c.vert(se ^ 1)
+            let other = c.next(se)
+            while other != se {
+                let v = c.vert(other)
+                if c.face(other ^ 1) == right || v != end && c.vert_touches_face(v, right) {
+                    dissolve = false
+                    break
+                }
+                other = c.next(other)
+            }
+        }
+        if dissolve {
+            c.dissolve(se)
+        }
+    }
+}
+
+priv fn Cdt.remove_outer_edges_until_constraints(mut c: Cdt) {
+    c.visit_count += 1
+    let visit = c.visit_count
+    let outer = c.outer_face.to_u64()
+    c.faces[outer].visit = visit
+
+    // Start with the faces that touch the outer face.
+    let stack: Vec<u32> = []
+    let start = c.faces[outer].symedge
+    let se = start
+    loop {
+        if !c.is_constrained(se) {
+            let f = c.face(se ^ 1)
+            if c.faces[f.to_u64()].visit != visit {
+                stack.push(f)
+            }
+        }
+        se = c.next(se)
+        if se == start {
+            break
+        }
+    }
+
+    let to_dissolve: Vec<u32> = []
+    while stack.len() > 0 {
+        let f = stack[stack.len() - 1].to_u64()
+        stack.truncate(stack.len() - 1)
+        if c.faces[f].visit == visit {
+            continue
+        }
+        c.faces[f].visit = visit
+        to_dissolve.clear()
+        let first = c.faces[f].symedge
+        let at = first
+        loop {
+            if !c.is_constrained(at) {
+                let other = c.face(at ^ 1)
+                if c.faces[other.to_u64()].visit != visit {
+                    stack.push(other)
+                } else {
+                    to_dissolve.push(at)
+                }
+            }
+            at = c.next(at)
+            if at == first {
+                break
+            }
+        }
+        let i = to_dissolve.len()
+        while i > 0 {
+            i -= 1
+            if c.next(to_dissolve[i]) != NIL {
+                c.dissolve(to_dissolve[i])
+            }
+        }
+    }
+}
+
+priv fn Cdt.remove_faces_in_holes(mut c: Cdt) {
+    for i in 0..c.faces.len() {
+        let f = c.faces[i]
+        if f.deleted || !f.hole {
+            continue
+        }
+        c.faces[i].deleted = true
+        let se = f.symedge
+        loop {
+            let next = c.next(se)
+            if !c.is_constrained(se) {
+                // The other half is part of the same hole, so that happens with the face next to this one.
+                c.set_next(se, NIL)
+            }
+            se = next
+            if se == f.symedge {
+                break
+            }
+        }
+    }
+}
+
+// Detecting holes. Faces that are not separated by constraints form a region.
+
+/// `Face.visit` for faces that are not in a region.
+const UNVISITED: i32 = -1
+const OUTER: i32 = -2
+
+/// The value of a region that no path from the outside leads to.
+const UNKNOWN: i32 = -2147483648
+
+/// How the value changes from region `from` to region `to`.
+@derive(Copy)
+priv struct RegionStep {
+    from: i32
+    to: i32
+    value: i32
+}
+
+/// Finds the first step between each two regions.
+///
+/// The order matters when the steps contradict each other, which happens with faces that got partly merged. So this
+/// is a table that works like Blender's `Map`, and has the same order.
+priv struct RegionMap {
+    /// `from` is -1 for empty slots.
+    slots: Vec<RegionStep>
+    used: u64
+}
+
+const EMPTY_STEP: RegionStep = RegionStep { from: -1, to: -1, value: 0 }
+
+priv fn RegionMap.with_room_for(n: u64) -> RegionMap {
+    let total: u64 = 8
+    while total < n * 2 {
+        total *= 2
+    }
+    RegionMap { slots: Vec.filled(total, EMPTY_STEP), used: 0 }
+}
+
+@overflow(wrap)
+priv fn RegionMap.add(mut m: RegionMap, step: RegionStep) {
+    if m.used * 2 >= m.slots.len() {
+        let bigger = RegionMap.with_room_for(m.used * 2)
+        for i in 0..m.slots.len() {
+            if m.slots[i].from != -1 {
+                bigger.add(m.slots[i])
+            }
+        }
+        m = bigger
+    }
+    let mask = m.slots.len() - 1
+    let hash = step.from.to_u64() ^ (step.to.to_u64() * 19349669)
+    let perturb = hash
+    loop {
+        let slot = m.slots[hash & mask]
+        if slot.from == -1 {
+            m.slots[hash & mask] = step
+            m.used += 1
+            return
+        }
+        if slot.from == step.from && slot.to == step.to {
+            return
+        }
+        perturb = perturb >> 5
+        hash = 5 * hash + 1 + perturb
+    }
+}
+
+/// Fills in the values that are `UNKNOWN`, by walking from the regions that have one.
+@overflow(wrap)
+priv fn RegionMap.spread(m: RegionMap, mut values: [i32], is_xor: bool) {
+    let n = values.len()
+    let offsets: Vec<u64> = Vec.filled(n + 1, 0)
+    for i in 0..m.slots.len() {
+        if m.slots[i].from != -1 {
+            offsets[m.slots[i].from.to_u64() + 1] += 1
+        }
+    }
+    for i in 0..n {
+        offsets[i + 1] += offsets[i]
+    }
+    let cursors = offsets.clone()
+    let steps = Vec.filled(m.used, EMPTY_STEP)
+    for i in 0..m.slots.len() {
+        let step = m.slots[i]
+        if step.from != -1 {
+            let from = step.from.to_u64()
+            steps[cursors[from]] = step
+            cursors[from] += 1
+        }
+    }
+
+    let stack = Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        if values[i] != UNKNOWN {
+            stack.push(i)
+        }
+    }
+    while stack.len() > 0 {
+        let r = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        let value = values[r]
+        for i in offsets[r]..offsets[r + 1] {
+            let to = steps[i].to.to_u64()
+            if values[to] == UNKNOWN {
+                values[to] = if is_xor { value ^ steps[i].value } else { value + steps[i].value }
+                stack.push(to)
+            }
+        }
+    }
+}
+
+/// Finds which faces are holes.
+///
+/// With the even-odd rule, that is when the way in from the outside crosses an even number of borders. With the
+/// non-zero rule, when the crossed borders to the left and right cancel each other out. Faces that can't be reached
+/// are holes too.
+@overflow(wrap)
+priv fn Cdt.detect_holes(mut c: Cdt) {
+    for i in 0..c.faces.len() {
+        c.faces[i].visit = UNVISITED
+    }
+    c.faces[c.outer_face.to_u64()].visit = OUTER
+
+    // Make the regions. For each, `values` gets how many borders are between it and the outer face, if it touches that.
+    let values: Vec<i32> = []
+    let stack = Vec.with_capacity<u64>(c.faces.len())
+    for i in 0..c.faces.len() {
+        let init = c.faces[i]
+        if init.deleted || init.symedge == NIL || init.visit != UNVISITED {
+            continue
+        }
+        let r = values.len().to_i32()
+        c.faces[i].visit = r
+        stack.push(i)
+        let value = UNKNOWN
+        // For the non-zero rule, only the first constrained edge to the outside counts.
+        let is_final = false
+        while stack.len() > 0 {
+            let start = c.faces[stack[stack.len() - 1]].symedge
+            stack.truncate(stack.len() - 1)
+            let se = start
+            loop {
+                let other = c.face(se ^ 1)
+                let borders = c.edge_borders[(se >> 1).to_u64()]
+                if other == c.outer_face {
+                    if c.even_odd {
+                        // When edges contradict each other, filled wins.
+                        let flip = borders & 1
+                        value = if value == UNKNOWN || value == flip { flip } else { 1 }
+                    } else if !c.is_constrained(se) {
+                        // Outside of all input faces.
+                        if value == UNKNOWN {
+                            value = 0
+                        }
+                    } else if !is_final {
+                        is_final = true
+                        value = if se & 1 == 0 { borders } else { -borders }
+                    }
+                } else if !c.is_constrained(se) {
+                    let f = other.to_u64()
+                    if !c.faces[f].deleted && c.faces[f].visit == UNVISITED {
+                        c.faces[f].visit = r
+                        stack.push(f)
+                    }
+                }
+                se = c.next(se)
+                if se == start {
+                    break
+                }
+            }
+        }
+        values.push(value)
+    }
+    let regions_num = values.len()
+    c.visit_count = regions_num.to_i32()
+    if regions_num == 0 {
+        return
+    }
+
+    // Connect the regions, with the first edge between each two.
+    let map = RegionMap.with_room_for(6 * regions_num)
+    for e in 0..c.edge_ids.len() {
+        if c.is_deleted(e) || c.edge_ids[e].is_empty() {
+            continue
+        }
+        let r0 = c.faces[c.symedges[e * 2].face.to_u64()].visit
+        let r1 = c.faces[c.symedges[e * 2 + 1].face.to_u64()].visit
+        if r0 == r1 || r0 < 0 || r1 < 0 {
+            continue
+        }
+        let borders = c.edge_borders[e]
+        if c.even_odd {
+            map.add(RegionStep { from: r0, to: r1, value: borders & 1 })
+            map.add(RegionStep { from: r1, to: r0, value: borders & 1 })
+        } else {
+            map.add(RegionStep { from: r0, to: r1, value: -borders })
+            map.add(RegionStep { from: r1, to: r0, value: borders })
+        }
+    }
+    map.spread(mut values.items.slice_mut(0, regions_num), c.even_odd)
+
+    for i in 0..c.faces.len() {
+        let r = c.faces[i].visit
+        if r >= 0 {
+            let value = values[r.to_u64()]
+            c.faces[i].hole = value == 0 || value == UNKNOWN
+        }
+    }
+}
+
+/// Removes edges and merges faces, as the output type asks. Nothing can be added after this.
+priv fn Cdt.prepare_for_output(mut c: Cdt, output: i32) {
+    if c.edge_ids.len() == 0 {
+        return
+    }
+    // Make sure that all faces have a `symedge`.
+    for i in 0..c.symedges.len() {
+        let se = c.symedges[i & ~1]
+        if se.next != NIL {
+            let f = c.symedges[i].face.to_u64()
+            if c.faces[f].symedge == NIL {
+                c.faces[f].symedge = i.to_u32()
+            }
+        }
+    }
+    match output {
+        CDT_CONSTRAINTS => {
+            c.remove_non_constraint_edges()
+        }
+        CDT_CONSTRAINTS_VALID_BMESH => {
+            c.remove_edges_keep_valid_bmesh(false)
+        }
+        CDT_INSIDE => {
+            c.remove_outer_edges_until_constraints()
+        }
+        CDT_INSIDE_WITH_HOLES | CDT_INSIDE_WITH_HOLES_NONZERO => {
+            c.detect_holes()
+            c.remove_outer_edges_until_constraints()
+            c.remove_faces_in_holes()
+        }
+        CDT_CONSTRAINTS_VALID_BMESH_WITH_HOLES | CDT_CONSTRAINTS_VALID_BMESH_WITH_HOLES_NONZERO => {
+            c.detect_holes()
+            c.remove_outer_edges_until_constraints()
+            c.remove_edges_keep_valid_bmesh(true)
+            c.remove_faces_in_holes()
+        }
+        _ => {}
+    }
+}
+
+/// Lists of ids, one after another.
+priv struct IdLists {
+    offsets: Vec<i32>
+    ids: Vec<u32>
+}
+
+priv fn IdLists.push_set(mut lists: IdLists, pool: Vec<IdLink>, s: IdSet) {
+    let i = s.first
+    while i != NIL {
+        let link = pool[i.to_u64()]
+        lists.ids.push(link.id)
+        i = link.next
+    }
+}
+
+priv fn IdLists.finish_list(mut lists: IdLists) { lists.offsets.push(lists.ids.len().to_i32()) }
+
+/// The functions that get the result.
+@derive(Copy)
+priv struct Result {
+    userdata: u64
+    geometry: u64
+    orig: u64
+}
+
+priv fn Cdt.output(mut c: Cdt, result: Result) needs { Output } {
+    // Vertices that were merged come out as the one they were merged to.
+    let verts_num = c.verts.len()
+    let need_verts = c.needed_ids & CDT_ORIG_VERTS != 0
+    let vert_map: Vec<i32> = Vec.filled(verts_num, 0)
+    let verts: Vec<CdtPoint> = Vec.with_capacity(verts_num)
+    for i in 0..verts_num {
+        if c.verts[i].merge_to == -1 {
+            vert_map[i] = verts.len().to_i32()
+            verts.push(c.verts[i].co)
+        }
+    }
+    if verts.len() == 0 {
+        return
+    }
+    if verts.len() < verts_num {
+        for i in 0..verts_num {
+            if c.verts[i].merge_to != -1 {
+                let to = c.verts[i].merge_to.to_u64()
+                if need_verts && i < c.input_verts_num {
+                    add_id(mut c.ids, mut c.verts[to].ids, i.to_u32())
+                }
+                vert_map[i] = vert_map[to]
+            }
+        }
+    }
+    let intersected: Vec<[u32; 2]> = []
+    if c.needed_ids & CDT_INTERSECTED_EDGES != 0 {
+        for i in 0..verts_num {
+            if c.verts[i].merge_to == -1 {
+                intersected.push(c.verts[i].intersected)
+            }
+        }
+    }
+
+    let edges: Vec<[i32; 2]> = Vec.with_capacity(c.edge_ids.len())
+    for e in 0..c.edge_ids.len() {
+        if !c.is_deleted(e) {
+            let v0 = c.symedges[e * 2].vert.to_u64()
+            let v1 = c.symedges[e * 2 + 1].vert.to_u64()
+            edges.push([vert_map[v0], vert_map[v1]])
+        }
+    }
+
+    let face_offsets: Vec<i32> = [0]
+    let face_verts: Vec<i32> = Vec.with_capacity(c.symedges.len())
+    for i in 0..c.faces.len() {
+        let f = c.faces[i]
+        if f.deleted || i.to_u32() == c.outer_face {
+            continue
+        }
+        let se = f.symedge
+        loop {
+            face_verts.push(vert_map[c.vert(se).to_u64()])
+            se = c.next(se)
+            if se == f.symedge {
+                break
+            }
+        }
+        face_offsets.push(face_verts.len().to_i32())
+    }
+    Output.geometry(result.geometry, result.userdata, verts, edges, face_offsets, face_verts, intersected)
+
+    if need_verts {
+        let lists = IdLists { offsets: [0], ids: [] }
+        for i in 0..verts_num {
+            if c.verts[i].merge_to == -1 {
+                if i < c.input_verts_num {
+                    lists.ids.push(i.to_u32())
+                }
+                lists.push_set(c.ids, c.verts[i].ids)
+                lists.finish_list()
+            }
+        }
+        Output.orig(result.orig, result.userdata, 0, lists.offsets, lists.ids)
+    }
+    if c.needed_ids & CDT_ORIG_EDGES != 0 {
+        let lists = IdLists { offsets: [0], ids: [] }
+        for e in 0..c.edge_ids.len() {
+            if !c.is_deleted(e) {
+                lists.push_set(c.ids, c.edge_ids[e])
+                lists.finish_list()
+            }
+        }
+        Output.orig(result.orig, result.userdata, 1, lists.offsets, lists.ids)
+    }
+    if c.needed_ids & CDT_ORIG_FACES != 0 {
+        let lists = IdLists { offsets: [0], ids: [] }
+        for i in 0..c.faces.len() {
+            if !c.faces[i].deleted && i.to_u32() != c.outer_face {
+                lists.push_set(c.ids, c.faces[i].ids)
+                lists.finish_list()
+            }
+        }
+        Output.orig(result.orig, result.userdata, 2, lists.offsets, lists.ids)
+    }
+}
+
+/// Returns the `face_edge_offset` of the result.
+@export("bld_delaunay_2d_calc")
+pub fn export_delaunay_2d_calc(
+    verts: [CdtPoint],
+    edges: [[i32; 2]],
+    face_offsets: [i32],
+    face_verts: [i32],
+    epsilon: f64,
+    needed_ids: i32,
+    output: i32,
+    orient: u64,
+    incircle: u64,
+    userdata: u64,
+    geometry: u64,
+    orig: u64
+) -> u32 {
+    let n = verts.len()
+    let c = Cdt {
+        verts: Vec.with_capacity(n + n / 4),
+        symedges: Vec.with_capacity(n * 8),
+        edge_ids: Vec.with_capacity(n * 4),
+        edge_borders: Vec.with_capacity(n * 4),
+        faces: Vec.with_capacity(n * 3 + 1),
+        ids: [],
+        outer_face: 0,
+        input_verts_num: n,
+        visit_count: 0,
+        face_edge_offset: 0,
+        epsilon,
+        needed_ids,
+        even_odd: output == CDT_INSIDE_WITH_HOLES || output == CDT_CONSTRAINTS_VALID_BMESH_WITH_HOLES,
+        nonzero: output == CDT_INSIDE_WITH_HOLES_NONZERO || output == CDT_CONSTRAINTS_VALID_BMESH_WITH_HOLES_NONZERO,
+        tests: Tests { orient, incircle },
+        path: [],
+        crossings: [],
+    }
+    c.outer_face = c.add_face(IdSet {})
+    for i in 0..n {
+        let _ = c.add_vert(verts[i])
+    }
+    provide { std.Unsafe } {
+        provide { Exact, Output } {
+            c.initial_triangulation()
+            c.add_edge_constraints(edges)
+            let has_faces = c.add_face_constraints(face_offsets, face_verts, output)
+            let is_simple = output == CDT_FULL || output == CDT_INSIDE || output == CDT_CONSTRAINTS
+            // Without valid input faces, there can't be faces or holes to look for.
+            c.prepare_for_output(if has_faces || is_simple { output } else { CDT_INSIDE })
+            c.output(Result { userdata, geometry, orig })
+        }
+    }
+    c.face_edge_offset
+}

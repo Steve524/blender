@@ -1,0 +1,338 @@
+// SPDX-FileCopyrightText: 2005 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/modifiers/intern/MOD_laplaciansmooth.cc@d8cf6737ff7c755f378678a262f63fddba42f3f5
+// port-uses: source/blender/blenlib/intern/math_geom.cc@18e763eadcaa9fb8e9cdccab7c145f61647707d0
+// port-uses: source/blender/blenlib/intern/math_matrix_c.cc@3fc9daf0844fdfb52e5f853a1768f5558259bb02
+
+// The solver is Eigen, on the C++ side.
+
+namespace blender.laplacian_smooth
+
+/// Smaller faces and shorter edges are left alone.
+const MIN_AREA: f32 = 0.00001
+
+@repr(C)
+@derive(Copy)
+pub struct Settings {
+    pub lambda: f32
+    pub lambda_border: f32
+    pub iterations: i32
+    pub x: bool
+    pub y: bool
+    pub z: bool
+    pub preserve_volume: bool
+    pub normalized: bool
+    pub defgrp_invert: bool
+}
+
+/// One value to add to the matrix.
+@repr(C)
+@derive(Copy)
+pub struct Entry {
+    pub row: i32
+    pub col: i32
+    pub value: f32
+}
+
+pub extern service Solver {
+    /// Sets the start values.
+    @indirect
+    fn start(fp: u64, userdata: u64, positions: [blender.mod_math.V3])
+    @indirect
+    fn matrix(fp: u64, userdata: u64, entries: [Entry])
+    /// Solves for `positions`, and replaces them. Returns false if there is no solution.
+    @indirect
+    fn solve(fp: u64, userdata: u64, mut positions: [blender.mod_math.V3]) -> bool
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Callbacks {
+    pub start: u64
+    pub matrix: u64
+    pub solve: u64
+    pub userdata: u64
+}
+
+@derive(Copy)
+priv struct Topology {
+    edges: [blender.mod_math.Edge]
+    face_offsets: [i32]
+    corner_verts: [i32]
+}
+
+/// What the matrix is made of.
+priv struct System {
+    /// For each edge.
+    edge_weights: Vec<f32>
+    /// Cotangent weights for each corner.
+    face_weights: Vec<blender.mod_math.V3>
+    /// For each vertex: the area of its faces, and the sums of edge and corner weights.
+    ring_areas: Vec<f32>
+    edge_sums: Vec<f32>
+    weight_sums: Vec<f32>
+    /// The number of faces minus the number of edges, zero inside of the mesh.
+    border: Vec<i32>
+    /// Has an area or length of zero.
+    is_zero: Vec<bool>
+}
+
+@inline(always)
+priv fn System.is_border(s: System, v: u64) -> bool { s.border[v] != 0 }
+
+priv fn add_edges(t: Topology, positions: [blender.mod_math.V3], mut s: System) {
+    for e in t.edges {
+        let a = e.a.to_u64()
+        let b = e.b.to_u64()
+        s.border[a] -= 1
+        s.border[b] -= 1
+        let w = positions[a].sub(positions[b]).length()
+        if w < MIN_AREA {
+            s.is_zero[a] = true
+            s.is_zero[b] = true
+        } else {
+            w = 1.0 / w
+        }
+        s.edge_weights.push(w)
+    }
+}
+
+priv fn add_faces(t: Topology, positions: [blender.mod_math.V3], mut s: System) {
+    for face in 1..t.face_offsets.len() {
+        let start = t.face_offsets[face - 1].to_u64()
+        let end = t.face_offsets[face].to_u64()
+        let prev = end - 2
+        let curr = end - 1
+        for next in start..end {
+            let vp = t.corner_verts[prev].to_u64()
+            let vc = t.corner_verts[curr].to_u64()
+            let vn = t.corner_verts[next].to_u64()
+            let p = positions[vp]
+            let c = positions[vc]
+            let n = positions[vn]
+            s.border[vc] += 1
+            // `area_tri_v3`
+            let area = p.sub(c).cross(c.sub(n)).length() * 0.5
+            if area < MIN_AREA {
+                s.is_zero[vc] = true
+            }
+            s.ring_areas[vp] += area
+            s.ring_areas[vc] += area
+            s.ring_areas[vn] += area
+            let w1 = blender.mod_math.cotangent_weight(c, n, p) / 2.0
+            let w2 = blender.mod_math.cotangent_weight(n, p, c) / 2.0
+            let w3 = blender.mod_math.cotangent_weight(p, c, n) / 2.0
+            s.face_weights[curr] = s.face_weights[curr].add(blender.mod_math.V3 { x: w1, y: w2, z: w3 })
+            s.weight_sums[vc] += w2 + w3
+            s.weight_sums[vn] += w1 + w3
+            s.weight_sums[vp] += w1 + w2
+            prev = curr
+            curr = next
+        }
+    }
+    for i in 0..t.edges.len() {
+        let a = t.edges[i].a.to_u64()
+        let b = t.edges[i].b.to_u64()
+        // At the border, only use neighbors that are there too.
+        if s.is_border(a) && s.is_border(b) {
+            s.edge_sums[a] += s.edge_weights[i]
+            s.edge_sums[b] += s.edge_weights[i]
+        }
+    }
+}
+
+/// Scales the sums with the settings, and adds the diagonal of the matrix.
+priv fn add_diagonal(settings: Settings, weights: [f32], mut s: System, mut out: Vec<Entry>) {
+    let lambda = settings.lambda.abs()
+    let lambda_border = settings.lambda_border.abs()
+    for i in 0..s.is_zero.len() {
+        let value: f32 = 1.0
+        if !s.is_zero[i] {
+            let paint: f32 = 1.0
+            if weights.len() > 0 {
+                paint = if settings.defgrp_invert { 1.0 - weights[i] } else { weights[i] }
+            }
+            let w = if settings.normalized { s.weight_sums[i] } else { s.weight_sums[i] * s.ring_areas[i] }
+            s.weight_sums[i] = if w == 0.0 {
+                0.0
+            } else if settings.normalized {
+                -lambda * paint / w
+            } else {
+                -lambda * paint / (4.0 * w)
+            }
+            let e = s.edge_sums[i]
+            s.edge_sums[i] = if e == 0.0 { 0.0 } else { -lambda_border * paint * 2.0 / e }
+            value = if s.is_border(i) {
+                1.0 + lambda_border * paint * 2.0
+            } else if settings.normalized {
+                1.0 + lambda * paint
+            } else {
+                1.0 + lambda * paint / (4.0 * s.ring_areas[i])
+            }
+        }
+        out.push(Entry { row: i.to_i32(), col: i.to_i32(), value })
+    }
+}
+
+priv fn add_neighbors(t: Topology, s: System, mut out: Vec<Entry>) {
+    for face in 1..t.face_offsets.len() {
+        let start = t.face_offsets[face - 1].to_u64()
+        let end = t.face_offsets[face].to_u64()
+        let prev = end - 2
+        let curr = end - 1
+        for next in start..end {
+            let vp = t.corner_verts[prev]
+            let vc = t.corner_verts[curr]
+            let vn = t.corner_verts[next]
+            let w = s.face_weights[curr]
+            let ip = vp.to_u64()
+            let ic = vc.to_u64()
+            let in_ = vn.to_u64()
+            if !s.is_border(ic) && !s.is_zero[ic] {
+                out.push(Entry { row: vc, col: vn, value: w.z * s.weight_sums[ic] })
+                out.push(Entry { row: vc, col: vp, value: w.y * s.weight_sums[ic] })
+            }
+            if !s.is_border(in_) && !s.is_zero[in_] {
+                out.push(Entry { row: vn, col: vc, value: w.z * s.weight_sums[in_] })
+                out.push(Entry { row: vn, col: vp, value: w.x * s.weight_sums[in_] })
+            }
+            if !s.is_border(ip) && !s.is_zero[ip] {
+                out.push(Entry { row: vp, col: vc, value: w.y * s.weight_sums[ip] })
+                out.push(Entry { row: vp, col: vn, value: w.x * s.weight_sums[ip] })
+            }
+            prev = curr
+            curr = next
+        }
+    }
+    for i in 0..t.edges.len() {
+        let e = t.edges[i]
+        let a = e.a.to_u64()
+        let b = e.b.to_u64()
+        if s.is_border(a) && s.is_border(b) && !s.is_zero[a] && !s.is_zero[b] {
+            out.push(Entry { row: e.a, col: e.b, value: s.edge_weights[i] * s.edge_sums[a] })
+            out.push(Entry { row: e.b, col: e.a, value: s.edge_weights[i] * s.edge_sums[b] })
+        }
+    }
+}
+
+/// The volume of all tetrahedra between the faces and `center`.
+priv fn volume(t: Topology, center: blender.mod_math.V3, positions: [blender.mod_math.V3]) -> f32 {
+    let sum: f32 = 0.0
+    for face in 1..t.face_offsets.len() {
+        let start = t.face_offsets[face - 1].to_u64()
+        let a = positions[t.corner_verts[start].to_u64()]
+        for k in start + 2..t.face_offsets[face].to_u64() {
+            let b = positions[t.corner_verts[k - 1].to_u64()]
+            let c = positions[t.corner_verts[k].to_u64()]
+            let m = blender.mod_math.M3 { x: center.sub(a), y: a.sub(b), z: b.sub(c) }
+            sum += m.determinant() / 6.0
+        }
+    }
+    sum.abs()
+}
+
+@inline(always)
+priv fn sign(v: f32) -> f32 { if v >= 0.0 { 1.0 } else { -1.0 } }
+
+/// Moves the vertices to the solution, or the other way for a negative factor.
+priv fn use_solution(settings: Settings, t: Topology, s: System, center: blender.mod_math.V3, solution: Vec<blender.mod_math.V3>, mut positions: [blender.mod_math.V3]) needs { blender.libm.F32 } {
+    let before: f32 = if settings.preserve_volume { volume(t, center, positions) } else { 0.0 }
+    for i in 0..positions.len() {
+        if s.is_zero[i] {
+            continue
+        }
+        let f = if s.is_border(i) { sign(settings.lambda_border) } else { sign(settings.lambda) }
+        let p = positions[i]
+        if settings.x {
+            p.x += f * (solution[i].x - p.x)
+        }
+        if settings.y {
+            p.y += f * (solution[i].y - p.y)
+        }
+        if settings.z {
+            p.z += f * (solution[i].z - p.z)
+        }
+        positions[i] = p
+    }
+    if !settings.preserve_volume {
+        return
+    }
+    let after = volume(t, center, positions)
+    if after == 0.0 {
+        return
+    }
+    let beta = blender.libm.F32.pow(before / after, 1.0 / 3.0)
+    for i in 0..positions.len() {
+        let p = positions[i]
+        if settings.x {
+            p.x = (p.x - center.x) * beta + center.x
+        }
+        if settings.y {
+            p.y = (p.y - center.y) * beta + center.y
+        }
+        if settings.z {
+            p.z = (p.z - center.z) * beta + center.z
+        }
+        positions[i] = p
+    }
+}
+
+priv fn smooth(settings: Settings, t: Topology, weights: [f32], c: Callbacks, mut positions: [blender.mod_math.V3]) needs { blender.libm.F32, Solver } {
+    let n = positions.len()
+    let s = System {
+        edge_weights: Vec.with_capacity(t.edges.len()),
+        face_weights: Vec.filled(t.corner_verts.len(), blender.mod_math.ZERO),
+        ring_areas: Vec.filled(n, 0.0),
+        edge_sums: Vec.filled(n, 0.0),
+        weight_sums: Vec.filled(n, 0.0),
+        border: Vec.filled(n, 0),
+        is_zero: Vec.filled(n, false),
+    }
+    add_edges(t, positions, mut s)
+    add_faces(t, positions, mut s)
+
+    let center = blender.mod_math.ZERO
+    for p in positions {
+        center = center.add(p)
+    }
+    if n > 0 {
+        center = center.scale(1.0 / n.to_f32())
+    }
+
+    let solution: Vec<blender.mod_math.V3> = Vec.filled(n, blender.mod_math.ZERO)
+    for iteration in 0..settings.iterations {
+        Solver.start(c.start, c.userdata, positions)
+        if iteration == 0 {
+            let entries: Vec<Entry> = Vec.with_capacity(n + t.corner_verts.len() * 6 + t.edges.len() * 2)
+            add_diagonal(settings, weights, mut s, mut entries)
+            add_neighbors(t, s, mut entries)
+            Solver.matrix(c.matrix, c.userdata, entries)
+        }
+        for i in 0..n {
+            solution[i] = positions[i]
+        }
+        if Solver.solve(c.solve, c.userdata, mut solution.view_of_mut()) {
+            use_solution(settings, t, s, center, solution, mut positions)
+        }
+    }
+}
+
+/// `weights` can be empty.
+@export("bld_laplacian_smooth_smooth")
+pub fn export_smooth(
+    settings: Settings,
+    edges: [blender.mod_math.Edge],
+    face_offsets: [i32],
+    corner_verts: [i32],
+    weights: [f32],
+    callbacks: Callbacks,
+    mut positions: [blender.mod_math.V3]
+) {
+    provide { std.Unsafe } {
+        provide { blender.libm.F32, Solver } {
+            smooth(settings, Topology { edges, face_offsets, corner_verts }, weights, callbacks, mut positions)
+        }
+    }
+}

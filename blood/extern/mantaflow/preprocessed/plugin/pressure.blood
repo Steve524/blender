@@ -1,0 +1,418 @@
+// SPDX-FileCopyrightText: 2011 Tobias Pfaff, Nils Thuerey
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// port-of: extern/mantaflow/preprocessed/plugin/pressure.cpp@75118a4402a7d403c85ba02c8a440fc3cbe225dc
+// port-uses: extern/mantaflow/preprocessed/conjugategrad.h@e5edf2e6040f25f8ef41993a015a357a82a62be6
+
+// The equation for the pressure, which keeps the volume of the fluid the same, for the Mantaflow solver.
+//
+// pressure.shim.cc calls each function here for a range of cells, from several threads. It leaves solving the
+// equation to conjugategrad.cpp and multigrid.cpp.
+
+namespace blender.manta_pressure
+
+/// The fraction of the way between two cells that is in the liquid.
+@inline(always)
+fn liquid_part(inside: f32, outside: f32) -> f32 {
+    let difference = inside - outside
+    if difference.to_f64() > -1e-4 {
+        return 0.5
+    }
+    let part = inside / difference
+    let most: f32 = if part < 1.0 { part } else { 1.0 }
+    if most > 0.0 { most } else { 0.0 }
+}
+
+/// The factor for the pressure in a liquid cell next to an empty one, from the distances to the surface at both.
+@inline(always)
+fn ghost_factor(phi: [f32], at: u64, next: u64, least: f32) -> f32 {
+    let part = liquid_part(phi[at], phi[next])
+    if part < least { least } else { (1.0 - 1.0 / part.to_f64()).to_f32() }
+}
+
+/// How much surface tension there is between a liquid cell and an empty one next to it.
+@inline(always)
+fn tension(phi: [f32], curvature: [f32], at: u64, next: u64, strength: f32, least: f32) -> f32 {
+    strength * (curvature[next] - ghost_factor(phi, at, next, least) * curvature[at])
+}
+
+/// A sum, and the number of cells in it.
+@repr(C)
+@derive(Copy)
+pub struct Total {
+    pub sum: f64
+    pub count: i32
+}
+
+/// Adds the surface tension to all empty cells next to a cell.
+@inline(always)
+fn add_tension(
+    s: blender.manta.Size, flags: [i32], phi: [f32], curvature: [f32], at: u64, start: f32, strength: f32, least: f32
+) -> f32 {
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    let sum = start
+    let cells = [at - 1, at + 1, at - row, at + row, at - slab, at + slab]
+    let sides: u64 = if s.is_3d() { 6 } else { 4 }
+    for n in 0..sides {
+        if flags[cells[n]] & blender.manta.EMPTY != 0 {
+            sum += tension(phi, curvature, at, cells[n], strength, least)
+        }
+    }
+    sum
+}
+
+/// The same if `rhs` is one of the other grids, or both.
+fn add_shared(
+    s: blender.manta.Size, flags: [i32], rhs: [f32], phi: [f32], curvature: [f32], at: u64, start: f32
+    strength: f32, least: f32, phi_is_rhs: bool, curvature_is_rhs: bool
+) -> f32 {
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    let sum = start
+    let cells = [at - 1, at + 1, at - row, at + row, at - slab, at + slab]
+    let sides: u64 = if s.is_3d() { 6 } else { 4 }
+    for n in 0..sides {
+        if flags[cells[n]] & blender.manta.EMPTY != 0 {
+            sum += if !phi_is_rhs {
+                tension(phi, rhs, at, cells[n], strength, least)
+            } else if !curvature_is_rhs {
+                tension(rhs, curvature, at, cells[n], strength, least)
+            } else {
+                tension(rhs, rhs, at, cells[n], strength, least)
+            }
+        }
+    }
+    sum
+}
+
+/// Writes how much each cell loses or gains, which is what the pressure has to fix. Grids that are not used are empty.
+/// `phi` and `curvature` are also empty if they are the same grid as `rhs`. Then this reads cells that it already
+/// changed, like C++.
+@export("bld_pressure_make_rhs")
+pub fn make_rhs(
+    r: blender.manta.Range, flags: [i32], mut rhs: [f32], vel: [blender.manta.Vec3], correction: [f32]
+    fractions: [blender.manta.Vec3]
+    obstacle_vel: [blender.manta.Vec3], phi: [f32], curvature: [f32], strength: f32, least: f32
+    start: Total, phi_is_rhs: bool, curvature_is_rhs: bool
+) -> Total {
+    let s = r.size
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    let total = start
+    let has_tension = (phi.len() > 0 || phi_is_rhs) && (curvature.len() > 0 || curvature_is_rhs)
+    let is_shared = phi_is_rhs || curvature_is_rhs
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let at = s.index(i, j, k)
+                if flags[at] & blender.manta.FLUID == 0 {
+                    rhs[at] = 0.0
+                    continue
+                }
+                let v = vel[at]
+                let change: f32 = 0.0
+                if fractions.len() == 0 {
+                    change = v.x - vel[at + 1].x + v.y - vel[at + row].y
+                    if s.is_3d() {
+                        change += v.z - vel[at + slab].z
+                    }
+                } else {
+                    let f = fractions[at]
+                    let fx = fractions[at + 1].x
+                    let fy = fractions[at + row].y
+                    change = f.x * v.x - fx * vel[at + 1].x + f.y * v.y - fy * vel[at + row].y
+                    if s.is_3d() {
+                        change += f.z * v.z - fractions[at + slab].z * vel[at + slab].z
+                    }
+                    if obstacle_vel.len() > 0 {
+                        let o = obstacle_vel[at]
+                        change += (1.0 - f.x) * o.x - (1.0 - fx) * obstacle_vel[at + 1].x + (1.0 - f.y) * o.y
+                            - (1.0 - fy) * obstacle_vel[at + row].y
+                        if s.is_3d() {
+                            change += (1.0 - f.z) * o.z
+                                - (1.0 - fractions[at + slab].z) * obstacle_vel[at + slab].z
+                        }
+                    }
+                }
+                if has_tension {
+                    change = if is_shared {
+                        add_shared(
+                            s, flags, rhs, phi, curvature, at, change, strength, least, phi_is_rhs, curvature_is_rhs
+                        )
+                    } else {
+                        add_tension(s, flags, phi, curvature, at, change, strength, least)
+                    }
+                }
+                if correction.len() > 0 {
+                    change += correction[at]
+                }
+                total.sum += change.to_f64()
+                total.count += 1
+                rhs[at] = change
+            }
+        }
+    }
+    total
+}
+
+/// Whether the flow in a cell without liquid can change.
+@inline(always)
+fn is_open_air(flag: i32) -> bool { flag & (blender.manta.EMPTY | blender.manta.OUTFLOW) == blender.manta.EMPTY }
+
+@inline(always)
+fn corrected(v: f32, is_fluid: bool, flag: i32, here: f32, before: f32) -> f32 {
+    if is_fluid {
+        let result = v
+        if flag & blender.manta.FLUID != 0 {
+            result -= here - before
+        }
+        if flag & blender.manta.EMPTY != 0 {
+            result -= here
+        }
+        result
+    } else if flag & blender.manta.FLUID != 0 {
+        v + before
+    } else {
+        0.0
+    }
+}
+
+/// Subtracts how the pressure changes from the velocity.
+@export("bld_pressure_correct_velocity")
+pub fn correct_velocity(r: blender.manta.Range, flags: [i32], mut vel: [blender.manta.Vec3], pressure: [f32]) {
+    let s = r.size
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let at = s.index(i, j, k)
+                let flag = flags[at]
+                let is_fluid = flag & blender.manta.FLUID != 0
+                if !is_fluid && !is_open_air(flag) {
+                    continue
+                }
+                let p = pressure[at]
+                let v = vel[at]
+                v.x = corrected(v.x, is_fluid, flags[at - 1], p, pressure[at - 1])
+                v.y = corrected(v.y, is_fluid, flags[at - row], p, pressure[at - row])
+                if s.is_3d() {
+                    v.z = corrected(v.z, is_fluid, flags[at - slab], p, pressure[at - slab])
+                }
+                vel[at] = v
+            }
+        }
+    }
+}
+
+/// Adapts the diagonal of the matrix to where the surface is.
+@export("bld_pressure_ghost_diagonal")
+pub fn ghost_diagonal(r: blender.manta.Range, mut diagonal: [f32], flags: [i32], phi: [f32], least: f32) {
+    let s = r.size
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let at = s.index(i, j, k)
+                if flags[at] & blender.manta.FLUID == 0 {
+                    continue
+                }
+                let d = diagonal[at]
+                if flags[at - 1] & blender.manta.EMPTY != 0 {
+                    d -= ghost_factor(phi, at, at - 1, least)
+                }
+                if flags[at + 1] & blender.manta.EMPTY != 0 {
+                    d -= ghost_factor(phi, at, at + 1, least)
+                }
+                if flags[at - row] & blender.manta.EMPTY != 0 {
+                    d -= ghost_factor(phi, at, at - row, least)
+                }
+                if flags[at + row] & blender.manta.EMPTY != 0 {
+                    d -= ghost_factor(phi, at, at + row, least)
+                }
+                if s.is_3d() {
+                    if flags[at - slab] & blender.manta.EMPTY != 0 {
+                        d -= ghost_factor(phi, at, at - slab, least)
+                    }
+                    if flags[at + slab] & blender.manta.EMPTY != 0 {
+                        d -= ghost_factor(phi, at, at + slab, least)
+                    }
+                }
+                diagonal[at] = d
+            }
+        }
+    }
+}
+
+/// One component of the velocity at the surface. `next` is the cell before `at` on its axis.
+@inline(always)
+fn ghost_corrected(
+    v: f32, is_fluid: bool, flag: i32, pressure: [f32], phi: [f32], curvature: [f32], at: u64, next: u64
+    strength: f32, least: f32
+) -> f32 {
+    let has_tension = curvature.len() > 0
+    if is_fluid {
+        if flag & blender.manta.EMPTY == 0 {
+            return v
+        }
+        let result = v + pressure[at] * ghost_factor(phi, at, next, least)
+        return if has_tension { result + tension(phi, curvature, at, next, strength, least) } else { result }
+    }
+    if flag & blender.manta.FLUID == 0 {
+        return 0.0
+    }
+    let result = v - pressure[next] * ghost_factor(phi, next, at, least)
+    if has_tension { result - tension(phi, curvature, next, at, strength, least) } else { result }
+}
+
+/// Corrects the velocity at the surface, where the pressure depends on the distance to it. `curvature` can be empty.
+@export("bld_pressure_correct_velocity_ghost")
+pub fn correct_velocity_ghost(
+    r: blender.manta.Range, mut vel: [blender.manta.Vec3], flags: [i32], pressure: [f32], phi: [f32], least: f32
+    curvature: [f32], strength: f32
+) {
+    let s = r.size
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let at = s.index(i, j, k)
+                let flag = flags[at]
+                let is_fluid = flag & blender.manta.FLUID != 0
+                if !is_fluid && !is_open_air(flag) {
+                    continue
+                }
+                let v = vel[at]
+                v.x = ghost_corrected(
+                    v.x, is_fluid, flags[at - 1], pressure, phi, curvature, at, at - 1, strength, least
+                )
+                v.y = ghost_corrected(
+                    v.y, is_fluid, flags[at - row], pressure, phi, curvature, at, at - row, strength, least
+                )
+                if s.is_3d() {
+                    v.z = ghost_corrected(
+                        v.z, is_fluid, flags[at - slab], pressure, phi, curvature, at, at - slab, strength, least
+                    )
+                }
+                vel[at] = v
+            }
+        }
+    }
+}
+
+/// Copies the velocity from liquid cells to empty ones next to them, where the factor was limited.
+@export("bld_pressure_replace_clamped")
+pub fn replace_clamped(r: blender.manta.Range, mut vel: [blender.manta.Vec3], flags: [i32], phi: [f32], least: f32) {
+    let s = r.size
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let at = s.index(i, j, k)
+                if flags[at] & blender.manta.EMPTY == 0 {
+                    continue
+                }
+                if was_clamped(flags, phi, at - 1, at, least) {
+                    vel[at].x = vel[at - 1].x
+                }
+                if was_clamped(flags, phi, at - row, at, least) {
+                    vel[at].y = vel[at - row].y
+                }
+                if s.is_3d() && was_clamped(flags, phi, at - slab, at, least) {
+                    vel[at].z = vel[at - slab].z
+                }
+                if was_clamped(flags, phi, at + 1, at, least) {
+                    vel[at].x = vel[at + 1].x
+                }
+                if was_clamped(flags, phi, at + row, at, least) {
+                    vel[at].y = vel[at + row].y
+                }
+                if s.is_3d() && was_clamped(flags, phi, at + slab, at, least) {
+                    vel[at].z = vel[at + slab].z
+                }
+            }
+        }
+    }
+}
+
+@inline(always)
+fn was_clamped(flags: [i32], phi: [f32], liquid: u64, at: u64, least: f32) -> bool {
+    flags[liquid] & blender.manta.FLUID != 0 && liquid_part(phi[liquid], phi[at]) < least
+}
+
+/// Builds the matrix of the pressure equation: the diagonal, and the values for the next cell on each axis.
+@export("bld_pressure_make_matrix")
+pub fn make_matrix(
+    r: blender.manta.Range, flags: [i32], mut diagonal: [f32], mut next_x: [f32], mut next_y: [f32], mut next_z: [f32]
+    fractions: [blender.manta.Vec3]
+) {
+    let s = r.size
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let at = s.index(i, j, k)
+                if flags[at] & blender.manta.FLUID == 0 {
+                    continue
+                }
+                let d = diagonal[at]
+                let x: f32 = 1.0
+                let y: f32 = 1.0
+                let z: f32 = 1.0
+                if fractions.len() == 0 {
+                    d += open_side(flags[at - 1])
+                    d += open_side(flags[at + 1])
+                    d += open_side(flags[at - row])
+                    d += open_side(flags[at + row])
+                    if s.is_3d() {
+                        d += open_side(flags[at - slab])
+                        d += open_side(flags[at + slab])
+                    }
+                } else {
+                    let f = fractions[at]
+                    x = fractions[at + 1].x
+                    y = fractions[at + row].y
+                    d += f.x
+                    d += x
+                    d += f.y
+                    d += y
+                    if s.is_3d() {
+                        z = fractions[at + slab].z
+                        d += f.z
+                        d += z
+                    }
+                }
+                diagonal[at] = d
+                if flags[at + 1] & blender.manta.FLUID != 0 {
+                    next_x[at] = -x
+                }
+                if flags[at + row] & blender.manta.FLUID != 0 {
+                    next_y[at] = -y
+                }
+                if s.is_3d() && flags[at + slab] & blender.manta.FLUID != 0 {
+                    next_z[at] = -z
+                }
+            }
+        }
+    }
+}
+
+@inline(always)
+fn open_side(flag: i32) -> f32 { if flag & blender.manta.OBSTACLE != 0 { 0.0 } else { 1.0 } }
+
+@export("bld_pressure_count_empty")
+pub fn count_empty(flags: [i32]) -> i32 {
+    let count: i32 = 0
+    for flag in flags {
+        if flag & blender.manta.EMPTY != 0 {
+            count += 1
+        }
+    }
+    count
+}

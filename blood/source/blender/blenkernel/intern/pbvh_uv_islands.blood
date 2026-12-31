@@ -1,0 +1,1274 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenkernel/intern/pbvh_uv_islands.cc@2afa273af2fa34f8be4292d6db9b83aa5c23563f
+// port-uses: source/blender/blenkernel/intern/pbvh_uv_islands.hh@0469234ebad87dc5115d962570b8424bcb2b35e0
+// port-uses: source/blender/blenkernel/intern/pbvh_pixels_rasterize.hh@afa78a4ac5556f52ba954e8c4e50da690026a542
+// port-uses: source/blender/blenkernel/BKE_mesh.hh@b3741c8c287bb6b968b4457e8592ca2460a52ecd
+// port-uses: source/blender/blenkernel/intern/mesh_tessellate.cc@f2fa28f2e2635f475d2ff377767d98cda62b4849
+// port-uses: source/blender/blenlib/intern/math_geom.cc@18e763eadcaa9fb8e9cdccab7c145f61647707d0
+// port-uses: source/blender/blenlib/intern/math_vector.cc@e9e556092168708ac542509aa097be61785fc2a5
+// port-uses: source/blender/blenlib/BLI_math_vector.hh@efae354f17f64ace2a1e02b7425aec06a12cfc17
+
+/// Parts of a mesh that are connected in a UV map, for texture painting. Their borders are extended with
+/// triangles, so that a brush also paints the pixels next to a seam.
+namespace blender.pbvh_uv_islands
+
+/// In the mask, for a pixel without an island.
+const EMPTY: u16 = 0xffff
+
+const PI: f64 = 3.14159265358979323846
+
+@inline(always)
+priv fn at(i: i32) -> u64 { i.to_i64().to_u64() }
+
+@inline(always)
+priv fn other_end(face_start: i32, face_end: i32, corner: i32) -> i32 {
+    if corner == face_end - 1 { face_start } else { corner + 1 }
+}
+
+/// What this needs from the mesh.
+@derive(Copy)
+priv struct Mesh {
+    faces: [i32]
+    tris: [[i32; 3]]
+    corner_verts: [i32]
+    uv_map: [blender.geom.V2]
+    vert_face_offsets: [i32]
+    vert_faces: [i32]
+}
+
+/// Vertices of a triangle.
+@inline(always)
+priv fn Mesh.tri(m: Mesh, tri: i32) -> [i32; 3] {
+    let t = m.tris[at(tri)]
+    [m.corner_verts[at(t[0])], m.corner_verts[at(t[1])], m.corner_verts[at(t[2])]]
+}
+
+@inline(always)
+priv fn has(tri: [i32; 3], vert: i32) -> bool { tri[0] == vert || tri[1] == vert || tri[2] == vert }
+
+/// The first vertex that is not one of these, or -1.
+priv fn other_vert(tri: [i32; 3], a: i32, b: i32) -> i32 {
+    for vert in tri {
+        if vert != a && vert != b {
+            return vert
+        }
+    }
+    -1
+}
+
+/// One place of a vertex in the UV map.
+@repr(C)
+@derive(Copy)
+pub struct Vert {
+    vert: i32
+    uv: blender.geom.V2
+    /// Edges that use it, a list in `Island.links`.
+    first: i32
+    last: i32
+    /// The next one for the same vertex of the mesh.
+    next: i32
+    /// Bits: `IS_BORDER` and `IS_EXTENDED`.
+    flags: i32
+}
+
+const IS_BORDER: i32 = 1
+const IS_EXTENDED: i32 = 2
+
+@repr(C)
+@derive(Copy)
+pub struct Edge {
+    verts: [i32; 2]
+    /// Triangles that use it, a list in `Island.links`.
+    first: i32
+    last: i32
+    is_border: i32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Primitive {
+    /// Index of the triangle in the mesh.
+    tri: i32
+    edges: [i32; 3]
+}
+
+@derive(Copy)
+priv struct Link {
+    value: i32
+    next: i32
+}
+
+/// The UV vertices for a vertex of the mesh.
+@derive(Copy)
+priv struct Slot {
+    vert: i32
+    first: i32
+    last: i32
+}
+
+const FREE: Slot = Slot { vert: 0, first: -1, last: -1 }
+
+priv struct Island {
+    verts: Vec<Vert>
+    edges: Vec<Edge>
+    primitives: Vec<Primitive>
+    links: Vec<Link>
+    /// Hash table, its size is a power of two.
+    slots: Vec<Slot>
+    slots_used: u64
+}
+
+priv fn Island.new() -> Island {
+    Island {
+        verts: Vec.new(),
+        edges: Vec.new(),
+        primitives: Vec.new(),
+        links: Vec.new(),
+        slots: Vec.filled<Slot>(64, FREE),
+        slots_used: 0,
+    }
+}
+
+priv fn Island.clear(mut s: Island) {
+    s.verts.clear()
+    s.edges.clear()
+    s.primitives.clear()
+    s.links.clear()
+    if s.slots.len() > 1024 {
+        s.slots = Vec.filled<Slot>(64, FREE)
+    } else {
+        for i in 0..s.slots.len() {
+            s.slots[i] = FREE
+        }
+    }
+    s.slots_used = 0
+}
+
+/// The slot of a vertex, or the free one where it goes.
+@overflow(wrap)
+priv fn find_slot(slots: [Slot], vert: i32) -> u64 {
+    let mask = slots.len() - 1
+    let h: u32 = vert.to_u32() * 2654435769
+    let i = (h ^ (h >> 15)).to_u64() & mask
+    while slots[i].first >= 0 && slots[i].vert != vert {
+        i = (i + 1) & mask
+    }
+    i
+}
+
+/// -1 if there is none.
+priv fn Island.find_vert(s: Island, vert: i32, uv: blender.geom.V2) -> i32 {
+    let i = s.slots[find_slot(s.slots, vert)].first
+    while i >= 0 {
+        let v = s.verts[at(i)]
+        if v.uv.equals(uv) {
+            return i
+        }
+        i = v.next
+    }
+    -1
+}
+
+priv fn Island.add_vert(mut s: Island, vert: i32, uv: blender.geom.V2) -> i32 {
+    let found = s.find_vert(vert, uv)
+    if found >= 0 {
+        return found
+    }
+    let index = s.verts.len().to_i32()
+    s.verts.push(Vert { vert, uv, first: -1, last: -1, next: -1, flags: 0 })
+
+    if s.slots_used * 2 >= s.slots.len() {
+        let slots = Vec.filled<Slot>(s.slots.len() * 2, FREE)
+        for slot in s.slots {
+            if slot.first >= 0 {
+                slots[find_slot(slots, slot.vert)] = slot
+            }
+        }
+        s.slots = slots
+    }
+    let i = find_slot(s.slots, vert)
+    let slot = s.slots[i]
+    if slot.first < 0 {
+        s.slots[i] = Slot { vert, first: index, last: index }
+        s.slots_used += 1
+    } else {
+        s.verts[at(slot.last)].next = index
+        s.slots[i].last = index
+    }
+    index
+}
+
+/// -1 if there is none.
+priv fn Island.find_edge(s: Island, v0: i32, v1: i32) -> i32 {
+    let a = s.verts[at(v0)]
+    let b = s.verts[at(v1)]
+    let found = s.find_vert(a.vert, a.uv)
+    if found < 0 {
+        return -1
+    }
+    let link = s.verts[at(found)].first
+    while link >= 0 {
+        let l = s.links[at(link)]
+        let other = s.verts[at(s.other_vert_of(l.value, a.vert))]
+        if other.vert == b.vert && other.uv.equals(b.uv) {
+            return l.value
+        }
+        link = l.next
+    }
+    -1
+}
+
+/// The end of an edge that is not at a vertex of the mesh.
+@inline(always)
+priv fn Island.other_vert_of(s: Island, edge: i32, vert: i32) -> i32 {
+    let e = s.edges[at(edge)]
+    if s.verts[at(e.verts[0])].vert == vert { e.verts[1] } else { e.verts[0] }
+}
+
+priv fn Island.add_edge(mut s: Island, v0: i32, v1: i32, is_border: i32) -> i32 {
+    let found = s.find_edge(v0, v1)
+    if found >= 0 {
+        return found
+    }
+    s.edges.push(Edge { verts: [v0, v1], first: -1, last: -1, is_border })
+    s.edges.len().to_i32() - 1
+}
+
+/// Whether a list has this value.
+@inline(always)
+priv fn contains(links: [Link], first: i32, value: i32) -> bool {
+    let i = first
+    while i >= 0 {
+        let l = links[at(i)]
+        if l.value == value {
+            return true
+        }
+        i = l.next
+    }
+    false
+}
+
+/// Tells both ends of an edge that they have it.
+priv fn Island.link_edge(mut s: Island, edge: i32) {
+    for vert in s.edges[at(edge)].verts {
+        let v = s.verts[at(vert)]
+        if contains(s.links, v.first, edge) {
+            continue
+        }
+        let link = s.links.len().to_i32()
+        s.links.push(Link { value: edge, next: -1 })
+        if v.first < 0 {
+            s.verts[at(vert)].first = link
+        } else {
+            s.links[at(v.last)].next = link
+        }
+        s.verts[at(vert)].last = link
+    }
+}
+
+priv fn Island.link_tri(mut s: Island, edge: i32, tri: i32) {
+    let e = s.edges[at(edge)]
+    if contains(s.links, e.first, tri) {
+        return
+    }
+    let link = s.links.len().to_i32()
+    s.links.push(Link { value: tri, next: -1 })
+    if e.first < 0 {
+        s.edges[at(edge)].first = link
+    } else {
+        s.links[at(e.last)].next = link
+    }
+    s.edges[at(edge)].last = link
+}
+
+/// Adds a triangle of the mesh. `is_border` has a value for each corner.
+priv fn Island.add_original(mut s: Island, m: Mesh, tri: i32, is_border: [u8]) {
+    let corners = m.tris[at(tri)]
+    let p = Primitive { tri, edges: [0, 0, 0] }
+    for i in 0..3 {
+        let c0 = at(corners[i])
+        let c1 = at(corners[if i == 2 { 0 } else { i + 1 }])
+        let v0 = s.add_vert(m.corner_verts[c0], m.uv_map[c0])
+        let v1 = s.add_vert(m.corner_verts[c1], m.uv_map[c1])
+        let edge = s.add_edge(v0, v1, is_border[at(tri) * 3 + i].to_i32())
+        p.edges[i] = edge
+        s.link_edge(edge)
+        s.link_tri(edge, tri)
+    }
+    s.primitives.push(p)
+}
+
+/// Adds a triangle between UV vertices.
+priv fn Island.add_fill(mut s: Island, v0: i32, v1: i32, v2: i32, tri: i32) {
+    let e0 = s.add_edge(v0, v1, 0)
+    let e1 = s.add_edge(v1, v2, 0)
+    let e2 = s.add_edge(v2, v0, 0)
+    s.link_tri(e0, tri)
+    s.link_tri(e1, tri)
+    s.link_tri(e2, tri)
+    s.link_edge(e0)
+    s.link_edge(e1)
+    s.link_edge(e2)
+    s.primitives.push(Primitive { tri, edges: [e0, e1, e2] })
+}
+
+/// Adds a triangle at the border: at the edge from `a` to `b`, with a new vertex at `uv`.
+priv fn Island.add_at_edge(mut s: Island, m: Mesh, a: i32, b: i32, uv: blender.geom.V2, tri: i32) {
+    let from = s.verts[at(a)]
+    let to = s.verts[at(b)]
+    let verts = m.tri(tri)
+    let new = s.add_vert(other_vert(verts, from.vert, to.vert), uv)
+    let v0 = s.add_vert(if has(verts, from.vert) { from.vert } else { verts[0] }, from.uv)
+    let v1 = s.add_vert(if has(verts, to.vert) { to.vert } else { verts[0] }, to.uv)
+    s.add_fill(v0, v1, new, tri)
+}
+
+/// The edge of a primitive between two places, or -1.
+priv fn Island.edge_between_uvs(s: Island, primitive: i32, a: blender.geom.V2, b: blender.geom.V2) -> i32 {
+    for edge in s.primitives[at(primitive)].edges {
+        let e = s.edges[at(edge)]
+        let u = s.verts[at(e.verts[0])].uv
+        let v = s.verts[at(e.verts[1])].uv
+        if (u.equals(a) && v.equals(b)) || (u.equals(b) && v.equals(a)) {
+            return edge
+        }
+    }
+    -1
+}
+
+/// The edge of a primitive between two vertices of the mesh, or -1.
+priv fn Island.edge_between_verts(s: Island, primitive: i32, a: i32, b: i32) -> i32 {
+    for edge in s.primitives[at(primitive)].edges {
+        let e = s.edges[at(edge)]
+        let u = s.verts[at(e.verts[0])].vert
+        let v = s.verts[at(e.verts[1])].vert
+        if (u == a && v == b) || (u == b && v == a) {
+            return edge
+        }
+    }
+    -1
+}
+
+/// An edge of a border. Going from edge to edge, the island is always on the same side.
+@derive(Copy)
+priv struct BorderEdge {
+    edge: i32
+    primitive: i32
+    /// The border goes from the second vertex of the edge to the first.
+    is_reversed: bool
+    is_removed: bool
+    prev: i32
+    next: i32
+    /// Which one goes first, when angles are the same.
+    order: i64
+}
+
+/// Vertex at the start (0) or end (1) of an edge of the border.
+@inline(always)
+priv fn Island.end_of(s: Island, e: BorderEdge, end: u64) -> i32 {
+    s.edges[at(e.edge)].verts[if e.is_reversed { 1 - end } else { end }]
+}
+
+@inline(always)
+priv fn Island.uv_of(s: Island, e: BorderEdge, end: u64) -> blender.geom.V2 { s.verts[at(s.end_of(e, end))].uv }
+
+@inline(always)
+priv fn Island.vert_of(s: Island, e: BorderEdge, end: u64) -> i32 { s.verts[at(s.end_of(e, end))].vert }
+
+@inline(always)
+priv fn Island.direction(s: Island, e: BorderEdge) -> blender.geom.V2 { s.uv_of(e, 1).sub(s.uv_of(e, 0)) }
+
+priv fn Island.is_extendable(s: Island, e: BorderEdge) -> bool {
+    !e.is_removed && s.verts[at(s.end_of(e, 0))].flags == IS_BORDER
+}
+
+/// Whether the island is on the left side of an edge of its border.
+priv fn Island.is_ccw(s: Island, e: BorderEdge) -> bool {
+    let verts = s.edges[at(e.edge)].verts
+    let other: i32 = -1
+    for edge in s.primitives[at(e.primitive)].edges {
+        for vert in s.edges[at(edge)].verts {
+            if other < 0 && vert != verts[0] && vert != verts[1] {
+                other = vert
+            }
+        }
+    }
+    if other < 0 {
+        return false
+    }
+    let a = s.uv_of(e, 0)
+    let b = s.uv_of(e, 1)
+    let c = s.verts[at(other)].uv
+    let cross: f32 = 0.0
+    cross += (c.x - a.x) * (a.y + c.y)
+    cross += (a.x - b.x) * (b.y + a.y)
+    cross += (b.x - c.x) * (c.y + b.y)
+    cross > 0.0
+}
+
+/// Where an edge that may be in a border is in the UV map.
+@derive(Copy)
+priv struct Candidate {
+    a: blender.geom.V2
+    b: blender.geom.V2
+    is_used: bool
+}
+
+/// Finds the borders of the island: one or more around it, and one for each hole.
+priv fn Island.find_borders(s: Island, mut out: Vec<BorderEdge>) {
+    out.clear()
+    let edges: Vec<BorderEdge> = Vec.new()
+    let candidates: Vec<Candidate> = Vec.new()
+    for i in 0..s.primitives.len() {
+        for edge in s.primitives[i].edges {
+            let e = s.edges[at(edge)]
+            if e.is_border != 0 {
+                edges.push(BorderEdge { edge, primitive: i.to_i32(), is_reversed: false, is_removed: false, prev: 0, next: 0, order: 0 })
+                candidates.push(Candidate { a: s.verts[at(e.verts[0])].uv, b: s.verts[at(e.verts[1])].uv, is_used: false })
+            }
+        }
+    }
+
+    // All before this one are used.
+    let start: u64 = 0
+    while true {
+        while start < candidates.len() && candidates[start].is_used {
+            start += 1
+        }
+        if start == candidates.len() {
+            break
+        }
+        let from = out.len()
+        out.push(edges[start])
+        candidates[start].is_used = true
+        let first_uv = candidates[start].a
+        let uv = candidates[start].b
+        while !uv.equals(first_uv) {
+            let is_found = for i in start + 1..candidates.len() {
+                let c = candidates[i]
+                if c.is_used {
+                    continue
+                }
+                let is_forward = c.a.equals(uv)
+                if is_forward || c.b.equals(uv) {
+                    candidates[i].is_used = true
+                    let e = edges[i]
+                    e.is_reversed = !is_forward
+                    out.push(e)
+                    uv = if is_forward { c.b } else { c.a }
+                    break true
+                }
+            } else { false }
+            if !is_found {
+                break
+            }
+        }
+
+        let end = out.len()
+        if !s.is_ccw(out[from]) {
+            let i = from
+            let j = end - 1
+            while i < j {
+                let e = out[i]
+                out[i] = out[j]
+                out[j] = e
+                i += 1
+                j -= 1
+            }
+            for k in from..end {
+                out[k].is_reversed = !out[k].is_reversed
+            }
+        }
+        for i in from..end {
+            out[i].prev = (if i == from { end } else { i }).to_i32() - 1
+            out[i].next = (if i + 1 == end { from } else { i + 1 }).to_i32()
+            out[i].order = i.to_i64()
+        }
+    }
+}
+
+/// A triangle around a vertex, with its other vertices.
+@derive(Copy)
+priv struct Segment {
+    tri: i32
+    v1: i32
+    v2: i32
+    /// The island has it.
+    is_found: bool
+}
+
+/// Triangles around a vertex of the mesh, in order.
+priv struct Fan {
+    segments: Vec<Segment>
+    tris: Vec<i32>
+}
+
+priv fn segment(m: Mesh, tri: i32, vert: i32) -> Segment {
+    let v = m.tri(tri)
+    if v[1] == vert {
+        Segment { tri, v1: v[2], v2: v[0], is_found: false }
+    } else if v[2] == vert {
+        Segment { tri, v1: v[0], v2: v[1], is_found: false }
+    } else {
+        Segment { tri, v1: v[1], v2: v[2], is_found: false }
+    }
+}
+
+/// The two vertices of a triangle that are not `vert`.
+priv fn outside(m: Mesh, tri: i32, vert: i32) -> [i32; 2] {
+    let r: [i32; 2] = [0, 0]
+    let n: u64 = 0
+    for v in m.tri(tri) {
+        if v != vert && n < 2 {
+            r[n] = v
+            n += 1
+        }
+    }
+    r
+}
+
+/// False if the triangles don't go all the way around the vertex.
+priv fn Fan.build(mut f: Fan, m: Mesh, vert: i32) -> bool {
+    f.segments.clear()
+    f.tris.clear()
+    for i in at(m.vert_face_offsets[at(vert)])..at(m.vert_face_offsets[at(vert) + 1]) {
+        let face = m.vert_faces[i]
+        let start = m.faces[at(face)]
+        let end = m.faces[at(face) + 1]
+        for tri in start - face * 2..end - (face + 1) * 2 {
+            if has(m.tri(tri), vert) {
+                f.tris.push(tri)
+            }
+        }
+    }
+    if f.tris.is_empty() {
+        return false
+    }
+
+    let start = f.tris[0]
+    let current = start
+    let incoming = outside(m, start, vert)[0]
+    f.segments.push(segment(m, start, vert))
+    while f.segments.len() <= f.tris.len() {
+        let verts = outside(m, current, vert)
+        let outgoing = if incoming == verts[0] { verts[1] } else { verts[0] }
+        let next: i32 = -1
+        for tri in f.tris {
+            if tri != current && has(m.tri(tri), outgoing) {
+                // More than two triangles at an edge.
+                if next != -1 {
+                    return false
+                }
+                next = tri
+            }
+        }
+        if next == -1 {
+            return false
+        }
+        if next == start {
+            return true
+        }
+        f.segments.push(segment(m, next, vert))
+        incoming = outgoing
+        current = next
+    }
+    false
+}
+
+/// Marks the triangles that the island has at this UV vertex. Returns how many it doesn't have.
+priv fn Fan.mark_found(mut f: Fan, s: Island, uv_vert: i32) -> u64 {
+    let missing: u64 = 0
+    for i in 0..f.segments.len() {
+        let link = s.verts[at(uv_vert)].first
+        let is_found = false
+        while link >= 0 && !is_found {
+            let l = s.links[at(link)]
+            is_found = contains(s.links, s.edges[at(l.value)].first, f.segments[i].tri)
+            link = l.next
+        }
+        f.segments[i].is_found = is_found
+        if !is_found {
+            missing += 1
+        }
+    }
+    missing
+}
+
+/// `len` segments of a fan from `start`, which go on at the other end of the list.
+@derive(Copy)
+priv struct Path {
+    start: u64
+    len: u64
+    is_reversed: bool
+}
+
+@inline(always)
+priv fn step(i: u64, n: u64, is_reversed: bool) -> u64 {
+    if is_reversed {
+        if i == 0 { n - 1 } else { i - 1 }
+    } else {
+        if i + 1 == n { 0 } else { i + 1 }
+    }
+}
+
+/// How many segments of this path the island has, or -1 if it doesn't go from `from` to `to`.
+priv fn score(segments: [Segment], path: Path, from: i32, to: i32) -> i64 {
+    let found: i64 = 0
+    let i = path.start
+    let vert = from
+    for _ in 0..path.len {
+        let e = segments[i]
+        if vert == e.v1 {
+            vert = e.v2
+        } else if vert == e.v2 {
+            vert = e.v1
+        } else {
+            return -1
+        }
+        if e.is_found {
+            found += 1
+        }
+        i = step(i, segments.len(), path.is_reversed)
+    }
+    if path.len > 0 && vert == to { found } else { -1 }
+}
+
+/// Has no segments if one of the vertices is not there.
+priv fn path_between(segments: [Segment], from: i32, to: i32, is_reversed: bool) -> Path {
+    let n = segments.len()
+    let none = Path { start: 0, len: 0, is_reversed }
+    let start: u64 = 0
+    let tries: u64 = 0
+    while segments[start].v1 != from {
+        start = step(start, n, is_reversed)
+        tries += 1
+        if tries == n {
+            return none
+        }
+    }
+    let i = start
+    let len: u64 = 1
+    while segments[i].v2 != to {
+        i = step(i, n, is_reversed)
+        len += 1
+        if len > n {
+            return none
+        }
+    }
+    Path { start, len, is_reversed }
+}
+
+/// Goes around the vertex in the direction where the island has the fewest triangles.
+priv fn best_path_between(segments: [Segment], from: i32, to: i32) -> Path {
+    let none = Path { start: 0, len: 0, is_reversed: false }
+    if from == to {
+        return none
+    }
+    let a = path_between(segments, from, to, false)
+    let b = path_between(segments, from, to, true)
+    let score_a = score(segments, a, from, to)
+    let score_b = score(segments, b, from, to)
+    if score_a >= 0 && (score_b < 0 || score_a < score_b) {
+        a
+    } else if score_b >= 0 {
+        b
+    } else {
+        none
+    }
+}
+
+/// An image with the pixels of each island.
+@repr(C)
+@derive(Copy)
+pub struct Tile {
+    offset: blender.geom.V2
+    /// Size of a pixel in UV space.
+    pixel_size: f32
+    width: i32
+    height: i32
+    mask: std.ffi.Ptr<u16>
+}
+
+priv fn Tile.contains(t: Tile, uv: blender.geom.V2) -> bool {
+    let p = uv.sub(t.offset)
+    p.x >= 0.0 && p.x <= 1.0 && p.y >= 0.0 && p.y <= 1.0
+}
+
+/// `uv` has to be in the tile.
+priv fn Tile.is_masked(t: Tile, island: u16, uv: blender.geom.V2) -> bool needs { std.Unsafe } {
+    let p = uv.sub(t.offset)
+    let x = std.num.clamp((p.x * t.width.to_f32()).to_i32(), 0, t.width - 1)
+    let y = std.num.clamp((p.y * t.height.to_f32()).to_i32(), 0, t.height - 1)
+    t.mask.read_at(at(y) * at(t.width) + at(x)) == island
+}
+
+/// The corner between two edges of a border.
+@derive(Copy)
+priv struct Corner {
+    first: i32
+    second: i32
+    angle: f32
+}
+
+/// The place for a new vertex, `factor` of the way from the first edge to the second.
+priv fn Island.place(s: Island, first: BorderEdge, second: BorderEdge, angle: f32, factor: f32, min_distance: f32) -> blender.geom.V2 needs { blender.libm.F32 } {
+    let origin = s.uv_of(first, 1)
+    let length = ((s.direction(second).length() * factor).to_f64()
+        + s.direction(first).length().to_f64() * (1.0 - factor.to_f64())).to_f32()
+    if !(length > min_distance) {
+        length = min_distance
+    }
+    let v = s.uv_of(first, 0).sub(origin)
+    let square = v.dot(v)
+    if square > 1.0e-35 {
+        let l = square.sqrt()
+        v = blender.geom.v2(v.x / l, v.y / l)
+    } else {
+        v = blender.geom.v2(0.0, 0.0)
+    }
+    let turn = angle * factor
+    let c = blender.libm.F32.cos(turn)
+    let n = blender.libm.F32.sin(turn)
+    let rotated = blender.geom.v2(v.x * c + v.y * -n, v.x * n + v.y * c)
+    rotated.scale(length).add(origin)
+}
+
+/// A triangle that has both edges of the corner, or -1.
+priv fn Island.find_fill(s: Island, m: Mesh, first: BorderEdge, second: BorderEdge) -> i32 {
+    if s.end_of(first, 1) != s.end_of(second, 0) || s.end_of(first, 0) == s.end_of(second, 1) {
+        return -1
+    }
+    let shared = s.vert_of(second, 0)
+    let a = s.vert_of(first, 0)
+    let b = s.vert_of(first, 1)
+    let target = s.vert_of(second, 1)
+    for i in at(m.vert_face_offsets[at(shared)])..at(m.vert_face_offsets[at(shared) + 1]) {
+        let face = m.vert_faces[i]
+        for tri in m.faces[at(face)] - face * 2..m.faces[at(face) + 1] - (face + 1) * 2 {
+            let verts = m.tri(tri)
+            if has(verts, a) && has(verts, b) && other_vert(verts, a, b) == target {
+                return tri
+            }
+        }
+    }
+    -1
+}
+
+/// Fills the outside of a corner with triangles. Edges with a new angle are added to `modified`.
+priv fn extend_corner(
+    m: Mesh,
+    mut s: Island,
+    mut border: Vec<BorderEdge>,
+    mut fan: Fan,
+    corner: Corner,
+    min_distance: f32,
+    mut modified: Vec<i32>
+) needs { blender.libm.F32 } {
+    let first = border[at(corner.first)]
+    let second = border[at(corner.second)]
+    if s.vert_of(first, 1) != s.vert_of(second, 0) {
+        return
+    }
+    let after = second.next
+    let uv_vert = s.end_of(second, 0)
+    let center = s.verts[at(uv_vert)]
+    if !fan.build(m, center.vert) {
+        return
+    }
+    let missing = fan.mark_found(s, uv_vert)
+    let path = best_path_between(fan.segments, s.vert_of(first, 0), s.vert_of(second, 1))
+
+    // There is nothing between the edges, or too little space to add all of it. Two triangles are always
+    // possible.
+    if path.len < 2 && (missing == 0 || corner.angle > 2.0) {
+        let tri_1 = s.primitives[at(second.primitive)].tri
+        let tri_2 = s.primitives[at(first.primitive)].tri
+        let fill = if path.len == 1 { fan.segments[path.start].tri } else { s.find_fill(m, first, second) }
+        if fill != -1 {
+            tri_1 = fill
+            tri_2 = fill
+        }
+        let uv = s.place(first, second, corner.angle, 0.5, min_distance)
+        let from = s.uv_of(first, 0)
+        s.add_at_edge(m, s.end_of(first, 1), s.end_of(first, 0), uv, tri_1)
+        s.add_at_edge(m, s.end_of(second, 0), s.end_of(second, 1), uv, tri_2)
+        let num = s.primitives.len().to_i32()
+
+        let edge = s.edge_between_uvs(num - 2, from, uv)
+        if edge >= 0 {
+            border[at(corner.first)].primitive = num - 2
+            border[at(corner.first)].edge = edge
+            border[at(corner.first)].is_reversed = s.verts[at(s.edges[at(edge)].verts[0])].uv.equals(uv)
+        }
+        // This can be the same edge.
+        let to = s.uv_of(border[at(corner.second)], 1)
+        edge = s.edge_between_uvs(num - 1, to, uv)
+        if edge >= 0 {
+            border[at(corner.second)].primitive = num - 1
+            border[at(corner.second)].edge = edge
+            border[at(corner.second)].is_reversed = s.verts[at(s.edges[at(edge)].verts[1])].uv.equals(uv)
+        }
+        modified.push(corner.first)
+        modified.push(after)
+        return
+    }
+
+    let edge = first.edge
+    let from = border.len()
+    let i = path.start
+    for k in 0..path.len {
+        let shared = s.verts[at(s.other_vert_of(edge, center.vert))]
+        let uv = s.place(first, second, corner.angle, (k.to_f32() + 1.0) / path.len.to_f32(), min_distance)
+        let tri = fan.segments[i].tri
+        let new = other_vert(m.tri(tri), center.vert, shared.vert)
+        let v0 = s.add_vert(center.vert, center.uv)
+        let v1 = s.add_vert(shared.vert, shared.uv)
+        let v2 = s.add_vert(new, uv)
+        s.add_fill(v0, v1, v2, tri)
+        let primitive = s.primitives.len().to_i32() - 1
+        edge = s.edge_between_verts(primitive, center.vert, new)
+        border.push(BorderEdge {
+            edge: s.edge_between_verts(primitive, shared.vert, new),
+            primitive,
+            is_reversed: false,
+            is_removed: false,
+            prev: 0,
+            next: 0,
+            order: border.len().to_i64(),
+        })
+        i = step(i, fan.segments.len(), path.is_reversed)
+    }
+
+    border[at(corner.first)].is_removed = true
+    border[at(corner.second)].is_removed = true
+    let prev = border[at(corner.first)].prev
+    for k in from..border.len() {
+        border[k].prev = prev
+        border[at(prev)].next = k.to_i32()
+        prev = k.to_i32()
+        modified.push(prev)
+    }
+    border[at(prev)].next = after
+    border[at(after)].prev = prev
+    modified.push(after)
+}
+
+/// A corner that can be extended, at the start of an edge of the border.
+@derive(Copy)
+priv struct Entry {
+    angle: f32
+    edge: i32
+    order: i64
+}
+
+/// Sharper corners go first.
+@inline(always)
+priv fn Entry.is_before(a: Entry, b: Entry) -> bool {
+    if a.angle != b.angle { a.angle < b.angle } else { a.order < b.order }
+}
+
+/// A binary heap with the first entry at the start.
+priv fn push_entry(mut heap: Vec<Entry>, e: Entry) {
+    if !e.angle.is_finite() {
+        return
+    }
+    let i = heap.len()
+    heap.push(e)
+    while i > 0 {
+        let parent = (i - 1) / 2
+        if !e.is_before(heap[parent]) {
+            break
+        }
+        heap[i] = heap[parent]
+        i = parent
+    }
+    heap[i] = e
+}
+
+priv fn pop_entry(mut heap: Vec<Entry>) -> Entry {
+    let top = heap[0]
+    let n = heap.len() - 1
+    let e = heap[n]
+    heap.truncate(n)
+    if n > 0 {
+        let i: u64 = 0
+        while i * 2 + 1 < n {
+            let child = i * 2 + 1
+            if child + 1 < n && heap[child + 1].is_before(heap[child]) {
+                child += 1
+            }
+            if !heap[child].is_before(e) {
+                break
+            }
+            heap[i] = heap[child]
+            i = child
+        }
+        heap[i] = e
+    }
+    top
+}
+
+/// The angle between an edge of the border and the one before it, on the outside of the island.
+priv fn outside_angle(s: Island, border: [BorderEdge], edge: i32) -> f32 needs { blender.libm.F32 } {
+    let e = border[at(edge)]
+    let a = s.direction(border[at(e.prev)])
+    let b = s.direction(e)
+    (PI - blender.libm.F32.atan2(a.y * b.x - a.x * b.y, a.dot(b)).to_f64()).to_f32()
+}
+
+/// Adds triangles at the border while there are pixels in the mask for them.
+priv fn extend_border(
+    m: Mesh, mut s: Island, mut border: Vec<BorderEdge>, mut fan: Fan, mut heap: Vec<Entry>, tiles: [Tile], island: u16
+) needs { blender.libm.F32, std.Unsafe } {
+    for e in border {
+        for vert in s.edges[at(e.edge)].verts {
+            s.verts[at(vert)].flags = IS_BORDER
+        }
+    }
+    heap.clear()
+    for i in 0..border.len() {
+        push_entry(mut heap, Entry { angle: outside_angle(s, border, i.to_i32()), edge: i.to_i32(), order: border[i].order })
+    }
+
+    let modified: Vec<i32> = Vec.new()
+    while !heap.is_empty() {
+        let entry = pop_entry(mut heap)
+        let e = border[at(entry.edge)]
+        if !s.is_extendable(e) {
+            continue
+        }
+        let angle = outside_angle(s, border, entry.edge)
+        if angle != entry.angle {
+            push_entry(mut heap, Entry { angle, edge: entry.edge, order: entry.order })
+            continue
+        }
+
+        let uv_vert = s.end_of(e, 0)
+        let uv = s.verts[at(uv_vert)].uv
+        for i in 0..tiles.len() {
+            let tile = tiles[i]
+            if !tile.contains(uv) {
+                continue
+            }
+            if tile.is_masked(island, uv) {
+                modified.clear()
+                let corner = Corner { first: e.prev, second: entry.edge, angle }
+                extend_corner(m, mut s, mut border, mut fan, corner, tile.pixel_size * 2.0, mut modified)
+                for k in modified {
+                    if s.is_extendable(border[at(k)]) {
+                        push_entry(mut heap, Entry { angle: outside_angle(s, border, k), edge: k, order: border[at(k)].order })
+                    }
+                }
+            }
+            break
+        }
+        s.verts[at(uv_vert)].flags |= IS_EXTENDED
+    }
+}
+
+extern service Caller {
+    /// Gets a finished island. The first `original_num` primitives are from the mesh, the others extend it.
+    @indirect
+    fn island(fp: u64, userdata: u64, index: u64, verts: [Vert], edges: [Edge], primitives: [Primitive], original_num: u64)
+}
+
+/// Builds the islands `from..to`. `done` is a pointer to a function, see `Caller`. It's not called for islands
+/// without triangles near a border.
+@export("bld_pbvh_uv_islands_build")
+pub fn export_build(
+    from: u64,
+    to: u64,
+    faces: [i32],
+    tris: [[i32; 3]],
+    corner_verts: [i32],
+    uv_map: [blender.geom.V2],
+    vert_face_offsets: [i32],
+    vert_faces: [i32],
+    island_offsets: [i32],
+    island_tris: [i32],
+    corner_near_border: [u8],
+    tri_near_border: [u8],
+    tiles: [Tile],
+    done: u64,
+    userdata: u64
+) {
+    let m = Mesh { faces, tris, corner_verts, uv_map, vert_face_offsets, vert_faces }
+    let s = Island.new()
+    let border: Vec<BorderEdge> = Vec.new()
+    let fan = Fan { segments: Vec.new(), tris: Vec.new() }
+    let heap: Vec<Entry> = Vec.new()
+    for index in from..to {
+        s.clear()
+        for i in at(island_offsets[index])..at(island_offsets[index + 1]) {
+            let tri = island_tris[i]
+            if tri_near_border[at(tri)] != 0 {
+                s.add_original(m, tri, corner_near_border)
+            }
+        }
+        if s.primitives.is_empty() {
+            continue
+        }
+        let original_num = s.primitives.len()
+        s.find_borders(mut border)
+        provide { std.Unsafe } {
+            provide { blender.libm.F32 } {
+                extend_border(m, mut s, mut border, mut fan, mut heap, tiles, (index & 0xffff).to_u16())
+            }
+            provide { Caller } { Caller.island(done, userdata, index, s.verts, s.edges, s.primitives, original_num) }
+        }
+    }
+}
+
+const LOOSE: u8 = 0
+const SEAM: u8 = 1
+const JOINED: u8 = 2
+
+/// The corner of a face where an edge starts, or -1.
+priv fn corner_of_edge(corner_edges: [i32], start: i32, end: i32, edge: i32) -> i32 {
+    for corner in start..end {
+        if corner_edges[at(corner)] == edge {
+            return corner
+        }
+    }
+    -1
+}
+
+/// Finds out for edges, from `from`, if the faces next to them are connected in the UV map.
+@export("bld_pbvh_uv_islands_edge_kinds")
+pub fn export_edge_kinds(
+    from: u64,
+    faces: [i32],
+    corner_verts: [i32],
+    corner_edges: [i32],
+    uv_map: [blender.geom.V2],
+    edge_face_offsets: [i32],
+    edge_faces: [i32],
+    mut kinds: [u8]
+) {
+    for i in 0..kinds.len() {
+        let edge = from + i
+        let start = at(edge_face_offsets[edge])
+        let num = at(edge_face_offsets[edge + 1]) - start
+        kinds[i] = if num == 0 { LOOSE } else { SEAM }
+        if num != 2 {
+            continue
+        }
+        let f0 = at(edge_faces[start])
+        let f1 = at(edge_faces[start + 1])
+        let a = corner_of_edge(corner_edges, faces[f0], faces[f0 + 1], edge.to_i32())
+        let b = corner_of_edge(corner_edges, faces[f1], faces[f1 + 1], edge.to_i32())
+        if a == -1 || b == -1 {
+            continue
+        }
+        let a_next = uv_map[at(other_end(faces[f0], faces[f0 + 1], a))]
+        let b_next = uv_map[at(other_end(faces[f1], faces[f1 + 1], b))]
+        let a_uv = uv_map[at(a)]
+        let b_uv = uv_map[at(b)]
+        let is_joined = if corner_verts[at(a)] == corner_verts[at(b)] {
+            a_uv.equals(b_uv) && a_next.equals(b_next)
+        } else {
+            a_uv.equals(b_next) && a_next.equals(b_uv)
+        }
+        if is_joined {
+            kinds[i] = JOINED
+        }
+    }
+}
+
+/// Marks corners of triangles, from triangle `from`, when an edge at the border starts there. Also marks the
+/// vertices of those edges. Other threads may do that at the same time.
+@export("bld_pbvh_uv_islands_mark_border")
+pub fn export_mark_border(
+    from: u64,
+    tris: [[i32; 3]],
+    corner_verts: [i32],
+    corner_edges: [i32],
+    edges: [[i32; 2]],
+    edge_is_border: [u8],
+    vert_is_border: std.ffi.MutPtr<u8>,
+    mut corners: [u8]
+) {
+    provide { std.Unsafe } {
+        for i in 0..corners.len() / 3 {
+            let tri = tris[from + i]
+            for k in 0..3 {
+                let corner = at(tri[k])
+                let edge = at(corner_edges[corner])
+                if edge_is_border[edge] == 0 {
+                    continue
+                }
+                let a = corner_verts[corner]
+                let b = corner_verts[at(tri[if k == 2 { 0 } else { k + 1 }])]
+                let verts = edges[edge]
+                // Triangles also have edges that the mesh doesn't have.
+                if (a == verts[0] && b == verts[1]) || (a == verts[1] && b == verts[0]) {
+                    vert_is_border.write_at(at(a), 1)
+                    vert_is_border.write_at(at(b), 1)
+                    corners[i * 3 + k] = 1
+                }
+            }
+        }
+    }
+}
+
+/// Finds triangles, from `from`, with a vertex at the border.
+@export("bld_pbvh_uv_islands_near_border")
+pub fn export_near_border(from: u64, tris: [[i32; 3]], corner_verts: [i32], vert_is_border: [u8], mut near: [u8]) {
+    for i in 0..near.len() {
+        let tri = tris[from + i]
+        near[i] = vert_is_border[at(corner_verts[at(tri[0])])]
+            | vert_is_border[at(corner_verts[at(tri[1])])]
+            | vert_is_border[at(corner_verts[at(tri[2])])]
+    }
+}
+
+/// An edge of `TriRasterizer`: a pixel is inside if `x * fx + y * fy + z` has the right sign.
+@derive(Copy)
+priv struct Side {
+    x: f32
+    y: f32
+    z: f32
+    is_positive: bool
+}
+
+priv fn side(a: blender.geom.V2, b: blender.geom.V2, c: blender.geom.V2) -> Side {
+    // Both triangles at an edge calculate the same.
+    let is_swapped = b.x < a.x || (b.x == a.x && b.y < a.y)
+    let p = if is_swapped { b } else { a }
+    let d = (if is_swapped { a } else { b }).sub(p)
+    Side { x: -d.y, y: d.x, z: p.cross(d), is_positive: d.cross(c.sub(p)) > 0.0 }
+}
+
+@inline(always)
+priv fn Side.is_inside(s: Side, fx: f32, fy: f32) -> bool { (s.x * fx + s.y * fy + s.z >= 0.0) == s.is_positive }
+
+/// Draws a part of a row of pixels, from `x0`.
+priv fn draw_row(x0: i32, fy: f32, a: Side, b: Side, c: Side, value: u16, mut row: [u16]) {
+    for i in 0..row.len() {
+        let fx = (x0 + i.to_i32()).to_f32() + 0.5
+        if a.is_inside(fx, fy) && b.is_inside(fx, fy) && c.is_inside(fx, fy) {
+            row[i] = value
+        }
+    }
+}
+
+@inline(always)
+priv fn clamp_int(v: f32, max: i32) -> i32 {
+    std.num.clamp(blender.imbuf.pixel.to_int(v), 0, max)
+}
+
+/// Writes the index of each island in the pixels of its triangles.
+@export("bld_pbvh_uv_islands_draw")
+pub fn export_draw(
+    offset_x: f32,
+    offset_y: f32,
+    width: i32,
+    height: i32,
+    tris: [[i32; 3]],
+    uv_map: [blender.geom.V2],
+    island_offsets: [i32],
+    island_tris: [i32],
+    mut mask: [u16]
+) {
+    let offset = blender.geom.v2(offset_x, offset_y)
+    let w = width.to_f32()
+    let h = height.to_f32()
+    for island in 0..(if island_offsets.is_empty() { 0 } else { island_offsets.len() - 1 }) {
+        let value = (island & 0xffff).to_u16()
+        for i in at(island_offsets[island])..at(island_offsets[island + 1]) {
+            let tri = tris[at(island_tris[i])]
+            let p: [blender.geom.V2; 3] = [offset, offset, offset]
+            let is_finite = true
+            for k in 0..3 {
+                let uv = uv_map[at(tri[k])].sub(offset)
+                p[k] = blender.geom.v2(uv.x * w, uv.y * h)
+                is_finite = is_finite && p[k].x.is_finite() && p[k].y.is_finite()
+            }
+            if !is_finite {
+                continue
+            }
+            let min_x = std.num.min(std.num.min(p[0].x, p[1].x), p[2].x)
+            let min_y = std.num.min(std.num.min(p[0].y, p[1].y), p[2].y)
+            let max_x = std.num.max(std.num.max(p[0].x, p[1].x), p[2].x)
+            let max_y = std.num.max(std.num.max(p[0].y, p[1].y), p[2].y)
+            let x0 = clamp_int(min_x.floor(), width)
+            let x1 = clamp_int(max_x.ceil(), width)
+            if x0 >= x1 {
+                continue
+            }
+            let a = side(p[0], p[1], p[2])
+            let b = side(p[1], p[2], p[0])
+            let c = side(p[2], p[0], p[1])
+            for y in clamp_int(min_y.floor(), height)..clamp_int(max_y.ceil(), height) {
+                let fy = y.to_f32() + 0.5
+                let start = at(y) * at(width)
+                draw_row(x0, fy, a, b, c, value, mut mask[start + at(x0)..start + at(x1)])
+            }
+        }
+    }
+}
+
+/// The value of a pixel, or that of a neighbor when it's empty.
+@inline(always)
+priv fn grow(value: u16, before: u16, after: u16) -> u16 {
+    let neighbor = if before != EMPTY { before } else { after }
+    if value == EMPTY { neighbor } else { value }
+}
+
+priv fn dilate_row_x(from: [u16], mut to: [u16]) -> bool {
+    let last = to.len() - 1
+    to[0] = grow(from[0], EMPTY, from[1])
+    to[last] = grow(from[last], from[last - 1], EMPTY)
+    let changed = (to[0] ^ from[0]) | (to[last] ^ from[last])
+    for x in 1..last {
+        let v = grow(from[x], from[x - 1], from[x + 1])
+        changed |= v ^ from[x]
+        to[x] = v
+    }
+    changed != 0
+}
+
+priv fn dilate_row_y(from: [u16], below: [u16], above: [u16], mut to: [u16]) -> bool {
+    let changed: u16 = 0
+    for x in 0..to.len() {
+        let v = grow(from[x], below[x], above[x])
+        changed |= v ^ from[x]
+        to[x] = v
+    }
+    changed != 0
+}
+
+/// Fills empty pixels of `rows` that are next to an island, to the left or right. `prev` has the same rows.
+/// False if there were none.
+@export("bld_pbvh_uv_islands_dilate_x")
+pub fn export_dilate_x(width: u64, prev: [u16], mut rows: [u16]) -> bool {
+    let is_changed = false
+    for y in 0..rows.len() / width {
+        let end = (y + 1) * width
+        is_changed = dilate_row_x(prev[y * width..end], mut rows[y * width..end]) || is_changed
+    }
+    is_changed
+}
+
+/// Same, for pixels below and above. `rows` starts at row `y0`, and `prev` has all rows.
+@export("bld_pbvh_uv_islands_dilate_y")
+pub fn export_dilate_y(y0: u64, width: u64, prev: [u16], mut rows: [u16]) -> bool {
+    let is_changed = false
+    let last = prev.len() / width - 1
+    for i in 0..rows.len() / width {
+        let y = y0 + i
+        // At the ends the row is its own neighbor, which changes nothing: that's only used for empty pixels.
+        let below = if y > 0 { y - 1 } else { y }
+        let above = if y < last { y + 1 } else { y }
+        is_changed = dilate_row_y(
+            prev[y * width..(y + 1) * width],
+            prev[below * width..(below + 1) * width],
+            prev[above * width..(above + 1) * width],
+            mut rows[i * width..(i + 1) * width]
+        ) || is_changed
+    }
+    is_changed
+}

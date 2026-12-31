@@ -1,0 +1,282 @@
+// SPDX-FileCopyrightText: 2005 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/modifiers/intern/MOD_correctivesmooth.cc@8d66b427ed72da4ed9120b933d0c8a94ead2911d
+// port-uses: source/blender/blenlib/BLI_math_base.hh@22f34fc0206fdc5fb10d9179627d6fd98613fe0e
+// port-uses: source/blender/blenlib/intern/math_matrix_c.cc@3fc9daf0844fdfb52e5f853a1768f5558259bb02
+
+// Method of smoothing deformation, also known as 'delta-mush'.
+//
+// The difference between the smoothed and the original rest shape is stored for each corner,
+// relative to the surface there. After a deformation, the mesh is smoothed and that is added again.
+
+namespace blender.corrective_smooth
+
+@repr(C)
+@derive(Copy)
+pub struct Settings {
+    pub lambda: f32
+    pub iterations: u32
+    pub length_weight: bool
+    pub pin_boundary: bool
+}
+
+@derive(Copy)
+priv struct Topology {
+    edges: [blender.mod_math.Edge]
+    face_offsets: [i32]
+    corner_verts: [i32]
+    corner_edges: [i32]
+}
+
+/// Sets the weight of all vertices at edges with exactly one face to zero.
+priv fn pin_boundary(t: Topology, mut weights: Vec<f32>) {
+    let faces: Vec<u8> = Vec.filled(t.edges.len(), 0)
+    for e in t.corner_edges {
+        // 2 is for more than one.
+        faces[e.to_u64()] = if faces[e.to_u64()] == 0 { 1 } else { 2 }
+    }
+    for i in 0..t.edges.len() {
+        if faces[i] == 1 {
+            weights[t.edges[i].a.to_u64()] = 0.0
+            weights[t.edges[i].b.to_u64()] = 0.0
+        }
+    }
+}
+
+/// The number of edges at each vertex.
+priv fn edge_counts(edges: [blender.mod_math.Edge], verts_num: u64) -> Vec<f32> {
+    let counts: Vec<f32> = Vec.filled(verts_num, 0.0)
+    for e in edges {
+        counts[e.a.to_u64()] += 1.0
+        counts[e.b.to_u64()] += 1.0
+    }
+    counts
+}
+
+/// Moves each vertex to the average of its neighbors. `weights` can be empty.
+priv fn smooth_simple(s: Settings, edges: [blender.mod_math.Edge], weights: Vec<f32>, mut positions: [blender.mod_math.V3]) {
+    // Includes everything that is the same in all iterations.
+    let factors = edge_counts(edges, positions.len())
+    for i in 0..factors.len() {
+        let inv: f32 = if factors[i] != 0.0 { 1.0 / factors[i] } else { 1.0 }
+        factors[i] = (if weights.len() > 0 { weights[i] * s.lambda } else { s.lambda }) * inv
+    }
+    let deltas: Vec<blender.mod_math.V3> = Vec.filled(positions.len(), blender.mod_math.ZERO)
+    for _ in 0..s.iterations {
+        for e in edges {
+            let a = e.a.to_u64()
+            let b = e.b.to_u64()
+            let dir = positions[b].sub(positions[a])
+            deltas[a] = deltas[a].add(dir)
+            deltas[b] = deltas[b].sub(dir)
+        }
+        for i in 0..positions.len() {
+            positions[i] = positions[i].madd(deltas[i], factors[i])
+            deltas[i] = blender.mod_math.ZERO
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Delta {
+    sum: blender.mod_math.V3
+    length: f32
+}
+
+/// The same, but longer edges count more. `weights` can be empty.
+priv fn smooth_length_weight(s: Settings, edges: [blender.mod_math.Edge], weights: Vec<f32>, mut positions: [blender.mod_math.V3]) {
+    // This is about half as strong as the simple method, so double it.
+    let lambda = s.lambda * 2.0
+    let counts = edge_counts(edges, positions.len())
+    let none = Delta { sum: blender.mod_math.ZERO, length: 0.0 }
+    let deltas: Vec<Delta> = Vec.filled(positions.len(), none)
+    for _ in 0..s.iterations {
+        for e in edges {
+            let a = e.a.to_u64()
+            let b = e.b.to_u64()
+            let dir = positions[b].sub(positions[a])
+            let length = dir.length()
+            dir = dir.scale(length)
+            let da = deltas[a]
+            deltas[a] = Delta { sum: da.sum.add(dir), length: da.length + length }
+            let db = deltas[b]
+            deltas[b] = Delta { sum: db.sum.sub(dir), length: db.length + length }
+        }
+        for i in 0..positions.len() {
+            // The sum of all neighbor distances and the number of neighbors.
+            let div = deltas[i].length * counts[i]
+            if div > blender.mod_math.FLT_EPSILON * 10.0 {
+                let f = if weights.len() > 0 { lambda * weights[i] } else { lambda }
+                positions[i] = positions[i].madd(deltas[i].sum, f / div)
+            }
+            deltas[i] = none
+        }
+    }
+}
+
+/// `weights` can be empty.
+priv fn smooth(s: Settings, t: Topology, weights: [f32], mut positions: [blender.mod_math.V3]) {
+    let w: Vec<f32> = weights.to_vec()
+    if s.pin_boundary {
+        if w.len() == 0 {
+            w = Vec.filled(positions.len(), 1.0)
+        }
+        pin_boundary(t, mut w)
+    }
+    if s.length_weight {
+        smooth_length_weight(s, t.edges, w, mut positions)
+    } else {
+        smooth_simple(s, t.edges, w, mut positions)
+    }
+}
+
+@inline(always)
+priv fn is_close(a: blender.mod_math.V3, b: blender.mod_math.V3) -> bool {
+    let limit = blender.mod_math.FLT_EPSILON * 10.0
+    (a.x - b.x).abs() <= limit && (a.y - b.y).abs() <= limit && (a.z - b.z).abs() <= limit
+}
+
+const UNIT: blender.mod_math.M3 = blender.mod_math.M3 {
+    x: blender.mod_math.V3 { x: 1.0, y: 0.0, z: 0.0 },
+    y: blender.mod_math.V3 { x: 0.0, y: 1.0, z: 0.0 },
+    z: blender.mod_math.V3 { x: 0.0, y: 0.0, z: 1.0 },
+}
+
+/// Three directions at a right angle, from the two edges of a corner.
+@inline(always)
+priv fn tangent_space(prev: blender.mod_math.V3, next: blender.mod_math.V3) -> blender.mod_math.M3 {
+    let z = prev.cross(next).normalized()
+    let x = prev.add(next).normalized()
+    blender.mod_math.M3 { x, y: z.cross(x), z }
+}
+
+/// `math::safe_acos_approx`
+@inline(always)
+priv fn acos_approx(x: f32) -> f32 {
+    let f = x.abs()
+    let m: f32 = if f < 1.0 { 1.0 - (1.0 - f) } else { 1.0 }
+    let a = (1.0 - m).sqrt() * (1.5707963267 + m * (-0.213300989 + m * (0.077980478 + m * -0.02164095)))
+    if x < 0.0 { blender.mod_math.PI - a } else { a }
+}
+
+/// Gets the tangent space of all corners. If `corner_weights` is not empty, it gets the angles,
+/// and `vert_weights` their sums.
+priv fn tangent_spaces(t: Topology, positions: [blender.mod_math.V3], mut spaces: Vec<blender.mod_math.M3>, mut corner_weights: Vec<f32>, mut vert_weights: Vec<f32>) {
+    for face in 1..t.face_offsets.len() {
+        let start = t.face_offsets[face - 1].to_u64()
+        let end = t.face_offsets[face].to_u64()
+        let curr = end - 1
+        let co = positions[t.corner_verts[curr].to_u64()]
+        let prev_dir = positions[t.corner_verts[end - 2].to_u64()].sub(co).normalized()
+        for next in start..end {
+            let next_co = positions[t.corner_verts[next].to_u64()]
+            let next_dir = co.sub(next_co).normalized()
+            if !is_close(prev_dir, next_dir) {
+                spaces[curr] = tangent_space(prev_dir, next_dir)
+                if corner_weights.len() > 0 {
+                    let w = acos_approx(next_dir.dot(prev_dir)).abs()
+                    corner_weights[curr] = w
+                    vert_weights[t.corner_verts[curr].to_u64()] += w
+                }
+            }
+            prev_dir = next_dir
+            co = next_co
+            curr = next
+        }
+    }
+}
+
+/// `invert_m3_m3`, or the transposed matrix if there is no inverse.
+priv fn inverse_or_transposed(m: blender.mod_math.M3) -> blender.mod_math.M3 {
+    let a = m.x
+    let b = m.y
+    let c = m.z
+    let det = m.determinant()
+    if det == 0.0 {
+        return blender.mod_math.M3 {
+            x: blender.mod_math.V3 { x: a.x, y: b.x, z: c.x },
+            y: blender.mod_math.V3 { x: a.y, y: b.y, z: c.y },
+            z: blender.mod_math.V3 { x: a.z, y: b.z, z: c.z },
+        }
+    }
+    let f = 1.0 / det
+    blender.mod_math.M3 {
+        x: blender.mod_math.V3 { x: b.y * c.z - b.z * c.y, y: -a.y * c.z + a.z * c.y, z: a.y * b.z - a.z * b.y }.scale(f),
+        y: blender.mod_math.V3 { x: -b.x * c.z + b.z * c.x, y: a.x * c.z - a.z * c.x, z: -a.x * b.z + a.z * b.x }.scale(f),
+        z: blender.mod_math.V3 { x: b.x * c.y - b.y * c.x, y: -a.x * c.y + a.y * c.x, z: a.x * b.y - a.y * b.x }.scale(f),
+    }
+}
+
+/// Gets the difference between the rest shape and its smoothed version for every corner.
+priv fn calc_deltas(s: Settings, t: Topology, weights: [f32], rest: [blender.mod_math.V3], mut deltas: [blender.mod_math.V3]) {
+    let smoothed = rest.to_vec()
+    smooth(s, t, weights, mut smoothed.view_of_mut())
+    let spaces: Vec<blender.mod_math.M3> = Vec.filled(t.corner_verts.len(), UNIT)
+    let none: Vec<f32> = []
+    let none2: Vec<f32> = []
+    tangent_spaces(t, smoothed, mut spaces, mut none, mut none2)
+    for i in 0..deltas.len() {
+        let v = t.corner_verts[i].to_u64()
+        deltas[i] = inverse_or_transposed(spaces[i]).apply(rest[v].sub(smoothed[v]))
+    }
+}
+
+/// Smooths the mesh, and adds the details from `deltas` again.
+priv fn apply_deltas(s: Settings, t: Topology, weights: [f32], scale: f32, deltas: [blender.mod_math.V3], mut positions: [blender.mod_math.V3]) {
+    smooth(s, t, weights, mut positions)
+    let corners = t.corner_verts.len()
+    let spaces: Vec<blender.mod_math.M3> = Vec.filled(corners, UNIT)
+    let corner_weights: Vec<f32> = Vec.filled(corners, 0.0)
+    let vert_weights: Vec<f32> = Vec.filled(positions.len(), 0.0)
+    tangent_spaces(t, positions, mut spaces, mut corner_weights, mut vert_weights)
+    for i in 0..corners {
+        let v = t.corner_verts[i].to_u64()
+        let w = corner_weights[i] / vert_weights[v]
+        // Not for zero or `nan`.
+        if w > 0.0 {
+            positions[v] = positions[v].madd(spaces[i].apply(deltas[i]).scale(w), scale)
+        }
+    }
+}
+
+@export("bld_corrective_smooth_smooth")
+pub fn export_smooth(
+    s: Settings,
+    edges: [blender.mod_math.Edge],
+    corner_edges: [i32],
+    weights: [f32],
+    mut positions: [blender.mod_math.V3]
+) {
+    smooth(s, Topology { edges, face_offsets: corner_edges[..0], corner_verts: corner_edges[..0], corner_edges }, weights, mut positions)
+}
+
+@export("bld_corrective_smooth_calc_deltas")
+pub fn export_calc_deltas(
+    s: Settings,
+    edges: [blender.mod_math.Edge],
+    face_offsets: [i32],
+    corner_verts: [i32],
+    corner_edges: [i32],
+    weights: [f32],
+    rest: [blender.mod_math.V3],
+    mut deltas: [blender.mod_math.V3]
+) {
+    calc_deltas(s, Topology { edges, face_offsets, corner_verts, corner_edges }, weights, rest, mut deltas)
+}
+
+@export("bld_corrective_smooth_apply")
+pub fn export_apply(
+    s: Settings,
+    edges: [blender.mod_math.Edge],
+    face_offsets: [i32],
+    corner_verts: [i32],
+    corner_edges: [i32],
+    weights: [f32],
+    scale: f32,
+    deltas: [blender.mod_math.V3],
+    mut positions: [blender.mod_math.V3]
+) {
+    apply_deltas(s, Topology { edges, face_offsets, corner_verts, corner_edges }, weights, scale, deltas, mut positions)
+}

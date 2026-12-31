@@ -15,12 +15,13 @@ names that file with `port-uses:` instead. It is checked for changes, but not co
 
 Commands:
     status [PATH]   How much is ported, by folder.
-    stale           Ports whose upstream file changed. Exits with 1 if there are any.
+    stale           Ports whose upstream file changed, and the checks for them. Exits with 1 if there are any.
     diff PORT       What upstream changed since PORT was written.
     stamp PORT...   Record that PORT now matches the current upstream file.
 """
 
 import argparse
+import functools
 import re
 import subprocess
 import sys
@@ -34,6 +35,74 @@ CODE = {
     ".metal", ".mm", ".msl", ".bsl", ".osl", ".py",
 }
 SKIP = ("blood/", "tools/blood/")
+# Upstream files that have a few lines of ours, which swap in the ports.
+HOOKS = (
+    "CMakeLists.txt", "build_files/cmake/macros.cmake", "intern/cycles/cmake/macros.cmake",
+    "extern/audaspace/CMakeLists.txt",
+)
+
+# The checks in `tools/blood/checks/` that use the ports whose path starts like this. The first match counts.
+# `tests` are the C++ tests. Ports that match nothing need all checks: they are used everywhere, or no check is
+# known to use them.
+CHECKS = (
+    ("extern/audaspace", "sound"),
+    ("extern/bullet2", "simulation mesh"),
+    ("extern/curve_fit_nd", "deform"),
+    ("extern/mantaflow", "simulation"),
+    ("extern/quadriflow", "mesh"),
+    ("intern/cycles", "cycles tests"),
+    ("intern/dualcon", "mesh"),
+    ("intern/iksolver", "deform"),
+    ("intern/itasc", "deform"),
+    ("intern/sky", "cycles"),
+    ("source/blender/blenkernel/intern/annotations", "all"),
+    ("source/blender/blenkernel/intern/collision", "simulation"),
+    ("source/blender/blenkernel/intern/curve_mapping", "compositor sculpt sequencer simulation sound"),
+    ("source/blender/blenkernel/intern/curve", "deform tests"),
+    ("source/blender/blenkernel/intern/dynamicpaint", "simulation"),
+    ("source/blender/blenkernel/intern/image_gen", "misc"),
+    ("source/blender/blenkernel/intern/mask", "compositor"),
+    ("source/blender/blenkernel/intern/mball", "misc"),
+    ("source/blender/blenkernel/intern/mesh", "mesh geometry_nodes files tests"),
+    ("source/blender/blenkernel/intern/multires", "mesh"),
+    ("source/blender/blenkernel/intern/ocean", "mesh"),
+    ("source/blender/blenkernel/intern/particle", "simulation"),
+    ("source/blender/blenkernel/intern/path_templates", "text tests"),
+    ("source/blender/blenkernel/intern/pbvh_pixels", "all"),
+    ("source/blender/blenkernel/intern/pbvh_uv", "all"),
+    ("source/blender/blenkernel/intern/pbvh", "sculpt"),
+    ("source/blender/blenkernel/intern/softbody", "simulation"),
+    ("source/blender/blenkernel/intern/subdiv", "mesh sculpt"),
+    ("source/blender/blenkernel/intern/unit", "text tests"),
+    ("source/blender/blenkernel/intern/vfont", "text tests"),
+    ("source/blender/blenkernel/kelvinlet", "sculpt"),
+    ("source/blender/blenkernel", "deform simulation mesh tests"),
+    ("source/blender/blentranslation", "text"),
+    ("source/blender/bmesh", "mesh"),
+    ("source/blender/compositor", "compositor"),
+    ("source/blender/draw/intern/draw_cache_impl_grease_pencil", "grease_pencil"),
+    ("source/blender/editors/grease_pencil", "grease_pencil"),
+    ("source/blender/editors/sculpt_paint/grease_pencil", "grease_pencil"),
+    ("source/blender/editors/sculpt_paint", "sculpt"),
+    ("source/blender/editors/space_text", "text"),
+    ("source/blender/editors/uvedit", "mesh"),
+    ("source/blender/freestyle", "mesh"),
+    ("source/blender/geometry", "geometry_nodes mesh tests"),
+    ("source/blender/gpu/shader_tool", "grease_pencil tests"),
+    ("source/blender/imbuf", "misc sequencer files tests"),
+    ("source/blender/io", "files tests"),
+    ("source/blender/modifiers/intern/MOD_grease_pencil", "grease_pencil"),
+    ("source/blender/modifiers/intern/mod_grease_pencil", "grease_pencil"),
+    ("source/blender/modifiers/intern/mod_math", "grease_pencil mesh deform"),
+    ("source/blender/modifiers/intern/mod_shim", "grease_pencil mesh deform"),
+    ("source/blender/modifiers/intern/MOD_correctivesmooth", "deform"),
+    ("source/blender/modifiers", "mesh"),
+    ("source/blender/nodes/composite", "compositor"),
+    ("source/blender/nodes/geometry", "geometry_nodes"),
+    ("source/blender/render", "mesh"),
+    ("source/blender/sequencer", "sequencer"),
+    ("source/blender/simulation", "simulation"),
+)
 
 
 def git(*args: str) -> str:
@@ -53,6 +122,7 @@ def upstream_blobs() -> dict[str, str]:
     return blobs
 
 
+@functools.cache
 def stamps() -> list[tuple[Path, str, str, str]]:
     """Every (port, kind, upstream path, blob id) stamp under `blood/`."""
     return [
@@ -60,6 +130,18 @@ def stamps() -> list[tuple[Path, str, str, str]]:
         for port in sorted((ROOT / "blood").rglob("*.blood"))
         for kind, path, blob in STAMP.findall(port.read_text(encoding="utf-8"))
     ]
+
+
+def checks_for(path: str) -> set[str]:
+    """The checks to run after a change to a file: a port, a file beside it, an upstream file or a check."""
+    if path in HOOKS:
+        return {"all"}
+    if path.startswith("tools/blood/checks/") and path.endswith(".py") and not path.endswith("/common.py"):
+        return {Path(path).stem}
+    # An upstream file needs the checks of each port that copies from it.
+    ports = {port.relative_to(ROOT).as_posix() for port, _, upstream, _ in stamps() if upstream == path}
+    return {name for item in ports or {path} for name in next(
+        (checks for prefix, checks in CHECKS if item.removeprefix("blood/").startswith(prefix)), "all").split()}
 
 
 def line_count(path: str) -> int:
@@ -110,7 +192,8 @@ def cmd_stale(_args: argparse.Namespace) -> int:
     stale = [(port, path) for port, _, path, blob in stamps() if blobs.get(path) != blob]
     for port, path in stale:
         what = "changed" if path in blobs else "deleted or renamed"
-        print(f"{port.relative_to(ROOT).as_posix()}: {path} {what}")
+        name = port.relative_to(ROOT).as_posix()
+        print(f"{name}: {path} {what}\n    checks: {' '.join(sorted(checks_for(name)))}")
     bad = unstamped()
     for port in bad:
         print(f"{port.relative_to(ROOT).as_posix()}: missing or misspelled port-of line")
@@ -137,6 +220,7 @@ def cmd_stamp(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
+    sys.stdout.reconfigure(encoding="utf-8")  # Windows can't print every character of a diff otherwise.
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(required=True)

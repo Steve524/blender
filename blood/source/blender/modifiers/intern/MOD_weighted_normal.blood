@@ -1,0 +1,222 @@
+// SPDX-FileCopyrightText: 2005 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/modifiers/intern/MOD_weighted_normal.cc@f89d200e1f67c97cfa6a81d6c4e0f7bc27c631ff
+// port-uses: source/blender/blenkernel/intern/mesh_evaluate.cc@fda264fbdefa030e9e524f980e269b6cdab9f431
+// port-uses: source/blender/makesdna/DNA_modifier_types.h@d97b2a2b7bd5a0ab84f6529bd580ce2687602295
+
+// The C++ side calculates and stores the custom normals of the mesh.
+//
+// Every "item" gets one normal: a vertex, or a smooth fan of corners with "keep sharp". It is the
+// sum of the face normals, where larger faces or angles count more.
+
+namespace blender.weighted_normal
+
+const MODE_FACE: i32 = 0
+const MODE_ANGLE: i32 = 1
+
+const CACHED_POWERS: u64 = 128
+
+@repr(C)
+@derive(Copy)
+pub struct Settings {
+    pub weight: f32
+    pub threshold: f32
+    pub mode: i32
+    pub weakest_strength: i32
+}
+
+/// The value of a face or corner.
+@repr(C)
+@derive(Copy)
+pub struct Value {
+    pub value: f32
+    pub index: i32
+}
+
+pub extern service Sort {
+    /// `qsort` by value, the largest first. How it orders equal values depends on the C library.
+    @indirect
+    fn sort(fp: u64, mut values: [Value])
+}
+
+@derive(Copy)
+priv struct Topology {
+    positions: [blender.mod_math.V3]
+    face_offsets: [i32]
+    corner_verts: [i32]
+}
+
+/// `bke::mesh::face_area_calc`
+priv fn face_area(t: Topology, start: u64, end: u64) -> f32 {
+    if end - start == 3 {
+        let a = t.positions[t.corner_verts[start].to_u64()]
+        let b = t.positions[t.corner_verts[start + 1].to_u64()]
+        let c = t.positions[t.corner_verts[start + 2].to_u64()]
+        return a.sub(b).cross(b.sub(c)).length() * 0.5
+    }
+    let n = blender.mod_math.ZERO
+    let prev = t.positions[t.corner_verts[end - 1].to_u64()]
+    for corner in start..end {
+        let co = t.positions[t.corner_verts[corner].to_u64()]
+        n = n.add_newell(prev, co)
+        prev = co
+    }
+    n.length() * 0.5
+}
+
+/// Sets the angles of all corners, multiplied by `scale`. The angle is subtracted from 180
+/// degrees.
+priv fn corner_values(t: Topology, start: u64, end: u64, scale: Option<f32>, mut values: Vec<Value>) needs { blender.libm.F32 } {
+    let curr = end - 1
+    let co = t.positions[t.corner_verts[curr].to_u64()]
+    let prev_dir = t.positions[t.corner_verts[end - 2].to_u64()].sub(co).normalized()
+    for next in start..end {
+        let next_co = t.positions[t.corner_verts[next].to_u64()]
+        let next_dir = co.sub(next_co).normalized()
+        let v = blender.mod_math.PI - blender.mod_math.angle_normalized(prev_dir, next_dir)
+        values[curr] = Value { value: if scale is .Some(f) { v * f } else { v }, index: curr.to_i32() }
+        prev_dir = next_dir
+        co = next_co
+        curr = next
+    }
+}
+
+@derive(Copy)
+priv struct Item {
+    normal: blender.mod_math.V3
+    /// How often the value changed.
+    changes: u64
+    value: f32
+    /// The strongest face so far. Weaker ones don't count.
+    strength: i32
+}
+
+/// Every time the value of the faces changes, they count less.
+priv struct Powers {
+    weight: f32
+    cache: Vec<f32>
+}
+
+@inline(always)
+priv fn Powers.inverse(mut p: Powers, n: u64) -> f32 needs { blender.libm.F32 } {
+    if n < CACHED_POWERS && p.cache[n] != 0.0 {
+        return p.cache[n]
+    }
+    let r = 1.0 / blender.libm.F32.pow(p.weight, n.to_f32())
+    if n < CACHED_POWERS {
+        p.cache[n] = r
+    }
+    r
+}
+
+@inline(always)
+priv fn add_face(s: Settings, normal: blender.mod_math.V3, strength: Option<i32>, value: f32, mut powers: Powers, mut item: Item) needs { blender.libm.F32 } {
+    if strength is .Some(k) {
+        if k > item.strength {
+            item = Item { normal: blender.mod_math.ZERO, changes: 0, value: 0.0, strength: k }
+        }
+        if k != item.strength {
+            return
+        }
+    }
+    if item.value == 0.0 {
+        item.value = value
+    }
+    if !((item.value - value).abs() <= s.threshold) {
+        item.changes += 1
+        item.value = value
+    }
+    item.normal = item.normal.madd(normal, value * powers.inverse(item.changes))
+}
+
+/// `corner_items` tells which item each corner belongs to. `used_verts` can be empty for all, and
+/// `strengths` for no face strength.
+priv fn weigh_faces(
+    s: Settings,
+    t: Topology,
+    face_normals: [blender.mod_math.V3],
+    corner_items: [i32],
+    used_verts: [u8],
+    strengths: [i32],
+    sort: u64,
+    mut r_normals: [blender.mod_math.V3]
+) needs { blender.libm.F32, Sort } {
+    let faces_num: u64 = if t.face_offsets.len() == 0 { 0 } else { t.face_offsets.len() - 1 }
+    let corners_num = t.corner_verts.len()
+    let values: Vec<Value> = Vec.filled(if s.mode == MODE_FACE { faces_num } else { corners_num }, Value { value: 0.0, index: 0 })
+    let corner_faces: Vec<i32> = Vec.with_capacity(corners_num)
+    for face in 0..faces_num {
+        let start = t.face_offsets[face].to_u64()
+        let end = t.face_offsets[face + 1].to_u64()
+        for _ in start..end {
+            corner_faces.push(face.to_i32())
+        }
+        if s.mode == MODE_FACE {
+            values[face] = Value { value: face_area(t, start, end), index: face.to_i32() }
+        } else {
+            corner_values(t, start, end, if s.mode == MODE_ANGLE { .None } else { .Some(face_area(t, start, end)) }, mut values)
+        }
+    }
+    if values.len() > 0 {
+        Sort.sort(sort, mut values.view_of_mut())
+    }
+
+    let start_item = Item { normal: blender.mod_math.ZERO, changes: 0, value: 0.0, strength: s.weakest_strength }
+    let items: Vec<Item> = Vec.filled(r_normals.len(), start_item)
+    let powers = Powers { weight: s.weight, cache: Vec.filled(CACHED_POWERS, 0.0) }
+    for v in values {
+        let i = v.index.to_u64()
+        let face = if s.mode == MODE_FACE { i } else { corner_faces[i].to_u64() }
+        let first = if s.mode == MODE_FACE { t.face_offsets[i].to_u64() } else { i }
+        let last = if s.mode == MODE_FACE { t.face_offsets[i + 1].to_u64() } else { i + 1 }
+        let strength: Option<i32> = if strengths.len() > 0 { .Some(strengths[face]) } else { .None }
+        for corner in first..last {
+            if used_verts.len() > 0 && used_verts[t.corner_verts[corner].to_u64()] == 0 {
+                continue
+            }
+            add_face(s, face_normals[face], strength, v.value, mut powers, mut items[corner_items[corner].to_u64()])
+        }
+    }
+    for i in 0..items.len() {
+        let n = items[i].normal
+        r_normals[i] = if n.normalize() < 1e-6 { blender.mod_math.ZERO } else { n }
+    }
+}
+
+/// Uses the normals of the items for their corners, but not those that are zero.
+pub fn set_corner_normals(item_normals: [blender.mod_math.V3], corner_items: [i32], mut corner_normals: [blender.mod_math.V3]) {
+    for i in 0..corner_items.len() {
+        let n = item_normals[corner_items[i].to_u64()]
+        if n.x != 0.0 || n.y != 0.0 || n.z != 0.0 {
+            corner_normals[i] = n
+        }
+    }
+}
+
+@export("bld_weighted_normal_weigh_faces")
+pub fn export_weigh_faces(
+    s: Settings,
+    positions: [blender.mod_math.V3],
+    face_offsets: [i32],
+    corner_verts: [i32],
+    face_normals: [blender.mod_math.V3],
+    corner_items: [i32],
+    used_verts: [u8],
+    strengths: [i32],
+    sort: u64,
+    mut r_normals: [blender.mod_math.V3]
+) {
+    let t = Topology { positions, face_offsets, corner_verts }
+    provide { std.Unsafe } {
+        provide { blender.libm.F32, Sort } {
+            weigh_faces(s, t, face_normals, corner_items, used_verts, strengths, sort, mut r_normals)
+        }
+    }
+}
+
+@export("bld_weighted_normal_set_corner_normals")
+pub fn export_set_corner_normals(item_normals: [blender.mod_math.V3], corner_items: [i32], mut corner_normals: [blender.mod_math.V3]) {
+    set_corner_normals(item_normals, corner_items, mut corner_normals)
+}

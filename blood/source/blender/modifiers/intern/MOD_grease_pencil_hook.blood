@@ -1,0 +1,68 @@
+// SPDX-FileCopyrightText: 2024 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/modifiers/intern/MOD_grease_pencil_hook.cc@643b97124725b846f79b029e88512a431af6fadb
+// port-uses: source/blender/makesdna/DNA_modifier_types.h@d97b2a2b7bd5a0ab84f6529bd580ce2687602295
+
+namespace blender.mod_grease_pencil_hook
+
+@repr(C)
+@derive(Copy)
+pub struct Settings {
+    pub mat: blender.mod_math.M4
+    pub uniform_mat: blender.mod_math.M3
+    pub center: blender.mod_math.V3
+    pub force: f32
+    /// Zero for no falloff.
+    pub radius: f32
+    pub falloff: i32
+    pub use_uniform: bool
+    pub curve_fn: u64
+    pub curve: u64
+}
+
+/// `dist` is compared with the square of the radius, like in C++.
+priv fn falloff(s: Settings, dist: f32) -> f32 needs { blender.mod_math.Curve } {
+    let radius_sq = s.radius * s.radius
+    if dist > radius_sq {
+        return 0.0
+    }
+    if dist <= 0.0 || s.falloff == blender.mod_math.FALLOFF_CONST {
+        return s.force
+    }
+    if s.falloff == blender.mod_math.FALLOFF_INV_SQUARE {
+        return (1.0 - dist / radius_sq) * s.force
+    }
+    let fac = 1.0 - dist.sqrt() / s.radius
+    if s.falloff == blender.mod_math.FALLOFF_CURVE {
+        return blender.mod_math.Curve.evaluate(s.curve_fn, s.curve, fac) * s.force
+    }
+    blender.mod_math.falloff_shape(s.falloff, fac) * s.force
+}
+
+pub fn deform(s: Settings, offsets: [i32], strokes: [i32], weights: [f32], mut positions: [blender.mod_math.V3]) needs { blender.mod_math.Curve } {
+    for stroke in strokes {
+        for i in offsets[stroke.to_u64()]..offsets[stroke.to_u64() + 1] {
+            if weights[i.to_u64()] < 0.0 {
+                continue
+            }
+            let co = positions[i.to_u64()]
+            let fac = s.force
+            if s.radius * s.radius != 0.0 {
+                let here = if s.use_uniform { s.uniform_mat.apply(co) } else { co }
+                fac = falloff(s, s.center.sub(here).length())
+            }
+            if fac != 0.0 {
+                positions[i.to_u64()] = co.lerp(s.mat.apply(co), fac * weights[i.to_u64()])
+            }
+        }
+    }
+}
+
+@export("bld_gp_hook_deform")
+pub fn export_deform(s: Settings, offsets: [i32], strokes: [i32], weights: [f32], mut positions: [blender.mod_math.V3]) {
+    provide { std.Unsafe } {
+        provide { blender.mod_math.Curve } { deform(s, offsets, strokes, weights, mut positions) }
+    }
+}

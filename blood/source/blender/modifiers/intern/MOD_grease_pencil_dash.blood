@@ -1,0 +1,241 @@
+// SPDX-FileCopyrightText: 2024 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/modifiers/intern/MOD_grease_pencil_dash.cc@07f7ff425d76859a4ddd46c03c36339ae96d960b
+
+namespace blender.mod_grease_pencil_dash
+
+@repr(C)
+@derive(Copy)
+pub struct Segment {
+    pub dash: i32
+    pub gap: i32
+    /// Where the dash starts in the pattern.
+    pub start: i32
+    /// Negative to keep the material of the stroke.
+    pub material: i32
+    pub radius: f32
+    pub opacity: f32
+    pub cyclic: bool
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Pattern {
+    pub offset: i32
+    pub length: i32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Size {
+    pub curves: i32
+    pub points: i32
+}
+
+/// Fills the starts of the segments.
+@overflow(wrap)
+pub fn pattern(offset: i32, mut segments: [Segment]) -> Pattern {
+    let length = 0i32
+    for i in 0..segments.len() {
+        segments[i].start = length
+        length += segments[i].dash + segments[i].gap
+    }
+    let turns = (offset.to_f32() / length.to_f32()).floor()
+    Pattern { offset: blender.mod_math.to_int(offset.to_f32() - turns * length.to_f32()), length }
+}
+
+/// The segment that covers a point, counting on in each repetition.
+priv fn find_segment(p: Pattern, segments: [Segment], point: i32) -> i32 {
+    let num = segments.len().to_i32()
+    let repeat = point / p.length
+    let local = point - repeat * p.length
+    for i in 0..num - 1 {
+        if local >= segments[i.to_u64()].start && local < segments[i.to_u64() + 1].start {
+            return i + repeat * num
+        }
+    }
+    num - 1 + repeat * num
+}
+
+@derive(Copy)
+struct Dash {
+    segment: i32
+    start: i32
+    num: i32
+}
+
+@derive(Copy)
+struct Stroke {
+    first: i32
+    /// One more than the last point, or more when the stroke is cyclic.
+    end: i32
+    segment: i32
+    last_segment: i32
+}
+
+priv fn stroke_dashes(p: Pattern, segments: [Segment], offsets: [i32], cyclic: [bool], stroke: i32) -> Stroke {
+    let first = offsets[stroke.to_u64()]
+    let end = offsets[stroke.to_u64() + 1]
+    // Like in C++, a stroke without points uses the point after it, but only if there is one.
+    if first == end && first == offsets[offsets.len() - 1] {
+        return Stroke { first, end, segment: 0, last_segment: -1 }
+    }
+    Stroke {
+        first,
+        end: if cyclic[stroke.to_u64()] { end + 1 } else { end },
+        segment: find_segment(p, segments, p.offset),
+        last_segment: find_segment(p, segments, p.offset + end - first - 1),
+    }
+}
+
+/// The next dash of a stroke. It has no points at the end. The point after the last one is the
+/// first one again.
+priv fn next_dash(p: Pattern, segments: [Segment], mut s: Stroke) -> Dash {
+    let num = segments.len().to_i32()
+    while s.segment <= s.last_segment {
+        let repeat = s.segment / num
+        let segment = s.segment - repeat * num
+        s.segment += 1
+        let shift = repeat.to_i64() * p.length.to_i64() + (s.first - p.offset).to_i64()
+        let low = s.first.to_i64()
+        let high = s.end.to_i64()
+        let from = segments[segment.to_u64()].start.to_i64() + shift
+        let to = from + segments[segment.to_u64()].dash.to_i64()
+        let start = if from < low { low } else if from > high - 1 { high - 1 } else { from }
+        let end = if to < low { low } else if to > high { high } else { to }
+        if end > start {
+            return Dash { segment, start: start.to_i32(), num: (end - start).to_i32() }
+        }
+    }
+    Dash { segment: 0, start: 0, num: 0 }
+}
+
+/// The size of all dashes together.
+pub fn count(p: Pattern, segments: [Segment], offsets: [i32], strokes: [i32], cyclic: [bool]) -> Size {
+    let r = Size { curves: 0, points: 0 }
+    for stroke in strokes {
+        let s = stroke_dashes(p, segments, offsets, cyclic, stroke)
+        while true {
+            let dash = next_dash(p, segments, mut s)
+            if dash.num == 0 {
+                break
+            }
+            r.curves += 1
+            r.points += dash.num
+        }
+    }
+    r
+}
+
+/// Fills the dashes. `dst_opacity` can be empty.
+pub fn build(
+    p: Pattern,
+    segments: [Segment],
+    offsets: [i32],
+    strokes: [i32],
+    cyclic: [bool],
+    materials: [i32],
+    fill_ids: [i32],
+    radii: [f32],
+    opacities: [f32],
+    mut dst_offsets: [i32],
+    mut dst_cyclic: [bool],
+    mut dst_materials: [i32],
+    mut dst_fill_ids: [i32],
+    mut dst_radii: [f32],
+    mut dst_opacity: [f32],
+    mut src_curves: [i32],
+    mut src_points: [i32],
+) {
+    let curve = 0i32
+    let at = 0i32
+    // Starts at 1 for the new geometry.
+    let next_fill_id = 1i32
+    for stroke in strokes {
+        let end = offsets[stroke.to_u64() + 1]
+        let s = stroke_dashes(p, segments, offsets, cyclic, stroke)
+        while true {
+            let dash = next_dash(p, segments, mut s)
+            if dash.num == 0 {
+                break
+            }
+            let segment = segments[dash.segment.to_u64()]
+            dst_offsets[curve.to_u64()] = at
+            for i in 0..dash.num {
+                let point = dash.start + i
+                if point >= end || point < offsets[stroke.to_u64()] {
+                    point = offsets[stroke.to_u64()]
+                }
+                src_points[(at + i).to_u64()] = point
+                dst_radii[(at + i).to_u64()] = radii[point.to_u64()] * segment.radius
+                if dst_opacity.len() > 0 {
+                    dst_opacity[(at + i).to_u64()] = opacities[point.to_u64()] * segment.opacity
+                }
+            }
+            src_curves[curve.to_u64()] = stroke
+            dst_cyclic[curve.to_u64()] = segment.cyclic
+            dst_materials[curve.to_u64()] = if segment.material >= 0 { segment.material } else { materials[stroke.to_u64()] }
+            dst_fill_ids[curve.to_u64()] = 0
+            if fill_ids[stroke.to_u64()] != 0 {
+                dst_fill_ids[curve.to_u64()] = next_fill_id
+                next_fill_id += 1
+            }
+            at += dash.num
+            curve += 1
+        }
+    }
+    if curve > 0 {
+        dst_offsets[curve.to_u64()] = at
+    }
+}
+
+@export("bld_gp_dash_pattern")
+pub fn export_pattern(offset: i32, mut segments: [Segment]) -> Pattern { pattern(offset, mut segments) }
+
+@export("bld_gp_dash_count")
+pub fn export_count(p: Pattern, segments: [Segment], offsets: [i32], strokes: [i32], cyclic: [bool]) -> Size {
+    count(p, segments, offsets, strokes, cyclic)
+}
+
+@export("bld_gp_dash_build")
+pub fn export_build(
+    p: Pattern,
+    segments: [Segment],
+    offsets: [i32],
+    strokes: [i32],
+    cyclic: [bool],
+    materials: [i32],
+    fill_ids: [i32],
+    radii: [f32],
+    opacities: [f32],
+    mut dst_offsets: [i32],
+    mut dst_cyclic: [bool],
+    mut dst_materials: [i32],
+    mut dst_fill_ids: [i32],
+    mut dst_radii: [f32],
+    mut dst_opacity: [f32],
+    mut src_curves: [i32],
+    mut src_points: [i32],
+) {
+    build(
+        p,
+        segments,
+        offsets,
+        strokes,
+        cyclic,
+        materials,
+        fill_ids,
+        radii,
+        opacities,
+        mut dst_offsets,
+        mut dst_cyclic,
+        mut dst_materials,
+        mut dst_fill_ids,
+        mut dst_radii,
+        mut dst_opacity,
+        mut src_curves,
+        mut src_points,
+    )
+}
