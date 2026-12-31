@@ -7,6 +7,7 @@
 // port-uses: source/blender/blenlib/BLI_length_parameterize.hh@b675911f8235af37a955aaaa20ed6badc9e4a5a5
 // port-uses: source/blender/blenlib/intern/length_parameterize.cc@f110560704e9dd14ea73c44866372d05b1b1706f
 // port-uses: source/blender/blenkernel/BKE_curves.hh@861591824c955d4afe98d53ad6e471fa00e33c6b
+// port-uses: source/blender/makesdna/DNA_curves_types.h@d33bcef14e39eff7f837c6e77282e2d685bafdb1
 
 /// Math shared by the ports of curve operations. Rounds like `BLI_math_vector.hh`, which divides
 /// where the older functions in `blender.geom` multiply by an inverse.
@@ -127,12 +128,12 @@ pub fn Part.range_of(p: Part, offsets: [i32], curve: u64) -> Range {
 @inline(always)
 pub fn Range.len(r: Range) -> u64 { r.end - r.start }
 
-/// `evaluated_lengths_for_curve`. There is one more value than segments for every curve before.
+/// `evaluated_lengths_for_curve` of a curve that isn't cyclic. There is one more value than segments for every curve before.
 /// Empty for curves with only one evaluated point.
 @inline(always)
-pub fn lengths_range(points: Range, curve: u64, cyclic: bool) -> Range {
+pub fn lengths_range(points: Range, curve: u64) -> Range {
     let start = points.start + curve
-    Range { start: start, end: start + points.len() - if cyclic { 0u64 } else { 1u64 } }
+    Range { start: start, end: start + points.len() - 1 }
 }
 
 /// A position on a curve. At a factor of zero it is the point with the index, and at one the next.

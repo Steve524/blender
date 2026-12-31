@@ -112,6 +112,8 @@ pub fn export_find_ranges(
 /// The point offsets after joining, from those of the sorted curves.
 @export("bld_merge_curves_join_offsets")
 pub fn export_join_offsets(old_offsets: [i32], ranges: [i32], mut offsets: [i32]) {
+    // Without curves there are no offsets, but still one range value.
+    if offsets.is_empty() { return }
     for i in 0..ranges.len() {
         offsets[i] = old_offsets[ranges[i].to_u64()]
     }

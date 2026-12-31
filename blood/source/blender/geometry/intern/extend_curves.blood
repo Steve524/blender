@@ -57,7 +57,7 @@ pub fn export_scale_lengths(
         let curve = base + index.to_u64()
         let points = blender.curve_math.range_of(evaluated_offsets, curve)
         // As upstream, this leaves out the last segment of cyclic curves.
-        let range = blender.curve_math.lengths_range(points, curve, false)
+        let range = blender.curve_math.lengths_range(points, curve)
         let total: f32 = if range.len() == 0 { 0.0 } else { evaluated_lengths[range.end - 1] }
         starts[curve] = starts[curve] * total
         ends[curve] = ends[curve] * total

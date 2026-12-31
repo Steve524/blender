@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-of: source/blender/geometry/intern/subdivide_curves.cc@9d6456fb1198fd2268559a390027e69fe2027aa7
+// port-uses: source/blender/blenkernel/intern/curve_bezier.cc@dec60846dee1e870bf3e93e43137380c1997a113
 
 // Finding, copying and creating attributes, the interpolation of attributes that aren't made of
 // floats, and the threading are in the C++ shim.

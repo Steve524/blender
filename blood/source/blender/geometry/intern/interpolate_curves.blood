@@ -5,6 +5,7 @@
 // port-of: source/blender/geometry/intern/interpolate_curves.cc@f6145b9ed1ceda6fe343eb550aa67e46a4d7416e
 // port-uses: source/blender/blenkernel/intern/curve_catmull_rom.cc@2caf990fed2ecb4f040e9605204012cd8c7ffa1b
 // port-uses: source/blender/blenkernel/BKE_attribute_math.hh@5f009162507d9972fd880bca0674c10095906c83
+// port-uses: source/blender/blenkernel/intern/curve_bezier.cc@dec60846dee1e870bf3e93e43137380c1997a113
 
 // Finding the samples, sampling positions and handles, and mixing. Finding and creating attributes,
 // evaluating them on curves, attributes that aren't made of floats, and the threading are in the
