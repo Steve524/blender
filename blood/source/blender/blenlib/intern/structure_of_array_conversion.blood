@@ -1,0 +1,79 @@
+// SPDX-FileCopyrightText: 2025 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenlib/intern/structure_of_array_conversion.cc@b8ddf048d2c2e50ea24e3e192131d0559ec5da1c
+
+/// Converts between an array of vectors, and an array for each of their values.
+///
+/// C++ has versions with instructions for some compilers. The loops here are simple enough for the
+/// compiler to use the same instructions.
+namespace blender.soa
+
+@repr(C)
+@derive(Copy)
+pub struct Triple {
+    a: u32
+    b: u32
+    c: u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Quad {
+    a: u32
+    b: u32
+    c: u32
+    d: u32
+}
+
+@export("bld_soa_split_3")
+pub fn split_3(src: [Triple], mut a: [u32], mut b: [u32], mut c: [u32]) {
+    let n = src.len()
+    if a.len() != n || b.len() != n || c.len() != n {
+        return
+    }
+    for i in 0..n {
+        let v = src[i]
+        a[i] = v.a
+        b[i] = v.b
+        c[i] = v.c
+    }
+}
+
+@export("bld_soa_join_3")
+pub fn join_3(a: [u32], b: [u32], c: [u32], mut dst: [Triple]) {
+    let n = dst.len()
+    if a.len() != n || b.len() != n || c.len() != n {
+        return
+    }
+    for i in 0..n {
+        dst[i] = Triple { a: a[i], b: b[i], c: c[i] }
+    }
+}
+
+@export("bld_soa_split_4")
+pub fn split_4(src: [Quad], mut a: [u32], mut b: [u32], mut c: [u32], mut d: [u32]) {
+    let n = src.len()
+    if a.len() != n || b.len() != n || c.len() != n || d.len() != n {
+        return
+    }
+    for i in 0..n {
+        let v = src[i]
+        a[i] = v.a
+        b[i] = v.b
+        c[i] = v.c
+        d[i] = v.d
+    }
+}
+
+@export("bld_soa_join_4")
+pub fn join_4(a: [u32], b: [u32], c: [u32], d: [u32], mut dst: [Quad]) {
+    let n = dst.len()
+    if a.len() != n || b.len() != n || c.len() != n || d.len() != n {
+        return
+    }
+    for i in 0..n {
+        dst[i] = Quad { a: a[i], b: b[i], c: c[i], d: d[i] }
+    }
+}
