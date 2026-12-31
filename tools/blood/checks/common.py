@@ -64,9 +64,18 @@ def case(name, func, *args, **kwargs):
     except Exception as ex:
         lines = [f.lineno for f in traceback.extract_tb(ex.__traceback__) if f.filename != __file__]
         result = f"FAILED line {lines[-1] if lines else 0}: {ex!r}"[:300].replace("\n", " ")
+    show(name, result)
+
+
+def show(name, result):
     # One write, on a line of its own, so Blender's log can't land inside it.
     sys.stdout.flush()
     os.write(1, f"\nRES {name.replace(' ', '_')} {result}\n".encode("ascii", "replace"))
+
+
+def skip(name, reason):
+    """For a feature that this build doesn't have. `compare.py` shows the reason."""
+    show(name, f"SKIPPED {reason}")
 
 
 def require(condition, message="no effect"):

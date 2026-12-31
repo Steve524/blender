@@ -2,8 +2,9 @@
 #
 # SPDX-License-Identifier: GPL-2.0-or-later
 
-"""Physics: soft bodies, cloth, hair, rigid bodies and dynamic paint."""
+"""Physics: soft bodies, cloth, hair, rigid bodies, dynamic paint and fluids."""
 
+import gzip
 import random
 import sys
 import time
@@ -15,7 +16,7 @@ import numpy as np
 sys.path.append(str(Path(__file__).parent))
 from common import (
     TMP, activate, add, case, digest, evaluated, evaluated_mesh, modifier, moved, pixels, play, primitive, require,
-    require_distinct, set_all, uniform, weights)
+    require_distinct, set_all, skip, uniform, weights)
 
 
 def grid(count, size, height=0.0):
@@ -351,3 +352,81 @@ case("paint_image", paint_image, 'PAINT')
 case("paint_image_spread", paint_image, 'PAINT', **SPREAD)
 case("paint_image_wave", paint_image, 'WAVE')
 case("paint_image_flat", paint_image, 'PAINT', flat=True)
+
+
+# --- Fluids ---
+
+def fluid_grids(folder):
+    """Every grid and mesh in the cache of a fluid."""
+    import openvdb
+    result = []
+    for path in sorted(folder.rglob("*")):
+        if path.name.endswith(".gz"):
+            result.append((path.name, gzip.decompress(path.read_bytes())))
+        elif path.suffix == ".vdb":
+            for grid in sorted(openvdb.readAll(str(path))[0], key=lambda grid: grid.name):
+                result.append((path.name, grid.name, grid.activeVoxelCount()))
+                if "Points" not in type(grid).__name__ and "point" not in str(grid.valueTypeName) and result[-1][2]:
+                    low, high = grid.evalActiveVoxelBoundingBox()
+                    size = [b - a + 1 for a, b in zip(low, high)] + [3] * ("vec3" in grid.valueTypeName)
+                    values = np.zeros(size, "f4")
+                    grid.copyToArray(values, ijk=low)
+                    result.append((low, values))
+    return result
+
+
+def fluid(kind, flow={}, obstacle=False, particles=(), **settings):
+    scene = bpy.context.scene
+    scene.frame_end = 10
+    folder = TMP / f"fluid{time.monotonic_ns()}"
+    is_gas = kind == 'GAS'
+    box = primitive("cube", size=4, location=(0, 0, 2))
+    domain = modifier(box, 'FLUID', fluid_type='DOMAIN').domain_settings
+    domain.domain_type = kind
+    set_all(domain, dict(
+        resolution_max=32, cache_directory=folder.as_posix(), cache_type='ALL', cache_frame_start=1, cache_frame_end=10,
+        cache_data_format='OPENVDB', openvdb_data_depth='32') | settings)
+    source = primitive("uv_sphere", radius=0.7, location=(0.2, 0.1, 0.9 if is_gas else 2.6))
+    set_all(modifier(source, 'FLUID', fluid_type='FLOW').flow_settings, flow)
+    if obstacle:
+        cube = primitive("cube", size=1, location=(0.3, 0, 0.9), rotation=(0.3, 0.4, 0.1))
+        modifier(cube, 'FLUID', fluid_type='EFFECTOR').effector_settings.effector_type = 'COLLISION'
+        cube.keyframe_insert("location", frame=1)
+        cube.location.x -= 0.8
+        cube.keyframe_insert("location", frame=10)
+    activate(box)
+    bpy.context.view_layer.update()
+    require(bpy.ops.fluid.bake_all() == {'FINISHED'}, "not baked")
+    grids = fluid_grids(folder)
+    require(any(isinstance(item[1], np.ndarray) and np.abs(item[1]).max() > 0.01 for item in grids), "empty grids")
+    scene.frame_set(10)
+    points = {system.settings.type: np.array([particle.location for particle in system.particles], "f4")
+              for system in evaluated(box).particle_systems}
+    for name in particles:
+        require(len(points.get(name, ())) > 0, f"no {name} particles, only {sorted(points)}")
+    if settings.get("use_mesh"):
+        require(any("mesh" in item[0] and isinstance(item[1], bytes) and len(item[1]) > 1000 for item in grids),
+                "no mesh")
+    return grids, points
+
+
+FIRE = dict(flow_type='BOTH', flow_behavior='INFLOW', temperature=1.5, fuel_amount=1.2)
+LIQUID = dict(flow_type='LIQUID', flow_behavior='GEOMETRY')
+FLUIDS = {
+    "fire_noise": dict(kind='GAS', flow=FIRE, burning_rate=0.9, flame_smoke=1, flame_vorticity=0.6, use_noise=True,
+                       noise_scale=2,
+                       vorticity=0.3),
+    "liquid_mesh": dict(kind='LIQUID', flow=LIQUID, obstacle=True, particles=['FLIP'], use_flip_particles=True,
+                        use_mesh=True,
+                        mesh_generator='UNION', use_fractions=True),
+    "liquid_viscous": dict(kind='LIQUID', flow=LIQUID, particles=['FLIP'], use_flip_particles=True, use_viscosity=True,
+                           viscosity_value=0.3),
+    "liquid_spray": dict(kind='LIQUID', flow=LIQUID, particles=['SPRAY'], use_spray_particles=True,
+                         use_foam_particles=True,
+                         use_bubble_particles=True, sndparticle_combined_export='OFF'),
+}
+for name, settings in FLUIDS.items():
+    if bpy.app.build_options.fluid and bpy.app.build_options.openvdb:
+        case(name, fluid, **settings)
+    else:
+        skip(name, "this build has WITH_MOD_FLUID=OFF or WITH_OPENVDB=OFF")

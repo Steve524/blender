@@ -43,7 +43,7 @@ TEST_FILES = [f"tests/files/{folder}" for folder in (
 EMPTY_TESTS = {"libmv_resect_test"}  # Upstream's program without any test in it.
 EXE = ".exe" if os.name == "nt" else ""
 
-RESULT = re.compile(r"RES (\S+) ([0-9a-f]{16}|FAILED .*)")
+RESULT = re.compile(r"RES (\S+) ([0-9a-f]{16}|FAILED .*|SKIPPED .*)")
 TEST_RESULT = re.compile(r"\[ +(OK|FAILED|SKIPPED) +\] (\w[\w/]*\.[\w/]+)")
 TRAP_MARK = "/* Logs refused calls. */"
 TRAP_LOGGER = TRAP_MARK + """
@@ -186,9 +186,9 @@ def run_suite(build: Build, program: Path, suite: str) -> dict[str, str]:
     name = f"tests.{program.stem}.{suite.replace('/', '_')}.{build.label}"
     output, code = build.run([program, f"--gtest_filter={suite}.*", *TEST_ARGS], name)
     results = {f"{program.stem}:{test}": result for result, test in TEST_RESULT.findall(output)}
-    # The last line is missing if the program stopped early, whatever its exit code is.
-    if code not in {0, 1} or not results or "[  PASSED  ]" not in output:
-        results[f"{program.stem}:{suite}"] = f"ERROR stopped early or ran nothing, exit code {code}"
+    # The exit code is 1 if a test failed, and 0 if none did. The last line is missing if the program stopped early.
+    if code != int("FAILED" in results.values()) or not results or "[  PASSED  ]" not in output:
+        results[f"{program.stem}:{suite}"] = f"ERROR stopped early, ran nothing or hides a failure, exit code {code}"
     return results
 
 
@@ -203,14 +203,15 @@ def report(name: str, first: dict[str, str], second: dict[str, str], traps: list
         print(f"    {case}: {first.get(case, 'missing')} -> {second.get(case, 'missing')}")
     if len(differ) > 20:
         print(f"    and {len(differ) - 20} more")
-    for case in failed[:20]:
+    skipped = [case for case in cases if case not in differ and first[case].startswith("SKIPPED")]
+    for case in failed[:20] + skipped[:20]:
         print(f"    in both builds: {case} {first[case]}")
     for trap in sorted(set(traps))[:20]:
         print(f"    refused by Blood, {traps.count(trap)} times: {trap}")
     sys.stdout.flush()
     # A C++ test that fails in both builds is upstream's problem. Anything else that fails didn't check anything.
     tolerated = name == "tests" and all(first[case].startswith("FAILED") for case in failed)
-    return bool(cases) and not differ and not traps and (not failed or tolerated)
+    return len(cases) > len(skipped) and not differ and not traps and (not failed or tolerated)
 
 
 def choose_checks(wanted: list[str], since: str | None) -> list[str]:

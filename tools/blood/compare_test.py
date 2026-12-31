@@ -37,6 +37,8 @@ class CompareTest(unittest.TestCase):
     def test_suite(self):
         self.assertTrue(self.is_good("tests", "[       OK ] Suite.a (0 ms)\n" + DONE, 0))
         self.assertTrue(self.is_good("tests", "[  FAILED  ] Suite.a (0 ms)\n[  PASSED  ] 0 tests.\n", 1))
+        self.assertFalse(self.is_good("tests", "[       OK ] Suite.a (0 ms)\n" + DONE, 1), "failed outside of a test")
+        self.assertFalse(self.is_good("tests", "[  FAILED  ] Suite.a (0 ms)\n" + DONE, 0), "failed without telling")
         self.assertFalse(self.is_good("tests", "[       OK ] Suite.a (0 ms)\n", 3), "crashed")
         self.assertFalse(self.is_good("tests", "[       OK ] Suite.a (0 ms)\n", 0), "stopped early")
         self.assertFalse(self.is_good("tests", "[       OK ] Suite.a (0 ms)\nTimed out", -1), "hung")
@@ -48,6 +50,8 @@ class CompareTest(unittest.TestCase):
         self.assertFalse(self.is_good("mesh", "RES a FAILED line 1: no effect\n", 0))
         self.assertFalse(self.is_good("mesh", "RES a 0123456789abcdef\n", 1), "crashed")
         self.assertFalse(self.is_good("mesh", "", 0), "ran nothing")
+        self.assertTrue(self.is_good("mesh", "RES a 0123456789abcdef\nRES b SKIPPED no fluids\n", 0))
+        self.assertFalse(self.is_good("mesh", "RES b SKIPPED no fluids\n", 0), "skipped everything")
 
     def test_no_cases(self):
         for name in ("mesh", "tests"):

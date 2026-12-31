@@ -91,6 +91,7 @@ Commit when it ends with `All good`. If it doesn't:
 | `DIFFERENT` | Compare C++ with itself: `compare.py ../build_cpp ../build_cpp mesh`. If the same case differs there, it says nothing about Blood: C++ itself is random, so take the case out of the check or make it stable. It may take a few tries to see that. If it never differs, the port is wrong. |
 | `in both builds: ... FAILED` | The check is out of date because Blender changed, or an option is off in both builds. The line number is in `tools/blood/checks/`. For `tests` it is upstream's problem, and doesn't stop `All good`. |
 | `in both builds: ... ERROR` | The program crashed, hung or ran nothing, so it checked nothing. Look in its log. |
+| `in both builds: ... SKIPPED` | Both builds have an option off that this case needs. It says which one. |
 | `refused by Blood` | A shim passed something that Blood doesn't allow, see "Rules that bite". |
 
 Blood refuses a bad call by returning zero, which is easy to miss. If a result is different and you can't see why,
@@ -102,7 +103,8 @@ add `--log-traps` to list the refused calls. It rebuilds all shims.
 - `CHECKS` in `port.py` says which checks belong to a port. It goes by folder and file name. Nobody has measured
   yet that each check really reaches its ports, so don't skip the full run.
 - No check uses these ports: drawing meshes in the viewport (`mesh_extractors`, `gpu_vertex_format_normals`),
-  painting on textures (`pbvh_pixels_copy`), the scopes of the video editor (`sequencer_scopes`) and `md4c`.
+  painting on textures (`pbvh_pixels_copy`, `pbvh_uv_islands`), drawing annotations (`annotations_geom`), the scopes
+  of the video editor (`sequencer_scopes`) and `md4c`.
   Try those by hand.
 - `tools/blood/compare_test.py` tests that a crashed or empty program can't pass. Run it after changing `compare.py`.
 - If a port copies constants or helpers from another upstream file, name that file in a `port-uses` line, written
