@@ -77,21 +77,7 @@ fn mac_component<A: blender.manta.Axis>(
         back(i, j, k, v, dt)
     }
     // The positions are not at the face but in the center, so this can read the grid like a centered one.
-    if cubic { cubic_component<A>(s, src, p) } else { blender.manta.around(s, p).component<A>(src) }
-}
-
-@inline(never)
-fn cubic_component<A: blender.manta.Axis>(
-    s: blender.manta.Size, src: [blender.manta.Vec3], p: blender.manta.Vec3
-) -> f32 {
-    if A.step(s) == 0 {
-        return 0.0
-    }
-    let shift = A.unit()
-    let place = blender.manta.vec3(p.x + 0.5 * shift.x, p.y + 0.5 * shift.y, p.z + 0.5 * shift.z)
-    A.of(
-        blender.manta.interpolate_cubic(src, s, place)
-    )
+    if cubic { blender.manta.cubic_component<A>(s, src, p) } else { blender.manta.around(s, p).component<A>(src) }
 }
 
 /// With `midpoint`, C++ follows the velocities of `src` instead of `vel`.

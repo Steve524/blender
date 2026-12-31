@@ -425,3 +425,13 @@ pub fn interpolate_cubic<T: Value + std.Copy>(data: [T], s: Size, p: Vec3) -> T 
         cubic_layer(data, at + 2 * slab, row, tx, ty)
     )
 }
+
+/// One component of the velocity at a position in a grid where it is in the center of the cells.
+@inline(never)
+pub fn cubic_component<A: Axis>(s: Size, src: [Vec3], p: Vec3) -> f32 {
+    if A.step(s) == 0 {
+        return 0.0
+    }
+    let shift = A.unit()
+    A.of(interpolate_cubic(src, s, vec3(p.x + 0.5 * shift.x, p.y + 0.5 * shift.y, p.z + 0.5 * shift.z)))
+}

@@ -1,0 +1,429 @@
+// SPDX-FileCopyrightText: 2011 Tobias Pfaff, Nils Thuerey
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// port-of: extern/mantaflow/preprocessed/plugin/waveletturbulence.cpp@7d867542132cb05e00d763e0aedccff203f5a62d
+// port-uses: extern/mantaflow/preprocessed/noisefield.h@6ed8ac0012d6ff4c1331ce8f733e8ebef435caaf
+// Adds noise to the flow, and copies grids to other sizes, for the Mantaflow solver.
+//
+// waveletturbulence.shim.cc calls each function here for a range of cells, from several threads.
+
+namespace blender.manta_waveletturbulence
+
+/// How cells of a grid become positions in another one.
+@inline(always)
+fn place(i: i32, j: i32, k: i32, scale: blender.manta.Vec3, offset: blender.manta.Vec3) -> blender.manta.Vec3 {
+    blender.manta.vec3(
+        i.to_f32() * scale.x + offset.x, j.to_f32() * scale.y + offset.y, k.to_f32() * scale.z + offset.z
+    )
+}
+
+@inline(always)
+fn resize<T: blender.manta.Value + std.Copy>(
+    r: blender.manta.Range, mut target: [T], source: [T], source_size: blender.manta.Size, scale: blender.manta.Vec3
+    offset: blender.manta.Vec3, cubic: bool
+) {
+    let s = r.size
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let p = place(i, j, k, scale, offset)
+                if !source_size.is_3d() {
+                    p.z = 0.0
+                }
+                target[s.index(i, j, k)] = if cubic {
+                    blender.manta.interpolate_cubic(source, source_size, p)
+                } else {
+                    blender.manta.around(source_size, p).of(source)
+                }
+            }
+        }
+    }
+}
+
+@export("bld_waveletturbulence_resize_real")
+pub fn resize_real(
+    r: blender.manta.Range, mut target: [f32], source: [f32], source_size: blender.manta.Size
+    scale: blender.manta.Vec3, offset: blender.manta.Vec3, cubic: bool
+) {
+    resize(r, mut target, source, source_size, scale, offset, cubic)
+}
+
+@export("bld_waveletturbulence_resize_vec3")
+pub fn resize_vec3(
+    r: blender.manta.Range, mut target: [blender.manta.Vec3], source: [blender.manta.Vec3]
+    source_size: blender.manta.Size, scale: blender.manta.Vec3, offset: blender.manta.Vec3, cubic: bool
+) {
+    resize(r, mut target, source, source_size, scale, offset, cubic)
+}
+
+@inline(always)
+fn mac_at<A: blender.manta.Axis>(
+    source: [blender.manta.Vec3], s: blender.manta.Size, p: blender.manta.Vec3, cubic: bool
+) -> f32 {
+    if !cubic {
+        return blender.manta.around(s, p).component<A>(source)
+    }
+    let shift = A.unit()
+    blender.manta.cubic_component<A>(
+        s, source, blender.manta.vec3(p.x - 0.5 * shift.x, p.y - 0.5 * shift.y, p.z - 0.5 * shift.z)
+    )
+}
+
+@export("bld_waveletturbulence_resize_mac")
+pub fn resize_mac(
+    r: blender.manta.Range, mut target: [blender.manta.Vec3], source: [blender.manta.Vec3]
+    source_size: blender.manta.Size, scale: blender.manta.Vec3, offset: blender.manta.Vec3, cubic: bool
+) {
+    let s = r.size
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let p = place(i, j, k, scale, offset)
+                target[s.index(i, j, k)] = blender.manta.vec3(
+                    mac_at<blender.manta.X>(source, source_size, p, cubic)
+                    mac_at<blender.manta.Y>(source, source_size, p, cubic)
+                    if source_size.is_3d() { mac_at<blender.manta.Z>(source, source_size, p, cubic) } else { 0.0 }
+                )
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Noise. It comes from three tiles of 128 cells on each side, that repeat.
+
+const TILE: u64 = 2097152
+
+/// The settings of a `WaveletNoiseField`.
+@repr(C)
+@derive(Copy)
+pub struct Field {
+    inverse_size: blender.manta.Vec3
+    seed_offset: blender.manta.Vec3
+    time: f32
+    scale: blender.manta.Vec3
+    offset: blender.manta.Vec3
+    value_offset: f32
+    value_scale: f32
+    is_clamped: bool
+    low: f32
+    high: f32
+}
+
+/// The three cells around a position on one axis, with the weights for the noise and for its slope.
+@derive(Copy)
+struct Spline {
+    cells: [u64; 3]
+    w: [f32; 3]
+    d: [f32; 3]
+}
+
+@inline(always)
+fn Spline.new(p: f32) -> Spline {
+    let x = p - 0.5
+    let middle = blender.manta.truncate(x.ceil())
+    let t = middle.to_f32() - x
+    let first = t * t * 0.5
+    let last = (1.0 - t) * (1.0 - t) * 0.5
+    let m = middle.to_i64()
+    Spline {
+        cells: [((m - 1) & 127).to_u64(), (m & 127).to_u64(), ((m + 1) & 127).to_u64()]
+        w: [first, 1.0 - first - last, last]
+        d: [-t, 2.0 * t - 1.0, 1.0 - t]
+    }
+}
+
+@inline(always)
+fn Field.locate(f: Field, p: blender.manta.Vec3) -> blender.manta.Vec3 {
+    blender.manta.vec3(
+        (p.x * f.inverse_size.x + f.seed_offset.x + f.time) * f.scale.x + f.offset.x
+        (p.y * f.inverse_size.y + f.seed_offset.y + f.time) * f.scale.y + f.offset.y
+        (p.z * f.inverse_size.z + f.seed_offset.z + f.time) * f.scale.z + f.offset.z
+    )
+}
+
+@inline(always)
+fn Field.adjusted(f: Field, noise: f32) -> f32 {
+    let v = (noise + f.value_offset) * f.value_scale
+    if f.is_clamped {
+        if v < f.low {
+            v = f.low
+        }
+        if v > f.high {
+            v = f.high
+        }
+    }
+    v
+}
+
+/// The sum of the 27 cells around a position, with these weights on each axis.
+@inline(always)
+fn weighted(tile: [f32], x: Spline, y: Spline, z: Spline, a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f32 {
+    let sum: f32 = 0.0
+    for k in 0..3 {
+        for j in 0..3 {
+            let row = (z.cells[k] * 128 + y.cells[j]) * 128
+            sum += a[0] * b[j] * c[k] * tile[row + x.cells[0]]
+            sum += a[1] * b[j] * c[k] * tile[row + x.cells[1]]
+            sum += a[2] * b[j] * c[k] * tile[row + x.cells[2]]
+        }
+    }
+    sum
+}
+
+/// Noise that a fluid can follow without getting more or less of it.
+@inline(always)
+fn Field.curl(f: Field, tiles: [f32], position: blender.manta.Vec3) -> blender.manta.Vec3 {
+    let p = f.locate(position)
+    let x = Spline.new(p.x)
+    let y = Spline.new(p.y)
+    let z = Spline.new(p.z)
+    let a = tiles[0..TILE]
+    let b = tiles[TILE..2 * TILE]
+    let c = tiles[2 * TILE..3 * TILE]
+    blender.manta.vec3(
+        f.adjusted(weighted(a, x, y, z, x.w, y.d, z.w)) - f.adjusted(weighted(b, x, y, z, x.w, y.w, z.d))
+        f.adjusted(weighted(c, x, y, z, x.w, y.w, z.d)) - f.adjusted(weighted(a, x, y, z, x.d, y.w, z.w))
+        f.adjusted(weighted(b, x, y, z, x.d, y.w, z.w)) - f.adjusted(weighted(c, x, y, z, x.w, y.d, z.w))
+    )
+}
+
+/// Adds noise to a vector for each fluid cell. `weight` can be empty.
+@export("bld_waveletturbulence_add_simple_vec3")
+pub fn add_simple_vec3(
+    r: blender.manta.Range, flags: [i32], mut target: [blender.manta.Vec3], tiles: [f32], field: Field, scale: f32
+    weight: [f32]
+) {
+    let s = r.size
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let at = s.index(i, j, k)
+                if flags[at] & blender.manta.FLUID != 0 {
+                    let w: f32 = if weight.len() > 0 { weight[at] } else { 1.0 }
+                    let p = blender.manta.vec3(i.to_f32() + 0.5, j.to_f32() + 0.5, k.to_f32() + 0.5)
+                    target[at] = target[at].plus(field.curl(tiles, p).times(scale).times(w))
+                }
+            }
+        }
+    }
+}
+
+@export("bld_waveletturbulence_add_simple_real")
+pub fn add_simple_real(
+    r: blender.manta.Range, flags: [i32], mut target: [f32], tiles: [f32], field: Field, scale: f32, weight: [f32]
+) {
+    let s = r.size
+    let tile = tiles[0..TILE]
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let at = s.index(i, j, k)
+                if flags[at] & blender.manta.FLUID != 0 {
+                    let w: f32 = if weight.len() > 0 { weight[at] } else { 1.0 }
+                    let p = field.locate(blender.manta.vec3(i.to_f32() + 0.5, j.to_f32() + 0.5, k.to_f32() + 0.5))
+                    let x = Spline.new(p.x)
+                    let y = Spline.new(p.y)
+                    let z = Spline.new(p.z)
+                    let noise = field.adjusted(weighted(tile, x, y, z, x.w, y.w, z.w))
+                    target[at] = target[at] + noise * scale * w
+                }
+            }
+        }
+    }
+}
+
+/// Adds noise at the positions in `uv`, or at the cells without it. `uv` and `weight` can have another size than
+/// the flags. Then `factor` is how much larger they are.
+@export("bld_waveletturbulence_add")
+pub fn add(
+    r: blender.manta.Range, flags: [i32], mut target: [blender.manta.Vec3], tiles: [f32], field: Field, scale: f32
+    spatial_scale: f32
+    weight: [f32], uv: [blender.manta.Vec3], uv_size: blender.manta.Size, is_resized: bool, factor: blender.manta.Vec3
+) {
+    let s = r.size
+    let none = blender.manta.vec3(0.0, 0.0, 0.0)
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let at = s.index(i, j, k)
+                if flags[at] & blender.manta.FLUID == 0 {
+                    continue
+                }
+                let w: f32 = 1.0
+                let p = blender.manta.vec3(i.to_f32() + 0.5, j.to_f32() + 0.5, k.to_f32() + 0.5)
+                if is_resized {
+                    let cells = blender.manta.around(uv_size, place(i, j, k, factor, none))
+                    if weight.len() > 0 {
+                        w = cells.of(weight)
+                    }
+                    if uv.len() > 0 {
+                        let q = cells.of(uv)
+                        p = blender.manta.vec3(q.x / factor.x, q.y / factor.y, q.z / factor.z)
+                    }
+                } else {
+                    if weight.len() > 0 {
+                        w = weight[at]
+                    }
+                    if uv.len() > 0 {
+                        p = uv[at]
+                    }
+                }
+                target[at] = target[at].plus(field.curl(tiles, p.times(spatial_scale)).times(scale).times(w))
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+
+@export("bld_waveletturbulence_energy")
+pub fn energy(r: blender.manta.Range, flags: [i32], vel: [blender.manta.Vec3], mut result: [f32]) {
+    let s = r.size
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let at = s.index(i, j, k)
+                result[at] = if flags[at] & blender.manta.FLUID != 0 {
+                    let v = blender.manta.centered(vel, s, at)
+                    0.5 * blender.manta.dot(v, v)
+                } else {
+                    0.0
+                }
+            }
+        }
+    }
+}
+
+/// How fast the flow changes its shape in each cell.
+@export("bld_waveletturbulence_strain")
+pub fn strain(r: blender.manta.Range, vel: [blender.manta.Vec3], center: [blender.manta.Vec3], mut result: [f32]) {
+    let s = r.size
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let at = s.index(i, j, k)
+                let v = vel[at]
+                let dx = vel[at + 1].x - v.x
+                let dy = vel[at + row].y - v.y
+                let dz: f32 = if s.is_3d() { 0.0 - v.z + vel[at + slab].z } else { 0.0 }
+                let ux = half_change(center, at, 1)
+                let uy = half_change(center, at, row)
+                let uz = if s.is_3d() { half_change(center, at, slab) } else { blender.manta.vec3(0.0, 0.0, 0.0) }
+                let xy = 0.5 * (ux.y + uy.x)
+                let xz = 0.5 * (ux.z + uz.x)
+                let yz = 0.5 * (uy.z + uz.y)
+                let sum = (dx * dx + dy * dy + dz * dz).to_f64() + 2.0 * (xy * xy).to_f64() + 2.0 * (xz * xz).to_f64()
+                result[at] = (sum + 2.0 * (yz * yz).to_f64()).to_f32()
+            }
+        }
+    }
+}
+
+@inline(always)
+fn half_change(v: [blender.manta.Vec3], at: u64, step: u64) -> blender.manta.Vec3 {
+    let a = v[at + step]
+    let b = v[at - step]
+    blender.manta.vec3(0.5 * (a.x - b.x), 0.5 * (a.y - b.y), 0.5 * (a.z - b.z))
+}
+
+// -----------------------------------------------------------------------------
+// Copying values into other cells next to them.
+
+trait Mean {
+    fn zero() -> Self
+    fn add(a: Self, b: Self) -> Self
+    fn over(a: Self, count: i32) -> Self
+}
+
+impl Mean for f32 {
+    fn zero() -> f32 { 0.0 }
+    fn add(a: f32, b: f32) -> f32 { a + b }
+    fn over(a: f32, count: i32) -> f32 { a / count.to_f32() }
+}
+
+impl Mean for i32 {
+    fn zero() -> i32 { 0 }
+    @overflow(wrap)
+    fn add(a: i32, b: i32) -> i32 { a + b }
+    fn over(a: i32, count: i32) -> i32 { a / count }
+}
+
+impl Mean for blender.manta.Vec3 {
+    fn zero() -> blender.manta.Vec3 { blender.manta.vec3(0.0, 0.0, 0.0) }
+    fn add(a: blender.manta.Vec3, b: blender.manta.Vec3) -> blender.manta.Vec3 { a.plus(b) }
+    fn over(a: blender.manta.Vec3, count: i32) -> blender.manta.Vec3 {
+        let f = count.to_f32()
+        blender.manta.vec3(a.x / f, a.y / f, a.z / f)
+    }
+}
+
+/// Fills cells with a flag from the ones next to them, one layer of cells after another. `layers` has the layer of
+/// each cell, and starts with zeros. Returns whether there are cells to fill.
+@inline(always)
+fn spread<T: Mean + std.Copy>(
+    s: blender.manta.Size, flags: [i32], mut values: [T], mut layers: [i32], distance: i32, from: i32, to: i32
+) -> bool {
+    let has_target = false
+    for at in 0..flags.len() {
+        if flags[at] & from != 0 {
+            layers[at] = 1
+        }
+        if flags[at] & to != 0 {
+            has_target = true
+        }
+    }
+    if !has_target {
+        return false
+    }
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    let first_z: i32 = if s.is_3d() { 1 } else { 0 }
+    let end_z: i32 = if s.is_3d() { s.z - 1 } else { 1 }
+    let sides: u64 = if s.is_3d() { 6 } else { 4 }
+    for layer in 1..distance + 1 {
+        for k in first_z..end_z {
+            for j in 1..s.y - 1 {
+                for i in 1..s.x - 1 {
+                    let at = s.index(i, j, k)
+                    if layers[at] != 0 || flags[at] & to == 0 {
+                        continue
+                    }
+                    let near = [at + 1, at - 1, at + row, at - row, at + slab, at - slab]
+                    let count: i32 = 0
+                    let sum = Mean.zero<T>()
+                    for n in 0..sides {
+                        if layers[near[n]] == layer {
+                            sum = Mean.add<T>(sum, values[near[n]])
+                            count += 1
+                        }
+                    }
+                    if count > 0 {
+                        layers[at] = layer + 1
+                        values[at] = Mean.over<T>(sum, count)
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+@export("bld_waveletturbulence_spread_real")
+pub fn spread_real(
+    s: blender.manta.Size, flags: [i32], mut values: [f32], mut layers: [i32], distance: i32, from: i32, to: i32
+) -> bool { spread(s, flags, mut values, mut layers, distance, from, to) }
+
+@export("bld_waveletturbulence_spread_int")
+pub fn spread_int(
+    s: blender.manta.Size, flags: [i32], mut values: [i32], mut layers: [i32], distance: i32, from: i32, to: i32
+) -> bool { spread(s, flags, mut values, mut layers, distance, from, to) }
+
+@export("bld_waveletturbulence_spread_vec3")
+pub fn spread_vec3(
+    s: blender.manta.Size, flags: [i32], mut values: [blender.manta.Vec3], mut layers: [i32], distance: i32, from: i32
+    to: i32
+) -> bool { spread(s, flags, mut values, mut layers, distance, from, to) }
