@@ -1,0 +1,315 @@
+// SPDX-FileCopyrightText: 2024 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/modifiers/intern/MOD_grease_pencil_envelope.cc@a0d671465c18cb93763596b1417d60f60763bb2c
+// port-uses: source/blender/blenlib/intern/math_geom.cc@18e763eadcaa9fb8e9cdccab7c145f61647707d0
+
+namespace blender.mod_grease_pencil_envelope
+
+// Deforming.
+
+/// The radius when there is no limit.
+const UNLIMITED: f32 = blender.mod_math.FLT_MAX
+
+/// How large the sphere through the origin, with its center in direction `dir`, can be before it
+/// touches the line from `p1` to `p2`. See the C++ side for the math.
+priv fn min_radius(p1: blender.mod_math.V3, p2: blender.mod_math.V3, dir: blender.mod_math.V3) -> f32 {
+    let p1_dir = p1.dot(dir)
+    let p2_dir = p2.dot(dir)
+    let p2_sqr = p2.len_squared()
+    let diff_dir = p1_dir - p2_dir
+    let u: f32 = 0.0
+    if diff_dir == 0.0 {
+        u = if p1.len_squared() < p2_sqr { 1.0 } else { 0.0 }
+    } else {
+        let p = p2_dir / diff_dir
+        let diff = p1.sub(p2)
+        let q = (2.0 * diff.dot(p2) * p2_dir - p2_sqr * diff_dir) / (diff_dir * diff.len_squared())
+        let negative = p < 0.0 || (p == 0.0 && 1.0 / p < 0.0)
+        if p * p - q < 0.0 {
+            u = if negative { 1.0 } else { 0.0 }
+        } else {
+            let root = (p * p - q).sqrt()
+            u = blender.mod_math.clamp_f(-p - root * (if negative { -1.0 } else { 1.0 }), 0.0, 1.0)
+        }
+    }
+    let v = p2.lerp(p1, u).len_squared() / (2.0 * blender.mod_grease_pencil.mix(p2_dir, p1_dir, u))
+    // Also for infinity and nan.
+    if v < 0.0 || !(v.abs() <= blender.mod_math.FLT_MAX) { UNLIMITED } else { v }
+}
+
+/// Limits the radius so that the envelope does not cross lines nearby.
+priv fn radius_limit(positions: [blender.mod_math.V3], cyclic: bool, spread: i32, point: i32, dir: blender.mod_math.V3) -> f32 {
+    if dir.x == 0.0 && dir.y == 0.0 && dir.z == 0.0 {
+        return UNLIMITED
+    }
+    let num = positions.len().to_i32()
+    let center = positions[point.to_u64()]
+    let r = UNLIMITED
+    if !cyclic && (point == 0 || point >= num - 1) {
+        return r
+    }
+    let left = if cyclic { spread } else { std.num.min(spread, std.num.max(point - 2, 0)) }
+    for i in 0..left {
+        let from = point - i - 2
+        let to = point - i - 1
+        if cyclic {
+            from = (from + num) % num
+            to = (to + num) % num
+        } else {
+            from = std.num.max(from, 0)
+            to = std.num.max(to, 0)
+        }
+        r = blender.mod_math.min_ff(min_radius(positions[from.to_u64()].sub(center), positions[to.to_u64()].sub(center), dir), r)
+    }
+    let right = if cyclic { spread } else { std.num.min(spread, std.num.max(num - point - 2, 0)) }
+    for i in 0..right {
+        let from = point + i + 1
+        let to = point + i + 2
+        if cyclic {
+            from = (from + num) % num
+            to = (to + num) % num
+        } else {
+            from = std.num.min(from, num - 1)
+            to = std.num.min(to, num - 1)
+        }
+        r = blender.mod_math.min_ff(min_radius(positions[from.to_u64()].sub(center), positions[to.to_u64()].sub(center), dir), r)
+    }
+    r
+}
+
+@derive(Copy)
+struct Sphere {
+    center: blender.mod_math.V3
+    /// Negative when there is none.
+    radius: f32
+}
+
+const NO_SPHERE: Sphere = Sphere { center: blender.mod_math.ZERO, radius: -1.0 }
+
+/// Finds a sphere that encloses the envelope around a point.
+priv fn find_envelope(positions: [blender.mod_math.V3], cyclic: bool, spread: i32, point: i32) -> Sphere {
+    let num = positions.len().to_i32()
+    let pos = positions[point.to_u64()]
+    let prev = positions[(if point > 0 { point - 1 } else if cyclic { num - 1 } else { point }).to_u64()]
+    let next = positions[(if point + 1 < num { point + 1 } else if cyclic { 0 } else { point }).to_u64()]
+    let normal = blender.mod_grease_pencil.unit(
+        blender.mod_grease_pencil.unit(prev.sub(pos)).sub(blender.mod_grease_pencil.unit(next.sub(pos))),
+    )
+    if normal.x == 0.0 && normal.y == 0.0 && normal.z == 0.0 {
+        return NO_SPHERE
+    }
+
+    // Find two intersections with the largest radius.
+    let distance1: f32 = 0.0
+    let distance2: f32 = 0.0
+    let intersect1 = pos
+    let intersect2 = pos
+    for i in 0..spread + 2 {
+        let from = point - spread - 1 + i
+        let to = point + i
+        if cyclic {
+            from = (from + num) % num
+            to = (to + num) % num
+        } else {
+            from = std.num.max(from, 0)
+            to = std.num.min(to, num - 1)
+        }
+        let a = positions[from.to_u64()]
+        let b = positions[to.to_u64()]
+        let delta = b.sub(a)
+        let across = normal.dot(delta)
+        let factor: f32 = if across != 0.0 { -normal.dot(a.sub(pos)) / across } else { 0.0 }
+        if factor <= 0.0 || factor >= 1.0 {
+            continue
+        }
+        let hit = a.lerp(b, factor)
+        let dir = hit.sub(pos)
+        // The sphere is centered in the plane, and touches the point and the line.
+        let cos_angle = across.abs() / delta.length()
+        let diameter = dir.length() * 2.0 * cos_angle / (1.0 + cos_angle)
+        if i == 0 {
+            distance1 = diameter
+            intersect1 = hit
+        } else if intersect1.sub(pos).dot(dir) >= 0.0 {
+            if diameter > distance1 {
+                intersect1 = hit
+                distance1 = diameter
+            }
+        } else if diameter > distance2 {
+            intersect2 = hit
+            distance2 = diameter
+        }
+    }
+
+    let radius = 0.5 * (distance1 + distance2)
+    if radius < blender.mod_math.FLT_EPSILON {
+        return NO_SPHERE
+    }
+    let center = intersect1.add(intersect2).scale(0.5)
+    let dir = blender.mod_grease_pencil.unit(center.sub(pos))
+    radius = blender.mod_math.min_ff(radius_limit(positions, cyclic, spread, point, dir), radius)
+    Sphere { center: pos.lerp(center, 2.0 * radius / intersect1.sub(intersect2).length()), radius }
+}
+
+/// `old` are the positions before any change.
+pub fn deform(
+    spread: i32,
+    thickness: f32,
+    offsets: [i32],
+    strokes: [i32],
+    cyclic: [bool],
+    weights: [f32],
+    old: [blender.mod_math.V3],
+    mut positions: [blender.mod_math.V3],
+    mut radii: [f32],
+) {
+    for stroke in strokes {
+        let first = offsets[stroke.to_u64()]
+        let num = offsets[stroke.to_u64() + 1] - first
+        let is_cyclic = cyclic[stroke.to_u64()]
+        let used = if is_cyclic {
+            ((spread + num / 2) % num - num / 2).abs()
+        } else {
+            std.num.min(spread, num - 1)
+        }
+        for i in 0..num {
+            let sphere = find_envelope(old[first.to_u64()..offsets[stroke.to_u64() + 1].to_u64()], is_cyclic, used, i)
+            if sphere.radius < 0.0 {
+                continue
+            }
+            let p = first + i
+            radii[p.to_u64()] = blender.mod_grease_pencil.mix(radii[p.to_u64()], radii[p.to_u64()] * thickness + sphere.radius, weights[p.to_u64()])
+            positions[p.to_u64()] = old[p.to_u64()].lerp(sphere.center, weights[p.to_u64()])
+        }
+    }
+}
+
+@export("bld_gp_envelope_deform")
+pub fn export_deform(
+    spread: i32,
+    thickness: f32,
+    offsets: [i32],
+    strokes: [i32],
+    cyclic: [bool],
+    weights: [f32],
+    old: [blender.mod_math.V3],
+    mut positions: [blender.mod_math.V3],
+    mut radii: [f32],
+) {
+    deform(spread, thickness, offsets, strokes, cyclic, weights, old, mut positions, mut radii)
+}
+
+// New strokes.
+
+@repr(C)
+@derive(Copy)
+pub struct Info {
+    /// Offset left and right from the source point.
+    pub spread: i32
+    /// Number of points to skip.
+    pub skip: i32
+    pub points_per_curve: i32
+    /// Negative to keep the material of the source.
+    pub material: i32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Size {
+    pub curves: i32
+    pub points: i32
+}
+
+/// Clamps the spread in the cyclic case to half the curve size.
+priv fn curve_spread(info: Info, num: i32, cyclic: bool) -> i32 {
+    if cyclic { std.num.min(info.spread, num / 2) } else { info.spread }
+}
+
+/// Only every n-th point has a stroke.
+priv fn strokes_num(info: Info, num: i32, cyclic: bool) -> i32 {
+    (num + curve_spread(info, num, cyclic) - 1 + info.skip) / (1 + info.skip)
+}
+
+/// The number of new curves and points.
+pub fn count(info: Info, offsets: [i32], strokes: [i32], cyclic: [bool]) -> Size {
+    let curves = 0i32
+    for stroke in strokes {
+        curves += strokes_num(info, offsets[stroke.to_u64() + 1] - offsets[stroke.to_u64()], cyclic[stroke.to_u64()])
+    }
+    Size { curves, points: curves * info.points_per_curve }
+}
+
+/// Fills the new curves. A curve connects two ranges of points, one on each side of the envelope.
+/// `first_point` is where the new points start, and the other arrays only have the new data.
+pub fn build(
+    info: Info,
+    offsets: [i32],
+    strokes: [i32],
+    cyclic: [bool],
+    materials: [i32],
+    first_point: i32,
+    mut dst_offsets: [i32],
+    mut dst_materials: [i32],
+    mut src_curves: [i32],
+    mut src_points: [i32],
+) {
+    // The length of the ranges that get connected.
+    let length = if info.points_per_curve > 2 { 2 + info.skip } else { 1 }
+    let curve = 0i32
+    let at = 0i32
+    for stroke in strokes {
+        let first = offsets[stroke.to_u64()]
+        let num = offsets[stroke.to_u64() + 1] - first
+        let spread = curve_spread(info, num, cyclic[stroke.to_u64()])
+        for i in 0..strokes_num(info, num, cyclic[stroke.to_u64()]) {
+            dst_offsets[curve.to_u64()] = first_point + at
+            dst_materials[curve.to_u64()] = if info.material >= 0 { info.material } else { materials[stroke.to_u64()] }
+            src_curves[curve.to_u64()] = stroke
+            let point = i * (1 + info.skip)
+            for j in 0..length {
+                let right = point + length - 1 - j
+                let left = right - spread
+                if cyclic[stroke.to_u64()] {
+                    left = (left + num) % num
+                    right = (right + num) % num
+                } else {
+                    left = blender.mod_math.clamp_i(left, 0, num - 1)
+                    right = blender.mod_math.clamp_i(right, 0, num - 1)
+                }
+                src_points[(at + j).to_u64()] = first + left
+                src_points[(at + length + j).to_u64()] = first + right
+            }
+            curve += 1
+            at += info.points_per_curve
+        }
+    }
+}
+
+@export("bld_gp_envelope_count")
+pub fn export_count(info: Info, offsets: [i32], strokes: [i32], cyclic: [bool]) -> Size { count(info, offsets, strokes, cyclic) }
+
+@export("bld_gp_envelope_build")
+pub fn export_build(
+    info: Info,
+    offsets: [i32],
+    strokes: [i32],
+    cyclic: [bool],
+    materials: [i32],
+    first_point: i32,
+    mut dst_offsets: [i32],
+    mut dst_materials: [i32],
+    mut src_curves: [i32],
+    mut src_points: [i32],
+) {
+    build(info, offsets, strokes, cyclic, materials, first_point, mut dst_offsets, mut dst_materials, mut src_curves, mut src_points)
+}
+
+/// For the thickness and the strength.
+@export("bld_gp_envelope_scale")
+pub fn export_scale(factor: f32, mut values: [f32]) {
+    for i in 0..values.len() {
+        values[i] *= factor
+    }
+}

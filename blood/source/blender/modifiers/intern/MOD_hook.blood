@@ -1,0 +1,112 @@
+// SPDX-FileCopyrightText: 2005 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/modifiers/intern/MOD_hook.cc@dfa949ab9ecf3a44bed32eb3d5e89ff1ad83df71
+// port-uses: source/blender/makesdna/DNA_modifier_types.h@d97b2a2b7bd5a0ab84f6529bd580ce2687602295
+
+namespace blender.mod_hook
+
+@repr(C)
+@derive(Copy)
+pub struct Settings {
+    pub mat: blender.mod_math.M4
+    pub uniform_mat: blender.mod_math.M3
+    pub center: blender.mod_math.V3
+    pub force: f32
+    /// Zero for no falloff.
+    pub radius: f32
+    pub falloff: i32
+    pub use_uniform: bool
+    pub defgrp_invert: bool
+    pub curve_fn: u64
+    pub curve: u64
+}
+
+priv fn falloff(s: Settings, dist_sq: f32) -> f32 needs { blender.mod_math.Curve } {
+    let radius_sq = s.radius * s.radius
+    if dist_sq > radius_sq {
+        return 0.0
+    }
+    if !(dist_sq > 0.0) {
+        return s.force
+    }
+    let fac: f32 = if s.falloff == blender.mod_math.FALLOFF_CONST {
+        1.0
+    } else if s.falloff == blender.mod_math.FALLOFF_INV_SQUARE {
+        1.0 - dist_sq / radius_sq
+    } else {
+        let f = 1.0 - dist_sq.sqrt() / s.radius
+        if s.falloff == blender.mod_math.FALLOFF_CURVE {
+            blender.mod_math.Curve.evaluate(s.curve_fn, s.curve, f)
+        } else {
+            blender.mod_math.falloff_shape(s.falloff, f)
+        }
+    }
+    fac * s.force
+}
+
+/// Moves one vertex. `weights` can be empty.
+@inline(always)
+priv fn move_vert(s: Settings, weights: [f32], i: u64, mut positions: [blender.mod_math.V3]) needs { blender.mod_math.Curve } {
+    let co = positions[i]
+    let fac = s.force
+    if s.radius * s.radius != 0.0 {
+        let here = if s.use_uniform { s.uniform_mat.apply(co) } else { co }
+        fac = falloff(s, here.sub(s.center).len_squared())
+    }
+    if fac != 0.0 && weights.len() > 0 {
+        fac *= if s.defgrp_invert { 1.0 - weights[i] } else { weights[i] }
+    }
+    if fac != 0.0 {
+        positions[i] = co.lerp(s.mat.apply(co), fac)
+    }
+}
+
+/// Moves the vertices in `indices`, in that order. One that is in there twice moves twice.
+pub fn move_some(s: Settings, indices: [i32], weights: [f32], mut positions: [blender.mod_math.V3]) needs { blender.mod_math.Curve } {
+    for i in indices {
+        // Old files can have indices that are out of range.
+        if i >= 0 && i < positions.len().to_i32() {
+            move_vert(s, weights, i.to_u64(), mut positions)
+        }
+    }
+}
+
+pub fn move_all(s: Settings, weights: [f32], mut positions: [blender.mod_math.V3]) needs { blender.mod_math.Curve } {
+    for i in 0..positions.len() {
+        move_vert(s, weights, i, mut positions)
+    }
+}
+
+/// Moves the vertices with an original vertex that is used. The test is on the place in the list
+/// of indices, not on the index in it, like in C++.
+pub fn move_original(s: Settings, used: [i32], orig_num: i32, orig_indices: [i32], weights: [f32], mut positions: [blender.mod_math.V3]) needs { blender.mod_math.Curve } {
+    for i in 0..positions.len() {
+        let o = orig_indices[i]
+        if o >= 0 && o.to_u64() < used.len() && used[o.to_u64()] < orig_num {
+            move_vert(s, weights, i, mut positions)
+        }
+    }
+}
+
+@export("bld_mod_hook_some")
+pub fn export_some(s: Settings, indices: [i32], weights: [f32], mut positions: [blender.mod_math.V3]) {
+    provide { std.Unsafe } {
+        provide { blender.mod_math.Curve } { move_some(s, indices, weights, mut positions) }
+    }
+}
+
+@export("bld_mod_hook_all")
+pub fn export_all(s: Settings, weights: [f32], mut positions: [blender.mod_math.V3]) {
+    provide { std.Unsafe } {
+        provide { blender.mod_math.Curve } { move_all(s, weights, mut positions) }
+    }
+}
+
+@export("bld_mod_hook_original")
+pub fn export_original(s: Settings, used: [i32], orig_num: i32, orig_indices: [i32], weights: [f32], mut positions: [blender.mod_math.V3]) {
+    provide { std.Unsafe } {
+        provide { blender.mod_math.Curve } { move_original(s, used, orig_num, orig_indices, weights, mut positions) }
+    }
+}

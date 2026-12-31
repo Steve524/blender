@@ -290,3 +290,67 @@ pub fn V2.normalized(v: V2) -> V2 {
     let _ = r.normalize()
     r
 }
+
+/// `float3x3`: `x`, `y` and `z` are the rows of `float[3][3]`.
+@repr(C)
+@derive(Copy)
+pub struct M3 {
+    pub x: V3
+    pub y: V3
+    pub z: V3
+}
+
+/// `mul_v3_m3v3`
+@inline(always)
+pub fn M3.apply(m: M3, v: V3) -> V3 {
+    V3 {
+        x: m.x.x * v.x + m.y.x * v.y + m.z.x * v.z,
+        y: m.x.y * v.x + m.y.y * v.y + m.z.y * v.z,
+        z: m.x.z * v.x + m.y.z * v.y + m.z.z * v.z,
+    }
+}
+
+/// `determinant_m3_array`
+@inline(always)
+pub fn M3.determinant(m: M3) -> f32 {
+    m.x.x * (m.y.y * m.z.z - m.y.z * m.z.y) - m.y.x * (m.x.y * m.z.z - m.x.z * m.z.y) + m.z.x * (m.x.y * m.y.z - m.x.z * m.y.y)
+}
+
+/// `cotangent_tri_weight_v3`: the cotangent of the angle at `a`.
+pub fn cotangent_weight(a: V3, b: V3, c: V3) -> f32 {
+    let u = b.sub(a)
+    let v = c.sub(a)
+    let len = u.cross(v).length()
+    if len > FLT_EPSILON { u.dot(v) / len } else { 0.0 }
+}
+
+/// A C++ cast to `int`. What does not fit is `INT_MIN`, like on x86.
+@inline(always)
+pub fn to_int(v: f32) -> i32 { if v.abs() < 2147483648.0 { v.to_i32() } else { -2147483648 } }
+
+// The falloff types of the Hook and Warp modifiers, which are the same.
+
+pub const FALLOFF_NONE: i32 = 0
+pub const FALLOFF_CURVE: i32 = 1
+pub const FALLOFF_CONST: i32 = 6
+pub const FALLOFF_INV_SQUARE: i32 = 8
+
+/// The shapes that only need the factor.
+@inline(always)
+pub fn falloff_shape(kind: i32, fac: f32) -> f32 {
+    match kind {
+        0 | 6 => 1.0,
+        2 => fac * fac,
+        3 => 3.0 * fac * fac - 2.0 * fac * fac * fac,
+        4 => fac.sqrt(),
+        7 => (2.0 * fac - fac * fac).sqrt(),
+        8 => fac * (2.0 - fac),
+        _ => fac,
+    }
+}
+
+/// `BKE_curvemapping_evaluateF` on the first curve.
+pub extern service Curve {
+    @indirect
+    fn evaluate(fp: u64, curve: u64, fac: f32) -> f32
+}

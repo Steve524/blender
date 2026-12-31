@@ -1,0 +1,226 @@
+// SPDX-FileCopyrightText: 2013 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/modifiers/intern/MOD_laplaciandeform.cc@219bd28d2ce405905eadf6ee625a3c3264347657
+// port-uses: source/blender/blenlib/intern/math_geom.cc@18e763eadcaa9fb8e9cdccab7c145f61647707d0
+
+// The solver is Eigen, on the C++ side, which also keeps the system between evaluations.
+//
+// Every vertex has a "differential coordinate": the difference between it and the weighted average
+// of its neighbors. Solving for those, with the anchors at their new place, keeps the details. As
+// the surface turns, the differential coordinates have to turn too.
+//
+// The weights and matrix are from: Desbrun M. et.al, Implicit fairing of irregular meshes using
+// diffusion and curvature flow, SIGGRAPH '99, page 317-324. Pinzon A., Romero E., Shape Inflation
+// With an Adapted Laplacian Operator For Hybrid Quad/Triangle Meshes, SIBGRAPI, 2013. The
+// differential coordinates are from: Sorkine, O. Laplacian Surface Editing, 2004, p. 179-188.
+
+namespace blender.laplacian_deform
+
+/// The vertices of a triangle.
+@repr(C)
+@derive(Copy)
+pub struct Tri {
+    pub a: u32
+    pub b: u32
+    pub c: u32
+}
+
+/// One value to add to the matrix.
+@repr(C)
+@derive(Copy)
+pub struct Entry {
+    pub row: i32
+    pub col: i32
+    pub value: f32
+}
+
+@inline(always)
+priv fn Tri.vert(t: Tri, i: u32) -> u32 { if i == 0 { t.a } else if i == 1 { t.b } else { t.c } }
+
+/// Lists the vertices with a weight. Returns how many there are.
+pub fn find_anchors(weights: [f32], invert: bool, mut anchors: [i32]) -> i32 {
+    let n: i32 = 0
+    for i in 0..weights.len() {
+        if (if invert { 1.0 - weights[i] } else { weights[i] }) > 0.0 {
+            if anchors.len() > 0 {
+                anchors[n.to_u64()] = i.to_i32()
+            }
+            n += 1
+        }
+    }
+    n
+}
+
+/// Turns counts, stored one place late, into offsets.
+priv fn counts_to_offsets(mut offsets: [i32]) {
+    let sum: i32 = 0
+    for i in 0..offsets.len() {
+        sum += offsets[i]
+        offsets[i] = sum
+    }
+}
+
+/// Collects the triangles around each vertex.
+priv fn link_tris(tris: [Tri], verts_num: u64, mut offsets: Vec<i32>, mut indices: Vec<i32>) {
+    offsets = Vec.filled(verts_num + 1, 0)
+    for t in tris {
+        for j in 0u32..3 {
+            offsets[t.vert(j).to_u64() + 1] += 1
+        }
+    }
+    counts_to_offsets(mut offsets.view_of_mut())
+    let at = offsets.clone()
+    indices = Vec.filled(tris.len() * 3, 0)
+    for i in 0..tris.len() {
+        for j in 0u32..3 {
+            let v = tris[i].vert(j).to_u64()
+            indices[at[v].to_u64()] = i.to_i32()
+            at[v] += 1
+        }
+    }
+}
+
+/// Finds for each vertex the edge that is the closest to a right angle with the normal.
+priv fn choose_edges(edges: [blender.mod_math.Edge], positions: [blender.mod_math.V3], normals: [blender.mod_math.V3], mut unit_verts: [i32]) {
+    let best: Vec<f32> = Vec.filled(positions.len(), 1000000.0)
+    // Each vertex sees its edges in their order, like with a list for each one.
+    for e in edges {
+        for end in 0u64..2 {
+            let v = (if end == 0 { e.a } else { e.b }).to_u64()
+            let other = if end == 0 { e.b } else { e.a }
+            let dir = positions[other.to_u64()].sub(positions[v]).normalized()
+            let d = dir.dot(normals[v]).abs()
+            if d < best[v] {
+                best[v] = d
+                unit_verts[v] = other
+            }
+        }
+    }
+}
+
+/// Gets the matrix and the differential coordinates. `entries` has 9 for each triangle.
+pub fn init_system(
+    edges: [blender.mod_math.Edge],
+    tris: [Tri],
+    positions: [blender.mod_math.V3],
+    mut normals: [blender.mod_math.V3],
+    mut deltas: [blender.mod_math.V3],
+    mut unit_verts: [i32],
+    mut entries: [Entry]
+) {
+    let at: u64 = 0
+    for t in tris {
+        let n = blender.mod_math.normal_tri(positions[t.a.to_u64()], positions[t.b.to_u64()], positions[t.c.to_u64()])
+        for j in 0u32..3 {
+            let v = t.vert(j).to_u64()
+            normals[v] = normals[v].add(n)
+        }
+        for j in 0u32..3 {
+            let i1 = t.vert(j)
+            let i2 = t.vert((j + 1) % 3)
+            let i3 = t.vert((j + 2) % 3)
+            let v1 = positions[i1.to_u64()]
+            let v2 = positions[i2.to_u64()]
+            let v3 = positions[i3.to_u64()]
+            let w2 = blender.mod_math.cotangent_weight(v3, v1, v2)
+            let w3 = blender.mod_math.cotangent_weight(v2, v3, v1)
+            deltas[i1.to_u64()] = deltas[i1.to_u64()].add(v1.scale(w2 + w3)).sub(v2.scale(w2)).sub(v3.scale(w3))
+            entries[at] = Entry { row: i1.to_i32(), col: i2.to_i32(), value: -w2 }
+            entries[at + 1] = Entry { row: i1.to_i32(), col: i3.to_i32(), value: -w3 }
+            entries[at + 2] = Entry { row: i1.to_i32(), col: i1.to_i32(), value: w2 + w3 }
+            at += 3
+        }
+    }
+    for i in 0..normals.len() {
+        normals[i] = normals[i].normalized()
+    }
+    choose_edges(edges, positions, normals, mut unit_verts)
+}
+
+/// Three directions at a right angle: the normal, one along an edge, and the last one.
+@derive(Copy)
+priv struct Frame {
+    n: blender.mod_math.V3
+    u: blender.mod_math.V3
+    e: blender.mod_math.V3
+}
+
+priv fn make_frame(n: blender.mod_math.V3, edge: blender.mod_math.V3) -> Frame {
+    let u = edge.sub(n.scale(edge.dot(n))).normalized()
+    Frame { n, u, e: n.cross(u) }
+}
+
+/// Turns the differential coordinates along with the surface. `solution` has the new positions.
+pub fn rotate_deltas(
+    tris: [Tri],
+    positions: [blender.mod_math.V3],
+    normals: [blender.mod_math.V3],
+    deltas: [blender.mod_math.V3],
+    unit_verts: [i32],
+    solution: [blender.mod_math.V3],
+    mut r_deltas: [blender.mod_math.V3]
+) {
+    let offsets: Vec<i32> = []
+    let indices: Vec<i32> = []
+    link_tris(tris, positions.len(), mut offsets, mut indices)
+    for i in 0..positions.len() {
+        let k = unit_verts[i].to_u64()
+        let other = positions[k]
+        let d = deltas[i]
+        let f = make_frame(normals[i], other.sub(positions[i]))
+        let alpha = f.n.dot(d)
+        let beta = f.u.dot(d)
+        let gamma = f.e.dot(d)
+
+        let normal = blender.mod_math.ZERO
+        for j in offsets[i]..offsets[i + 1] {
+            let t = tris[indices[j.to_u64()].to_u64()]
+            let a = solution[t.a.to_u64()]
+            let b = solution[t.b.to_u64()]
+            let c = solution[t.c.to_u64()]
+            if t.a.to_u64() == k || t.b.to_u64() == k || t.c.to_u64() == k {
+                other = solution[k]
+            }
+            normal = normal.add(blender.mod_math.normal_tri(a, b, c))
+        }
+        let g = make_frame(normal.normalized(), other.sub(solution[i]))
+        let r = blender.mod_math.V3 {
+            x: alpha * g.n.x + beta * g.u.x + gamma * g.e.x,
+            y: alpha * g.n.y + beta * g.u.y + gamma * g.e.y,
+            z: alpha * g.n.z + beta * g.u.z + gamma * g.e.z,
+        }
+        r_deltas[i] = if r.len_squared() > blender.mod_math.FLT_EPSILON { r } else { d }
+    }
+}
+
+/// `anchors` can be empty, to only count.
+@export("bld_laplacian_deform_find_anchors")
+pub fn export_find_anchors(weights: [f32], invert: bool, mut anchors: [i32]) -> i32 { find_anchors(weights, invert, mut anchors) }
+
+@export("bld_laplacian_deform_init")
+pub fn export_init(
+    edges: [blender.mod_math.Edge],
+    tris: [Tri],
+    positions: [blender.mod_math.V3],
+    mut normals: [blender.mod_math.V3],
+    mut deltas: [blender.mod_math.V3],
+    mut unit_verts: [i32],
+    mut entries: [Entry]
+) {
+    init_system(edges, tris, positions, mut normals, mut deltas, mut unit_verts, mut entries)
+}
+
+@export("bld_laplacian_deform_rotate_deltas")
+pub fn export_rotate_deltas(
+    tris: [Tri],
+    positions: [blender.mod_math.V3],
+    normals: [blender.mod_math.V3],
+    deltas: [blender.mod_math.V3],
+    unit_verts: [i32],
+    solution: [blender.mod_math.V3],
+    mut r_deltas: [blender.mod_math.V3]
+) {
+    rotate_deltas(tris, positions, normals, deltas, unit_verts, solution, mut r_deltas)
+}

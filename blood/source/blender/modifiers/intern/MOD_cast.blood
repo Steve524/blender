@@ -1,0 +1,193 @@
+// SPDX-FileCopyrightText: 2005 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/modifiers/intern/MOD_cast.cc@c020a7c1ae598d763f35a092663b42b6aaaf7c1a
+// port-uses: source/blender/blenlib/BLI_utildefines.hh@f1f7ee15dbe7d07a438277c6004d6faed72689ed
+// port-uses: source/blender/makesdna/DNA_modifier_types.h@d97b2a2b7bd5a0ab84f6529bd580ce2687602295
+
+namespace blender.mod_cast
+
+const CYLINDER: i32 = 1
+
+@repr(C)
+@derive(Copy)
+pub struct Settings {
+    /// To the space of the control object and back.
+    pub to_control: blender.mod_math.M4
+    pub from_control: blender.mod_math.M4
+    /// The place of the control object.
+    pub center: blender.mod_math.V3
+    pub fac: f32
+    pub radius: f32
+    pub size: f32
+    pub kind: i32
+    pub x: bool
+    pub y: bool
+    pub z: bool
+    pub has_control: bool
+    /// Use the whole transform of the control object, not only its place.
+    pub use_transform: bool
+    pub size_from_radius: bool
+    pub defgrp_invert: bool
+}
+
+@inline(always)
+priv fn Settings.enter(s: Settings, co: blender.mod_math.V3) -> blender.mod_math.V3 {
+    if !s.has_control { co } else if s.use_transform { s.to_control.apply(co) } else { co.sub(s.center) }
+}
+
+@inline(always)
+priv fn Settings.leave(s: Settings, co: blender.mod_math.V3) -> blender.mod_math.V3 {
+    if !s.has_control { co } else if s.use_transform { s.from_control.apply(co) } else { co.add(s.center) }
+}
+
+/// The factor for one vertex, zero for no change.
+@inline(always)
+priv fn Settings.factor(s: Settings, weights: [f32], i: u64) -> f32 {
+    if weights.len() == 0 {
+        return s.fac
+    }
+    s.fac * (if s.defgrp_invert { 1.0 - weights[i] } else { weights[i] })
+}
+
+@inline(always)
+priv fn is_unused(s: Settings, weights: [f32], i: u64) -> bool {
+    weights.len() > 0 && (if s.defgrp_invert { 1.0 - weights[i] } else { weights[i] }) == 0.0
+}
+
+/// To a sphere or a cylinder.
+pub fn cast_sphere(s: Settings, weights: [f32], mut positions: [blender.mod_math.V3]) {
+    let has_radius = s.radius > blender.mod_math.FLT_EPSILON
+    let len = if s.size_from_radius { s.radius } else { s.size }
+    if len <= 0.0 {
+        for co in positions {
+            len += s.center.sub(co).length()
+        }
+        len /= positions.len().to_f32()
+        if len == 0.0 {
+            len = 10.0
+        }
+    }
+    let use_z = s.z && s.kind != CYLINDER
+    for i in 0..positions.len() {
+        let co = s.enter(positions[i])
+        let dir = co
+        if s.kind == CYLINDER {
+            dir.z = 0.0
+        }
+        if (has_radius && dir.length() > s.radius) || is_unused(s, weights, i) {
+            continue
+        }
+        let fac = s.factor(weights, i)
+        let facm = 1.0 - fac
+        dir = dir.normalized()
+        if s.x {
+            co.x = fac * dir.x * len + facm * co.x
+        }
+        if s.y {
+            co.y = fac * dir.y * len + facm * co.y
+        }
+        if use_z {
+            co.z = fac * dir.z * len + facm * co.z
+        }
+        positions[i] = s.leave(co)
+    }
+}
+
+/// `std::min` and `std::max` on the bounds.
+priv fn grow(mut lo: blender.mod_math.V3, mut hi: blender.mod_math.V3, v: blender.mod_math.V3) {
+    lo = blender.mod_math.V3 {
+        x: if v.x < lo.x { v.x } else { lo.x },
+        y: if v.y < lo.y { v.y } else { lo.y },
+        z: if v.z < lo.z { v.z } else { lo.z },
+    }
+    hi = blender.mod_math.V3 {
+        x: if hi.x < v.x { v.x } else { hi.x },
+        y: if hi.y < v.y { v.y } else { hi.y },
+        z: if hi.z < v.z { v.z } else { hi.z },
+    }
+}
+
+@inline(always)
+priv fn larger(lo: f32, hi: f32) -> f32 { if lo.abs() > hi.abs() { lo.abs() } else { hi } }
+
+/// Half the size of the box to project on. It is symmetric around the center.
+priv fn box_size(s: Settings, positions: [blender.mod_math.V3]) -> blender.mod_math.V3 {
+    if s.size_from_radius && s.radius > blender.mod_math.FLT_EPSILON {
+        return blender.mod_math.V3 { x: s.radius, y: s.radius, z: s.radius }
+    }
+    if !s.size_from_radius && s.size > 0.0 {
+        return blender.mod_math.V3 { x: s.size, y: s.size, z: s.size }
+    }
+    let lo = blender.mod_math.V3 { x: 1.0e30, y: 1.0e30, z: 1.0e30 }
+    let hi = blender.mod_math.V3 { x: -1.0e30, y: -1.0e30, z: -1.0e30 }
+    if s.has_control {
+        // Let the center of the control object be part of the box.
+        grow(mut lo, mut hi, s.center)
+    }
+    for co in positions {
+        grow(mut lo, mut hi, if s.has_control { co.sub(s.center) } else { co })
+    }
+    blender.mod_math.V3 { x: larger(lo.x, hi.x), y: larger(lo.y, hi.y), z: larger(lo.z, hi.z) }
+}
+
+/// To a box: finds the wall that is closest to each vertex, and projects on it.
+pub fn cast_cuboid(s: Settings, weights: [f32], mut positions: [blender.mod_math.V3]) {
+    let has_radius = s.radius > blender.mod_math.FLT_EPSILON
+    let size = box_size(s, positions)
+    for i in 0..positions.len() {
+        let co = s.enter(positions[i])
+        if has_radius && (co.x.abs() > s.radius || co.y.abs() > s.radius || co.z.abs() > s.radius) {
+            continue
+        }
+        if is_unused(s, weights, i) {
+            continue
+        }
+        let fac = s.factor(weights, i)
+        let facm = 1.0 - fac
+        // The corner of the box on the same side as the vertex.
+        let corner = blender.mod_math.V3 {
+            x: if co.x > 0.0 { size.x } else { -size.x },
+            y: if co.y > 0.0 { size.y } else { -size.y },
+            z: if co.z > 0.0 { size.z } else { -size.z },
+        }
+        let dx = co.x / corner.x
+        let dy = co.y / corner.y
+        let dz = co.z / corner.z
+        // The closest wall has the highest value.
+        let most = dx
+        let a = co.x
+        let b = corner.x
+        if dy > most {
+            most = dy
+            a = co.y
+            b = corner.y
+        }
+        if dz > most {
+            a = co.z
+            b = corner.z
+        }
+        if a.abs() < blender.mod_math.FLT_EPSILON {
+            continue
+        }
+        let f = b / a
+        if s.x {
+            co.x = facm * co.x + fac * co.x * f
+        }
+        if s.y {
+            co.y = facm * co.y + fac * co.y * f
+        }
+        if s.z {
+            co.z = facm * co.z + fac * co.z * f
+        }
+        positions[i] = s.leave(co)
+    }
+}
+
+/// `weights` can be empty.
+@export("bld_mod_cast_sphere")
+pub fn export_sphere(s: Settings, weights: [f32], mut positions: [blender.mod_math.V3]) { cast_sphere(s, weights, mut positions) }
+
+@export("bld_mod_cast_cuboid")
+pub fn export_cuboid(s: Settings, weights: [f32], mut positions: [blender.mod_math.V3]) { cast_cuboid(s, weights, mut positions) }

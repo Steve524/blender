@@ -1,0 +1,99 @@
+// SPDX-FileCopyrightText: 2005 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/modifiers/intern/MOD_warp.cc@11f1bd96e3d8ca461093d81816d52ba8933ee933
+// port-uses: source/blender/makesdna/DNA_modifier_types.h@d97b2a2b7bd5a0ab84f6529bd580ce2687602295
+
+// The C++ side samples the texture between the two steps here.
+
+namespace blender.mod_warp
+
+@repr(C)
+@derive(Copy)
+pub struct Settings {
+    pub from: blender.mod_math.M4
+    pub from_inv: blender.mod_math.M4
+    /// From one object to the other.
+    pub warp: blender.mod_math.M4
+    pub strength: f32
+    pub radius: f32
+    pub falloff: i32
+    pub defgrp_invert: bool
+    pub preserve_volume: bool
+    pub curve_fn: u64
+    pub curve: u64
+    /// Interpolates the matrix, which preserves the volume.
+    pub blend_fn: u64
+}
+
+pub extern service Blend {
+    @indirect
+    fn blend(fp: u64, userdata: u64, fac: f32, mut mat: blender.mod_math.M4)
+}
+
+/// How much each vertex moves, 0 for not at all. `weights` can be empty.
+pub fn factors(s: Settings, weights: [f32], positions: [blender.mod_math.V3], mut r_factors: [f32]) needs { blender.mod_math.Curve } {
+    let radius_sq = s.radius * s.radius
+    for i in 0..positions.len() {
+        r_factors[i] = 0.0
+        let fac: f32 = 1.0
+        if s.falloff != blender.mod_math.FALLOFF_NONE {
+            let dist_sq = s.from.loc.sub(positions[i]).len_squared()
+            if !(dist_sq < radius_sq) {
+                continue
+            }
+            fac = (s.radius - dist_sq.sqrt()) / s.radius
+            if fac == 0.0 {
+                continue
+            }
+        }
+        let weight = s.strength
+        if weights.len() > 0 {
+            weight = (if s.defgrp_invert { 1.0 - weights[i] } else { weights[i] }) * s.strength
+            if weight <= 0.0 {
+                continue
+            }
+        }
+        fac = if s.falloff == blender.mod_math.FALLOFF_CURVE {
+            blender.mod_math.Curve.evaluate(s.curve_fn, s.curve, fac)
+        } else {
+            blender.mod_math.falloff_shape(s.falloff, fac)
+        }
+        r_factors[i] = fac * weight
+    }
+}
+
+pub fn warp(s: Settings, factors: [f32], userdata: u64, mut positions: [blender.mod_math.V3]) needs { Blend } {
+    for i in 0..positions.len() {
+        let fac = factors[i]
+        if fac == 0.0 {
+            continue
+        }
+        let co = s.from_inv.apply(positions[i])
+        co = if fac == 1.0 {
+            s.warp.apply(co)
+        } else if s.preserve_volume {
+            let mat = s.warp
+            Blend.blend(s.blend_fn, userdata, fac, mut mat)
+            mat.apply(co)
+        } else {
+            co.lerp(s.warp.apply(co), fac)
+        }
+        positions[i] = s.from.apply(co)
+    }
+}
+
+@export("bld_mod_warp_factors")
+pub fn export_factors(s: Settings, weights: [f32], positions: [blender.mod_math.V3], mut r_factors: [f32]) {
+    provide { std.Unsafe } {
+        provide { blender.mod_math.Curve } { factors(s, weights, positions, mut r_factors) }
+    }
+}
+
+@export("bld_mod_warp_warp")
+pub fn export_warp(s: Settings, factors: [f32], userdata: u64, mut positions: [blender.mod_math.V3]) {
+    provide { std.Unsafe } {
+        provide { Blend } { warp(s, factors, userdata, mut positions) }
+    }
+}
