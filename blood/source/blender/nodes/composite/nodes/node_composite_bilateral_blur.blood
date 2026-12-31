@@ -1,0 +1,59 @@
+// SPDX-FileCopyrightText: 2006 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/nodes/composite/nodes/node_composite_bilateral_blur.cc@c870e8418731a6b84a0ecf3a7040d8efa4850015
+
+namespace blender.nodes.composite.bilateral_blur
+
+/// Averages the pixels around each pixel, but only those where `guide` has about the same color.
+pub fn blur(
+    input: [f32],
+    guide: [f32],
+    size: blender.nodes.composite.Size,
+    radius: i32,
+    threshold: f32,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    for row in 0..size.row_count(rows, 4) {
+        let y = first_row + row
+        for x in 0..size.width {
+            let center = blender.nodes.composite.color_at(guide, size.index(x, y))
+            let sum = blender.nodes.composite.zero()
+            let count: f32 = 0.0
+            for j in -radius..radius + 1 {
+                let line = size.closest(0, y + j)
+                for i in -radius..radius + 1 {
+                    let at = line + blender.nodes.composite.clamp_int(x + i, 0, size.width - 1).to_u64()
+                    let d = std.simd.f32x4.to_array(
+                        blender.nodes.composite.sub(center, blender.nodes.composite.color_at(guide, at))
+                    )
+                    if (d[0].abs() + d[1].abs() + d[2].abs()) / 3.0 < threshold {
+                        count += 1.0
+                        sum = blender.nodes.composite.add(sum, blender.nodes.composite.color_at(input, at))
+                    }
+                }
+            }
+            let result = if count != 0.0 {
+                blender.nodes.composite.divide(sum, count)
+            } else {
+                std.simd.f32x4.from_array([0.0, 0.0, 0.0, 1.0])
+            }
+            blender.nodes.composite.store(mut rows, size.index(x, row), result)
+        }
+    }
+}
+
+@export("bld_node_bilateral_blur")
+pub fn export_blur(
+    input: [f32],
+    guide: [f32],
+    size: blender.nodes.composite.Size,
+    radius: i32,
+    threshold: f32,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    blur(input, guide, size, radius, threshold, first_row, mut rows)
+}
