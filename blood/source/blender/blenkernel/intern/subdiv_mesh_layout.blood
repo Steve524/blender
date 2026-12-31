@@ -1,0 +1,720 @@
+// SPDX-FileCopyrightText: 2018 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenkernel/intern/subdiv_mesh_layout.cc@778794b57de64d10bcfc6dc395ba315612e423be
+// port-uses: source/blender/blenkernel/BKE_subdiv_mesh_layout.hh@825ca67ad4074a513ada4f0a358ad9f2b96511c2
+
+// The topology of a subdivided mesh.
+//
+// The vertices are those of the base mesh, then `resolution - 2` on each base edge, then the ones inside of each
+// face. The edges are `resolution - 1` for each base edge, then the ones inside of each face. A quad is one patch.
+// Other faces have a patch for each corner, with half of the resolution, that all meet at a vertex in the center.
+// That one is the first inside of the face.
+
+namespace blender.subdiv.layout
+
+@repr(C)
+@derive(Copy)
+pub struct Edge {
+    pub v: [i32; 2]
+}
+
+/// A place on the base mesh: a patch, and where on it.
+@repr(C)
+@derive(Copy)
+pub struct PatchCoord {
+    pub patch: i32
+    pub uv: blender.geom.V2
+}
+
+/// Which vertex and edge is the first of each kind.
+@repr(C)
+@derive(Copy)
+pub struct Layout {
+    pub resolution: i32
+    pub edge_verts: i32
+    pub inner_verts: i32
+    pub inner_edges: i32
+}
+
+/// How many new things there are in all faces.
+@repr(C)
+@derive(Copy)
+pub struct Totals {
+    pub verts: i32
+    pub edges: i32
+    pub faces: i32
+}
+
+@inline(always)
+priv fn at(i: i32) -> u64 { i.to_i64().to_u64() }
+
+/// For patches without their outer edges.
+@inline(always)
+@overflow(wrap)
+priv fn grid_edges_num(resolution: i32) -> i32 { 2 * (resolution - 1) * resolution }
+
+@inline(always)
+@overflow(wrap)
+priv fn inner_edges_num(resolution: i32) -> i32 {
+    if resolution < 2 { 0 } else { (resolution - 2) * resolution + (resolution - 1) * (resolution - 1) }
+}
+
+/// The resolution of the patches of faces that aren't quads.
+@inline(always)
+@overflow(wrap)
+priv fn small_resolution(resolution: i32) -> i32 { (resolution >> 1) + 1 }
+
+@overflow(wrap)
+priv fn build(base_faces: [i32], resolution: i32, mut verts: [i32], mut edges: [i32], mut faces: [i32]) -> Totals {
+    let small = small_resolution(resolution)
+    let edge_verts = resolution - 2
+    let t = Totals { verts: 0, edges: 0, faces: 0 }
+    let num = verts.len() - 1
+    for i in 0..num {
+        verts[i] = t.verts
+        edges[i] = t.edges
+        faces[i] = t.faces
+        let size = base_faces[i + 1] - base_faces[i]
+        if size == 4 {
+            t.verts += edge_verts * edge_verts
+            t.edges += grid_edges_num(resolution - 2) + 4 * edge_verts
+            t.faces += (resolution - 1) * (resolution - 1)
+        } else {
+            t.verts += 1 + size * (small - 2) * (small - 1)
+            t.edges += size * (inner_edges_num(small - 1) + (small - 2) + edge_verts)
+            if small >= 3 {
+                t.edges += size
+            }
+            t.faces += size * (small - 1) * (small - 1)
+        }
+    }
+    verts[num] = t.verts
+    edges[num] = t.edges
+    faces[num] = t.faces
+    t
+}
+
+/// Starts one step from the side of the patch.
+@inline(always)
+@overflow(wrap)
+priv fn fill_row(patch: i32, step: f32, v: f32, mut row: [PatchCoord]) {
+    let x: i32 = 1
+    for i in 0..row.len() {
+        row[i] = PatchCoord { patch, uv: blender.geom.v2(x.to_f32() * step, v) }
+        x += 1
+    }
+}
+
+/// Coordinates of the vertices inside of the faces `from..to`. `coords` starts with those of face `first`.
+@overflow(wrap)
+priv fn inner_vert_coords(
+    from: u64, to: u64, first: u64, resolution: i32, base_faces: [i32], patches: [i32], inner_verts: [i32],
+    mut coords: [PatchCoord]
+) {
+    let small = small_resolution(resolution)
+    let step = 1.0 / (resolution - 1).to_f32()
+    let small_step = 1.0 / (small - 1).to_f32()
+    for face in from..to {
+        let size = base_faces[face + 1] - base_faces[face]
+        let patch = patches[face]
+        let i = at(inner_verts[face] - inner_verts[first])
+        if size == 4 {
+            for y in 1i32..resolution - 1 {
+                let v = y.to_f32() * step
+                let num = at(resolution - 2)
+                fill_row(patch, step, v, mut coords[i..i + num])
+                i += num
+            }
+            continue
+        }
+        coords[i] = PatchCoord { patch, uv: blender.geom.v2(1.0, 1.0) }
+        i += 1
+        for corner in 0i32..size {
+            for y in 1i32..small - 1 {
+                let v = y.to_f32() * small_step
+                let num = at(small - 1)
+                fill_row(patch + corner, small_step, v, mut coords[i..i + num])
+                i += num
+            }
+        }
+    }
+}
+
+/// Splits base edges. `selected` can be empty, then it is the ones from `first`.
+@overflow(wrap)
+priv fn split_edges(l: Layout, base_edges: [Edge], first: u64, selected: [i32], mut edges: [Edge]) {
+    let parts = at(l.resolution - 1)
+    for k in 0..edges.len() / parts {
+        let base = if selected.len() == 0 { first + k } else { at(selected[k]) }
+        let vert = l.edge_verts + base.to_i32() * (l.resolution - 2)
+        let previous = base_edges[base].v[0]
+        let start = k * parts
+        for i in 0..parts - 1 {
+            edges[start + i] = Edge { v: [previous, vert] }
+            previous = vert
+            vert += 1
+        }
+        edges[start + parts - 1] = Edge { v: [previous, base_edges[base].v[1]] }
+    }
+}
+
+/// Adds the edges between vertices that are `step` apart, and returns the index after them.
+@inline(always)
+@overflow(wrap)
+priv fn add_row(mut edges: [Edge], start: u64, vert: i32, num: i32, step: i32) -> u64 {
+    let i = start
+    for k in 0i32..num {
+        edges[i] = Edge { v: [vert + k, vert + k + step] }
+        i += 1
+    }
+    i
+}
+
+/// The base mesh around a corner of a face.
+@derive(Copy)
+priv struct Corner {
+    /// The base vertex, and the edge from it to the next one.
+    vert: i32
+    edge: i32
+    /// The edge goes the other way.
+    flip: bool
+    previous_edge: i32
+    /// The previous edge starts at this corner.
+    previous_flip: bool
+    /// Like that, but found from its other vertex. It is only different if the edge has the same vertex twice.
+    previous_starts_there: bool
+}
+
+@inline(always)
+priv fn corner_of(base_edges: [Edge], base_verts: [i32], base_corner_edges: [i32], corner: u64, previous: u64) -> Corner {
+    let vert = base_verts[corner]
+    let edge = base_corner_edges[corner]
+    let previous_edge = base_corner_edges[previous]
+    let p = base_edges[at(previous_edge)]
+    Corner {
+        vert,
+        edge,
+        flip: base_edges[at(edge)].v[1] == vert,
+        previous_edge,
+        previous_flip: p.v[1] == vert,
+        previous_starts_there: p.v[0] == base_verts[previous]
+    }
+}
+
+/// Fills in the edges inside of the faces `from..to`. `edges` are those of all faces.
+@overflow(wrap)
+priv fn inner_edges(
+    from: u64, to: u64, l: Layout, base_edges: [Edge], base_faces: [i32], base_verts: [i32], base_corner_edges: [i32],
+    inner_verts: [i32], inner_edge_offsets: [i32], mut edges: [Edge]
+) {
+    let on_edge = l.resolution - 2
+    let small = small_resolution(l.resolution)
+    // Patches of faces that aren't quads have one more column than rows.
+    let rows = small - 2
+    let patch_verts = (small - 1) * rows
+    for face in from..to {
+        let first = at(base_faces[face])
+        let size = base_faces[face + 1] - base_faces[face]
+        let vert = l.inner_verts + inner_verts[face]
+        let i = at(inner_edge_offsets[face])
+        if size == 4 {
+            i = add_row(mut edges, i, vert, on_edge - 1, 1)
+            for row in 0i32..on_edge - 1 {
+                let start = vert + row * on_edge
+                i = add_row(mut edges, i, start, on_edge, on_edge)
+                i = add_row(mut edges, i, start + on_edge, on_edge - 1, 1)
+            }
+            // From the base edges to the outer vertices of the grid.
+            for corner in 0u64..4 {
+                let edge = base_corner_edges[first + corner]
+                let flip = base_edges[at(edge)].v[1] == base_verts[first + corner]
+                let outer = l.edge_verts + edge * on_edge
+                let side = side_of(corner, vert, on_edge)
+                for k in 0i32..on_edge {
+                    edges[i] = Edge { v: [outer + (if flip { on_edge - 1 - k } else { k }), side.start + side.step * k] }
+                    i += 1
+                }
+            }
+            continue
+        }
+
+        let center = vert
+        let start = center + 1
+        for corner in 0i32..size {
+            let patch = start + corner * patch_verts
+            i = add_row(mut edges, i, patch, rows, 1)
+            for row in 0i32..rows - 1 {
+                let row_vert = patch + row * (rows + 1)
+                i = add_row(mut edges, i, row_vert, rows + 1, rows + 1)
+                i = add_row(mut edges, i, row_vert + rows + 1, rows, 1)
+            }
+        }
+        // Between the patches.
+        for corner in 0i32..size {
+            let next = if corner + 1 == size { 0 } else { corner + 1 }
+            let a = start + corner * patch_verts + rows
+            let b = start + next * patch_verts + patch_verts - small + 1
+            for row in 0i32..rows {
+                edges[i] = Edge { v: [a + row * (rows + 1), b + row] }
+                i += 1
+            }
+        }
+        // To the center.
+        if small >= 3 {
+            for corner in 0i32..size {
+                edges[i] = Edge { v: [center, start + corner * patch_verts + patch_verts - 1] }
+                i += 1
+            }
+        }
+        // To the base edges, on both sides of each corner.
+        let previous = first + at(size) - 1
+        for corner in 0i32..size {
+            let c = corner_of(base_edges, base_verts, base_corner_edges, first + at(corner), previous)
+            previous = first + at(corner)
+            let inner = if small >= 3 { start + patch_verts * corner } else { center }
+            let outer = l.edge_verts + c.edge * on_edge
+            for k in 0i32..small - 1 {
+                edges[i] = Edge { v: [outer + (if c.flip { on_edge - 1 - k } else { k }), inner + k] }
+                i += 1
+            }
+            let previous_outer = l.edge_verts + c.previous_edge * on_edge
+            for k in 0i32..small - 2 {
+                edges[i] = Edge {
+                    v: [previous_outer + (if c.previous_flip { on_edge - 1 - k } else { k }), inner + (rows + 1) * k]
+                }
+                i += 1
+            }
+        }
+    }
+}
+
+/// The outer vertices of a grid along one side.
+@derive(Copy)
+priv struct Side {
+    start: i32
+    step: i32
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn side_of(corner: u64, vert: i32, num: i32) -> Side {
+    if corner == 0 {
+        Side { start: vert, step: 1 }
+    } else if corner == 1 {
+        Side { start: vert + num - 1, step: num }
+    } else if corner == 2 {
+        Side { start: vert + num * num - 1, step: -1 }
+    } else {
+        Side { start: vert + num * (num - 1), step: -num }
+    }
+}
+
+/// One new face. All arrays are for its corners.
+@derive(Copy)
+priv struct Quad {
+    verts: [i32; 4]
+    edges: [i32; 4]
+    patch: i32
+    /// The corner of the base face.
+    corner: i32
+    /// Which of the four corners is the first in the mesh.
+    first: u64
+    u: f32
+    v: f32
+}
+
+/// What to fill in. The other arrays are empty.
+@repr(C)
+@derive(Copy)
+pub struct Outputs {
+    pub verts: bool
+    pub edges: bool
+    pub coords: bool
+    pub base_corners: bool
+}
+
+@inline(always)
+priv fn add_quad(
+    q: Quad, step: f32, out: Outputs, face: u64, mut verts: [i32], mut edges: [i32], mut coords: [PatchCoord],
+    mut base_corners: [i32]
+) {
+    let i = face * 4
+    if out.verts {
+        for k in 0u64..4 {
+            verts[i + k] = q.verts[(k + q.first) & 3]
+        }
+    }
+    if out.edges {
+        for k in 0u64..4 {
+            edges[i + k] = q.edges[(k + q.first) & 3]
+        }
+    }
+    if out.coords {
+        coords[i] = PatchCoord { patch: q.patch, uv: blender.geom.v2(q.u, q.v) }
+        coords[i + 1] = PatchCoord { patch: q.patch, uv: blender.geom.v2(q.u + step, q.v) }
+        coords[i + 2] = PatchCoord { patch: q.patch, uv: blender.geom.v2(q.u + step, q.v + step) }
+        coords[i + 3] = PatchCoord { patch: q.patch, uv: blender.geom.v2(q.u, q.v + step) }
+    }
+    if out.base_corners {
+        base_corners[face] = q.corner
+    }
+}
+
+@inline(always)
+priv fn quad_corner(u: f32, v: f32, step: f32) -> i32 {
+    if u + step <= 0.5 && v + step <= 0.5 {
+        0
+    } else if u >= 0.5 && v + step <= 0.5 {
+        1
+    } else if u >= 0.5 && v >= 0.5 {
+        2
+    } else {
+        3
+    }
+}
+
+/// Where the first quad of a corner of a quad is, and how to get to the next one.
+@derive(Copy)
+priv struct SideCoord {
+    u: f32
+    v: f32
+    du: f32
+    dv: f32
+    /// The same for the third edge, from the first inner one.
+    edge: i32
+    edge_step: i32
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn side_coord(corner: i32, resolution: i32, step: f32) -> SideCoord {
+    let parts = resolution - 1
+    let grid = grid_edges_num(resolution - 2)
+    if corner == 0 {
+        SideCoord { u: 0.0, v: 0.0, du: step, dv: 0.0, edge: 0, edge_step: 1 }
+    } else if corner == 1 {
+        SideCoord { u: 1.0 - step, v: 0.0, du: 0.0, dv: step, edge: 2 * parts - 4, edge_step: 2 * parts - 3 }
+    } else if corner == 2 {
+        SideCoord { u: 1.0 - step, v: 1.0 - step, du: -step, dv: 0.0, edge: grid - 1, edge_step: -1 }
+    } else {
+        SideCoord { u: 0.0, v: 1.0 - step, du: 0.0, dv: -step, edge: grid - (2 * parts - 3), edge_step: -(2 * parts - 3) }
+    }
+}
+
+/// The base mesh, and where the parts of each face are.
+priv struct Base {
+    edges: view [Edge]
+    faces: view [i32]
+    verts: view [i32]
+    corner_edges: view [i32]
+    inner_verts: view [i32]
+    inner_edges: view [i32]
+    /// Can be empty.
+    patches: view [i32]
+}
+
+priv fn patch_of(patches: [i32], face: u64) -> i32 { if patches.len() == 0 { 0 } else { patches[face] } }
+
+priv fn Base.corner(m: Base, corner: u64, previous: u64) -> Corner {
+    corner_of(m.edges, m.verts, m.corner_edges, corner, previous)
+}
+
+/// The new faces of a quad. The first one is `start`.
+@overflow(wrap)
+priv fn regular_face(
+    l: Layout, m: Base, base_face: u64, out: Outputs, start: u64, mut verts: [i32], mut edges: [i32],
+    mut coords: [PatchCoord], mut base_corners: [i32]
+) {
+    let face = start
+    let first = at(m.faces[base_face])
+    let parts = l.resolution - 1
+    let num = l.resolution - 2
+    let step = 1.0 / parts.to_f32()
+    let vert = l.inner_verts + m.inner_verts[base_face]
+    let edge = l.inner_edges + m.inner_edges[base_face]
+    let patch = patch_of(m.patches, base_face)
+
+    // Inside of the grid.
+    for y in 0i32..num - 1 {
+        let v = (y + 1).to_f32() * step
+        for x in 0i32..num - 1 {
+            let u = (x + 1).to_f32() * step
+            let v0 = vert + y * num + x
+            let e0 = edge + y * (2 * num - 1) + x
+            let q = Quad {
+                verts: [v0, v0 + 1, v0 + num + 1, v0 + num],
+                edges: [e0, e0 + num, e0 + 2 * num - 1, e0 + num - 1],
+                patch, corner: quad_corner(u, v, step), first: 0, u, v
+            }
+            add_quad(q, step, out, face, mut verts, mut edges, mut coords, mut base_corners)
+            face += 1
+        }
+    }
+
+    // Around it, one side after the other.
+    let outer_edges = edge + grid_edges_num(num)
+    for corner in 0i32..4 {
+        let c = m.corner(first + at(corner), first + at((corner + 3) & 3))
+        let edge_vert = l.edge_verts + c.edge * num
+        let side = side_of(at(corner), vert, num)
+        let coord = side_coord(corner, l.resolution, step)
+        let v0 = c.vert
+        let v3 = l.edge_verts + c.previous_edge * num + (if c.previous_starts_there { num - 1 } else { 0 })
+        let e3 = if c.previous_starts_there { (c.previous_edge + 1) * parts - 1 } else { c.previous_edge * parts }
+        for i in 0i32..num {
+            let v1 = edge_vert + (if c.flip { num - 1 - i } else { i })
+            let v2 = side.start + side.step * i
+            let e0 = if c.flip { (c.edge + 1) * parts - i - 1 } else { c.edge * parts + i }
+            let e1 = outer_edges + corner * num + i
+            let e2 = if i == 0 {
+                outer_edges + ((corner + 3) & 3) * num + num - 1
+            } else {
+                edge + coord.edge + coord.edge_step * (i - 1)
+            }
+            let u = coord.u + coord.du * i.to_f32()
+            let v = coord.v + coord.dv * i.to_f32()
+            let q = Quad {
+                verts: [v0, v1, v2, v3], edges: [e0, e1, e2, e3], patch, corner: quad_corner(u, v, step),
+                first: at((4 - corner) & 3), u, v
+            }
+            add_quad(q, step, out, face, mut verts, mut edges, mut coords, mut base_corners)
+            face += 1
+            v0 = v1
+            v3 = v2
+            e3 = e1
+        }
+    }
+}
+
+/// The new faces of a face that isn't a quad.
+@overflow(wrap)
+priv fn special_face(
+    l: Layout, m: Base, base_face: u64, out: Outputs, start: u64, mut verts: [i32], mut edges: [i32],
+    mut coords: [PatchCoord], mut base_corners: [i32]
+) {
+    let face = start
+    let first = at(m.faces[base_face])
+    let size = m.faces[base_face + 1] - m.faces[base_face]
+    let small = small_resolution(l.resolution)
+    let rows = small - 2
+    let step = 1.0 / (small - 1).to_f32()
+    let patch_verts = (small - 1) * rows
+    let patch_edges = inner_edges_num(rows + 1)
+    let num = l.resolution - 2
+    let parts = l.resolution - 1
+    let center = l.inner_verts + m.inner_verts[base_face]
+    let inner = center + 1
+    let edge = l.inner_edges + m.inner_edges[base_face]
+    // The edges after those of the patches: between them, to the center and to the base edges.
+    let between_edges = edge + size * patch_edges
+    let center_edges = edge + size * (patch_edges + rows)
+    let outer_edges = edge + size * (patch_edges + rows + 1)
+    let patch = patch_of(m.patches, base_face)
+
+    // Inside of each patch.
+    for corner in 0i32..size {
+        for y in 0i32..rows - 1 {
+            let v = (y + 1).to_f32() * step
+            for x in 0i32..rows {
+                let v0 = inner + corner * patch_verts + y * (rows + 1) + x
+                let e0 = edge + corner * patch_edges + y * (2 * rows + 1) + x
+                let q = Quad {
+                    verts: [v0, v0 + 1, v0 + rows + 2, v0 + rows + 1],
+                    edges: [e0, e0 + rows + 1, e0 + 2 * rows + 1, e0 + rows],
+                    patch: patch + corner, corner, first: 0, u: (x + 1).to_f32() * step, v
+                }
+                add_quad(q, step, out, face, mut verts, mut edges, mut coords, mut base_corners)
+                face += 1
+            }
+        }
+    }
+
+    // Between the patches.
+    for corner in 0i32..size {
+        let next = if corner + 1 == size { 0 } else { corner + 1 }
+        let v0 = inner + corner * patch_verts + rows
+        let v1 = inner + next * patch_verts + patch_verts - small + 1
+        let e0 = between_edges + corner * rows
+        let e1 = edge + next * patch_edges + patch_edges - rows
+        let e3 = edge + corner * patch_edges + 2 * rows
+        for row in 1i32..rows {
+            let q = Quad {
+                verts: [v0, v1, v1 + 1, v0 + rows + 1], edges: [e0, e1, e0 + 1, e3],
+                patch: patch + next, corner: next, first: 1, u: row.to_f32() * step, v: 1.0 - step
+            }
+            add_quad(q, step, out, face, mut verts, mut edges, mut coords, mut base_corners)
+            face += 1
+            v0 += rows + 1
+            v1 += 1
+            e0 += 1
+            e1 += 1
+            e3 += 2 * rows + 1
+        }
+    }
+
+    // Around the center.
+    if small >= 3 {
+        let previous = size - 1
+        for corner in 0i32..size {
+            let last = inner + corner * patch_verts + patch_verts - 1
+            let q = Quad {
+                verts: [center, inner + previous * patch_verts + patch_verts - 1, last - 1, last],
+                edges: [
+                    center_edges + previous, between_edges + rows - 1 + previous * rows,
+                    edge + corner * patch_edges + patch_edges - 1, center_edges + corner
+                ],
+                patch: patch + corner, corner, first: 2, u: 1.0 - step, v: 1.0 - step
+            }
+            add_quad(q, step, out, face, mut verts, mut edges, mut coords, mut base_corners)
+            face += 1
+            previous = corner
+        }
+    }
+
+    // Along the base edges, on both sides of each corner.
+    let previous = size - 1
+    for corner in 0i32..size {
+        let c = m.corner(first + at(corner), first + at(previous))
+        let edge_vert = l.edge_verts + c.edge * num
+        let corner_vert = inner + corner * patch_verts
+        let corner_edge = edge + corner * patch_edges
+        let previous_vert = l.edge_verts + c.previous_edge * num + (if c.previous_starts_there { num - 1 } else { 0 })
+        let v0 = c.vert
+        let v3 = previous_vert
+        let e3 = if c.previous_starts_there { (c.previous_edge + 1) * parts - 1 } else { c.previous_edge * parts }
+        for i in 0i32..rows + 1 {
+            let v1 = edge_vert + (if c.flip { num - 1 - i } else { i })
+            let v2 = if rows >= 1 { corner_vert + i } else { center }
+            let e0 = if c.flip { (c.edge + 1) * parts - i - 1 } else { c.edge * parts + i }
+            let e1 = if small >= 3 {
+                outer_edges + corner * (2 * rows + 1) + i
+            } else {
+                edge + corner * (2 * rows + 1)
+            }
+            let e2 = if i != 0 {
+                corner_edge + i - 1
+            } else if small >= 3 {
+                outer_edges + corner * (2 * rows + 1) + rows + 1
+            } else {
+                edge + previous * (2 * rows + 1)
+            }
+            let q = Quad {
+                verts: [v0, v1, v2, v3], edges: [e0, e1, e2, e3], patch: patch + corner, corner, first: 0,
+                u: step * i.to_f32(), v: 0.0
+            }
+            add_quad(q, step, out, face, mut verts, mut edges, mut coords, mut base_corners)
+            face += 1
+            v0 = v1
+            v3 = v2
+            e3 = e1
+        }
+
+        v0 = corner_vert
+        v3 = previous_vert
+        e3 = outer_edges + corner * (2 * rows + 1) + rows + 1
+        for i in 0i32..rows {
+            let is_last = i == rows - 1
+            let v1 = if is_last { inner + previous * patch_verts + rows } else { v0 + rows + 1 }
+            let e1 = if is_last { outer_edges + previous * (2 * rows + 1) + rows } else { e3 + 1 }
+            let e0 = if is_last {
+                between_edges + previous * rows
+            } else {
+                corner_edge + rows + i * (2 * rows + 1)
+            }
+            let v2 = if c.previous_flip { v3 - 1 } else { v3 + 1 }
+            let e2 = c.previous_edge * parts + (if c.previous_flip { parts - 2 - i } else { 1 + i })
+            let q = Quad {
+                verts: [v0, v1, v2, v3], edges: [e0, e1, e2, e3], patch: patch + corner, corner, first: 3,
+                u: 0.0, v: step * (i + 1).to_f32()
+            }
+            add_quad(q, step, out, face, mut verts, mut edges, mut coords, mut base_corners)
+            face += 1
+            v0 = v1
+            v3 = v2
+            e3 = e1
+        }
+        previous = corner
+    }
+}
+
+/// The offsets are where the vertices, edges and faces of each base face start.
+@export("bld_subdiv_mesh_layout_build")
+pub fn export_build(
+    base_faces: [i32], resolution: i32, mut verts: [i32], mut edges: [i32], mut faces: [i32], mut totals: Totals
+) {
+    totals = build(base_faces, resolution, mut verts, mut edges, mut faces)
+}
+
+@export("bld_subdiv_mesh_layout_inner_vert_coords")
+pub fn export_inner_vert_coords(
+    from: u64, to: u64, first: u64, resolution: i32, base_faces: [i32], patches: [i32], inner_verts: [i32],
+    mut coords: [PatchCoord]
+) {
+    inner_vert_coords(from, to, first, resolution, base_faces, patches, inner_verts, mut coords)
+}
+
+@export("bld_subdiv_mesh_layout_split_edges")
+pub fn export_split_edges(l: Layout, base_edges: [Edge], first: u64, selected: [i32], mut edges: [Edge]) {
+    if l.resolution > 1 {
+        split_edges(l, base_edges, first, selected, mut edges)
+    }
+}
+
+@export("bld_subdiv_mesh_layout_inner_edges")
+pub fn export_inner_edges(
+    from: u64,
+    to: u64,
+    l: Layout,
+    base_edges: [Edge],
+    base_faces: [i32],
+    base_verts: [i32],
+    base_corner_edges: [i32],
+    inner_verts: [i32],
+    inner_edge_offsets: [i32],
+    mut edges: [Edge]
+) {
+    inner_edges(
+        from, to, l, base_edges, base_faces, base_verts, base_corner_edges, inner_verts, inner_edge_offsets, mut edges
+    )
+}
+
+/// Fills in the new faces of the base faces `from..to`. The arrays start with the new faces of base face `first`.
+/// `faces` are the offsets of the new faces.
+@export("bld_subdiv_mesh_layout_corners")
+@overflow(wrap)
+pub fn export_corners(
+    from: u64,
+    to: u64,
+    first: u64,
+    l: Layout,
+    base_edges: [Edge],
+    base_faces: [i32],
+    base_verts: [i32],
+    base_corner_edges: [i32],
+    inner_verts: [i32],
+    inner_edge_offsets: [i32],
+    faces: [i32],
+    patches: [i32],
+    mut verts: [i32],
+    mut edges: [i32],
+    mut coords: [PatchCoord],
+    mut base_corners: [i32]
+) {
+    let m = Base {
+        edges: base_edges, faces: base_faces, verts: base_verts, corner_edges: base_corner_edges, inner_verts,
+        inner_edges: inner_edge_offsets, patches
+    }
+    let out = Outputs {
+        verts: verts.len() > 0, edges: edges.len() > 0, coords: coords.len() > 0, base_corners: base_corners.len() > 0
+    }
+    for face in from..to {
+        let start = at(faces[face] - faces[first])
+        if base_faces[face + 1] - base_faces[face] == 4 {
+            regular_face(l, m, face, out, start, mut verts, mut edges, mut coords, mut base_corners)
+        } else {
+            special_face(l, m, face, out, start, mut verts, mut edges, mut coords, mut base_corners)
+        }
+    }
+}
