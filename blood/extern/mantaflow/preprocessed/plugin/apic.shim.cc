@@ -134,6 +134,48 @@ void PbRegister_apicMapPartsToMAC()
 }
 }
 
+/** The kernel for particle data that is used for more than one thing. The order of the steps
+ * matters then. */
+static void mac_to_particle_shared(Vec3 &v,
+                                   Vec3 *const change[3],
+                                   const Vec3 &pos,
+                                   const MACGrid &vg)
+{
+  const Vec3i f = toVec3i(pos), c = toVec3i(pos - 0.5);
+  const Vec3 wf = clamp(pos - toVec3(f), Vec3(0.), Vec3(1.));
+  const Vec3 wc = clamp(pos - toVec3(c) - 0.5, Vec3(0.), Vec3(1.));
+  const Real gw[2] = {-Real(1), Real(1)};
+  v = *change[0] = *change[1] = *change[2] = Vec3(Real(0));
+
+  for (int axis = 0; axis < (vg.is3D() ? 3 : 2); axis++) {
+    Vec3i cell = c;
+    Vec3 weight = wc;
+    cell[axis] = f[axis];
+    weight[axis] = wf[axis];
+    const Real wx[2] = {Real(1) - weight.x, weight.x};
+    const Real wy[2] = {Real(1) - weight.y, weight.y};
+    const Real wz[2] = {Real(1) - weight.z, weight.z};
+    const IndexInt first = cell.x * vg.getStrideX() + cell.y * vg.getStrideY() +
+                           cell.z * vg.getStrideZ();
+    for (int i = 0; i < 2; i++) {
+      for (int j = 0; j < 2; j++) {
+        for (int k = 0; k < 2; k++) {
+          const IndexInt idx = first + i * vg.getStrideX() + j * vg.getStrideY() +
+                               k * vg.getStrideZ();
+          if (!vg.isInBounds(idx)) {
+            continue;
+          }
+          const Real x = vg[idx][axis];
+          v[axis] += wx[i] * wy[j] * wz[k] * x;
+          change[axis]->x += gw[i] * wy[j] * wz[k] * x;
+          change[axis]->y += wx[i] * gw[j] * wz[k] * x;
+          change[axis]->z += wx[i] * wy[j] * gw[k] * x;
+        }
+      }
+    }
+  }
+}
+
 static void knApicMapLinearMACGridToVec3(ParticleDataImpl<Vec3> &vp,
                                          ParticleDataImpl<Vec3> &cpx,
                                          ParticleDataImpl<Vec3> &cpy,
@@ -145,9 +187,30 @@ static void knApicMapLinearMACGridToVec3(ParticleDataImpl<Vec3> &vp,
                                          const int boundaryWidth)
 {
   const blender_manta_Size size = blood_size(vg);
+  const ParticleDataImpl<Vec3> *const all[4] = {&vp, &cpx, &cpy, &cpz};
+  bool is_shared = false;
+  for (int a = 0; a < 4; a++) {
+    for (int b = a + 1; b < 4; b++) {
+      is_shared |= all[a] == all[b];
+    }
+  }
   std::atomic<int> skipped = 0;
   NumberKernel(
       "knApicMapLinearMACGridToVec3", vp.size(), [&](const size_t begin, const size_t num) {
+        if (is_shared) {
+          for (size_t i = begin; i < begin + num; i++) {
+            if (!p.isActive(i) || (ptype && ((*ptype)[i] & exclude))) {
+              continue;
+            }
+            if (!vg.isInBounds(p.getPos(i), boundaryWidth)) {
+              skipped++;
+              continue;
+            }
+            Vec3 *const change[3] = {&cpx[i], &cpy[i], &cpz[i]};
+            mac_to_particle_shared(vp[i], change, p.getPos(i), vg);
+          }
+          return;
+        }
         skipped += bld_apic_mac_to_particles(&size,
                                              begin,
                                              num,
