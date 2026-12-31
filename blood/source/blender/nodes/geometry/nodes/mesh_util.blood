@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-uses: source/blender/blenkernel/intern/mesh_evaluate.cc@fda264fbdefa030e9e524f980e269b6cdab9f431
+// port-uses: source/blender/blenkernel/BKE_mesh.hh@b3741c8c287bb6b968b4457e8592ca2460a52ecd
 
 /// Meshes for the geometry nodes in this folder.
 namespace blender.nodes.geo.mesh

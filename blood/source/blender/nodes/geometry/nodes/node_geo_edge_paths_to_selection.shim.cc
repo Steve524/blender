@@ -37,14 +37,13 @@ static void edge_paths_to_selection(const Mesh &src_mesh,
 {
   Array<uint8_t> vert_selection(src_mesh.verts_num, uint8_t(0));
 
-  start_selection.foreach_segment(
-      [&](const IndexMaskSegment segment) {
-        bld_node_edge_paths_select_verts(segment.offset(),
-                                         BLOOD_SPAN(segment.base_span()),
-                                         BLOOD_SPAN(next_indices),
-                                         BLOOD_SPAN(vert_selection));
-      },
-      exec_mode::grain_size(2048));
+  /* Not threaded like in C++: paths join, and Blood needs the selection for itself while it writes. */
+  start_selection.foreach_segment([&](const IndexMaskSegment segment) {
+    bld_node_edge_paths_select_verts(segment.offset(),
+                                     BLOOD_SPAN(segment.base_span()),
+                                     BLOOD_SPAN(next_indices),
+                                     BLOOD_SPAN(vert_selection));
+  });
 
   const Span<int2> edges = src_mesh.edges();
   threading::parallel_for(edges.index_range(), 4096, [&](const IndexRange range) {
