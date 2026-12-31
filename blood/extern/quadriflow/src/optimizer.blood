@@ -103,62 +103,6 @@ pub fn orientations_up(q: [[f64; 3]], n: [[f64; 3]], to_upper: [[i32; 2]], n_nex
 // ---------------------------------------------------------------------------
 // Positions.
 
-/// What stays the same of a vertex while the positions move.
-@derive(Copy)
-priv struct Frame {
-    /// The directions of the grid.
-    q: [f64; 3]
-    t: [f64; 3]
-    scale_x: f64
-    scale_y: f64
-    inv_x: f64
-    inv_y: f64
-    /// The corners of a grid cell.
-    corners: [[f64; 3]; 4]
-}
-
-priv fn make_frame(q: [f64; 3], n: [f64; 3], scale_x: f64, scale_y: f64) -> Frame {
-    let u = normalized(q)
-    let t = cross(n, u)
-    let zero_q = mul(mul(u, 0.0), scale_x)
-    let zero_t = mul(mul(t, 0.0), scale_y)
-    let one_q = mul(u, scale_x)
-    let one_t = mul(t, scale_y)
-    Frame {
-        q: u
-        t
-        scale_x
-        scale_y
-        inv_x: 1.0 / scale_x
-        inv_y: 1.0 / scale_y
-        corners: [add(zero_q, zero_t), add(one_q, zero_t), add(zero_q, one_t), add(one_q, one_t)]
-    }
-}
-
-/// The point that is near both `p0` and `p1`, in the planes with the normals `n0` and `n1`.
-@inline
-priv fn middle_point(p0: [f64; 3], n0: [f64; 3], p1: [f64; 3], n1: [f64; 3]) -> [f64; 3] {
-    let n0p0 = dot(n0, p0)
-    let n0p1 = dot(n0, p1)
-    let n1p0 = dot(n1, p0)
-    let n1p1 = dot(n1, p1)
-    let n0n1 = dot(n0, n1)
-    // The last one is a 32 bit number in C++.
-    let denom = 1.0 / (1.0 - n0n1 * n0n1 + 0.0000999999974737875163555145263671875)
-    let lambda0 = 2.0 * (n0p1 - n0p0 - n0n1 * (n1p0 - n1p1)) * denom
-    let lambda1 = 2.0 * (n1p0 - n1p1 - n0n1 * (n0p1 - n0p0)) * denom
-    sub(mul(add(p0, p1), 0.5), mul(add(mul(n0, lambda0), mul(n1, lambda1)), 0.25))
-}
-
-/// The corner of the grid through `o` that is just below `p`.
-@inline
-priv fn grid_floor(o: [f64; 3], f: Frame, p: [f64; 3]) -> [f64; 3] {
-    let d = sub(p, o)
-    let x = (dot(f.q, d) * f.inv_x).floor()
-    let y = (dot(f.t, d) * f.inv_y).floor()
-    add(add(o, mul(mul(f.q, x), f.scale_x)), mul(mul(f.t, y), f.scale_y))
-}
-
 /// Rounds halves away from zero.
 @inline
 priv fn round(v: f64) -> f64 { v.round() }
@@ -183,7 +127,7 @@ pub fn positions(
     let frames: Vec<Frame> = Vec.with_capacity(v.len())
     for i in 0..v.len() {
         let has_size = sizes.len() > 0
-        frames.push(make_frame(q[i], n[i], if has_size { scale * sizes[i][0] } else { scale }, if has_size { scale * sizes[i][1] } else { scale }))
+        frames.push(make_frame(normalized(q[i]), n[i], if has_size { scale * sizes[i][0] } else { scale }, if has_size { scale * sizes[i][1] } else { scale }))
     }
     let middles: Vec<[f64; 3]> = Vec.with_capacity(links.len())
     for i in 0..v.len() {
@@ -209,24 +153,8 @@ pub fn positions(
                 let fj = frames[j]
                 let a = grid_floor(sum, fi, middles[k])
                 let b = grid_floor(o[j], fj, middles[k])
-                // The two corners that are the nearest to each other.
-                let ends: [[f64; 3]; 4] = [add(b, fj.corners[0]), add(b, fj.corners[1]), add(b, fj.corners[2]), add(b, fj.corners[3])]
-                let best = 1.0 / 0.0
-                let best_a: u64 = 3
-                let best_b: u64 = 3
-                for x in 0..4 {
-                    let start = add(a, fi.corners[x])
-                    for y in 0..4 {
-                        let d = sub(start, ends[y])
-                        let cost = dot(d, d)
-                        if cost < best {
-                            best = cost
-                            best_a = x
-                            best_b = y
-                        }
-                    }
-                }
-                sum = add(mul(add(a, fi.corners[best_a]), weight_sum), mul(ends[best_b], link.weight))
+                let m = match_corners(a, fi, b, fj)
+                sum = add(mul(m.a, weight_sum), mul(m.b, link.weight))
                 weight_sum += link.weight
                 if weight_sum > TINY {
                     sum = div(sum, weight_sum)

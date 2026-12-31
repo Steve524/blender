@@ -21,6 +21,7 @@
 #include "parametrizer.hpp"
 
 #include "blender_blood.h"
+#include "qflow_blood.hh"
 
 namespace qflow {
 
@@ -33,46 +34,6 @@ using LinearSolver = Eigen::SparseLU<T>;
 #endif
 
 Optimizer::Optimizer() {}
-
-/** The links of all vertices behind each other, and where those of each vertex start. */
-struct FlatLinks {
-    std::vector<blender_qflow_Link> links;
-    std::vector<uint32_t> offsets;
-
-    FlatLinks(const AdjacentMatrix& adj) {
-        size_t num = 0;
-        for (auto& i : adj) num += i.size();
-        links.reserve(num);
-        offsets.reserve(adj.size() + 1);
-        offsets.push_back(0);
-        for (auto& i : adj) {
-            for (auto& link : i) links.push_back({link.id, link.weight});
-            offsets.push_back(uint32_t(links.size()));
-        }
-    }
-};
-
-static std::vector<int> flatten(const std::vector<std::vector<int>>& phases) {
-    std::vector<int> r;
-    for (auto& p : phases) r.insert(r.end(), p.begin(), p.end());
-    return r;
-}
-
-static const double (*vectors(const MatrixXd& m))[3] {
-    return reinterpret_cast<const double(*)[3]>(m.data());
-}
-
-static double (*vectors(MatrixXd& m))[3] {
-    return reinterpret_cast<double(*)[3]>(m.data());
-}
-
-static const double (*pairs(const MatrixXd& m))[2] {
-    return reinterpret_cast<const double(*)[2]>(m.data());
-}
-
-static const int (*pairs(const MatrixXi& m))[2] {
-    return reinterpret_cast<const int(*)[2]>(m.data());
-}
 
 void Optimizer::optimize_orientations(Hierarchy& mRes) {
     for (int level = mRes.mN.size() - 1; level >= 0; --level) {
@@ -258,28 +219,6 @@ struct FlatConstraints {
         }
     }
 };
-
-static const double (*vectors(const std::vector<Vector3d>& v))[3] {
-    static_assert(sizeof(Vector3d) == sizeof(double[3]));
-    return reinterpret_cast<const double(*)[3]>(v.data());
-}
-
-static const int (*pairs(const std::vector<DEdge>& v))[2] {
-    static_assert(sizeof(DEdge) == sizeof(int[2]));
-    return reinterpret_cast<const int(*)[2]>(v.data());
-}
-
-static const int (*pairs(const std::vector<Vector2i>& v))[2] {
-    return reinterpret_cast<const int(*)[2]>(v.data());
-}
-
-static int (*pairs(std::vector<Vector2i>& v))[2] {
-    return reinterpret_cast<int(*)[2]>(v.data());
-}
-
-static const int (*triples(const std::vector<Vector3i>& v))[3] {
-    return reinterpret_cast<const int(*)[3]>(v.data());
-}
 
 /* `Solver.solve` in `optimizer.blood`. With `is_final`, unknowns without equations keep their value. */
 template <bool is_final>

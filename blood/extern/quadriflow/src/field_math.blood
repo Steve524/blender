@@ -138,3 +138,79 @@ pub fn turn_int(v: [i32; 2], turns: i32) -> [i32; 2] {
     let r: [i32; 2] = if (turns & 1) != 0 { [-v[1], v[0]] } else { v }
     if turns >= 2 { [-r[0], -r[1]] } else { r }
 }
+
+/// The grid of a vertex: its directions, and the size of its cells.
+@derive(Copy)
+pub struct Frame {
+    q: [f64; 3]
+    t: [f64; 3]
+    scale_x: f64
+    scale_y: f64
+    inv_x: f64
+    inv_y: f64
+    /// The corners of a grid cell.
+    corners: [[f64; 3]; 4]
+}
+
+pub fn make_frame(q: [f64; 3], n: [f64; 3], scale_x: f64, scale_y: f64) -> Frame {
+    let t = cross(n, q)
+    let zero_q = mul(mul(q, 0.0), scale_x)
+    let zero_t = mul(mul(t, 0.0), scale_y)
+    let one_q = mul(q, scale_x)
+    let one_t = mul(t, scale_y)
+    Frame {
+        q
+        t
+        scale_x
+        scale_y
+        inv_x: 1.0 / scale_x
+        inv_y: 1.0 / scale_y
+        corners: [add(zero_q, zero_t), add(one_q, zero_t), add(zero_q, one_t), add(one_q, one_t)]
+    }
+}
+
+/// The point that is near both `p0` and `p1`, in the planes with the normals `n0` and `n1`.
+@inline
+pub fn middle_point(p0: [f64; 3], n0: [f64; 3], p1: [f64; 3], n1: [f64; 3]) -> [f64; 3] {
+    let n0p0 = dot(n0, p0)
+    let n0p1 = dot(n0, p1)
+    let n1p0 = dot(n1, p0)
+    let n1p1 = dot(n1, p1)
+    let n0n1 = dot(n0, n1)
+    // The last one is a 32 bit number in C++.
+    let denom = 1.0 / (1.0 - n0n1 * n0n1 + 0.0000999999974737875163555145263671875)
+    let lambda0 = 2.0 * (n0p1 - n0p0 - n0n1 * (n1p0 - n1p1)) * denom
+    let lambda1 = 2.0 * (n1p0 - n1p1 - n0n1 * (n0p1 - n0p0)) * denom
+    sub(mul(add(p0, p1), 0.5), mul(add(mul(n0, lambda0), mul(n1, lambda1)), 0.25))
+}
+
+/// The corner of the grid through `o` that is just below `p`.
+@inline
+pub fn grid_floor(o: [f64; 3], f: Frame, p: [f64; 3]) -> [f64; 3] {
+    let d = sub(p, o)
+    let x = (dot(f.q, d) * f.inv_x).floor()
+    let y = (dot(f.t, d) * f.inv_y).floor()
+    add(add(o, mul(mul(f.q, x), f.scale_x)), mul(mul(f.t, y), f.scale_y))
+}
+
+/// Of the corners of a cell at `a` and one at `b`, the two that are the nearest to each other.
+@inline
+pub fn match_corners(a: [f64; 3], fa: Frame, b: [f64; 3], fb: Frame) -> Match {
+    let ends: [[f64; 3]; 4] = [add(b, fb.corners[0]), add(b, fb.corners[1]), add(b, fb.corners[2]), add(b, fb.corners[3])]
+    let best = INFINITY
+    let best_a: u64 = 3
+    let best_b: u64 = 3
+    for x in 0..4 {
+        let start = add(a, fa.corners[x])
+        for y in 0..4 {
+            let d = sub(start, ends[y])
+            let cost = dot(d, d)
+            if cost < best {
+                best = cost
+                best_a = x
+                best_b = y
+            }
+        }
+    }
+    Match { a: add(a, fa.corners[best_a]), b: ends[best_b] }
+}

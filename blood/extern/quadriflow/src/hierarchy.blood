@@ -1,0 +1,745 @@
+// SPDX-FileCopyrightText: 2018 Jingwei Huang, Yichao Zhou, Matthias Niessner, Jonathan Shewchuk and Leonidas Guibas
+//
+// SPDX-License-Identifier: MIT
+
+// port-of: extern/quadriflow/src/hierarchy.cpp@77de2d1dfa509a5d31b3630812a4be4a42c21c58
+// port-uses: extern/quadriflow/src/hierarchy.hpp@8403038de4f940a92db4231118fa9e5055ff936a
+// port-uses: extern/quadriflow/src/field-math.hpp@3f4fe3fa097abfe5658a7c83324a9867b639b2c2
+// port-uses: extern/quadriflow/src/adjacent-matrix.hpp@e3eb2e12a47aea5f68d5646b8e7f7eaccd5d52d2
+// port-uses: extern/quadriflow/3rd/pcg32/pcg32/pcg32.h@aa06f28a8459c0ee3cc050d646e347dcc47045d6
+
+/// Coarser and coarser versions of a mesh: one of the surface, and one of the edges with their lengths
+/// in cells of the grid.
+namespace blender.qflow
+
+pub extern service Levels {
+    /// Gets a coarser level of the surface. The links of vertex `i` start at `offsets[i]`.
+    @indirect
+    fn surface(
+        fp: u64,
+        userdata: u64,
+        v: [[f64; 3]],
+        n: [[f64; 3]],
+        area: [f64],
+        to_upper: [[i32; 2]],
+        links: [Link],
+        offsets: [u32]
+    )
+    /// Gets a coarser level of the edges, and how to get there: the edge that each edge gets, how it
+    /// turns, and the face that each face gets.
+    @indirect
+    fn edges(
+        fp: u64,
+        userdata: u64,
+        turns: [[i32; 3]],
+        face_edges: [[i32; 3]],
+        edge_faces: [[i32; 2]],
+        lengths: [[i32; 2]],
+        can_change: [i32],
+        singular: [i32],
+        to_upper: [i32],
+        upper_turns: [i32],
+        upper_faces: [i32]
+    )
+}
+
+// ---------------------------------------------------------------------------
+// The surface.
+
+/// Gives each vertex a color that none of its links has. Returns the number of colors.
+///
+/// C++ wants to go through them in a random order, but its shuffle does nothing.
+@export("bld_qflow_colors")
+pub fn find_colors(links: [Link], offsets: [u32], mut color: [i32]) -> u64 {
+    let num = color.len()
+    for i in 0..num {
+        color[i] = -1
+    }
+    // The last vertex that could not have each color.
+    let taken: Vec<u64> = []
+    for i in 0..num {
+        for link in links[offsets[i].to_u64()..offsets[i + 1].to_u64()] {
+            let c = color[link.id.to_u64()]
+            if c >= 0 {
+                taken[c.to_u64()] = i + 1
+            }
+        }
+        let c: u64 = 0
+        while c < taken.len() && taken[c] == i + 1 {
+            c += 1
+        }
+        if c == taken.len() {
+            taken.push(0)
+        }
+        color[i] = c.to_i32()
+    }
+    taken.len()
+}
+
+/// Two vertices that could become one. The ones that are the most alike have the lowest key.
+@derive(Copy)
+priv struct Candidate {
+    key: u64
+    a: i32
+    b: i32
+}
+
+/// Turns a number around, so that the bits of high ones are low. All zeros are the same.
+@inline
+priv fn descending_key(v: f64) -> u64 {
+    let bits = (v + 0.0).to_bits()
+    if (bits >> 63) != 0 { bits } else { ~bits & 0x7fffffffffffffff }
+}
+
+const DIGIT: u64 = 2048
+
+/// Sorts by the key, from the lowest digit on. Ones with the same key stay in order.
+priv fn sort_candidates(move input: Vec<Candidate>) -> Vec<Candidate> {
+    let from = move input
+    let to: Vec<Candidate> = Vec.with_capacity(from.len())
+    for c in from.view_of() {
+        to.push(c)
+    }
+    let counts: Vec<u32> = Vec.with_capacity(DIGIT * 6)
+    for _ in 0..DIGIT * 6 {
+        counts.push(0)
+    }
+    for c in from.view_of() {
+        for d in 0..6 {
+            counts[d * DIGIT + ((c.key >> (d * 11)) & (DIGIT - 1))] += 1
+        }
+    }
+    for d in 0..6 {
+        let count = counts[d * DIGIT..(d + 1) * DIGIT]
+        let shift = d * 11
+        // Often the lowest or highest digits are all the same.
+        if from.len() == 0 || count[(from[0].key >> shift) & (DIGIT - 1)].to_u64() == from.len() {
+            continue
+        }
+        let starts: [u32; 2048] = [0; 2048]
+        let sum: u32 = 0
+        for k in 0..DIGIT {
+            starts[k] = sum
+            sum += count[k]
+        }
+        for c in from.view_of() {
+            let k = (c.key >> shift) & (DIGIT - 1)
+            to[starts[k].to_u64()] = c
+            starts[k] += 1
+        }
+        let t = move from
+        from = move to
+        to = move t
+    }
+    from
+}
+
+/// Makes a coarser level, by joining vertices with one that they are linked to. `to_lower` gets where
+/// each of them went. The rest goes to `output`, a function like `Levels.surface`.
+@export("bld_qflow_coarser")
+pub fn coarser(v: [[f64; 3]], n: [[f64; 3]], area: [f64], links: [Link], offsets: [u32], mut to_lower: [i32], output: u64, userdata: u64) {
+    let num = v.len()
+    let candidates: Vec<Candidate> = Vec.with_capacity(links.len())
+    for i in 0..num {
+        for link in links[offsets[i].to_u64()..offsets[i + 1].to_u64()] {
+            let j = link.id.to_u64()
+            let ratio = if area[i] > area[j] {
+                if area[j] == 0.0 { 1.0 } else { area[i] / area[j] }
+            } else if area[i] == 0.0 {
+                1.0
+            } else {
+                area[j] / area[i]
+            }
+            candidates.push(Candidate { key: descending_key(dot(n[i], n[j]) * ratio), a: i.to_i32(), b: link.id })
+        }
+    }
+
+    for i in 0..num {
+        to_lower[i] = -1
+    }
+    let new_v: Vec<[f64; 3]> = Vec.with_capacity(num)
+    let new_n: Vec<[f64; 3]> = Vec.with_capacity(num)
+    let new_area: Vec<f64> = Vec.with_capacity(num)
+    let to_upper: Vec<[i32; 2]> = Vec.with_capacity(num)
+    for c in sort_candidates(move candidates) {
+        let a = c.a.to_u64()
+        let b = c.b.to_u64()
+        if to_lower[a] != -1 || to_lower[b] != -1 {
+            continue
+        }
+        let sum = area[a] + area[b]
+        new_v.push(if sum > TINY { div(add(mul(v[a], area[a]), mul(v[b], area[b])), sum) } else { mul(add(v[a], v[b]), 0.5) })
+        let normal = add(mul(n[a], area[a]), mul(n[b], area[b]))
+        let l = norm(normal)
+        new_n.push(if l > TINY { div(normal, l) } else { [1.0, 0.0, 0.0] })
+        new_area.push(sum)
+        to_lower[a] = to_upper.len().to_i32()
+        to_lower[b] = to_upper.len().to_i32()
+        to_upper.push([c.a, c.b])
+    }
+    for i in 0..num {
+        if to_lower[i] == -1 {
+            new_v.push(v[i])
+            new_n.push(n[i])
+            new_area.push(area[i])
+            to_lower[i] = to_upper.len().to_i32()
+            to_upper.push([i.to_i32(), -1])
+        }
+    }
+
+    // Links to the same vertex get together, sorted.
+    let new_links: Vec<Link> = Vec.with_capacity(links.len())
+    let new_offsets: Vec<u32> = Vec.with_capacity(to_upper.len() + 1)
+    new_offsets.push(0)
+    for i in 0..to_upper.len() {
+        let start = new_links.len()
+        for upper in to_upper[i] {
+            if upper == -1 {
+                continue
+            }
+            let k = upper.to_u64()
+            for link in links[offsets[k].to_u64()..offsets[k + 1].to_u64()] {
+                let id = to_lower[link.id.to_u64()]
+                if id == i.to_i32() {
+                    continue
+                }
+                let p = start
+                while p < new_links.len() && new_links[p].id < id {
+                    p += 1
+                }
+                if p < new_links.len() && new_links[p].id == id {
+                    new_links[p].weight += link.weight
+                    continue
+                }
+                new_links.push(Link { id, weight: link.weight })
+                let last = new_links.len() - 1
+                while last > p {
+                    let t = new_links[last]
+                    new_links[last] = new_links[last - 1]
+                    new_links[last - 1] = t
+                    last -= 1
+                }
+            }
+        }
+        new_offsets.push(new_links.len().to_u32())
+    }
+    provide { std.Unsafe } {
+        provide { Levels } {
+            Levels.surface(output, userdata, new_v.view_of(), new_n.view_of(), new_area.view_of(), to_upper.view_of(), new_links.view_of(), new_offsets.view_of())
+        }
+    }
+}
+
+/// Starts the directions `q` and positions `o` at random. `random` has three numbers from 0 to 1 for
+/// each vertex.
+@export("bld_qflow_random_fields")
+pub fn random_fields(v: [[f64; 3]], n: [[f64; 3]], random: [[f64; 3]], scale: f64, mut q: [[f64; 3]], mut o: [[f64; 3]]) {
+    provide { std.Unsafe } {
+        provide { blender.libm.F64 } {
+            for i in 0..v.len() {
+                let a = n[i]
+                // Two directions in the plane of the vertex.
+                let t: [f64; 3] = [0.0; 3]
+                if a[0].abs() > a[1].abs() {
+                    let inv = 1.0 / (a[0] * a[0] + a[2] * a[2]).sqrt()
+                    t = [a[2] * inv, 0.0, -a[0] * inv]
+                } else {
+                    let inv = 1.0 / (a[1] * a[1] + a[2] * a[2]).sqrt()
+                    t = [0.0, a[2] * inv, -a[1] * inv]
+                }
+                let s = cross(t, a)
+                let angle = random[i][0] * 2.0 * 3.14159265358979323846
+                let x = random[i][1] * 2.0 - 1.0
+                let y = random[i][2] * 2.0 - 1.0
+                q[i] = add(mul(s, blender.libm.F64.cos(angle)), mul(t, blender.libm.F64.sin(angle)))
+                o[i] = add(v[i], mul(add(mul(s, x), mul(t, y)), scale))
+            }
+        }
+    }
+}
+
+/// Copies the directions and points of a boundary to the next coarser level, which has the vertices
+/// `v_next` and normals `n_next`. The weights are above zero for vertices that have one.
+@export("bld_qflow_constraints_up")
+pub fn constraints_up(
+    v: [[f64; 3]],
+    n: [[f64; 3]],
+    v_next: [[f64; 3]],
+    n_next: [[f64; 3]],
+    to_upper: [[i32; 2]],
+    scale: f64,
+    direction: [[f64; 3]],
+    direction_weight: [f64],
+    point: [[f64; 3]],
+    point_weight: [f64],
+    mut r_direction: [[f64; 3]],
+    mut r_direction_weight: [f64],
+    mut r_point: [[f64; 3]],
+    mut r_point_weight: [f64]
+) {
+    for i in 0..v_next.len() {
+        let a = to_upper[i][0].to_u64()
+        let has_b = to_upper[i][1] != -1
+        let b = if has_b { to_upper[i][1].to_u64() } else { a }
+
+        let d: [f64; 3] = [0.0; 3]
+        let d_weight: f32 = 0.0
+        let has_a = direction_weight[a] != 0.0
+        let has_other = has_b && direction_weight[b] != 0.0
+        if has_a && has_other {
+            // C++ uses the directions as the normals here.
+            let m = match_directions(direction[a], cross(direction[a], direction[a]), direction[b], cross(direction[b], direction[b]))
+            d = add(mul(m.a, direction_weight[a]), mul(m.b, direction_weight[b]))
+            d_weight = (direction_weight[a] + direction_weight[b]).to_f32()
+        } else if has_a || has_other {
+            let k = if has_a { a } else { b }
+            d = direction[k]
+            d_weight = direction_weight[k].to_f32()
+        }
+        if !is_zero(d) {
+            d = flatten(d, n_next[i])
+            if dot(d, d) > TINY {
+                d = normalized(d)
+            }
+        }
+
+        let p: [f64; 3] = [0.0; 3]
+        let p_weight: f32 = 0.0
+        has_a = point_weight[a] != 0.0
+        has_other = has_b && point_weight[b] != 0.0
+        if has_a && has_other {
+            let fa = make_frame(direction[a], n[a], scale, scale)
+            let fb = make_frame(direction[b], n[b], scale, scale)
+            let middle = middle_point(v[a], n[a], v[b], n[b])
+            let m = match_corners(grid_floor(point[a], fa, middle), fa, grid_floor(point[b], fb, middle), fb)
+            p_weight = (point_weight[a] + point_weight[b]).to_f32()
+            p = div(add(mul(m.a, point_weight[a]), mul(m.b, point_weight[b])), p_weight.to_f64())
+        } else if has_a || has_other {
+            let k = if has_a { a } else { b }
+            p = point[k]
+            p_weight = point_weight[k].to_f32()
+        }
+        if !is_zero(p) {
+            // It has the direction here in C++, not the point.
+            p = sub(p, mul(n_next[i], dot(n_next[i], sub(d, v_next[i]))))
+        }
+        r_direction[i] = d
+        r_direction_weight[i] = if d_weight > 0.0 { 1.0 } else { d_weight.to_f64() }
+        r_point[i] = p
+        r_point_weight[i] = if p_weight > 0.0 { 1.0 } else { p_weight.to_f64() }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The edges. Each has a length along both axes of the grid. `turns` says how to get from the space of
+// each edge of a face to that of the face.
+
+@inline
+priv fn has_length(l: [i32; 2]) -> bool { l[0] != 0 || l[1] != 0 }
+
+/// Finds the faces at both sides of each edge, or -1.
+@export("bld_qflow_edge_faces")
+pub fn find_edge_faces(face_edges: [[i32; 3]], mut edge_faces: [[i32; 2]]) {
+    for i in 0..edge_faces.len() {
+        edge_faces[i] = [-1, -1]
+    }
+    for i in 0..face_edges.len() {
+        for e in face_edges[i] {
+            let k: u64 = if edge_faces[e.to_u64()][0] == -1 { 0 } else { 1 }
+            edge_faces[e.to_u64()][k] = i.to_i32()
+        }
+    }
+}
+
+/// Whether the edges of a face don't get back to where they start.
+@export("bld_qflow_find_singular")
+pub fn find_singular(turns: [[i32; 3]], face_edges: [[i32; 3]], lengths: [[i32; 2]], mut singular: [i32]) -> u64 {
+    let count: u64 = 0
+    for i in 0..face_edges.len() {
+        let sum: [i32; 2] = [0, 0]
+        for j in 0..3 {
+            let l = turn_int(lengths[face_edges[i][j].to_u64()], turns[i][j])
+            sum = [sum[0] + l[0], sum[1] + l[1]]
+        }
+        if has_length(sum) {
+            singular[count] = i.to_i32()
+            count += 1
+        }
+    }
+    count
+}
+
+// What happens to an edge: it is still to do, it goes away as it has no length, or its faces both do.
+const TODO: i32 = -1
+const COLLAPSED: i32 = -2
+const INSIDE_COLLAPSED: i32 = -3
+
+/// An edge on the way through collapsed faces, and how it turns from the one before.
+@derive(Copy)
+priv struct Step {
+    edge: i32
+    turn: i32
+}
+
+/// Makes a coarser level of the edges, by collapsing ones without a length, together with their faces.
+/// The rest of such a face becomes one edge. `output` is a function like `Levels.edges`. Returns false
+/// when the lengths don't fit together.
+@export("bld_qflow_coarser_edges")
+pub fn coarser_edges(turns: [[i32; 3]], face_edges: [[i32; 3]], edge_faces: [[i32; 2]], lengths: [[i32; 2]], can_change: [i32], singular: [i32], output: u64, userdata: u64) -> bool {
+    let edges_num = edge_faces.len()
+    // 0 for faces that can collapse, 1 for ones that have to stay, and 2 for ones that collapse.
+    let state: Vec<i32> = Vec.with_capacity(face_edges.len())
+    for _ in 0..face_edges.len() {
+        state.push(0)
+    }
+    for f in singular {
+        state[f.to_u64()] = 1
+    }
+    let to_upper: Vec<i32> = Vec.with_capacity(edges_num)
+    let upper_turns: Vec<i32> = Vec.with_capacity(edges_num)
+    for _ in 0..edges_num {
+        to_upper.push(TODO)
+        upper_turns.push(0)
+    }
+    for i in 0..edges_num {
+        if has_length(lengths[i]) {
+            continue
+        }
+        let faces = edge_faces[i]
+        if (faces[0] >= 0 && state[faces[0].to_u64()] != 0) || (faces[1] >= 0 && state[faces[1].to_u64()] != 0) {
+            continue
+        }
+        for f in faces {
+            if f < 0 {
+                continue
+            }
+            for e in face_edges[f.to_u64()] {
+                for other in edge_faces[e.to_u64()] {
+                    if other >= 0 && state[other.to_u64()] == 0 {
+                        state[other.to_u64()] = 1
+                    }
+                }
+            }
+        }
+        for f in faces {
+            if f >= 0 {
+                state[f.to_u64()] = 2
+            }
+        }
+        to_upper[i] = COLLAPSED
+    }
+
+    let new_faces: Vec<[i32; 2]> = Vec.with_capacity(edges_num)
+    for i in 0..edges_num {
+        let faces = edge_faces[i]
+        let is_open0 = faces[0] < 0 || state[faces[0].to_u64()] < 2
+        let is_open1 = faces[1] < 0 || state[faces[1].to_u64()] < 2
+        if to_upper[i] == TODO && (faces[0] < 0 || !is_open0) && (faces[1] < 0 || !is_open1) {
+            to_upper[i] = INSIDE_COLLAPSED
+        }
+    }
+    let path: Vec<Step> = []
+    for i in 0..edges_num {
+        if to_upper[i] != TODO {
+            continue
+        }
+        let faces = edge_faces[i]
+        if (faces[0] < 0 || state[faces[0].to_u64()] < 2) && (faces[1] < 0 || state[faces[1].to_u64()] < 2) {
+            to_upper[i] = new_faces.len().to_i32()
+            new_faces.push(faces)
+            continue
+        }
+        // Go through the collapsed faces to the other side.
+        let first = if faces[1] < 0 || (faces[0] >= 0 && state[faces[0].to_u64()] < 2) { faces[0] } else { faces[1] }
+        let e = i.to_i32()
+        let f = first
+        path.clear()
+        path.push(Step { edge: e, turn: 0 })
+        while true {
+            let sides = edge_faces[e.to_u64()]
+            if sides[0] == f {
+                f = sides[1]
+            } else if sides[1] == f {
+                f = sides[0]
+            }
+            let id = new_faces.len().to_i32()
+            if f < 0 || state[f.to_u64()] < 2 {
+                let turn: i32 = 0
+                for k in 0..path.len() {
+                    turn = if k == 0 { path[k].turn } else { (path[k].turn + turn) % 4 }
+                    to_upper[path[k].edge.to_u64()] = id
+                    upper_turns[path[k].edge.to_u64()] = turn
+                }
+                new_faces.push([first, f])
+                break
+            }
+            let corners = face_edges[f.to_u64()]
+            let from: u64 = if corners[0] == e { 0 } else if corners[1] == e { 1 } else { 2 }
+            let found = false
+            for k in 0..3 {
+                if corners[k] != e && to_upper[corners[k].to_u64()] != COLLAPSED {
+                    e = corners[k]
+                    path.push(Step { edge: e, turn: (turns[f.to_u64()][k] - turns[f.to_u64()][from] + 6) % 4 })
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                if has_length(lengths[e.to_u64()]) {
+                    return false
+                }
+                for s in path.view_of() {
+                    to_upper[s.edge.to_u64()] = id
+                    upper_turns[s.edge.to_u64()] = 0
+                }
+                new_faces.push([first, first])
+                break
+            }
+        }
+    }
+
+    let new_lengths: Vec<[i32; 2]> = Vec.with_capacity(new_faces.len())
+    let new_can_change: Vec<i32> = Vec.with_capacity(new_faces.len() * 2)
+    for _ in 0..new_faces.len() {
+        new_lengths.push([0, 0])
+        new_can_change.push(1)
+        new_can_change.push(1)
+    }
+    for i in 0..edges_num {
+        if to_upper[i] < 0 {
+            continue
+        }
+        let k = to_upper[i].to_u64()
+        if upper_turns[i] == 0 {
+            new_lengths[k] = lengths[i]
+        }
+        let axis = (upper_turns[i] % 2).to_u64()
+        for a in 0..2 {
+            let c = can_change[i * 2 + (axis ^ a)]
+            if c == 0 || c == 2 {
+                new_can_change[k * 2 + a] = c
+            }
+        }
+    }
+
+    let upper_faces: Vec<i32> = Vec.with_capacity(face_edges.len())
+    let new_face_edges: Vec<[i32; 3]> = Vec.with_capacity(face_edges.len())
+    let new_turns: Vec<[i32; 3]> = Vec.with_capacity(face_edges.len())
+    for i in 0..face_edges.len() {
+        let e = face_edges[i]
+        let ids: [i32; 3] = [to_upper[e[0].to_u64()], to_upper[e[1].to_u64()], to_upper[e[2].to_u64()]]
+        if ids[0] < 0 || ids[1] < 0 || ids[2] < 0 {
+            upper_faces.push(-1)
+            continue
+        }
+        let t: [i32; 3] = [0, 0, 0]
+        for j in 0..3 {
+            t[j] = (turns[i][j] + 4 - upper_turns[e[j].to_u64()]) % 4
+        }
+        upper_faces.push(new_face_edges.len().to_i32())
+        new_face_edges.push(ids)
+        new_turns.push(t)
+    }
+    for i in 0..new_faces.len() {
+        for j in 0..2 {
+            if new_faces[i][j] >= 0 {
+                new_faces[i][j] = upper_faces[new_faces[i][j].to_u64()]
+            }
+        }
+    }
+    let new_singular: Vec<i32> = []
+    for f in singular {
+        if upper_faces[f.to_u64()] >= 0 {
+            new_singular.push(upper_faces[f.to_u64()])
+        }
+    }
+    provide { std.Unsafe } {
+        provide { Levels } {
+            Levels.edges(output, userdata, new_turns.view_of(), new_face_edges.view_of(), new_faces.view_of(), new_lengths.view_of(), new_can_change.view_of(), new_singular.view_of(), to_upper.view_of(), upper_turns.view_of(), upper_faces.view_of())
+        }
+    }
+    true
+}
+
+/// Copies the turns of faces to the next finer level.
+@export("bld_qflow_turns_down")
+pub fn turns_down(turns: [[i32; 3]], upper_faces: [i32], upper_turns: [i32], face_edges: [[i32; 3]], mut r: [[i32; 3]]) {
+    for i in 0..upper_faces.len() {
+        if upper_faces[i] == -1 {
+            continue
+        }
+        for j in 0..3 {
+            r[i][j] = (turns[upper_faces[i].to_u64()][j] + upper_turns[face_edges[i][j].to_u64()]) % 4
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fixing faces that are flipped.
+
+/// The edges, and for each edge of a face the one at the other side.
+priv struct EdgeMesh {
+    opposite: Vec<i32>
+    lengths: Vec<[i32; 2]>
+    // What `shrink` found. Here to not make the lists again each time.
+    around: Vec<i32>
+    changes: Vec<[i32; 2]>
+    edges: Vec<u64>
+    new_lengths: Vec<[i32; 2]>
+}
+
+@inline
+priv fn edge_of(face_edges: [[i32; 3]], corner: i32) -> u64 { face_edges[(corner / 3).to_u64()][(corner % 3).to_u64()].to_u64() }
+
+/// Below zero for a face that is flipped.
+@inline
+priv fn face_area(m: EdgeMesh, turns: [[i32; 3]], face_edges: [[i32; 3]], f: u64) -> i32 {
+    let a = turn_int(m.lengths[face_edges[f][0].to_u64()], turns[f][0])
+    let b = turn_int(m.lengths[face_edges[f][1].to_u64()], turns[f][1])
+    a[0] * b[1] - a[1] * b[0]
+}
+
+priv fn count_flipped(m: EdgeMesh, turns: [[i32; 3]], face_edges: [[i32; 3]]) -> u64 {
+    let count: u64 = 0
+    for c in m.around.view_of() {
+        if face_area(m, turns, face_edges, (c / 3).to_u64()) < 0 {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Moves the start of an edge to its end, when that makes less faces flipped and no edge longer than
+/// `max_length`. Returns whether it did.
+priv fn shrink(mut m: EdgeMesh, turns: [[i32; 3]], face_edges: [[i32; 3]], can_change: [i32], start: i32, max_length: i32) -> bool {
+    if start == -1 {
+        return false
+    }
+    // Go around the vertex. At a boundary, that starts there.
+    let c = start
+    while true {
+        c = c / 3 * 3 + (c + 2) % 3
+        if m.opposite[c.to_u64()] == -1 {
+            break
+        }
+        c = m.opposite[c.to_u64()]
+        if c == start {
+            break
+        }
+    }
+    let first = c
+    let change = m.lengths[edge_of(face_edges, c)]
+    m.around.clear()
+    m.changes.clear()
+    while true {
+        m.changes.push(change)
+        m.around.push(c)
+        c = m.opposite[c.to_u64()]
+        if c == -1 {
+            return false
+        }
+        let turned = turn_int(change, turns[(c / 3).to_u64()][(c % 3).to_u64()])
+        c = c / 3 * 3 + (c + 1) % 3
+        change = turn_int([-turned[0], -turned[1]], (4 - turns[(c / 3).to_u64()][(c % 3).to_u64()]) % 4)
+        if c == first {
+            break
+        }
+    }
+    if change[0] != m.changes[0][0] || change[1] != m.changes[0][1] {
+        return false
+    }
+
+    m.edges.clear()
+    m.new_lengths.clear()
+    for i in 0..m.around.len() {
+        let e = edge_of(face_edges, m.around[i])
+        let d = m.changes[i]
+        if (d[0] != 0 && can_change[e * 2] == 0) || (d[1] != 0 && can_change[e * 2 + 1] == 0) {
+            return false
+        }
+        let k: u64 = 0
+        while k < m.edges.len() && m.edges[k] != e {
+            k += 1
+        }
+        if k == m.edges.len() {
+            m.edges.push(e)
+            m.new_lengths.push(m.lengths[e])
+        }
+        let l: [i32; 2] = [m.new_lengths[k][0] - d[0], m.new_lengths[k][1] - d[1]]
+        m.new_lengths[k] = l
+        if l[0].abs() > max_length || l[1].abs() > max_length || (l[0].abs() > 1 && l[1] != 0) || (l[1].abs() > 1 && l[0] != 0) {
+            return false
+        }
+    }
+    let before = count_flipped(m, turns, face_edges)
+    swap_lengths(mut m)
+    if count_flipped(m, turns, face_edges) < before {
+        return true
+    }
+    swap_lengths(mut m)
+    false
+}
+
+priv fn swap_lengths(mut m: EdgeMesh) {
+    for k in 0..m.edges.len() {
+        let l = m.lengths[m.edges[k]]
+        m.lengths[m.edges[k]] = m.new_lengths[k]
+        m.new_lengths[k] = l
+    }
+}
+
+/// Shrinks edges of faces that are flipped. Returns whether something changed.
+@export("bld_qflow_fix_flips")
+pub fn fix_flips(turns: [[i32; 3]], face_edges: [[i32; 3]], edge_faces: [[i32; 2]], can_change: [i32], mut lengths: [[i32; 2]]) -> bool {
+    let m = EdgeMesh { opposite: Vec.with_capacity(face_edges.len() * 3), lengths: Vec.with_capacity(lengths.len()), around: [], changes: [], edges: [], new_lengths: [] }
+    for _ in 0..face_edges.len() * 3 {
+        m.opposite.push(-1)
+    }
+    for i in 0..lengths.len() {
+        m.lengths.push(lengths[i])
+    }
+    for i in 0..edge_faces.len() {
+        let a: i32 = -1
+        let b: i32 = -1
+        // The first place in one face, and the last one in the other.
+        if edge_faces[i][0] != -1 {
+            let e = face_edges[edge_faces[i][0].to_u64()]
+            a = edge_faces[i][0] * 3 + (if e[0] == i.to_i32() { 0 } else if e[1] == i.to_i32() { 1 } else { 2 })
+        }
+        if edge_faces[i][1] != -1 {
+            let e = face_edges[edge_faces[i][1].to_u64()]
+            b = edge_faces[i][1] * 3 + (if e[2] == i.to_i32() { 2 } else if e[1] == i.to_i32() { 1 } else { 0 })
+        }
+        if a != -1 {
+            m.opposite[a.to_u64()] = b
+        }
+        if b != -1 {
+            m.opposite[b.to_u64()] = a
+        }
+    }
+
+    // Only the ones that are flipped now, not what gets flipped on the way.
+    let flipped: Vec<u64> = []
+    for f in 0..face_edges.len() {
+        if face_area(m, turns, face_edges, f) < 0 {
+            flipped.push(f)
+        }
+    }
+    let has_changed = false
+    for f in flipped {
+        if face_area(m, turns, face_edges, f) >= 0 {
+            continue
+        }
+        for i in 0..3 {
+            let c = (f * 3 + i).to_i32()
+            if shrink(mut m, turns, face_edges, can_change, c, 1) || shrink(mut m, turns, face_edges, can_change, m.opposite[c.to_u64()], 1) {
+                has_changed = true
+                break
+            }
+        }
+    }
+    for i in 0..lengths.len() {
+        lengths[i] = m.lengths[i]
+    }
+    has_changed
+}
