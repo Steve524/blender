@@ -111,6 +111,9 @@ pub fn multiply_viscosity(
     let s = r.size
     let row = s.x.to_u64()
     let slab = s.stride_z.to_u64()
+    if r.max_x <= r.border {
+        return
+    }
     let width = (r.max_x - r.border).to_u64()
     for k in r.first_z()..r.end_z() {
         for j in r.first_y()..r.end_y() {
