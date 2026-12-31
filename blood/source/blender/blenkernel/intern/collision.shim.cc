@@ -681,6 +681,9 @@ int cloth_bvh_collision(
   const bool use_objects = clmd->coll_parms->flags & CLOTH_COLLSETTINGS_FLAG_ENABLED;
   const bool use_self = clmd->coll_parms->flags & CLOTH_COLLSETTINGS_FLAG_SELF;
 
+  /* The callbacks only read the cloth. */
+  constexpr int overlap_flags = BVH_OVERLAP_USE_THREADING | BVH_OVERLAP_RETURN_PAIRS |
+                                BVH_OVERLAP_ANY_THREAD;
   Vector<ClothCollider> colliders;
   if (use_objects) {
     update_cloth_tree(clmd, cloth->bvhtree);
@@ -701,11 +704,13 @@ int cloth_bvh_collision(
       if (collider.collmd->bvhtree) {
         /* Move object to position (step) in time. */
         collision_move_object(collider.collmd, step + dt, step, false);
-        collider.overlap = BLI_bvhtree_overlap(cloth->bvhtree,
-                                               collider.collmd->bvhtree,
-                                               &collider.overlap_num,
-                                               is_hair ? nullptr : cloth_bvh_obj_overlap_cb,
-                                               clmd);
+        collider.overlap = BLI_bvhtree_overlap_ex(cloth->bvhtree,
+                                                  collider.collmd->bvhtree,
+                                                  &collider.overlap_num,
+                                                  is_hair ? nullptr : cloth_bvh_obj_overlap_cb,
+                                                  clmd,
+                                                  0,
+                                                  overlap_flags);
       }
       colliders.append(std::move(collider));
     }
@@ -718,8 +723,13 @@ int cloth_bvh_collision(
     if (cloth->bvhselftree != cloth->bvhtree || !use_objects) {
       update_cloth_tree(clmd, cloth->bvhselftree);
     }
-    overlap_self = BLI_bvhtree_overlap_self(
-        cloth->bvhselftree, &overlap_self_num, cloth_bvh_self_overlap_cb, clmd);
+    overlap_self = BLI_bvhtree_overlap_ex(cloth->bvhselftree,
+                                          cloth->bvhselftree,
+                                          &overlap_self_num,
+                                          cloth_bvh_self_overlap_cb,
+                                          clmd,
+                                          0,
+                                          overlap_flags | BVH_OVERLAP_SELF);
   }
 
   int ret = 0;

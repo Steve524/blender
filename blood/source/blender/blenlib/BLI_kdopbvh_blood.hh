@@ -33,4 +33,11 @@ void BLI_bvhtree_update_leafs(BVHTree *tree,
 /** Two positions of a triangle. */
 constexpr int BVH_MAX_LEAF_POINTS = 6;
 
+/**
+ * Flag for #BLI_bvhtree_overlap_ex: several threads can call the callback at the same time, also with
+ * the same thread number. The order of its calls doesn't matter either. This is faster if the
+ * callback rejects many pairs.
+ */
+constexpr int BVH_OVERLAP_ANY_THREAD = 1 << 16;
+
 }  // namespace blender
