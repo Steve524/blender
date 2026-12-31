@@ -47,6 +47,7 @@ static BVHTreeOverlap *upstream_overlap_ex(const BVHTree *tree1,
 #undef BLI_bvhtree_overlap
 #undef BLI_bvhtree_overlap_self
 
+#include <atomic>
 #include <cstddef>
 #include <cstring>
 
@@ -62,11 +63,14 @@ namespace blender {
 using BloodNode = blender_kdopbvh_BvhNode;
 static_assert(sizeof(BVHNode) == sizeof(BloodNode));
 static_assert(offsetof(BVHNode, bv) == offsetof(BloodNode, bv));
+static_assert(offsetof(BVHNode, index) == offsetof(BloodNode, index));
 static_assert(offsetof(BVHNode, node_num) == offsetof(BloodNode, node_num));
 static_assert(offsetof(BVHNode, main_axis) == offsetof(BloodNode, main_axis));
 
 /* `BvhOverlap` in Blood. */
 static_assert(sizeof(BVHTreeOverlap) == sizeof(int[2]));
+static_assert(offsetof(BVHTreeOverlap, indexA) == 0);
+static_assert(offsetof(BVHTreeOverlap, indexB) == sizeof(int));
 
 static constexpr int BOUNDS_NUM = 26;
 
@@ -87,8 +91,9 @@ bool BLI_bvhtree_update_node(
     node.main_axis = 0;
     return upstream_update_node(tree, index, co, co_moving, numpoints);
   }
-  /* Only keep the points, in the place of the bounds. #BLI_bvhtree_update_tree has to be called
-   * before the tree is used again, and does the calculation for all leafs at once. */
+  /* Only keep the points, in the place of the bounds. #BLI_bvhtree_update_tree calculates all
+   * bounds at once. Until then a query would read these points as if they were bounds, but the
+   * header already forbids that: it says to call #BLI_bvhtree_update_tree after updating nodes. */
   const size_t floats_num = size_t(numpoints) * 3;
   memcpy(node.bv, co, sizeof(float) * floats_num);
   if (co_moving) {
@@ -127,6 +132,9 @@ void BLI_bvhtree_update_tree(BVHTree *tree)
 /* -------------------------------------------------------------------- */
 /** \name Overlap
  * \{ */
+
+/** The most pairs that one call stores before asking the callback, 32 MB. */
+static constexpr int64_t MAX_CANDIDATES = 4 * 1024 * 1024;
 
 /** Two nodes to overlap, or the pairs within `node1` if `node2` is null. */
 struct OverlapItem {
@@ -171,16 +179,62 @@ static Vector<OverlapItem> split_items(const Span<OverlapItem> items,
   return result;
 }
 
-static void append_overlaps(void *userdata, const BVHTreeOverlap *pairs, size_t num)
+/** Pairs that wait for the callback. */
+struct Candidates {
+  Vector<BVHTreeOverlap> pairs;
+  /** There were too many to store, so #pairs is empty. */
+  bool is_full = false;
+};
+
+struct CandidatesOutput {
+  Candidates &candidates;
+  /** Number of pairs that all items store together. */
+  std::atomic<int64_t> &stored_num;
+};
+
+static bool store_candidates(void *userdata, const BVHTreeOverlap *pairs, size_t num)
 {
-  static_cast<Vector<BVHTreeOverlap> *>(userdata)->extend(pairs, int64_t(num));
+  CandidatesOutput &output = *static_cast<CandidatesOutput *>(userdata);
+  Vector<BVHTreeOverlap> &stored = output.candidates.pairs;
+  if (output.stored_num.fetch_add(int64_t(num)) + int64_t(num) > MAX_CANDIDATES) {
+    output.stored_num.fetch_sub(stored.size() + int64_t(num));
+    stored.clear_and_shrink();
+    output.candidates.is_full = true;
+    return false;
+  }
+  stored.extend(pairs, int64_t(num));
+  return true;
 }
 
-/** All leafs that overlap, without asking the callback. */
+struct AcceptedOutput {
+  BVHTree_OverlapCallback callback;
+  void *userdata;
+  int thread;
+  BLI_Stack *accepted;
+};
+
+/** Stores the pairs that the callback accepts. */
+static bool store_accepted(void *userdata, const BVHTreeOverlap *pairs, size_t num)
+{
+  const AcceptedOutput &output = *static_cast<const AcceptedOutput *>(userdata);
+  for (const BVHTreeOverlap &pair : Span(pairs, int64_t(num))) {
+    if (!output.callback ||
+        output.callback(output.userdata, pair.indexA, pair.indexB, output.thread))
+    {
+      BLI_stack_push(output.accepted, &pair);
+    }
+  }
+  return true;
+}
+
+using OverlapOutputFn = bool (*)(void *userdata, const BVHTreeOverlap *pairs, size_t num);
+
+/** Finds the leafs that overlap, until \a output returns false. */
 static void find_overlaps(const BVHTree *tree1,
                           const BVHTree *tree2,
                           const OverlapItem &item,
-                          Vector<BVHTreeOverlap> &r_overlaps)
+                          OverlapOutputFn output,
+                          void *output_data)
 {
   const auto size = [](const BVHTree *tree) {
     blender_kdopbvh_BvhSize size = {};
@@ -210,8 +264,8 @@ static void find_overlaps(const BVHTree *tree1,
                       num2 * BOUNDS_NUM,
                       item.node2 ? uint64_t(item.node2 - tree2->nodearray) : 0,
                       item.node2 == nullptr,
-                      uint64_t(append_overlaps),
-                      uint64_t(&r_overlaps));
+                      uint64_t(output),
+                      uint64_t(output_data));
 }
 
 BVHTreeOverlap *BLI_bvhtree_overlap_ex(const BVHTree *tree1,
@@ -257,45 +311,52 @@ BVHTreeOverlap *BLI_bvhtree_overlap_ex(const BVHTree *tree1,
     items = split_items(items, start_axis, stop_axis);
   }
 
-  Array<Vector<BVHTreeOverlap>> overlaps(items.size());
+  /* Find the pairs of all items at the same time, before asking the callback. It may reject nearly
+   * all of them, so only store a limited number. */
+  std::atomic<int64_t> stored_num = 0;
+  Array<Candidates> candidates(items.size());
   threading::parallel_for(items.index_range(), 1, [&](const IndexRange range) {
     for (const int64_t i : range) {
-      find_overlaps(tree1, tree2, items[i], overlaps[i]);
+      CandidatesOutput output = {candidates[i], stored_num};
+      find_overlaps(tree1, tree2, items[i], store_candidates, &output);
     }
   });
 
   /* Callbacks may use the thread number to store data, so calls with the same number can't run at
-   * the same time. */
-  if (callback) {
-    threading::parallel_for(IndexRange(thread_num), 1, [&](const IndexRange range) {
+   * the same time. They also keep their order. */
+  Array<BLI_Stack *> accepted(thread_num);
+  threading::parallel_for(IndexRange(thread_num), 1, [&](const IndexRange range) {
+    for (const int64_t thread : range) {
+      accepted[thread] = BLI_stack_new(sizeof(BVHTreeOverlap), __func__);
+      AcceptedOutput output = {callback, userdata, int(thread), accepted[thread]};
       for (const int64_t i : items.index_range()) {
-        const int thread = items[i].thread;
-        if (range.contains(thread)) {
-          overlaps[i].remove_if([&](const BVHTreeOverlap &overlap) {
-            return !callback(userdata, overlap.indexA, overlap.indexB, thread);
-          });
+        if (items[i].thread != thread) {
+          continue;
+        }
+        if (candidates[i].is_full) {
+          /* Start again, this time without storing them first. */
+          find_overlaps(tree1, tree2, items[i], store_accepted, &output);
+        }
+        else {
+          store_accepted(&output, candidates[i].pairs.data(), size_t(candidates[i].pairs.size()));
+          candidates[i].pairs.clear_and_shrink();
         }
       }
-    });
-  }
+    }
+  });
 
-  int64_t total = 0;
-  for (const Vector<BVHTreeOverlap> &item_overlaps : overlaps) {
-    total += item_overlaps.size();
+  /* The rest is the same as upstream, where the last pair of each thread comes first. */
+  size_t total = 0;
+  for (BLI_Stack *stack : accepted) {
+    total += BLI_stack_count(stack);
   }
-  BVHTreeOverlap *result = MEM_new_array_uninitialized<BVHTreeOverlap>(size_t(total), __func__);
-  /* Upstream takes the pairs of each thread from a stack, so the last one comes first. */
+  BVHTreeOverlap *result = MEM_new_array_uninitialized<BVHTreeOverlap>(total, __func__);
   BVHTreeOverlap *to = result;
-  int64_t begin = 0;
-  while (begin < items.size()) {
-    int64_t end = begin;
-    while (end < items.size() && items[end].thread == items[begin].thread) {
-      end++;
-    }
-    for (int64_t i = end - 1; i >= begin; i--) {
-      to = std::reverse_copy(overlaps[i].begin(), overlaps[i].end(), to);
-    }
-    begin = end;
+  for (BLI_Stack *stack : accepted) {
+    const uint count = uint(BLI_stack_count(stack));
+    BLI_stack_pop_n(stack, to, count);
+    BLI_stack_free(stack);
+    to += count;
   }
   *r_overlap_num = uint(total);
   return result;
