@@ -94,27 +94,33 @@ struct FlaggedFaces {
   Array<float2> uvs;
   int cd_loop_uv_offset;
 
-  FlaggedFaces(BMesh *bm, const short oflag, const int cd_loop_uv_offset)
+  FlaggedFaces(BMesh *bm,
+               const short oflag,
+               const int cd_loop_uv_offset,
+               const bool use_coords = true)
       : cd_loop_uv_offset(cd_loop_uv_offset)
   {
     BLI_assert(cd_loop_uv_offset != -1); /* caller is responsible for giving us UVs */
+    faces.reserve(bm->totface);
+    offsets.reserve(bm->totface + 1);
+    coords.reinitialize(use_coords ? bm->totloop : 0);
     BMIter iter;
     BMFace *f;
+    int corner = 0;
     BM_ITER_MESH (f, &iter, bm, BM_FACES_OF_MESH) {
       if (BMO_face_flag_test(bm, f, oflag)) {
+        if (use_coords) {
+          const BMLoop *l = BM_FACE_FIRST_LOOP(f);
+          for (int i = 0; i < f->len; i++, l = l->next) {
+            copy_v3_v3(coords[corner + i], l->v->co);
+          }
+        }
+        corner += f->len;
         faces.append(f);
-        offsets.append(offsets.last() + f->len);
+        offsets.append(corner);
       }
     }
-    coords.reinitialize(offsets.last());
-    uvs.reinitialize(offsets.last());
-    for (const int i : faces.index_range()) {
-      const BMLoop *l = BM_FACE_FIRST_LOOP(faces[i]);
-      for (int corner = offsets[i]; corner < offsets[i + 1]; corner++, l = l->next) {
-        copy_v3_v3(coords[corner], l->v->co);
-        copy_v2_v2(uvs[corner], BM_ELEM_CD_GET_FLOAT_P(l, cd_loop_uv_offset));
-      }
-    }
+    uvs.reinitialize(corner);
   }
 
   void write_uvs() const
@@ -176,7 +182,7 @@ void BM_mesh_calc_uvs_grid(BMesh *bm,
                            const short oflag,
                            const int cd_loop_uv_offset)
 {
-  FlaggedFaces data(bm, oflag, cd_loop_uv_offset);
+  FlaggedFaces data(bm, oflag, cd_loop_uv_offset, false);
   bld_bmo_primitive_grid_uvs(x_segments,
                              y_segments,
                              data.offsets.data(),
@@ -381,7 +387,7 @@ void BM_mesh_calc_uvs_sphere(BMesh *bm, const short oflag, const int cd_loop_uv_
   bld_bmo_primitive_sphere_uvs(data.offsets.data(),
                                data.offsets.size(),
                                ptr(data.coords),
-                               data.coords.size(),
+                               data.uvs.size(),
                                ptr(data.uvs),
                                data.uvs.size());
   data.write_uvs();
@@ -496,7 +502,7 @@ void BM_mesh_calc_uvs_circle(
   bld_bmo_primitive_circle_uvs(radius,
                                ptr(inv_mat),
                                ptr(data.coords),
-                               data.coords.size(),
+                               data.uvs.size(),
                                ptr(data.uvs),
                                data.uvs.size());
   data.write_uvs();
@@ -641,7 +647,7 @@ void BM_mesh_calc_uvs_cone(BMesh *bm,
                              ptr(normals),
                              normals.size(),
                              ptr(data.coords),
-                             data.coords.size(),
+                             data.uvs.size(),
                              ptr(data.uvs),
                              data.uvs.size());
   data.write_uvs();
@@ -680,7 +686,7 @@ void bmo_create_cube_exec(BMesh *bm, BMOperator *op)
 
 void BM_mesh_calc_uvs_cube(BMesh *bm, const short oflag)
 {
-  FlaggedFaces data(bm, oflag, CustomData_get_offset(&bm->ldata, CD_PROP_FLOAT2));
+  FlaggedFaces data(bm, oflag, CustomData_get_offset(&bm->ldata, CD_PROP_FLOAT2), false);
   bld_bmo_primitive_cube_uvs(
       data.offsets.data(), data.offsets.size(), ptr(data.uvs), data.uvs.size());
   data.write_uvs();
