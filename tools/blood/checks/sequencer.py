@@ -12,8 +12,8 @@ import bpy
 
 sys.path.append(str(Path(__file__).parent))
 from common import (
-    TMP, add_camera, case, moved, new_file, noise_image, pixels, primitive, render, require, set_all, uniform,
-    use_cycles)
+    TMP, add_camera, case, moved, new_file, noise_image, pixels, primitive, render, require, require_distinct, set_all,
+    uniform, use_cycles, with_and_without)
 
 choice = random.choice
 WIDTH, HEIGHT = 96, 54
@@ -132,36 +132,33 @@ for kind in ('BRIGHT_CONTRAST', 'COLOR_BALANCE', 'CURVES', 'HUE_CORRECT', 'MASK'
             case(f"{kind}_{is_float:d}{masked:d}", modified, kind, is_float, masked)
 
 
-def transformed(method, is_float):
+def picture(is_float, crop=0, transform={}, **settings):
     strip = image_strip(1, is_float)
-    before = show()
-    strip.crop.min_x = 5
-    set_all(strip.transform, dict(filter=method, scale_x=1.3, scale_y=0.4, rotation=0.5, offset_x=7))
-    after = show()
-    require(moved(before, after))
-    return after
-
-
-for method in ('NEAREST', 'BILINEAR', 'CUBIC_BSPLINE', 'CUBIC_MITCHELL', 'BOX', 'AUTO'):
-    for is_float in (False, True):
-        case(f"transform_{method}_{is_float:d}", transformed, method, is_float)
-
-
-def adjusted(is_float, **settings):
-    strip = image_strip(1, is_float)
-    before = show()
+    strip.crop.min_x = crop
+    set_all(strip.transform, transform)
     set_all(strip, settings)
-    after = show()
-    require(moved(before, after))
-    return after
+    return show()
 
 
-for name, settings in {"saturation": dict(color_saturation=0.3),
-                       "multiply": dict(color_multiply=1.7, multiply_alpha=True),
-                       "deinterlace": dict(use_deinterlace=True),
-                       "flip": dict(use_flip_x=True, use_flip_y=True)}.items():
+def filters(is_float):
+    """The same rotated strip with each filter."""
+    strip = image_strip(1, is_float)
+    result = {}
+    for method in ('NEAREST', 'BILINEAR', 'CUBIC_BSPLINE', 'CUBIC_MITCHELL', 'BOX', 'AUTO'):
+        set_all(strip.transform, TRANSFORM | dict(filter=method))
+        result[method] = show()
+    return require_distinct(result, 1)  # `AUTO` picks one of the others.
+
+
+TRANSFORM = dict(scale_x=1.3, scale_y=0.4, rotation=0.5, offset_x=7)
+CHANGES = {"saturation": dict(color_saturation=0.3), "multiply": dict(color_multiply=1.7, multiply_alpha=True),
+           "deinterlace": dict(use_deinterlace=True), "flip": dict(use_flip_x=True, use_flip_y=True),
+           "crop": dict(crop=5), "transform": dict(transform=TRANSFORM)}
+for is_float in (False, True):
+    case(f"filters_{is_float:d}", filters, is_float)
+for name, settings in CHANGES.items():
     for is_float in (False, True):
-        case(f"{name}_{is_float:d}", adjusted, is_float, **settings)
+        case(f"{name}_{is_float:d}", with_and_without, picture, settings, is_float)
 
 
 def stereo(mode, **settings):

@@ -20,7 +20,8 @@ sys.path.append(str(Path(__file__).parent))
 from common import (
     activate, add, add_camera, attempt, attributes, case, changed, coords, edit_mode, editor, evaluated,
     evaluated_mesh, jitter, mesh_data, modifier, moved, noise_image, object_mode, pixels, play, positions,
-    primitive, read, render, require, require_distinct, set_all, TMP, uniform, use_cycles, weights)
+    primitive, read, render, require, require_distinct, set_all, TMP, uniform, use_cycles, weights,
+    with_and_without)
 
 choice = random.choice
 Place = namedtuple("Place", "location rotation scale", defaults=((0, 0, 0), (1, 1, 1)))
@@ -339,8 +340,9 @@ for iterations in (1, 3):
          iterations=iterations, **GROUP)
 case("data_transfer", data_transfer)
 case("lineart", lineart)
-case("lineart_smooth", lineart, smooth_tolerance=0.4, split_angle=0.6, use_offset_towards_custom_camera=True,
-     stroke_depth_offset=0.1, use_image_boundary_trimming=True, use_detail_preserve=True)
+case("lineart_smooth", with_and_without, lineart, dict(smooth_tolerance=0.4), split_angle=0.6,
+     use_offset_towards_custom_camera=True, stroke_depth_offset=0.1, use_image_boundary_trimming=True,
+     use_detail_preserve=True)
 
 
 # --- Normals ---
@@ -472,6 +474,28 @@ def beautify(bm):
 def triangulate(bm):
     bmesh.ops.triangulate(bm, faces=list(bm.faces), ngon_method=choice(('BEAUTY', 'EAR_CLIP')),
                           quad_method=choice(('BEAUTY', 'FIXED', 'ALTERNATE', 'SHORT_EDGE', 'LONG_EDGE')))
+
+
+def triangulate_ngons(corners):
+    """Small polygons go to C++, and larger ones to Blood. The limits are 8 and 16 corners."""
+    result = []
+    for method in ('BEAUTY', 'EAR_CLIP'):
+        bm = bmesh.new()
+        for index in range(30):
+            angles = [(i + random.uniform(0, 0.9)) / corners * math.tau for i in range(corners)]
+            bm.faces.new([bm.verts.new((index * 3 + math.cos(angle) * size, math.sin(angle) * size, size * 0.1))
+                          for angle in angles for size in uniform(0.2, 1, 1)])
+        bm.normal_update()
+        bm.verts.index_update()
+        mesh = bpy.data.meshes.new("mesh")
+        bm.to_mesh(mesh)
+        mesh.calc_loop_triangles()
+        result.append(read(mesh.loop_triangles, "vertices", 3, "i4"))
+        bmesh.ops.triangulate(bm, faces=list(bm.faces), ngon_method=method)
+        require(len(bm.faces) == len(mesh.loop_triangles) == 30 * (corners - 2))
+        result.append([[vert.index for vert in face.verts] for face in bm.faces])
+        bm.free()
+    return result
 
 
 def convex_hull(bm):
@@ -640,6 +664,10 @@ def unsubdivide():
 case("multires_unsubdivide", unsubdivide)
 
 
+for corners in (7, 8, 9, 15, 16, 17):
+    case(f"triangulate_{corners}_corners", triangulate_ngons, corners)
+
+
 # --- UV maps and baking ---
 
 def uv_operator(name, **settings):
@@ -728,35 +756,38 @@ def uv_pastes():
 case("uv_paste", uv_pastes)
 
 
-def bake(kind, **settings):
+def bake(kind, use_selected_to_active=False, normal_space='TANGENT', **settings):
     use_cycles()
     obj = primitive("monkey")
-    image = noise_image(64, 64)
-    before = pixels(image)
+    image = noise_image(64, 64, high=0)
     material = bpy.data.materials.new("material")
     material.use_nodes = True
     texture = material.node_tree.nodes.new('ShaderNodeTexImage')
     texture.image = image
     material.node_tree.nodes.active = texture
     obj.data.materials.append(material)
-    if "use_selected_to_active" in settings:
+    if use_selected_to_active:
         primitive("uv_sphere", radius=1.1).select_set(True)
         obj.select_set(True)
         bpy.context.view_layer.objects.active = obj
-    bpy.ops.object.bake(type=kind, margin=6, **settings)
-    require(moved(before, pixels(image)))
-    return pixels(image)
+    bpy.ops.object.bake(type=kind, margin=6, use_selected_to_active=use_selected_to_active, normal_space=normal_space,
+                        **settings)
+    result = pixels(image)
+    # If all rays miss, the image has only one or two colors. A flat mesh without other objects does too.
+    if (kind, use_selected_to_active, normal_space) != ('NORMAL', False, 'TANGENT'):
+        require(len(np.unique(result.reshape(-1, 4).round(2), axis=0)) > 50, "flat")
+    return result
 
 
-case("bake_normal", bake, 'NORMAL', margin_type='EXTEND')
-case("bake_tangent", bake, 'NORMAL', normal_space='TANGENT', margin_type='ADJACENT_FACES')
-case("bake_selected", bake, 'NORMAL', use_selected_to_active=True, cage_extrusion=0.3, margin_type='EXTEND')
-case("bake_selected_object", bake, 'NORMAL', normal_space='OBJECT', use_selected_to_active=True, cage_extrusion=0.3,
-     margin_type='EXTEND')
+SELECTED = dict(use_selected_to_active=True, cage_extrusion=0.3)
+case("bake_normal", bake, 'NORMAL', normal_space='OBJECT', margin_type='EXTEND')
+case("bake_selected", with_and_without, bake, SELECTED, 'NORMAL', margin_type='EXTEND')
+case("bake_selected_object", with_and_without, bake, SELECTED, 'NORMAL', normal_space='OBJECT',
+     margin_type='ADJACENT_FACES')
 case("bake_position", bake, 'POSITION', margin_type='ADJACENT_FACES')
 
 
-def freestyle(bezier=False):
+def freestyle(use_freestyle=False, bezier=False):
     primitive("torus")
     add_camera()
     use_cycles()
@@ -766,14 +797,11 @@ def freestyle(bezier=False):
     lines.linestyle.color = (1, 1, 1)
     if bezier:
         lines.linestyle.geometry_modifiers.new("bezier", 'BEZIER_CURVE')
-    before = render()
-    after = render(use_freestyle=True)
-    require(moved(before, after))
-    return after
+    return render(use_freestyle=use_freestyle)
 
 
-case("freestyle", freestyle)
-case("freestyle_bezier", freestyle, True)
+case("freestyle", with_and_without, freestyle, dict(use_freestyle=True))
+case("freestyle_bezier", with_and_without, freestyle, dict(bezier=True), use_freestyle=True)
 
 
 def mesh_centers():

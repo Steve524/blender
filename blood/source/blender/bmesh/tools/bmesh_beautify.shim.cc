@@ -30,7 +30,14 @@ namespace blender {
 
 namespace blender {
 
-using BloodQuad = blender_bmesh_beautify_Quad;
+/* `Quad` in Blood. Only callbacks use it, so it isn't in `blender_blood.h`. */
+struct BloodQuad {
+  blender_vec3_V3 co[4];
+  int32_t verts[4];
+  int32_t edges[4];
+  int32_t is_folded;
+  int32_t same_tag;
+};
 
 static_assert(VERT_RESTRICT_TAG == 1 && EDGE_RESTRICT_DEGENERATE == 2);
 

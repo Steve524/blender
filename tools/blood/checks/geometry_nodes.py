@@ -10,9 +10,12 @@ import sys
 from pathlib import Path
 
 import bpy
+import numpy as np
 
 sys.path.append(str(Path(__file__).parent))
-from common import add, attributes, case, changed, evaluated, mesh_data, modifier, moved, primitive, require, uniform
+from common import (
+    CURVE_TYPES, VALUES, add, attributes, case, changed, evaluated, mesh_data, modifier, moved, primitive, require,
+    require_curve_type, uniform, with_and_without)
 
 choice = random.choice
 
@@ -204,8 +207,25 @@ def merge(tree, mesh):
 
 def uv_unwrap(tree, mesh):
     node = tree.node('GeometryNodeUVUnwrap', {"Seam": tree.some(0.3)})
-    node = tree.node('GeometryNodeUVPackIslands', {"UV": node.outputs[0], "Margin": 0.01})
-    return tree.store(mesh, "uv", 'FLOAT_VECTOR', 'CORNER', node.outputs[0])
+    packed = tree.node('GeometryNodeUVPackIslands', {"UV": node.outputs[0], "Margin": 0.01})
+    result = tree.store(mesh, "uv", 'FLOAT_VECTOR', 'CORNER', node.outputs[0])
+    return tree.store(result, "packed", 'FLOAT_VECTOR', 'CORNER', packed.outputs[0])
+
+
+def has_effect(before, after):
+    """If a node made something, or changed the mesh. All stored fields have to vary, and none can be a copy."""
+    made = after["curves"][0] if "curves" in after else after.get("points")
+    if made:
+        return len(made["position"][2]) > 0
+    if "mesh" not in before or "mesh" not in after:
+        return False
+    made, known = after["mesh"]["attributes"], before["mesh"]["attributes"]
+    for name in made.keys() - known.keys():
+        _, kind, values = made[name]
+        rows = values.reshape(-1, VALUES[kind][1])
+        if (rows == rows[:1]).all() or sum(np.array_equal(values, other) for _, _, other in made.values()) > 1:
+            return False
+    return made.keys() > known.keys() or changed(before["mesh"], after["mesh"])
 
 
 def on_mesh(func, shape):
@@ -215,7 +235,7 @@ def on_mesh(func, shape):
         tree = Tree(new_object(shape))
         before = tree.evaluate(tree.input)
         after = tree.evaluate(func(tree, tree.input))
-        effect |= changed(before, after)
+        effect |= has_effect(before, after)
         result.append(after)
     require(effect or shape in {"empty", "points", "wire", "loose"})
     return result
@@ -232,12 +252,14 @@ for name, func in dict(
 
 # --- Nodes that make something new ---
 
-def generate(func, minimum=1):
+def generate(func, minimum=1, curve_type=None):
     """Evaluates a node without input. `func` returns its output."""
     tree = Tree(add(bpy.data.meshes.new("mesh")))
     result = tree.evaluate(func(tree))
     data = result["curves"][0] if "curves" in result else result["mesh"]["attributes"]
     require(len(data["position"][2]) >= minimum * 3, "nothing generated")
+    if curve_type:
+        require_curve_type(data, curve_type)
     return result
 
 
@@ -288,7 +310,7 @@ def curve_like(tree, kind):
 
 def spline_type(kind, other):
     result = generate(lambda t: t.node(
-        'GeometryNodeCurveSplineType', {"Curve": curve_like(t, kind)}, spline_type=other).outputs[0], 14)
+        'GeometryNodeCurveSplineType', {"Curve": curve_like(t, kind)}, spline_type=other).outputs[0], 14, other)
     if (kind, other) == ('BEZIER', 'NURBS'):
         # C++ keeps the handles without filling them in, so they are random.
         for name in ("handle_left", "handle_right", "handle_type_left", "handle_type_right"):
@@ -296,25 +318,71 @@ def spline_type(kind, other):
     return result
 
 
-KINDS = ('CATMULL_ROM', 'POLY', 'BEZIER', 'NURBS')
-for kind in KINDS:
+for kind in CURVE_TYPES:
     for cuts in (1, 5):
         case(f"subdivide_curve_{kind}_{cuts}", generate, lambda t: t.node('GeometryNodeSubdivideCurve', {
-            "Curve": curve_like(t, kind), "Cuts": cuts}).outputs[0], 14 * (cuts + 1))
-    for other in KINDS:
+            "Curve": curve_like(t, kind), "Cuts": cuts}).outputs[0], 14 * (cuts + 1), kind)
+    for other in CURVE_TYPES:
         if other != kind:
             case(f"spline_type_{kind}_{other}", spline_type, kind, other)
 
 
-def blur_curves(tree, data_type):
-    node = tree.node('GeometryNodeBlurAttribute', {
-        "Value": tree.random(data_type), "Iterations": 3, "Weight": 0.7}, data_type=data_type)
-    return tree.store(curve_like(tree, 'POLY'), "blurred", data_type, 'POINT',
-                      next(s for s in node.outputs if s.enabled))
+def blur_curves(data_type, iterations=0):
+    def build(tree):
+        node = tree.node('GeometryNodeBlurAttribute', {
+            "Value": tree.random(data_type), "Iterations": iterations, "Weight": 0.7}, data_type=data_type)
+        return tree.store(curve_like(tree, 'POLY'), "blurred", data_type, 'POINT',
+                          next(s for s in node.outputs if s.enabled))
+    return generate(build, 14)
 
 
 for data_type in ('FLOAT', 'INT', 'FLOAT_VECTOR'):
-    case(f"blur_curves_{data_type}", generate, lambda t: blur_curves(t, data_type), 14)
+    case(f"blur_curves_{data_type}", with_and_without, blur_curves, dict(iterations=3), data_type)
+
+
+def curve_to_mesh(profile, cyclic):
+    def build(tree):
+        kinds = tree.node('GeometryNodeJoinGeometry', {})
+        for kind in CURVE_TYPES:
+            tree.tree.links.new(curve_like(tree, kind), kinds.inputs[0])
+        curve = tree.node('GeometryNodeSetSplineCyclic', {"Curve": kinds.outputs[0], "Cyclic": cyclic}).outputs[0]
+        for domain in ('POINT', 'CURVE'):
+            curve = tree.store(curve, f"main_{domain}", 'FLOAT', domain, tree.random('FLOAT'))
+        inputs = {"Curve": curve, "Scale": tree.random('FLOAT', Min=0.5, Max=1.5), "Miter Scale": cyclic}
+        if profile == "line":
+            inputs["Profile Curve"] = tree.node('GeometryNodeCurvePrimitiveLine', {"End": (0.1, 0.2, 0)}).outputs[0]
+        elif profile:
+            shape = tree.node('GeometryNodeCurvePrimitiveCircle', {"Radius": 0.1, "Resolution": 7}).outputs[0]
+            shape = tree.store(shape, "around", 'FLOAT', 'POINT', tree.random('FLOAT'))
+            if profile == "sharp":
+                shape = tree.node('GeometryNodeCurveSplineType', {"Curve": shape}, spline_type='BEZIER').outputs[0]
+                shape = tree.node('GeometryNodeCurveSetHandles', {"Curve": shape}, handle_type='VECTOR').outputs[0]
+            inputs |= {"Profile Curve": shape, "Fill Caps": profile == "caps"}
+        return tree.node('GeometryNodeCurveToMesh', inputs).outputs[0]
+    result = generate(build, 14 * len(CURVE_TYPES))
+    require((len(result["mesh"]["faces"]) > 0) == bool(profile), "faces")
+    if profile == "sharp" or profile == "caps" and not cyclic:
+        require(result["mesh"]["attributes"]["sharp_edge"][2].any(), "no sharp edges")
+    return result
+
+
+def no_curves():
+    """Curve to Mesh on objects without any curves, and with a profile without any."""
+    result = []
+    for data in (bpy.data.meshes.new("mesh"), bpy.data.hair_curves.new("curves")):
+        for is_profile in (False, True):
+            tree = Tree(add(data))
+            circle = tree.node('GeometryNodeCurvePrimitiveCircle', {"Resolution": 5}).outputs[0]
+            curve, profile = (circle, tree.input) if is_profile else (tree.input, circle)
+            result.append(tree.evaluate(tree.node(
+                'GeometryNodeCurveToMesh', {"Curve": curve, "Profile Curve": profile}).outputs[0]))
+    return result
+
+
+for cyclic in (False, True):
+    for profile in (None, "line", "circle", "caps", "sharp"):
+        case(f"curve_to_mesh_{profile}_{cyclic:d}", curve_to_mesh, profile, cyclic)
+case("curve_to_mesh_no_curves", no_curves)
 
 
 def bevel(tree, shape, settings):
@@ -381,7 +449,7 @@ def interpolate_curves(even, groups, neighbors, counts=(1, 2, 5, 9), wobble=0.1)
     return result
 
 
-def solver(kind, collide):
+def solver(kind, collide=False):
     """One step of the solver behind the hair and cloth simulation nodes."""
     tree = Tree(new_object("grid"))
     geometry = tree.input
@@ -463,6 +531,6 @@ for even in (False, True):
         case(f"interpolate_curves_long_{even:d}{'_straight' if not wobble else ''}", interpolate_curves, even, False, 4,
              (3, 600, 1025, 1537), wobble)
 for kind in ("mesh", "curves"):
-    for collide in (False, True):
-        for variant in range(4):
-            case(f"solver_{kind}_{collide:d}_{variant}", solver, kind, collide)
+    for variant in range(4):
+        case(f"solver_{kind}_0_{variant}", solver, kind)
+        case(f"solver_{kind}_1_{variant}", with_and_without, solver, dict(collide=True), kind)
