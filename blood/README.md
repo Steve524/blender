@@ -15,30 +15,92 @@ For the upstream file `source/blender/blenlib/intern/easing.cc`:
 All `.blood` files build into one shared library, `blender_blood`. `blender_add_lib` swaps
 in the shim wherever one exists, so no `CMakeLists.txt` needs editing to add a port.
 
-`-DWITH_BLOOD=OFF` builds the original C++. Use it to compare the two.
+`-DWITH_BLOOD=OFF` builds the original C++. `tools/blood/compare.py` compares the two.
 
 ## Get upstream changes
 
+About 17 upstream commits a week change a file that has a port. A port doesn't change by itself, so make the
+same change in it, then check that Blender still gives exactly the same results as the C++ code. These steps need no other knowledge.
+
+Run everything in the top folder of the repository. On Windows, use the "x64 Native Tools Command Prompt for
+VS 2022", so CMake finds the compiler.
+
+### 1. Merge
+
 ```sh
+git switch -c sync main
 git fetch upstream main
 git merge upstream/main
-python tools/blood/port.py stale
 ```
 
 Ports never edit upstream files, so they can't cause merge conflicts. Only the small hooks in
 `CMakeLists.txt`, `build_files/cmake/macros.cmake`, `intern/cycles/cmake/macros.cmake` and
-`extern/audaspace/CMakeLists.txt` can.
+`extern/audaspace/CMakeLists.txt` can. Keep both sides there.
 
-`stale` lists each port whose upstream file changed. For each one:
+### 2. Update the ports
 
-1. `python tools/blood/port.py diff blood/.../file.blood` shows what changed upstream.
-2. Make the same change in the port.
-3. `python tools/blood/port.py stamp blood/.../file.blood` records the new version.
+```sh
+python tools/blood/port.py stale
+```
 
-If a port copies constants or helpers from another upstream file, name that file in a `port-uses` line,
-written like `port-of`. `stale` then catches changes there too.
+This lists the ports whose upstream file changed, and the checks to run for each. For every port on the list:
 
-New upstream files build as C++ until someone ports them. `port.py status` shows progress.
+1. See what changed upstream since the port was written. This can be several commits together:
+   `python tools/blood/port.py diff blood/.../file.blood`
+2. Make the same change in the port. Calculations are in `file.blood`, the rest is in `file.shim.cc` beside it.
+   If only names, comments or the C++ style changed, there is nothing to do.
+3. Record that the port is up to date: `python tools/blood/port.py stamp blood/.../file.blood`
+
+Go on when it says `0 stale`. If a file was deleted or renamed, change the path in the `port-of` line and move the
+port and its shim to the matching folder. If upstream removed the code, delete both.
+
+### 3. Compare with the C++ code
+
+This needs two builds: the original C++, and the one with the ports. Make them once, with the same options:
+
+```sh
+cmake -S . -B ../build_cpp -G Ninja -DCMAKE_BUILD_TYPE=Release -DWITH_GTESTS=ON -DWITH_BLOOD=OFF
+cmake -S . -B ../build_blood -G Ninja -DCMAKE_BUILD_TYPE=Release -DWITH_GTESTS=ON -DWITH_BLOOD=ON
+```
+
+First run only the checks for what changed. If test files are missing, this stops and shows the command that
+downloads them.
+
+```sh
+python tools/blood/compare.py ../build_cpp ../build_blood --since main
+```
+
+Then run everything, because a change can also break a port that calls the changed code:
+
+```sh
+python tools/blood/compare.py ../build_cpp ../build_blood
+```
+
+Both bring the builds up to date first. To choose the checks yourself, name them, or name a file:
+`compare.py ../build_cpp ../build_blood sculpt tests blood/source/.../file.blood`.
+
+### 4. Commit
+
+Commit when it ends with `All good`. If it doesn't:
+
+| It says | What to do |
+|---|---|
+| `The build failed` | Fix the errors it lists. A shim that doesn't compile often needs the same change as its C++ file. |
+| `DIFFERENT` | Compare C++ with itself: `compare.py ../build_cpp ../build_cpp mesh`. If the same case differs there, C++ is random and Blood is fine. It may take a few tries. If it never differs, the port is wrong. |
+| `failed in both builds` | The check is out of date because Blender changed, or an option is off in both builds. The line number is in `tools/blood/checks/`. For `tests` it is upstream's problem. |
+| `refused by Blood` | A shim passed something that Blood doesn't allow, see "Rules that bite". |
+
+Blood refuses a bad call by returning zero, which is easy to miss. If a result is different and you can't see why,
+add `--log-traps` to list the refused calls. It rebuilds all shims.
+
+### Good to know
+
+- Each check is a Blender script in `tools/blood/checks/`. A port only counts as checked if one of them uses it.
+- `CHECKS` in `port.py` says which checks belong to a port. It goes by folder and file name. Nobody has measured
+  yet that each check really reaches its ports, so don't skip the full run.
+- If a port copies constants or helpers from another upstream file, name that file in a `port-uses` line, written
+  like `port-of`. `stale` then catches changes there too.
+- New upstream files build as C++ until someone ports them. `port.py status` shows progress.
 
 ## Port a file
 
@@ -48,8 +110,8 @@ New upstream files build as C++ until someone ports them. `port.py status` shows
 3. Put the logic in plain Blood functions. Keep `@export("bld_...")` functions thin.
 4. The shim includes `blender_blood.h`, which Blood generates, so signatures are type-checked.
 5. Keep upstream's copyright line and license.
-6. Prove it: run the C++ tests that cover the file with `WITH_BLOOD` on and off. If none
-   do, compare both versions on the same inputs.
+6. Prove it with `tools/blood/compare.py`, see "Get upstream changes". If no check uses the file, add a case
+   to one. For a new folder, also add a line to `CHECKS` in `port.py`.
 
 Rules that bite:
 

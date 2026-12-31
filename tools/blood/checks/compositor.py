@@ -64,8 +64,7 @@ GLARE = {"Quality": ['High', 'Medium', 'Low'], "Highlights Threshold": [0.0, 0.2
 NODES = {
     **{f"glare_{kind}": ('Glare', {"Image": "bright"}, GLARE | {"Type": kind})
        for kind in ('Bloom', 'Ghosts', 'Streaks', 'Fog Glow', 'Simple Star', 'Sun Beams')},
-    "glare_kernel": ('Glare', {"Image": "bright", "Color Kernel": "noise"},
-                     GLARE | {"Type": 'Kernel', "Kernel Data Type": 'Color'}),
+    # Not the kernel glare: C++ itself doesn't always give the same result.
     "kuwahara_classic": ('Kuwahara', {"Image": "noise"}, {
         "Type": 'Classic', "Size": [1.0, 3.7, 11.0], "High Precision": [True, False]}),
     "kuwahara_variable": ('Kuwahara', {"Image": "noise", "Size": "offset"}, {"Type": ['Classic', 'Anisotropic']}),

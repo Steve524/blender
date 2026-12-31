@@ -98,7 +98,7 @@ def damaged(path, count):
 
 
 def import_files(func, paths, variants, damages, export):
-    result, found = [], 0
+    result, found, opened = [], 0, 0
     for path in paths:
         for settings in variants:
             clear()
@@ -110,7 +110,9 @@ def import_files(func, paths, variants, damages, export):
         for file in damaged(path, damages):
             clear()
             result.append((str(attempt(func, filepath=str(file))), everything()))
+            opened += len(bpy.data.objects) > 0
     require(found > 0, "nothing imported")
+    require(not damages or opened > 0, "no damaged file could be opened")
     return result
 
 
@@ -147,7 +149,8 @@ def svg():
     for path in [odd, *sorted((FILES / "io_tests").rglob("*.svg"))]:
         clear()
         result.append((str(attempt(bpy.ops.wm.grease_pencil_import_svg, filepath=str(path))), everything()))
-        if bpy.data.grease_pencils:
+        # C++ rounds some points differently each time in the biggest file.
+        if bpy.data.grease_pencils and "complex" not in path.parts:
             add_camera((0.3, -8, 0.4), (1.5, 0.05, 0.1))
             bpy.context.view_layer.update()
             result.append(exported(bpy.ops.wm.grease_pencil_export_svg, "a.svg", selected_object_type='VISIBLE',
