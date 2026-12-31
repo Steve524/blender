@@ -1,0 +1,309 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/bmesh/operators/bmo_smooth_laplacian.cc@ae0d5dfff367acc96da4dca898e7fd613f61195f
+// port-uses: source/blender/blenlib/intern/math_geom.cc@18e763eadcaa9fb8e9cdccab7c145f61647707d0
+// port-uses: intern/eigen/intern/linear_solver.h@c9526e88d2e216504fecd45fb35970fdb4eba97b
+
+// Advanced smoothing: moves vertices by solving a linear system of cotangent weights.
+// The mesh and the linear solver stay in C++.
+
+namespace blender.bmo_smooth_laplacian
+
+const MAX_EDGE_PERCENTAGE: f32 = 1.8
+const MIN_EDGE_PERCENTAGE: f32 = 0.15
+const MIN_AREA: f32 = 0.00001
+
+@repr(C)
+@derive(Copy)
+pub struct Edge {
+    v1: i32
+    v2: i32
+    /// Only used by one face.
+    is_boundary: i32
+    is_selected: i32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Solver {
+    /// `EIG_linear_solver_matrix_add`
+    matrix_add: u64
+    /// `LinearSolver *`
+    context: u64
+    lambda_factor: f32
+    lambda_border: f32
+}
+
+extern service LaplacianSolver {
+    @indirect fn matrix_add(fp: u64, context: u64, row: i32, column: i32, value: f64);
+}
+
+/// The faces of the mesh. Face `i` has the corners `offsets[i]..offsets[i + 1]`.
+@derive(Copy)
+priv struct Faces {
+    offsets: [i32]
+    selected: [u8]
+    corner_verts: [i32]
+}
+
+priv struct Weights {
+    /// Length weights per edge.
+    edges: Vec<f32>
+    /// Cotangent weights per corner.
+    corners: Vec<blender.vec3.V3>
+    /// Total area per ring.
+    ring_areas: Vec<f32>
+    /// Total sum of edge weights per vertex.
+    lengths: Vec<f32>
+    /// Total sum of corner weights per vertex.
+    verts: Vec<f32>
+}
+
+/// `cotangent_tri_weight_v3`
+@inline
+priv fn cotangent(v1: blender.vec3.V3, v2: blender.vec3.V3, v3: blender.vec3.V3) -> f32 {
+    let a = v2.sub(v1)
+    let b = v3.sub(v1)
+    let c_len = a.cross(b).length()
+    if c_len > std.f32.EPSILON { a.dot(b) / c_len } else { 0.0 }
+}
+
+/// `area_tri_v3`
+@inline
+priv fn tri_area(a: blender.vec3.V3, b: blender.vec3.V3, c: blender.vec3.V3) -> f32 {
+    a.sub(b).cross(b.sub(c)).length() * 0.5
+}
+
+/// Edges at the border of the selection which aren't part of a selected face.
+@inline
+priv fn Edge.is_border(e: Edge) -> bool {
+    e.is_selected == 0 && e.is_boundary != 0
+}
+
+/// Compute weight between vertex v_i and all your neighbors
+/// weight between v_i and v_neighbor
+///
+/// ```text
+/// Wij = cot(alpha) + cot(beta) / (4.0 * total area of all faces  * sum all weight)
+///
+///        v_i *
+///          / | \
+///         /  |  \
+///  v_beta*   |   * v_alpha
+///         \  |  /
+///          \ | /
+///            * v_neighbor
+/// ```
+priv fn calc_weights(coords: [blender.vec3.V3], edges: [Edge], faces: Faces, mut r_zero: [u8]) -> Weights {
+    let w = Weights {
+        edges: Vec.filled(edges.len(), 0.0),
+        corners: Vec.filled(faces.corner_verts.len(), blender.vec3.ZERO),
+        ring_areas: Vec.filled(coords.len(), 0.0),
+        lengths: Vec.filled(coords.len(), 0.0),
+        verts: Vec.filled(coords.len(), 0.0),
+    }
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if !e.is_border() {
+            continue
+        }
+        let v1 = e.v1.to_u64()
+        let v2 = e.v2.to_u64()
+        let length = coords[v1].distance(coords[v2])
+        if length > MIN_AREA {
+            let weight = 1.0 / length
+            w.edges[i] = weight
+            w.lengths[v1] = w.lengths[v1] + weight
+            w.lengths[v2] = w.lengths[v2] + weight
+        } else {
+            r_zero[v1] = 1
+            r_zero[v2] = 1
+        }
+    }
+
+    for face in 0..faces.selected.len() {
+        if faces.selected[face] == 0 {
+            continue
+        }
+        let first = faces.offsets[face].to_u64()
+        let end = faces.offsets[face + 1].to_u64()
+        for corner in first..end {
+            let prev = faces.corner_verts[if corner == first { end - 1 } else { corner - 1 }].to_u64()
+            let curr = faces.corner_verts[corner].to_u64()
+            let next = faces.corner_verts[if corner + 1 == end { first } else { corner + 1 }].to_u64()
+            let co_prev = coords[prev]
+            let co_curr = coords[curr]
+            let co_next = coords[next]
+
+            let area = tri_area(co_prev, co_curr, co_next)
+            if area < MIN_AREA {
+                r_zero[curr] = 1
+            }
+            w.ring_areas[prev] = w.ring_areas[prev] + area
+            w.ring_areas[curr] = w.ring_areas[curr] + area
+            w.ring_areas[next] = w.ring_areas[next] + area
+
+            let w1 = cotangent(co_curr, co_next, co_prev) / 2.0
+            let w2 = cotangent(co_next, co_prev, co_curr) / 2.0
+            let w3 = cotangent(co_prev, co_curr, co_next) / 2.0
+            w.corners[corner] = blender.vec3.V3 { x: w1, y: w2, z: w3 }
+            w.verts[prev] = w.verts[prev] + (w1 + w2)
+            w.verts[curr] = w.verts[curr] + (w2 + w3)
+            w.verts[next] = w.verts[next] + (w1 + w3)
+        }
+    }
+    w
+}
+
+/// Finds the vertices at a boundary edge or an unselected face.
+priv fn find_boundary(verts_num: u64, edges: [Edge], faces: Faces) -> Vec<bool> {
+    let result: Vec<bool> = Vec.filled(verts_num, false)
+    for e in edges {
+        if e.is_boundary != 0 {
+            result[e.v1.to_u64()] = true
+            result[e.v2.to_u64()] = true
+        }
+    }
+    for face in 0..faces.selected.len() {
+        if faces.selected[face] == 0 {
+            for corner in faces.offsets[face].to_u64()..faces.offsets[face + 1].to_u64() {
+                result[faces.corner_verts[corner].to_u64()] = true
+            }
+        }
+    }
+    result
+}
+
+@inline
+priv fn Solver.add(s: Solver, row: u64, column: u64, value: f32) needs { LaplacianSolver } {
+    LaplacianSolver.matrix_add(s.matrix_add, s.context, row.to_i32(), column.to_i32(), value.to_f64())
+}
+
+priv fn fill_matrix(s: Solver, coords: [blender.vec3.V3], verts: [i32], edges: [Edge], faces: Faces, mut r_zero: [u8]) needs { LaplacianSolver } {
+    let w = calc_weights(coords, edges, faces, mut r_zero)
+    let boundary = find_boundary(coords.len(), edges, faces)
+
+    for v in verts {
+        let i = v.to_u64()
+        // Non zero check is to account for vertices that aren't connected to a selected face.
+        // Without this wire edges become `nan`, see #89214.
+        if r_zero[i] != 0 || w.ring_areas[i] == 0.0 {
+            s.add(i, i, 1.0)
+            continue
+        }
+        let weight = w.verts[i] * w.ring_areas[i]
+        w.verts[i] = if weight == 0.0 { 0.0 } else { -s.lambda_factor / (4.0 * weight) }
+        let length = w.lengths[i]
+        w.lengths[i] = if length == 0.0 { 0.0 } else { -s.lambda_border * 2.0 / length }
+        s.add(i, i, if boundary[i] { 1.0 + s.lambda_border * 2.0 } else { 1.0 + s.lambda_factor / (4.0 * w.ring_areas[i]) })
+    }
+
+    for face in 0..faces.selected.len() {
+        if faces.selected[face] == 0 {
+            continue
+        }
+        let first = faces.offsets[face].to_u64()
+        let end = faces.offsets[face + 1].to_u64()
+        for corner in first..end {
+            let prev = faces.corner_verts[if corner == first { end - 1 } else { corner - 1 }].to_u64()
+            let curr = faces.corner_verts[corner].to_u64()
+            let next = faces.corner_verts[if corner + 1 == end { first } else { corner + 1 }].to_u64()
+            let c = w.corners[corner]
+            if r_zero[prev] == 0 && !boundary[prev] {
+                s.add(prev, curr, c.y * w.verts[prev])
+                s.add(prev, next, c.x * w.verts[prev])
+            }
+            if r_zero[curr] == 0 && !boundary[curr] {
+                s.add(curr, next, c.z * w.verts[curr])
+                s.add(curr, prev, c.y * w.verts[curr])
+            }
+            if r_zero[next] == 0 && !boundary[next] {
+                s.add(next, curr, c.z * w.verts[next])
+                s.add(next, prev, c.x * w.verts[next])
+            }
+        }
+    }
+
+    for i in 0..edges.len() {
+        let v1 = edges[i].v1.to_u64()
+        let v2 = edges[i].v2.to_u64()
+        if edges[i].is_border() && r_zero[v1] == 0 && r_zero[v2] == 0 {
+            s.add(v1, v2, w.edges[i] * w.lengths[v1])
+            s.add(v2, v1, w.edges[i] * w.lengths[v2])
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// C++ interface.
+
+/// Adds the matrix of the linear system. `verts` are the vertices to smooth.
+/// Sets `r_zero` for vertices with a zero area or length, which can't be moved. It has to be zero before.
+@export("bld_bmo_smooth_laplacian_matrix")
+pub fn c_matrix(
+    solver: Solver,
+    coords: [blender.vec3.V3],
+    verts: [i32],
+    edges: [Edge],
+    offsets: [i32],
+    selected: [u8],
+    corner_verts: [i32],
+    mut r_zero: [u8]
+) {
+    provide { std.Unsafe } {
+        provide { LaplacianSolver } {
+            fill_matrix(solver, coords, verts, edges, Faces { offsets, selected, corner_verts }, mut r_zero)
+        }
+    }
+}
+
+/// Moves vertices to the solution, except when that would change the length of their edges too much.
+@export("bld_bmo_smooth_laplacian_apply")
+pub fn c_apply(
+    solution: [blender.vec3.V3],
+    verts: [i32],
+    edges: [Edge],
+    use_x: bool,
+    use_y: bool,
+    use_z: bool,
+    mut zero: [u8],
+    mut coords: [blender.vec3.V3]
+) {
+    for e in edges {
+        let v1 = e.v1.to_u64()
+        let v2 = e.v2.to_u64()
+        let old = coords[v1].distance(coords[v2])
+        let new = solution[v1].distance(solution[v2])
+        if new > old * MAX_EDGE_PERCENTAGE || new < old * MIN_EDGE_PERCENTAGE {
+            zero[v1] = 1
+            zero[v2] = 1
+        }
+    }
+    for v in verts {
+        let i = v.to_u64()
+        if zero[i] == 0 {
+            let new = solution[i]
+            let co = coords[i]
+            coords[i] = blender.vec3.V3 { x: if use_x { new.x } else { co.x }, y: if use_y { new.y } else { co.y }, z: if use_z { new.z } else { co.z } }
+        }
+    }
+}
+
+/// Scales the vertices to get the old volume back.
+@export("bld_bmo_smooth_laplacian_restore_volume")
+pub fn c_restore_volume(volume_old: f32, volume_new: f32, verts: [i32], use_x: bool, use_y: bool, use_z: bool, mut coords: [blender.vec3.V3]) {
+    if volume_new == 0.0 {
+        return
+    }
+    let scale: f32 = 1.0
+    provide { blender.libm.F32 } {
+        scale = blender.libm.F32.pow(volume_old / volume_new, 1.0 / 3.0)
+    }
+    for v in verts {
+        let i = v.to_u64()
+        let co = coords[i]
+        coords[i] = blender.vec3.V3 { x: if use_x { co.x * scale } else { co.x }, y: if use_y { co.y * scale } else { co.y }, z: if use_z { co.z * scale } else { co.z } }
+    }
+}
