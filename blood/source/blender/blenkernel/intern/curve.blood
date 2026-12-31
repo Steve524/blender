@@ -1,0 +1,1751 @@
+// SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenkernel/intern/curve.cc@7a4a04c0fcf2f680101634e389157b65d1f1bb3b
+// port-uses: source/blender/makesdna/DNA_curve_types.h@fff0d15f3eb61d88e4babcaa25a54b40d267dfae
+// port-uses: source/blender/makesdna/DNA_curve_enums.h@7707ae37efbaba1e09034ce7247d8600dd963a5a
+// port-uses: source/blender/makesdna/DNA_key_types.h@b164ed7d30eab31ef42b50288966302ff3ffb740
+// port-uses: source/blender/blenkernel/BKE_curve.hh@0011847738f6a6182666f2f2499719f9d6c80f06
+// port-uses: source/blender/blenkernel/intern/key.cc@191feff0b9d6ad58e5cb3fcd43f476a4a33c8769
+// port-uses: source/blender/blenlib/intern/math_base_safe_inline.cc@c2957887e7145226a8205bcfdcd6887bfbddcb22
+// port-uses: source/blender/blenlib/intern/math_matrix_c.cc@3fc9daf0844fdfb52e5f853a1768f5558259bb02
+// port-uses: source/blender/blenlib/intern/math_rotation_c.cc@a1d3a91ed0b77bc40fbcc32f6e95ecd7eec4f7d7
+// port-uses: source/blender/blenlib/intern/math_vector.cc@e9e556092168708ac542509aa097be61785fc2a5
+
+// The math of legacy curves: evaluating NURBS, making the points for beveling, and calculating handles. The C++
+// side has the data-block, memory, and what only looks up or changes a few values.
+
+namespace blender.curve
+
+// `Nurb.flagu`
+const CYCLIC: i32 = 1
+const ENDPOINT: i32 = 2
+const BEZIER: i32 = 4
+
+// `eBezTriple_Handle`
+const HD_FREE: u8 = 0
+const HD_AUTO: u8 = 1
+const HD_VECT: u8 = 2
+const HD_ALIGN: u8 = 3
+const HD_AUTO_ANIM: u8 = 4
+const HD_ALIGN_DOUBLESIDE: u8 = 5
+
+// `eBezTriple_Auto_Type`
+const AUTO_NORMAL: u8 = 0
+const AUTO_LOCKED: u8 = 1
+
+const MAX: f32 = 3.40282347e+38
+const PI: f32 = 3.14159265358979323846
+const HALF_PI: f32 = 1.57079632679489661923
+
+/// `DEG2RADF(90.0f)`
+const RIGHT_ANGLE: f32 = 90.0 * 0.017453292519943295
+
+/// `BPoint`
+@repr(C)
+@derive(Copy)
+pub struct CurvePoint {
+    pub co: blender.geom.V3
+    /// The weight for NURBS.
+    pub w: f32
+    pub tilt: f32
+    pub weight: f32
+    pub f1: u8
+    pub _pad1: u8
+    pub hide: i16
+    pub radius: f32
+    pub _pad: u32
+}
+
+/// `BezTriple`
+@repr(C)
+@derive(Copy)
+pub struct CurveBezt {
+    /// The left handle.
+    pub left: blender.geom.V3
+    pub co: blender.geom.V3
+    pub right: blender.geom.V3
+    pub tilt: f32
+    pub weight: f32
+    pub radius: f32
+    pub ipo: u8
+    /// The type of the left and right handle.
+    pub h1: u8
+    pub h2: u8
+    /// Which of the three points are selected.
+    pub f1: u8
+    pub f2: u8
+    pub f3: u8
+    pub hide: u8
+    pub easing: u8
+    pub back: f32
+    pub amplitude: f32
+    pub period: f32
+    pub auto_handle_type: u8
+    pub _pad1: u8
+    pub _pad2: u8
+    pub _pad3: u8
+}
+
+/// `BevPoint`
+@repr(C)
+@derive(Copy)
+pub struct CurveBevPoint {
+    pub co: blender.geom.V3
+    pub tilt: f32
+    pub radius: f32
+    pub weight: f32
+    pub offset: f32
+    pub sina: f32
+    pub cosa: f32
+    pub dir: blender.geom.V3
+    pub tan: blender.geom.V3
+    pub quat: CurveQuat
+    /// Not zero for points that are at the same place as the next one.
+    pub dupe_tag: i16
+}
+
+@inline(always)
+priv fn distance(a: blender.geom.V3, b: blender.geom.V3) -> f32 { b.sub(a).length() }
+
+@inline(always)
+priv fn add_scaled(a: blender.geom.V3, b: blender.geom.V3, f: f32) -> blender.geom.V3 { a.add(b.scale(f)) }
+
+@inline(always)
+priv fn is_zero(a: blender.geom.V3) -> bool { a.x == 0.0 && a.y == 0.0 && a.z == 0.0 }
+
+// Rotations, like `BLI_math_rotation_c.hh`.
+
+/// `float[4]`, starting with the real part.
+@repr(C)
+@derive(Copy)
+pub struct CurveQuat {
+    pub w: f32
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+const NO_ROTATION: CurveQuat = CurveQuat { w: 1.0, x: 0.0, y: 0.0, z: 0.0 }
+
+priv fn unit_clamp(a: f32) -> f32 {
+    if a < -1.0 {
+        -1.0
+    } else if a > 1.0 {
+        1.0
+    } else {
+        a
+    }
+}
+
+/// `angle_normalized_v3v3`
+priv fn angle_between(a: blender.geom.V3, b: blender.geom.V3) -> f32 needs { blender.libm.F32 } {
+    if a.dot(b) >= 0.0 {
+        2.0 * blender.libm.F32.asin(unit_clamp(distance(a, b) / 2.0))
+    } else {
+        PI - 2.0 * blender.libm.F32.asin(unit_clamp(distance(a, b.scale(-1.0)) / 2.0))
+    }
+}
+
+/// `axis` must have a length of one.
+priv fn CurveQuat.from_unit_axis(axis: blender.geom.V3, angle: f32) -> CurveQuat needs { blender.libm.F32 } {
+    let half = 0.5 * angle
+    let si = blender.libm.F32.sin(half)
+    CurveQuat { w: blender.libm.F32.cos(half), x: axis.x * si, y: axis.y * si, z: axis.z * si }
+}
+
+/// `axis_angle_to_quat`
+priv fn CurveQuat.from_axis(axis: blender.geom.V3, angle: f32) -> CurveQuat needs { blender.libm.F32 } {
+    if axis.dot(axis) > 1.0e-35 { CurveQuat.from_unit_axis(axis.normalized(), angle) } else { NO_ROTATION }
+}
+
+/// `mul_qt_qtqt`
+priv fn CurveQuat.mul(a: CurveQuat, b: CurveQuat) -> CurveQuat {
+    CurveQuat {
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y + a.y * b.w + a.z * b.x - a.x * b.z,
+        z: a.w * b.z + a.z * b.w + a.x * b.y - a.y * b.x,
+    }
+}
+
+/// `mul_qt_v3`
+priv fn CurveQuat.rotate(q: CurveQuat, v: blender.geom.V3) -> blender.geom.V3 {
+    let t = -q.x * v.x - q.y * v.y - q.z * v.z
+    let x = q.w * v.x + q.y * v.z - q.z * v.y
+    let y = q.w * v.y + q.z * v.x - q.x * v.z
+    let z = q.w * v.z + q.x * v.y - q.y * v.x
+    blender.geom.v3(
+        t * -q.x + x * q.w - y * q.z + z * q.y,
+        t * -q.y + y * q.w - z * q.x + x * q.z,
+        t * -q.z + z * q.w - x * q.y + y * q.x
+    )
+}
+
+priv fn CurveQuat.dot(a: CurveQuat, b: CurveQuat) -> f32 { a.w * b.w + a.x * b.x + a.y * b.y + a.z * b.z }
+
+/// `normalize_qt`
+priv fn CurveQuat.normalized(q: CurveQuat) -> CurveQuat {
+    let len = q.dot(q).sqrt()
+    if len == 0.0 {
+        return CurveQuat { w: 0.0, x: 1.0, y: 0.0, z: 0.0 }
+    }
+    let f = 1.0 / len
+    CurveQuat { w: q.w * f, x: q.x * f, y: q.y * f, z: q.z * f }
+}
+
+/// `interp_qt_qtqt`, halfway.
+priv fn CurveQuat.halfway(a: CurveQuat, b: CurveQuat) -> CurveQuat needs { blender.libm.F32 } {
+    let cos = a.dot(b)
+    let from = a
+    // Rotate around the shortest angle.
+    if cos < 0.0 {
+        cos = -cos
+        from = CurveQuat { w: -a.w, x: -a.x, y: -a.y, z: -a.z }
+    }
+    let f: f32 = 0.5
+    if cos.abs() < 1.0 - 1e-4 {
+        let omega = blender.libm.F32.acos(cos)
+        f = blender.libm.F32.sin(0.5 * omega) / blender.libm.F32.sin(omega)
+    }
+    CurveQuat {
+        w: f * from.w + f * b.w,
+        x: f * from.x + f * b.x,
+        y: f * from.y + f * b.y,
+        z: f * from.z + f * b.z,
+    }
+}
+
+const SQRT_2: f64 = 1.41421356237309504880
+
+/// `quat_to_mat3`
+priv fn CurveQuat.to_matrix(q: CurveQuat) -> [[f32; 3]; 3] {
+    let q0 = SQRT_2 * q.w.to_f64()
+    let q1 = SQRT_2 * q.x.to_f64()
+    let q2 = SQRT_2 * q.y.to_f64()
+    let q3 = SQRT_2 * q.z.to_f64()
+    let qda = q0 * q1
+    let qdb = q0 * q2
+    let qdc = q0 * q3
+    let qaa = q1 * q1
+    let qab = q1 * q2
+    let qac = q1 * q3
+    let qbb = q2 * q2
+    let qbc = q2 * q3
+    let qcc = q3 * q3
+    [
+        [(1.0 - qbb - qcc).to_f32(), (qdc + qab).to_f32(), (-qdb + qac).to_f32()],
+        [(-qdc + qab).to_f32(), (1.0 - qaa - qcc).to_f32(), (qda + qbc).to_f32()],
+        [(qdb + qac).to_f32(), (-qda + qbc).to_f32(), (1.0 - qaa - qbb).to_f32()],
+    ]
+}
+
+/// `vec_to_quat(q, v, 5, 1)`: points Z along `v`, with Y up.
+priv fn CurveQuat.along(v: blender.geom.V3) -> CurveQuat needs { blender.libm.F32 } {
+    let len = v.length()
+    if len == 0.0 {
+        return NO_ROTATION
+    }
+    let axis = blender.geom.v3(-v.y, v.x, 0.0)
+    if v.x.abs() + v.y.abs() < 1e-4 {
+        axis.x = 1.0
+    }
+    let cos = blender.libm.F32.acos(unit_clamp(v.z / len))
+    let q = CurveQuat.from_unit_axis(axis.normalized(), cos)
+
+    let up = q.to_matrix()[2]
+    let angle = -0.5 * blender.libm.F32.atan2(-up[0], -up[1])
+    let si = blender.libm.F32.sin(angle) / len
+    CurveQuat { w: blender.libm.F32.cos(angle), x: v.x * si, y: v.y * si, z: v.z * si }.mul(q)
+}
+
+/// `tri_to_quat`, for a triangle with its first point at zero.
+priv fn CurveQuat.from_tri(b: blender.geom.V3, c: blender.geom.V3) -> CurveQuat needs { blender.libm.F32 } {
+    let normal = blender.geom.cross_tri(blender.geom.ZERO, b, c).normalized()
+    // Move Z to the normal.
+    let n = blender.geom.v3(normal.y, -normal.x, 0.0).normalized()
+    if n.x == 0.0 && n.y == 0.0 {
+        n.x = 1.0
+    }
+    let angle = -0.5 * blender.libm.F32.acos(unit_clamp(normal.z))
+    let si = blender.libm.F32.sin(angle)
+    let q = CurveQuat { w: blender.libm.F32.cos(angle), x: n.x * si, y: n.y * si, z: 0.0 }
+
+    // Rotate the first side back, to see what angle it has with X. This is `invert_m3_m3`, without the last row.
+    let m = q.to_matrix()
+    let m00 = m[0][0]
+    let m01 = m[0][1]
+    let m02 = m[0][2]
+    let m10 = m[1][0]
+    let m11 = m[1][1]
+    let m12 = m[1][2]
+    let m20 = m[2][0]
+    let m21 = m[2][1]
+    let m22 = m[2][2]
+    let det = m00 * (m11 * m22 - m12 * m21) - m10 * (m01 * m22 - m02 * m21) + m20 * (m01 * m12 - m02 * m11)
+    let f: f32 = if det != 0.0 { 1.0 / det } else { 1.0 }
+    let x = (m11 * m22 - m12 * m21) * f * b.x + (-m10 * m22 + m12 * m20) * f * b.y + (m10 * m21 - m11 * m20) * f * b.z
+    let y = (-m01 * m22 + m02 * m21) * f * b.x + (m00 * m22 - m02 * m20) * f * b.y + (-m00 * m21 + m01 * m20) * f * b.z
+    let side = blender.geom.v3(x, y, 0.0).normalized()
+    let roll = 0.5 * blender.libm.F32.atan2(side.y, side.x)
+    q.mul(CurveQuat { w: blender.libm.F32.cos(roll), x: 0.0, y: 0.0, z: blender.libm.F32.sin(roll) })
+}
+
+// NURBS.
+
+/// Fills in the knots, for `points_num` points.
+@export("bld_curve_knots")
+pub fn knots(mut knots: [f32], points_num: i32, order: i32, flag: i32) {
+    let is_cyclic = flag & CYCLIC != 0
+    let is_bezier = flag & BEZIER != 0
+    let is_endpoint = flag & ENDPOINT != 0
+    // Inner knots are always repeated once, except for Bezier.
+    let repeat = if is_bezier { order - 1 } else { 1 }
+    // How often zero is repeated at the start.
+    let left = if is_endpoint {
+        order - (if is_cyclic { 1 } else { 0 })
+    } else if is_bezier {
+        if repeat < 2 { repeat } else { 2 }
+    } else {
+        1
+    }
+    // How many knots at the end repeat the widths of the first ones.
+    let tail: i32 = if is_cyclic {
+        2 * order - 1
+    } else if is_endpoint {
+        order
+    } else {
+        0
+    }
+    let count = points_num + order + (if is_cyclic { order - 1 } else { 0 })
+
+    let current: f32 = 0.0
+    let first: i32 = 0
+    if is_endpoint && is_cyclic {
+        knots[0] = current
+        current += 1.0
+        first = 1
+    }
+    for i in first..count - tail {
+        knots[i.to_u64()] = current
+        left -= 1
+        if left == 0 {
+            current += 1.0
+            left = repeat
+        }
+    }
+    for i in 0..tail {
+        knots[(count - tail + i).to_u64()] = current + (knots[i.to_u64()] - knots[0])
+    }
+}
+
+/// The points that have influence: from `start` up to `stop`.
+@derive(Copy)
+priv struct Influence {
+    start: u64
+    stop: u64
+}
+
+/// Where to look for the next sample. Samples only go forward, so with sorted knots there is no need to start over.
+@derive(Copy)
+priv struct Search {
+    is_sorted: bool
+    from: u64
+    /// The part of `basis` that the last sample used.
+    used: Influence
+}
+
+priv fn Search.of(knots: [f32]) -> Search {
+    let is_sorted = true
+    for i in 1..knots.len() {
+        if !(knots[i - 1] <= knots[i]) {
+            is_sorted = false
+        }
+    }
+    Search { is_sorted, from: 0, used: Influence { start: 0, stop: 0 } }
+}
+
+/// Fills in how much influence each point has at `at`. There is a knot for each point, and `order` more. `basis` is
+/// zero at first, and has the last sample after that.
+@overflow(wrap)
+priv fn basis_at(at: f32, order: u64, knots: [f32], mut search: Search, mut basis: [f32]) -> Influence {
+    let last = knots.len() - 1
+    let t = at
+    if t < knots[0] {
+        t = knots[0]
+    } else if t > knots[last] {
+        t = knots[last]
+    }
+
+    // Order 1.
+    for i in search.used.start..search.used.stop {
+        basis[i] = 0.0
+    }
+    let i1: u64 = 0
+    let i2: u64 = 0
+    for i in search.from..last {
+        if t >= knots[i] && t <= knots[i + 1] && knots[i] != knots[i + 1] {
+            basis[i] = 1.0
+            i1 = if i > order { i - order - 1 } else { 0 }
+            i2 = i
+            if search.is_sorted {
+                search.from = i
+            }
+            break
+        }
+    }
+    search.used = Influence { start: i1, stop: i2 + 1 }
+
+    // Order 2 and up.
+    for j in 2..=order {
+        if i2 + j > last {
+            i2 = last - j
+        }
+        let value = basis[i1]
+        for i in i1..=i2 {
+            let next = basis[i + 1]
+            let d: f32 = 0.0
+            if value != 0.0 {
+                d = ((t - knots[i]) * value) / (knots[i + j - 1] - knots[i])
+            }
+            if next != 0.0 {
+                d += ((knots[i + j] - t) * next) / (knots[i + j] - knots[i + 1])
+            }
+            basis[i] = d
+            value = next
+        }
+    }
+
+    let found = Influence { start: 0, stop: 0 }
+    for i in i1..=i2 {
+        if basis[i] > 0.0 {
+            if found.stop == 0 {
+                found.start = i
+            }
+            found.stop = i + 1
+        }
+    }
+    found
+}
+
+/// One direction of a surface, or a curve.
+@repr(C)
+@derive(Copy)
+pub struct CurveNurbsAxis {
+    pub points_num: i32
+    pub order: i32
+    pub is_cyclic: bool
+    /// How many points to evaluate.
+    pub samples_num: i32
+}
+
+/// Where the first sample is, and how far they are apart.
+@derive(Copy)
+priv struct Range {
+    start: f32
+    step: f32
+}
+
+priv fn CurveNurbsAxis.range(a: CurveNurbsAxis, knots: [f32]) -> Range {
+    let start = knots[(a.order - 1).to_u64()]
+    let end = knots[(if a.is_cyclic { a.points_num + a.order - 1 } else { a.points_num }).to_u64()]
+    let steps = if a.is_cyclic { a.samples_num } else { a.samples_num - 1 }
+    Range { start, step: (end - start) / steps.to_f32() }
+}
+
+/// Evaluates a surface. For each of the samples in U, this makes all samples in V.
+@export("bld_curve_nurbs_surface")
+@overflow(wrap)
+pub fn nurbs_surface(
+    points: [CurvePoint],
+    u: CurveNurbsAxis,
+    v: CurveNurbsAxis,
+    knots_u: [f32],
+    knots_v: [f32],
+    mut out: [blender.geom.V3]
+) {
+    let has_weights = false
+    for i in 0..points.len() {
+        if points[i].w != 1.0 {
+            has_weights = true
+            break
+        }
+    }
+
+    let points_u = u.points_num.to_u64()
+    let points_v = v.points_num.to_u64()
+    let order_v = v.order.to_u64()
+    let samples_v = v.samples_num.to_u64()
+    let width = knots_v.len()
+    let basis_v: Vec<f32> = Vec.filled(width * samples_v, 0.0)
+    let influence_v = Vec.with_capacity<Influence>(samples_v)
+    let range = v.range(knots_v)
+    let at = range.start
+    let search = Search.of(knots_v)
+    for i in 0..samples_v {
+        // Each sample has its own part of `basis_v`.
+        search.used = Influence { start: 0, stop: 0 }
+        influence_v.push(basis_at(at, order_v, knots_v, mut search, mut basis_v.items.slice_mut(i * width, i * width + width)))
+        at += range.step
+    }
+
+    let basis_u: Vec<f32> = Vec.filled(knots_u.len(), 0.0)
+    range = u.range(knots_u)
+    at = range.start
+    search = Search.of(knots_u)
+    for su in 0..u.samples_num.to_u64() {
+        let iu = basis_at(at, u.order.to_u64(), knots_u, mut search, mut basis_u.items.slice_mut(0, knots_u.len()))
+        let near_u: [f32] = basis_u.view_of()[iu.start..iu.stop]
+        for sv in 0..samples_v {
+            let iv = influence_v[sv]
+            let near_v: [f32] = basis_v.view_of()[sv * width + iv.start..sv * width + iv.stop]
+            // What the weights add up to, or one when there are none.
+            let total: f32 = 0.0
+            if has_weights {
+                for j in 0..near_v.len() {
+                    let y = iv.start + j
+                    let row = (if y >= points_v { y - points_v } else { y }) * points_u
+                    for i in 0..near_u.len() {
+                        let x = iu.start + i
+                        total += near_u[i] * near_v[j] * points[row + (if x >= points_u { x - points_u } else { x })].w
+                    }
+                }
+            }
+            let co = blender.geom.ZERO
+            for j in 0..near_v.len() {
+                let y = iv.start + j
+                let row = (if y >= points_v { y - points_v } else { y }) * points_u
+                for i in 0..near_u.len() {
+                    let x = iu.start + i
+                    let k = row + (if x >= points_u { x - points_u } else { x })
+                    let f = near_u[i] * near_v[j]
+                    if has_weights {
+                        f = f * points[k].w / total
+                    }
+                    if f != 0.0 {
+                        co = add_scaled(co, points[k].co, f)
+                    }
+                }
+            }
+            out[su * samples_v + sv] = co
+        }
+        at += range.step
+    }
+}
+
+/// A point on a NURBS curve.
+@repr(C)
+@derive(Copy)
+pub struct CurveSample {
+    pub co: blender.geom.V3
+    pub tilt: f32
+    pub radius: f32
+    pub weight: f32
+}
+
+/// Evaluates a curve.
+@export("bld_curve_nurbs")
+@overflow(wrap)
+pub fn nurbs(points: [CurvePoint], axis: CurveNurbsAxis, knots: [f32], mut out: [CurveSample]) {
+    let n = points.len()
+    let order = axis.order.to_u64()
+    let range = axis.range(knots)
+    let basis: Vec<f32> = Vec.filled(knots.len(), 0.0)
+    let at = range.start
+    let search = Search.of(knots)
+    for s in 0..out.len() {
+        let found = basis_at(at, order, knots, mut search, mut basis.items.slice_mut(0, knots.len()))
+        let near: [f32] = basis.view_of()[found.start..found.stop]
+        let total: f32 = 0.0
+        for i in 0..near.len() {
+            let x = found.start + i
+            total += near[i] * points[if x >= n { x - n } else { x }].w
+        }
+        let normalize = total != 0.0 && (total < 1.0 - 1e-6 || total > 1.0 + 1e-6)
+        let co = blender.geom.ZERO
+        let tilt: f32 = 0.0
+        let radius: f32 = 0.0
+        let weight: f32 = 0.0
+        for i in 0..near.len() {
+            let x = found.start + i
+            let k = if x >= n { x - n } else { x }
+            let f = near[i] * points[k].w
+            if normalize {
+                f = f / total
+            }
+            if f != 0.0 {
+                co = add_scaled(co, points[k].co, f)
+                tilt += f * points[k].tilt
+                radius += f * points[k].radius
+                weight += f * points[k].weight
+            }
+        }
+        out[s] = CurveSample { co, tilt, radius, weight }
+        at += range.step
+    }
+}
+
+// Points for beveling.
+
+/// Points that are closer than this count as one.
+const DOUBLE_DISTANCE: f32 = 0.00001
+
+/// `BKE_curve_forward_diff_bezier`, on one axis.
+@derive(Copy)
+priv struct Forward {
+    q0: f32
+    q1: f32
+    q2: f32
+    q3: f32
+}
+
+priv fn Forward.of(q0: f32, q1: f32, q2: f32, q3: f32, steps: i32) -> Forward {
+    let f = steps.to_f32()
+    let r1 = 3.0 * (q1 - q0) / f
+    f = f * f
+    let r2 = 3.0 * (q0 - 2.0 * q1 + q2) / f
+    f = f * steps.to_f32()
+    let r3 = (q3 - q0 + 3.0 * (q1 - q2)) / f
+    Forward { q0, q1: r1 + r2 + r3, q2: 2.0 * r2 + 6.0 * r3, q3: 6.0 * r3 }
+}
+
+@inline(always)
+priv fn Forward.advance(mut f: Forward) {
+    f.q0 += f.q1
+    f.q1 += f.q2
+    f.q2 += f.q3
+}
+
+// `KeyInterpolationType`. The last one is `KEY_CU_EASE` here.
+const KEY_LINEAR: i32 = 0
+const KEY_CARDINAL: i32 = 1
+const KEY_BSPLINE: i32 = 2
+const KEY_EASE: i32 = 3
+
+/// Interpolates between `b` and `c`. `a` and `d` are the values before and after those.
+priv fn interpolate(kind: i32, t: f32, a: f32, b: f32, c: f32, d: f32) -> f32 {
+    if kind == KEY_EASE {
+        return b + (c - b) * (3.0 * t * t - 2.0 * t * t * t)
+    }
+    // `key_curve_position_weights`
+    let t2 = t * t
+    let t3 = t2 * t
+    let w: [f32; 4] = [0.0, -t + 1.0, t, 0.0]
+    if kind == KEY_CARDINAL {
+        let fc: f32 = 0.71
+        w = [
+            -fc * t3 + 2.0 * fc * t2 - fc * t,
+            (2.0 - fc) * t3 + (fc - 3.0) * t2 + 1.0,
+            (fc - 2.0) * t3 + (3.0 - 2.0 * fc) * t2 + fc * t,
+            fc * t3 - fc * t2,
+        ]
+    } else if kind == KEY_BSPLINE {
+        w = [
+            -0.16666666 * t3 + 0.5 * t2 - 0.5 * t + 0.16666666,
+            0.5 * t3 - t2 + 0.66666666,
+            -0.5 * t3 + 0.5 * t2 + 0.5 * t + 0.16666666,
+            0.16666666 * t3,
+        ]
+    }
+    w[0] * a + w[1] * b + w[2] * c + w[3] * d
+}
+
+@repr(C)
+@derive(Copy)
+pub struct CurveBezierSettings {
+    /// Points per segment.
+    pub resolution: i32
+    pub is_cyclic: bool
+    pub use_tilt: bool
+    pub use_radius: bool
+    pub use_tangents: bool
+    pub tilt_interpolation: i32
+    pub radius_interpolation: i32
+}
+
+/// Evaluates the segment from `points[i0]` to `points[i1]`, starting at `out[at]`. Also makes the point after it.
+priv fn bezier_segment(points: [CurveBezt], i0: u64, i1: u64, s: CurveBezierSettings, mut out: [CurveBevPoint], at: u64) {
+    let a = points[i0]
+    let b = points[i1]
+    let x = Forward.of(a.co.x, a.right.x, b.left.x, b.co.x, s.resolution)
+    let y = Forward.of(a.co.y, a.right.y, b.left.y, b.co.y, s.resolution)
+    let z = Forward.of(a.co.z, a.right.z, b.left.z, b.co.z, s.resolution)
+    let steps = s.resolution.to_u64()
+    for i in 0..=steps {
+        out[at + i].co = blender.geom.v3(x.q0, y.q0, z.q0)
+        x.advance()
+        y.advance()
+        z.advance()
+    }
+
+    if s.use_tilt || s.use_radius {
+        let last = points.len() - 1
+        let before = if i0 > 0 {
+            i0 - 1
+        } else if s.is_cyclic {
+            last
+        } else {
+            i0
+        }
+        let after = if i1 < last {
+            i1 + 1
+        } else if s.is_cyclic {
+            0
+        } else {
+            i1
+        }
+        let p = points[before]
+        let n = points[after]
+        let t: f32 = 0.0
+        let step = 1.0 / s.resolution.to_f32()
+        for i in 0..steps {
+            if s.use_tilt {
+                out[at + i].tilt = interpolate(s.tilt_interpolation, t, p.tilt, a.tilt, b.tilt, n.tilt)
+            }
+            if s.use_radius {
+                out[at + i].radius = interpolate(s.radius_interpolation, t, p.radius, a.radius, b.radius, n.radius)
+            }
+            out[at + i].weight = interpolate(KEY_EASE, t, 0.0, a.weight, b.weight, 0.0)
+            t += step
+        }
+    }
+
+    if s.use_tangents {
+        for i in 0..=steps {
+            let t = i.to_f32() / s.resolution.to_f32()
+            let w0 = -6.0 * t + 6.0
+            let w1 = 18.0 * t - 12.0
+            let w2 = -18.0 * t + 6.0
+            let w3 = 6.0 * t
+            out[at + i].tan = blender.geom.v3(
+                w0 * a.co.x + w1 * a.right.x + w2 * b.left.x + w3 * b.co.x,
+                w0 * a.co.y + w1 * a.right.y + w2 * b.left.y + w3 * b.co.y,
+                w0 * a.co.z + w1 * a.right.z + w2 * b.left.z + w3 * b.co.z
+            ).normalized()
+        }
+    }
+}
+
+/// Evaluates a Bezier curve. Segments between vector handles only get one point. `segment_lens` and
+/// `segment_counts` can be empty, else they get the length and number of points of each segment.
+///
+/// Returns the number of points.
+@export("bld_curve_bevel_from_bezier")
+pub fn bevel_from_bezier(
+    points: [CurveBezt],
+    settings: CurveBezierSettings,
+    mut out: [CurveBevPoint],
+    mut segment_lens: [f32],
+    mut segment_counts: [i32]
+) -> i32 {
+    let n = points.len()
+    let at: u64 = 0
+    let segments = if settings.is_cyclic { n } else { n - 1 }
+    let use_lens = !segment_lens.is_empty()
+    let first = if settings.is_cyclic { points[n - 1] } else { points[0] }
+    out[0].dir = first.right.sub(first.co).normalized()
+
+    for s in 0..segments {
+        let i0 = if settings.is_cyclic { (s + n - 1) % n } else { s }
+        let i1 = if settings.is_cyclic { s } else { s + 1 }
+        let a = points[i0]
+        let b = points[i1]
+        let len: f32 = 0.0
+        let count: i32 = 0
+        if a.h2 == HD_VECT && b.h1 == HD_VECT {
+            out[at].co = a.co
+            out[at].tilt = a.tilt
+            out[at].radius = a.radius
+            out[at].weight = a.weight
+            out[at].dupe_tag = 0
+            at += 1
+            if use_lens {
+                len = distance(a.co, b.co)
+                out[at].offset = len
+                count = if len > DOUBLE_DISTANCE { 1 } else { 0 }
+            }
+        } else {
+            bezier_segment(points, i0, i1, settings, mut out, at)
+            for _ in 0..settings.resolution {
+                at += 1
+                if use_lens {
+                    let step = distance(out[at - 1].co, out[at].co)
+                    out[at].offset = step
+                    // The points that are too close get removed later.
+                    if step > DOUBLE_DISTANCE {
+                        len += step
+                        count += 1
+                    }
+                }
+            }
+        }
+        if use_lens {
+            segment_lens[s] = len
+            segment_counts[s] = count
+        }
+    }
+
+    if !settings.is_cyclic {
+        let b = points[n - 1]
+        out[at].co = b.co
+        out[at].tilt = b.tilt
+        out[at].radius = b.radius
+        out[at].weight = b.weight
+        out[at].dir = b.co.sub(b.left).normalized()
+        at += 1
+    }
+    at.to_i32()
+}
+
+/// Sets the direction of both ends of a curve that is not cyclic.
+priv fn set_end_directions(points: [CurvePoint], mut out: [CurveBevPoint]) {
+    let n = points.len()
+    if n > 1 {
+        out[0].dir = points[1].co.sub(points[0].co).normalized()
+        out[out.len() - 1].dir = points[n - 1].co.sub(points[n - 2].co).normalized()
+    }
+}
+
+/// Copies the points of a poly curve.
+@export("bld_curve_bevel_from_poly")
+pub fn bevel_from_poly(
+    points: [CurvePoint],
+    is_cyclic: bool,
+    mut out: [CurveBevPoint],
+    mut segment_lens: [f32],
+    mut segment_counts: [i32]
+) {
+    for i in 0..points.len() {
+        let p = points[i]
+        out[i].co = p.co
+        out[i].tilt = p.tilt
+        out[i].radius = p.radius
+        out[i].weight = p.weight
+        if i > 0 && !segment_lens.is_empty() {
+            let len = distance(points[i - 1].co, p.co)
+            out[i].offset = len
+            segment_lens[i - 1] = len
+            segment_counts[i - 1] = if len > DOUBLE_DISTANCE { 1 } else { 0 }
+        }
+    }
+    if !is_cyclic {
+        set_end_directions(points, mut out)
+    }
+}
+
+/// Finishes the points of a NURBS curve, which only have what comes from `nurbs` so far.
+@export("bld_curve_bevel_from_nurbs")
+pub fn bevel_from_nurbs(
+    points: [CurvePoint],
+    is_cyclic: bool,
+    resolution: i32,
+    mut out: [CurveBevPoint],
+    mut segment_lens: [f32],
+    mut segment_counts: [i32]
+) {
+    let at: u64 = 0
+    let n = segment_lens.len()
+    for s in 0..n {
+        let len: f32 = 0.0
+        let count: i32 = 0
+        // The last segment has no last point.
+        for _ in 0..(if s + 1 == n { resolution - 1 } else { resolution }) {
+            at += 1
+            let step = distance(out[at - 1].co, out[at].co)
+            out[at].offset = step
+            if step > DOUBLE_DISTANCE {
+                len += step
+                count += 1
+            }
+        }
+        segment_lens[s] = len
+        segment_counts[s] = count
+    }
+    if !is_cyclic {
+        set_end_directions(points, mut out)
+    }
+}
+
+/// Tags each point that is at the same place as the next one. Returns how many those are.
+@export("bld_curve_bevel_tag_doubles")
+pub fn bevel_tag_doubles(mut points: [CurveBevPoint], is_cyclic: bool, use_offsets: bool, limit: f32) -> i32 {
+    let n = points.len()
+    let count: i32 = 0
+    if !is_cyclic {
+        points[0].offset = 0.0
+    }
+    for k in 1..n {
+        // The pair that starts and ends a cyclic curve goes first, and its last pair is not tested.
+        let i1 = if is_cyclic { k - 1 } else { k }
+        let i0 = if i1 > 0 { i1 - 1 } else { n - 1 }
+        let a = points[i0].co
+        let b = points[i1].co
+        let is_double = if use_offsets {
+            points[i1].offset.abs() < DOUBLE_DISTANCE
+        } else {
+            (a.x - b.x).abs() <= limit && (a.y - b.y).abs() <= limit && (a.z - b.z).abs() <= limit
+        }
+        if is_double {
+            points[i0].dupe_tag = 1
+            count += 1
+        }
+    }
+    count
+}
+
+/// Finds the left-most X. Returns true when the curve turns to the right there.
+@export("bld_curve_bevel_turn")
+pub fn bevel_turn(points: [CurveBevPoint], mut left: f32) -> bool {
+    let n = points.len()
+    let at: u64 = 0
+    for i in 0..n {
+        if points[at].co.x > points[i].co.x {
+            at = i
+        }
+    }
+    let p = points[at].co
+    let before = points[if at == 0 { n - 1 } else { at - 1 }].co
+    let after = points[if at == n - 1 { 0 } else { at + 1 }].co
+    left = p.x
+    (p.x - before.x) * (before.y - after.y) + (before.y - p.y) * (before.x - after.x) > 0.0
+}
+
+/// Is `inner` inside of `outer`? This looks at the first point of `inner`, and counts the edges to its left and right.
+@export("bld_curve_bevel_is_inside")
+pub fn bevel_is_inside(outer: [CurveBevPoint], inner: [CurveBevPoint]) -> bool {
+    let p = inner[0].co
+    // The horizontal line through `p`. Its other end is this far, which matters for rounding.
+    let far = p.x + 1000.0
+    let is_left = false
+    let is_right = false
+    let a = outer[outer.len() - 1].co
+    for i in 0..outer.len() {
+        let b = outer[i].co
+        let low = if b.y < a.y { b.y } else { a.y }
+        let high = if b.y < a.y { a.y } else { b.y }
+        if low != high && low <= p.y && high >= p.y {
+            // `cu_isectLL`
+            let div = (a.x - b.x) * (p.y - p.y) - (p.x - far) * (a.y - b.y)
+            if div != 0.0 {
+                let lambda = (a.y - p.y) * (p.x - far) - (a.x - p.x) * (p.y - p.y)
+                lambda = -(lambda / div)
+                // An edge that starts exactly on the line does not count, the one that ends there does.
+                if lambda != 0.0 {
+                    if lambda * (b.x - a.x) + a.x < p.x {
+                        is_left = !is_left
+                    } else {
+                        is_right = !is_right
+                    }
+                }
+            }
+        }
+        a = b
+    }
+    is_left && is_right
+}
+
+// Directions and rotations of the points. On each function, `n` is at least three.
+
+/// The points around a step along the curve. Cyclic curves start with the last point.
+@derive(Copy)
+priv struct Around {
+    before: u64
+    at: u64
+    after: u64
+}
+
+@inline(always)
+priv fn around(step: u64, n: u64) -> Around { Around { before: (step + n - 2) % n, at: (step + n - 1) % n, after: step } }
+
+/// `bisect_v3_v3v3v3`
+priv fn bisect(a: blender.geom.V3, b: blender.geom.V3, c: blender.geom.V3) -> blender.geom.V3 {
+    b.sub(a).normalized().add(c.sub(b).normalized()).normalized()
+}
+
+/// The direction of a point that has none yet, from both ends. Uses `other` when those are at the same place.
+priv fn fallback_direction(
+    dir: blender.geom.V3,
+    from: blender.geom.V3,
+    to: blender.geom.V3,
+    other: blender.geom.V3
+) -> blender.geom.V3 {
+    if !is_zero(dir) {
+        return dir
+    }
+    let d = to.sub(from).normalized()
+    if is_zero(d) { other } else { d }
+}
+
+priv fn set_directions(mut p: [CurveBevPoint], is_cyclic: bool) {
+    let n = p.len()
+    if is_cyclic {
+        for k in 0..n {
+            let s = around(k, n)
+            p[s.at].dir = bisect(p[s.before].co, p[s.at].co, p[s.after].co)
+        }
+        return
+    }
+    // Both ends already have the direction of their handles.
+    for i in 1..n - 1 {
+        p[i].dir = bisect(p[i - 1].co, p[i].co, p[i + 1].co)
+    }
+    p[0].dir = fallback_direction(p[0].dir, p[0].co, p[1].co, p[1].dir)
+    p[n - 1].dir = fallback_direction(p[n - 1].dir, p[n - 2].co, p[n - 1].co, p[n - 2].dir)
+}
+
+/// The rotation of a point with direction `dir`, from the one before it.
+priv fn minimum_twist(dir: blender.geom.V3, before: CurveBevPoint) -> CurveQuat needs { blender.libm.F32 } {
+    let angle = angle_between(before.dir, dir)
+    if angle > 0.0 {
+        CurveQuat.from_axis(before.dir.cross(dir), angle).mul(before.quat)
+    } else {
+        before.quat
+    }
+}
+
+priv fn rotate_minimum_twist(mut p: [CurveBevPoint], is_cyclic: bool) needs { blender.libm.F32 } {
+    let n = p.len()
+    for k in 0..n {
+        let s = around(k, n)
+        p[s.at].quat = if k == 0 || k == 1 && !is_cyclic {
+            CurveQuat.along(p[s.at].dir)
+        } else {
+            minimum_twist(p[s.at].dir, p[s.before])
+        }
+    }
+    if !is_cyclic {
+        // The ends only used their own direction so far.
+        p[0].quat = minimum_twist(p[0].dir, p[1])
+        p[n - 1].quat = minimum_twist(p[n - 1].dir, p[n - 2])
+        return
+    }
+
+    // The start and end don't match, so spread the difference over the curve. This started at the last point, so
+    // the end is the one before that.
+    let first = p[n - 1]
+    let last = p[n - 2]
+    let up = blender.geom.v3(0.0, 1.0, 0.0)
+    let a = first.quat.rotate(up).normalized()
+    let b = last.quat.rotate(up).normalized()
+    b = CurveQuat.from_axis(last.dir.cross(first.dir), angle_between(first.dir, last.dir)).rotate(b)
+    let angle = angle_between(a, b)
+    if angle_between(first.dir, a.cross(b).normalized()) < RIGHT_ANGLE {
+        angle = -angle
+    }
+    for k in 0..n {
+        let i = around(k, n).at
+        let part = angle * (1.0 - (n - 1 - k).to_f32() / n.to_f32())
+        p[i].quat = CurveQuat.from_axis(p[i].dir, part).mul(p[i].quat)
+    }
+}
+
+priv fn rotate_to_tangents(mut p: [CurveBevPoint]) needs { blender.libm.F32 } {
+    let n = p.len()
+    for k in 0..n {
+        let s = around(k, n)
+        if angle_between(p[s.before].tan, p[s.at].tan) > RIGHT_ANGLE {
+            p[s.at].tan = p[s.at].tan.scale(-1.0)
+        }
+    }
+    for i in 0..n {
+        // Make it perpendicular to the direction.
+        let dir = p[i].dir
+        let tan = p[i].tan.cross(dir).cross(dir).normalized()
+        p[i].tan = tan
+        p[i].quat = CurveQuat.from_tri(tan.cross(dir).normalized(), tan)
+    }
+}
+
+priv fn smooth_rotations(mut p: [CurveBevPoint], is_cyclic: bool, iterations: i32) needs { blender.libm.F32 } {
+    let n = p.len()
+    let up = blender.geom.v3(0.0, 0.0, 1.0)
+    for _ in 0..iterations {
+        let before = p[if is_cyclic { n - 2 } else { 0 }].quat
+        // Not the ends, if there are any.
+        for k in (if is_cyclic { 0u64 } else { 2u64 })..n {
+            let s = around(k, n)
+            let q = before.halfway(p[s.after].quat).normalized()
+            // Align it with the direction again.
+            let z = q.rotate(up)
+            let dir = p[s.at].dir
+            let fix = CurveQuat.from_axis(z.cross(dir), angle_between(z, dir)).normalized()
+            before = p[s.at].quat
+            p[s.at].quat = before.halfway(fix.mul(q)).normalized()
+        }
+    }
+}
+
+// `eCurveTwistMode`
+const TWIST_MINIMUM: i32 = 3
+const TWIST_TANGENT: i32 = 4
+
+priv fn tilted(q: CurveQuat, dir: blender.geom.V3, tilt: f32) -> CurveQuat needs { blender.libm.F32 } {
+    CurveQuat.from_axis(dir, tilt).mul(q).normalized()
+}
+
+priv fn orient_3d(mut p: [CurveBevPoint], is_cyclic: bool, smooth: i32, twist: i32) needs { blender.libm.F32 } {
+    if p.len() == 2 {
+        let dir = p[1].co.sub(p[0].co).normalized()
+        for i in 0u64..2 {
+            p[i].dir = dir
+            p[i].quat = tilted(CurveQuat.along(dir), dir, p[i].tilt)
+        }
+        return
+    }
+    set_directions(mut p, is_cyclic)
+    if twist == TWIST_TANGENT {
+        rotate_to_tangents(mut p)
+    } else if twist == TWIST_MINIMUM {
+        rotate_minimum_twist(mut p, is_cyclic)
+    } else {
+        for i in 0..p.len() {
+            p[i].quat = CurveQuat.along(p[i].dir)
+        }
+    }
+    smooth_rotations(mut p, is_cyclic, smooth)
+    for i in 0..p.len() {
+        p[i].quat = tilted(p[i].quat, p[i].dir, p[i].tilt)
+    }
+}
+
+/// How to offset a point on a 2D curve. `x1, y1` and `x2, y2` go to the points before and after it.
+priv fn set_offset_2d(mut p: CurveBevPoint, x1: f32, y1: f32, x2: f32, y2: f32) needs { blender.libm.F32 } {
+    let len1 = (x1 * x1 + y1 * y1).sqrt()
+    let len2 = (x2 * x2 + y2 * y2).sqrt()
+    if len1 == 0.0 {
+        len1 = 1.0
+    }
+    if len2 == 0.0 {
+        len2 = 1.0
+    }
+    let ax = x1 / len1
+    let ay = y1 / len1
+    let bx = x2 / len2
+    let by = y2 / len2
+
+    let cos = ax * bx + ay * by
+    let half = if cos.abs() >= 1.0 { HALF_PI } else { blender.libm.F32.acos(unit_clamp(cos)) / 2.0 }
+    let sin = blender.libm.F32.sin(half)
+    if sin == 0.0 {
+        sin = 1.0
+    }
+    let x = ax - bx
+    let y = ay - by
+    if x == 0.0 && y == 0.0 {
+        x = ay
+        y = -ax
+    } else {
+        let len = (x * x + y * y).sqrt()
+        x = x / len
+        y = y / len
+    }
+    p.sina = -y / sin
+    p.cosa = x / sin
+}
+
+priv fn orient_2d(mut p: [CurveBevPoint], is_cyclic: bool) needs { blender.libm.F32 } {
+    let n = p.len()
+    if n == 2 {
+        let x = p[1].co.x - p[0].co.x
+        let y = p[1].co.y - p[0].co.y
+        set_offset_2d(mut p[1], x, y, -x, -y)
+        p[0].sina = p[1].sina
+        p[0].cosa = p[1].cosa
+        orient_3d(mut p, is_cyclic, 0, 0)
+        return
+    }
+    for k in (if is_cyclic { 0u64 } else { 2u64 })..n {
+        let s = around(k, n)
+        let a = p[s.before].co
+        let b = p[s.at].co
+        let c = p[s.after].co
+        set_offset_2d(mut p[s.at], b.x - a.x, b.y - a.y, b.x - c.x, b.y - c.y)
+        // Used when making a path from the curve.
+        p[s.at].dir = bisect(a, b, c)
+        p[s.at].quat = CurveQuat.along(p[s.at].dir)
+    }
+    if !is_cyclic {
+        for i in [0u64, n - 1] {
+            let dir = p[i].dir
+            let angle = blender.libm.F32.atan2(dir.x, dir.y) - HALF_PI
+            p[i].sina = blender.libm.F32.sin(angle)
+            p[i].cosa = blender.libm.F32.cos(angle)
+            p[i].quat = CurveQuat.along(dir)
+        }
+    }
+}
+
+/// Finds the direction and rotation of each point.
+@export("bld_curve_bevel_orient")
+pub fn bevel_orient(mut points: [CurveBevPoint], is_cyclic: bool, is_2d: bool, smooth: i32, twist: i32) {
+    provide { blender.libm.F32 } {
+        if is_2d {
+            orient_2d(mut points, is_cyclic)
+        } else {
+            orient_3d(mut points, is_cyclic, smooth, twist)
+        }
+    }
+}
+
+// Handles.
+
+@inline(always)
+priv fn is_auto(handle: u8) -> bool { handle == HD_AUTO || handle == HD_AUTO_ANIM }
+
+@inline(always)
+priv fn is_align(handle: u8) -> bool { handle == HD_ALIGN || handle == HD_ALIGN_DOUBLESIDE }
+
+@repr(C)
+@derive(Copy)
+pub struct CurveHandleSettings {
+    /// The points before and after this one, if there are any.
+    pub prev: blender.geom.V3
+    pub next: blender.geom.V3
+    pub has_prev: bool
+    pub has_next: bool
+    /// Which flags in `f1` say that the left handle decides when both are aligned.
+    pub select_flag: u8
+    pub is_fcurve: bool
+    pub skip_align: bool
+    pub use_smoothing: bool
+}
+
+/// Is `x` a high or low point, or as flat as the points next to it?
+@inline(always)
+priv fn is_extreme(before: f32, after: f32) -> bool { before <= 0.0 && after <= 0.0 || before >= 0.0 && after >= 0.0 }
+
+@inline(always)
+priv fn calc_handles(mut b: CurveBezt, s: CurveHandleSettings) {
+    // Assume this until something else is known.
+    b.auto_handle_type = AUTO_NORMAL
+    if b.h1 == HD_FREE && b.h2 == HD_FREE || !s.has_prev && !s.has_next {
+        return
+    }
+    let p = b.co
+    // At the ends, mirror the other side.
+    let p1 = if s.has_prev { s.prev } else { p.scale(2.0).sub(s.next) }
+    let p3 = if s.has_next { s.next } else { p.scale(2.0).sub(p1) }
+    let to_a = p.sub(p1)
+    let to_b = p3.sub(p)
+    let len_a = if s.is_fcurve { to_a.x } else { to_a.length() }
+    let len_b = if s.is_fcurve { to_b.x } else { to_b.length() }
+    if len_a == 0.0 {
+        len_a = 1.0
+    }
+    if len_b == 0.0 {
+        len_b = 1.0
+    }
+
+    if is_auto(b.h1) || is_auto(b.h2) {
+        let dir = blender.geom.v3(
+            to_b.x / len_b + to_a.x / len_a,
+            to_b.y / len_b + to_a.y / len_a,
+            to_b.z / len_b + to_a.z / len_a
+        )
+        let len: f32 = if !s.is_fcurve {
+            dir.length()
+        } else if s.use_smoothing {
+            // This makes the handles a third of the way to the next key, so that time is linear.
+            6.0 / 2.5614
+        } else {
+            dir.x
+        }
+        len = len * 2.5614
+        if len != 0.0 {
+            if !s.is_fcurve || !s.use_smoothing {
+                if 5.0 * len_b < len_a {
+                    len_a = 5.0 * len_b
+                }
+                if 5.0 * len_a < len_b {
+                    len_b = 5.0 * len_a
+                }
+            }
+            let is_inner = s.has_prev && s.has_next
+            let before = s.prev.y - p.y
+            let after = s.next.y - p.y
+            // Handles should not go further up or down than the points next to them.
+            let clamped_left = false
+            let clamped_right = false
+            if is_auto(b.h1) {
+                b.left = add_scaled(p, dir, -(len_a / len))
+                if b.h1 == HD_AUTO_ANIM && is_inner {
+                    if is_extreme(before, after) {
+                        b.left.y = p.y
+                        b.auto_handle_type = AUTO_LOCKED
+                    } else if (if before <= 0.0 { s.prev.y > b.left.y } else { s.prev.y < b.left.y }) {
+                        b.left.y = s.prev.y
+                        clamped_left = true
+                    }
+                }
+            }
+            if is_auto(b.h2) {
+                b.right = add_scaled(p, dir, len_b / len)
+                if b.h2 == HD_AUTO_ANIM && is_inner {
+                    if is_extreme(before, after) {
+                        b.right.y = p.y
+                        b.auto_handle_type = AUTO_LOCKED
+                    } else if (if before <= 0.0 { s.next.y < b.right.y } else { s.next.y > b.right.y }) {
+                        b.right.y = s.next.y
+                        clamped_right = true
+                    }
+                }
+            }
+            // Keep both on one line.
+            let left_x = b.left.x - p.x
+            let right_x = p.x - b.right.x
+            if clamped_left {
+                b.right.y = p.y + ((p.y - b.left.y) / left_x) * right_x
+            } else if clamped_right {
+                b.left.y = p.y + ((p.y - b.right.y) / right_x) * left_x
+            }
+        }
+    }
+
+    if b.h1 == HD_VECT {
+        b.left = add_scaled(p, to_a, -1.0 / 3.0)
+    }
+    if b.h2 == HD_VECT {
+        b.right = add_scaled(p, to_b, 1.0 / 3.0)
+    }
+
+    // With one free handle, aligning makes no sense.
+    if s.skip_align || b.h1 == HD_FREE || b.h2 == HD_FREE || !is_align(b.h1) && !is_align(b.h2) {
+        return
+    }
+    len_a = distance(p, b.left)
+    len_b = distance(p, b.right)
+    if len_a == 0.0 {
+        len_a = 1.0
+    }
+    if len_b == 0.0 {
+        len_b = 1.0
+    }
+    let ratio = len_a / len_b
+    // The handle that is moved last follows the other one.
+    let left_first = b.f1 & s.select_flag == 0
+    if left_first && is_align(b.h1) && len_b > 1e-5 {
+        b.left = mirrored(p, b.right, ratio)
+    }
+    if is_align(b.h2) && len_a > 1e-5 {
+        b.right = mirrored(p, b.left, 1.0 / ratio)
+    }
+    if !left_first && is_align(b.h1) && len_b > 1e-5 {
+        b.left = mirrored(p, b.right, ratio)
+    }
+}
+
+/// `handle` on the other side of `p`, scaled.
+@inline(always)
+priv fn mirrored(p: blender.geom.V3, handle: blender.geom.V3, scale: f32) -> blender.geom.V3 {
+    let d = p.sub(handle)
+    blender.geom.v3(p.x + scale * d.x, p.y + scale * d.y, p.z + scale * d.z)
+}
+
+@export("bld_curve_handles")
+pub fn export_handles(mut b: CurveBezt, settings: CurveHandleSettings) { calc_handles(mut b, settings) }
+
+/// Calculates the handles of a whole curve.
+@export("bld_curve_all_handles")
+@overflow(wrap)
+pub fn all_handles(mut points: [CurveBezt], is_cyclic: bool, select_flag: u8, skip_align: bool) {
+    let n = points.len()
+    let prev = points[n - 1].co
+    let current = points[0].co
+    let first = current
+    for i in 0..n {
+        let next = if i + 1 < n { points[i + 1].co } else { first }
+        let settings = CurveHandleSettings {
+            prev,
+            next,
+            has_prev: is_cyclic || i > 0,
+            has_next: is_cyclic || i + 1 < n,
+            select_flag,
+            is_fcurve: false,
+            skip_align,
+            use_smoothing: false,
+        }
+        calc_handles(mut points[i], settings)
+        prev = current
+        current = next
+    }
+}
+
+// Smooth handles for F-Curves. This makes the acceleration continuous at each key, as far as the limits on the
+// handles allow. The first and last handle of a sequence are fixed. All others depend on each other, which makes a
+// tridiagonal system of equations. The comment in `curve.cc` explains the math.
+
+extern service Solver {
+    /// `BLI_tridiagonal_solve_cyclic`
+    @indirect fn solve(fp: u64, a: [f32], b: [f32], c: [f32], d: [f32], mut x: [f32]) -> bool
+}
+
+/// One equation: `a * h[i - 1] + b * h[i] + c * h[i + 1] = d`, for the height `h` of each right handle.
+@derive(Copy)
+priv struct Equation {
+    a: f32
+    b: f32
+    c: f32
+    d: f32
+}
+
+/// The keys of one sequence. All sequences of a curve use the same memory.
+priv struct Smooth {
+    solver: u64
+    /// The distance from the previous key.
+    dx: Vec<f32>
+    dy: Vec<f32>
+    /// How long the right handle is, compared to the left one.
+    ratio: Vec<f32>
+    equations: Vec<Equation>
+    low: Vec<f32>
+    high: Vec<f32>
+    heights: Vec<f32>
+    /// What is solved: `equations`, without the ones that are locked.
+    a: Vec<f32>
+    b: Vec<f32>
+    c: Vec<f32>
+    d: Vec<f32>
+    is_locked: Vec<bool>
+    unlocks: Vec<u8>
+}
+
+priv fn Smooth.with_room_for(n: u64, solver: u64) -> Smooth {
+    Smooth {
+        solver,
+        dx: Vec.filled(n, 0.0),
+        dy: Vec.filled(n, 0.0),
+        ratio: Vec.filled(n, 0.0),
+        equations: Vec.filled(n, locked(0.0)),
+        low: Vec.filled(n, 0.0),
+        high: Vec.filled(n, 0.0),
+        heights: Vec.filled(n, 0.0),
+        a: Vec.filled(n, 0.0),
+        b: Vec.filled(n, 0.0),
+        c: Vec.filled(n, 0.0),
+        d: Vec.filled(n, 0.0),
+        is_locked: Vec.filled(n, false),
+        unlocks: Vec.filled(n, 0),
+    }
+}
+
+priv fn Smooth.set(mut s: Smooth, i: u64, e: Equation) {
+    s.a[i] = e.a
+    s.b[i] = e.b
+    s.c[i] = e.c
+    s.d[i] = e.d
+}
+
+priv fn Smooth.continuous(s: Smooth, i: u64) -> Equation {
+    let l = s.ratio[i]
+    Equation { a: l * l, b: 2.0 * (l + 1.0), c: 1.0 / s.ratio[i + 1], d: s.dy[i] * l * l + s.dy[i + 1] }
+}
+
+priv fn locked(value: f32) -> Equation { Equation { a: 0.0, b: 1.0, c: 0.0, d: value } }
+
+priv fn Smooth.clamp(mut s: Smooth, i: u64, dy: f32) {
+    if dy > 0.0 {
+        if dy <= s.high[i] {
+            s.high[i] = dy
+        }
+        s.low[i] = 0.0
+    } else if dy < 0.0 {
+        s.high[i] = 0.0
+        if dy >= s.low[i] {
+            s.low[i] = dy
+        }
+    } else {
+        s.high[i] = 0.0
+        s.low[i] = 0.0
+    }
+}
+
+/// Solves the first `n` equations. Heights outside of their limits get locked at the limit.
+priv fn Smooth.solve(mut s: Smooth, n: u64) -> bool needs { Solver } {
+    for i in 0..n {
+        s.set(i, s.equations[i])
+        s.is_locked[i] = false
+        s.unlocks[i] = 0
+    }
+    loop {
+        if !Solver.solve(
+            s.solver,
+            s.a.view_of()[0..n],
+            s.b.view_of()[0..n],
+            s.c.view_of()[0..n],
+            s.d.view_of()[0..n],
+            mut s.heights.items.slice_mut(0, n)
+        ) {
+            return false
+        }
+
+        let overshoot = false
+        let did_lock = false
+        // Only lock at zero when there is nothing else to lock.
+        for allow_zero in [false, true] {
+            for i in 0..n {
+                let h = s.heights[i]
+                if h >= s.low[i] && h <= s.high[i] {
+                    continue
+                }
+                overshoot = true
+                let target = if h > s.high[i] { s.high[i] } else { s.low[i] }
+                if target != 0.0 || allow_zero {
+                    s.is_locked[i] = true
+                    s.set(i, locked(target))
+                    did_lock = true
+                }
+            }
+            if did_lock || !overshoot {
+                break
+            }
+        }
+
+        let did_unlock = false
+        if !did_lock {
+            for i in 0..n {
+                // The limit avoids infinite loops.
+                if !s.is_locked[i] || s.unlocks[i] >= 2 {
+                    continue
+                }
+                // Unlock it if it now wants to move back between the limits.
+                let e = s.equations[i]
+                let h = s.heights[i]
+                let state = e.a * s.heights[(i + n - 1) % n] + e.b * h + e.c * s.heights[(i + 1) % n] - e.d
+                let relax = -state * e.b
+                if relax > 0.0 && h < s.high[i] || relax < 0.0 && h > s.low[i] {
+                    s.set(i, e)
+                    s.is_locked[i] = false
+                    s.unlocks[i] += 1
+                    did_unlock = true
+                }
+            }
+        }
+        if !overshoot && !did_unlock {
+            return true
+        }
+    }
+}
+
+/// Moves a handle to `dy` above its key, and the other handle with it if that is aligned.
+priv fn output_handle(mut b: CurveBezt, is_right: bool, dy: f32, is_end: bool) {
+    let kind = if is_right { b.h2 } else { b.h1 }
+    let other_kind = if is_right { b.h1 } else { b.h2 }
+    if !is_auto(kind) && kind != HD_VECT {
+        return
+    }
+    let handle = if is_right { b.right } else { b.left }
+    let other = if is_right { b.left } else { b.right }
+    handle.y = b.co.y + dy
+    if is_align(other_kind) {
+        let scale = distance(b.co, other) / distance(b.co, handle)
+        other = add_scaled(b.co, b.co.sub(handle), scale)
+    } else if is_end && (is_auto(other_kind) || other_kind == HD_VECT) {
+        other = b.co.add(b.co.sub(handle))
+    }
+    b.left = if is_right { other } else { handle }
+    b.right = if is_right { handle } else { other }
+}
+
+/// Does the handle at the end of a sequence need solving too?
+priv fn solves_end(b: CurveBezt, handle: u8, is_end: bool) -> bool {
+    handle == HD_VECT || is_end && is_auto(handle) && b.auto_handle_type == AUTO_NORMAL
+}
+
+/// A handle that is fixed. `height` is what it has at the length that the equations expect, and `adjust` corrects the
+/// equation next to it.
+@derive(Copy)
+priv struct FixedHandle {
+    height: f32
+    adjust: f32
+}
+
+priv fn FixedHandle.of(from: blender.geom.V3, to: blender.geom.V3, dx: f32) -> FixedHandle {
+    let x = to.x - from.x
+    let y = to.y - from.y
+    // Handles that would pass each other are scaled to fit.
+    let f = dx / (x + dx / 3.0)
+    if f < 1.0 {
+        x = x * f
+        y = y * f
+    }
+    FixedHandle { height: y, adjust: 1.0 - 3.0 * x / dx }
+}
+
+/// Smooths `count` keys from `start`. For cyclic curves, this can go from the last key to the first.
+priv fn smooth_sequence(mut s: Smooth, mut keys: [CurveBezt], start: u64, count: u64, is_cyclic: bool) needs { Solver } {
+    if count < 2 {
+        return
+    }
+    let total = keys.len()
+    let is_full = start == 0 && count == total && is_cyclic
+    let first = start
+    let last = if start + count > total { start + count - total } else { start + count - 1 }
+    let ends_curve = start + count == total
+    let solve_first = solves_end(keys[first], keys[first].h2, start == 0)
+    let solve_last = solves_end(keys[last], keys[last].h1, ends_curve)
+    if count == 2 && !is_full && solve_first == solve_last {
+        return
+    }
+
+    // The first and last key of a cyclic curve are the same, so it continues at the second.
+    let j = start
+    for i in 1..count {
+        j += 1
+        s.dx[i] = keys[j].co.x - keys[j - 1].co.x
+        s.dy[i] = keys[j].co.y - keys[j - 1].co.y
+        if is_cyclic && j == total - 1 {
+            j = 0
+        }
+    }
+    s.ratio[0] = 1.0
+    s.ratio[count - 1] = 1.0
+    if is_full {
+        s.dx[0] = s.dx[count - 1]
+        s.dy[0] = s.dy[count - 1]
+        s.ratio[0] = s.dx[1] / s.dx[0]
+        s.ratio[count - 1] = s.ratio[0]
+    }
+    for i in 1..count - 1 {
+        s.ratio[i] = s.dx[i + 1] / s.dx[i]
+    }
+
+    // Limits.
+    for i in 0..count {
+        s.low[i] = -MAX
+        s.high[i] = MAX
+    }
+    let is_clamped = keys[first].h1 == HD_AUTO_ANIM || keys[first].h2 == HD_AUTO_ANIM
+    j = start
+    for i in 1..count {
+        let was_clamped = is_clamped
+        j += 1
+        is_clamped = keys[j].h1 == HD_AUTO_ANIM || keys[j].h2 == HD_AUTO_ANIM
+        if is_cyclic && j == total - 1 {
+            j = 0
+            is_clamped = is_clamped || keys[0].h1 == HD_AUTO_ANIM || keys[0].h2 == HD_AUTO_ANIM
+        }
+        if was_clamped {
+            s.clamp(i - 1, s.dy[i])
+        }
+        if is_clamped {
+            s.clamp(i, s.dy[i] * s.ratio[i])
+        }
+    }
+
+    let first_adjust: f32 = 0.0
+    let last_adjust: f32 = 0.0
+    let first_equation = locked(0.0)
+    let last_equation = locked(0.0)
+    if is_full {
+        // The first and last are one.
+        s.low[0] = if s.low[0] > s.low[count - 1] { s.low[0] } else { s.low[count - 1] }
+        s.high[0] = if s.high[0] < s.high[count - 1] { s.high[0] } else { s.high[count - 1] }
+        solve_first = true
+        solve_last = true
+        first_equation = s.continuous(0)
+    } else {
+        if solve_first {
+            first_equation = Equation { a: 0.0, b: 2.0, c: 1.0 / s.ratio[1], d: s.dy[1] }
+        } else {
+            let fixed = FixedHandle.of(keys[first].co, keys[first].right, s.dx[1])
+            first_adjust = fixed.adjust
+            first_equation = locked(fixed.height)
+        }
+        if solve_last {
+            let l = s.ratio[count - 1]
+            last_equation = Equation { a: l * l, b: 2.0 * l, c: 0.0, d: s.dy[count - 1] * l * l }
+        } else {
+            let fixed = FixedHandle.of(keys[last].left, keys[last].co, s.dx[count - 1])
+            last_adjust = fixed.adjust
+            last_equation = locked(fixed.height)
+        }
+    }
+    s.equations[count - 1] = last_equation
+    s.equations[0] = first_equation
+    for i in 1..count - 1 {
+        s.equations[i] = s.continuous(i)
+    }
+    if !is_full {
+        if count > 2 || solve_last {
+            s.equations[1].b += s.ratio[1] * first_adjust
+        }
+        if count > 2 || solve_first {
+            s.equations[count - 2].b += last_adjust
+        }
+    }
+
+    if !s.solve(if is_full { count - 1 } else { count }) {
+        return
+    }
+    if is_full {
+        s.heights[count - 1] = s.heights[0]
+    }
+    j = start
+    for i in 1..count - 1 {
+        j += 1
+        let is_end = j == total - 1
+        output_handle(mut keys[j], false, -s.heights[i] / s.ratio[i], is_end)
+        if is_end {
+            j = 0
+        }
+        output_handle(mut keys[j], true, s.heights[i], is_end)
+    }
+    if solve_first {
+        output_handle(mut keys[first], true, s.heights[0], start == 0)
+    }
+    if solve_last {
+        output_handle(mut keys[last], false, -s.heights[count - 1] / s.ratio[count - 1], ends_curve)
+    }
+}
+
+/// Can this key be smoothed?
+priv fn is_free(b: CurveBezt) -> bool { is_auto(b.h1) && is_auto(b.h2) && b.auto_handle_type == AUTO_NORMAL }
+
+@export("bld_curve_smooth_fcurve")
+pub fn smooth_fcurve(mut keys: [CurveBezt], is_cyclic: bool, solver: u64) {
+    let total = keys.len()
+    if total == 0 {
+        return
+    }
+    // A sequence can have one more key than the curve, when it ends where it started.
+    let s = Smooth.with_room_for(total + 1, solver)
+    let cyclic = is_cyclic && is_free(keys[0]) && is_free(keys[total - 1])
+    provide { std.Unsafe } {
+        provide { Solver } {
+        // Cyclic curves start at a key that breaks the sequence.
+        let base: u64 = 0
+        if cyclic {
+            for i in 1..total - 1 {
+                if !is_free(keys[i]) {
+                    base = i
+                    break
+                }
+            }
+            if base == 0 {
+                smooth_sequence(mut s, mut keys, 0, total, true)
+                return
+            }
+        }
+        let start = base
+        let count: u64 = 1
+        let j = base
+        for _ in 1..total {
+            j += 1
+            if j == total - 1 && cyclic {
+                j = 0
+            }
+            if is_free(keys[j]) {
+                count += 1
+            } else {
+                smooth_sequence(mut s, mut keys, start, count + 1, cyclic)
+                start = j
+                count = 1
+            }
+        }
+        if count > 1 {
+            smooth_sequence(mut s, mut keys, start, count, cyclic)
+        }
+        }
+    }
+}

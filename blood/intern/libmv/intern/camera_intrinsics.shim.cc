@@ -1,0 +1,185 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/* C++ side of `camera_intrinsics.blood`.
+ *
+ * The loops that warp images are templates in a header, and `camera_intrinsics.cc` is what uses
+ * them. This makes its own versions of those first, and then includes that file as it is. */
+
+#include <vector>
+
+#include "libmv/simple_pipeline/camera_intrinsics.h"
+#include "libmv/threading/parallel_for.h"
+
+#include "blender_blood.h"
+
+namespace libmv {
+namespace internal {
+
+namespace {
+
+using BloodOffset = blender_libmv_warp_WarpOffset;
+
+blender_libmv_warp_WarpImage to_blood(const CameraIntrinsics& intrinsics,
+                                      int width,
+                                      int height,
+                                      double overscan)
+{
+  blender_libmv_warp_WarpImage image = {};
+  image.width = width;
+  image.height = height;
+  image.camera_width = intrinsics.image_width();
+  image.camera_height = intrinsics.image_height();
+  image.overscan = overscan;
+  return image;
+}
+
+/* Returns false for models without a formula. */
+bool to_blood(const CameraIntrinsics& intrinsics, blender_libmv_warp_WarpCamera& camera)
+{
+  camera = {};
+  camera.model = int(intrinsics.GetDistortionModelType());
+  camera.focal_x = intrinsics.focal_length_x();
+  camera.focal_y = intrinsics.focal_length_y();
+  camera.center_x = intrinsics.principal_point_x();
+  camera.center_y = intrinsics.principal_point_y();
+  static_assert(DISTORTION_MODEL_POLYNOMIAL == 0 && DISTORTION_MODEL_DIVISION == 1 &&
+                    DISTORTION_MODEL_BROWN == 3,
+                "");
+  switch (intrinsics.GetDistortionModelType()) {
+    case DISTORTION_MODEL_POLYNOMIAL: {
+      const auto& model = static_cast<const PolynomialCameraIntrinsics&>(intrinsics);
+      camera.k1 = model.k1();
+      camera.k2 = model.k2();
+      camera.k3 = model.k3();
+      camera.p1 = model.p1();
+      camera.p2 = model.p2();
+      return true;
+    }
+    case DISTORTION_MODEL_DIVISION: {
+      const auto& model = static_cast<const DivisionCameraIntrinsics&>(intrinsics);
+      camera.k1 = model.k1();
+      camera.k2 = model.k2();
+      return true;
+    }
+    case DISTORTION_MODEL_BROWN: {
+      const auto& model = static_cast<const BrownCameraIntrinsics&>(intrinsics);
+      camera.k1 = model.k1();
+      camera.k2 = model.k2();
+      camera.k3 = model.k3();
+      camera.k4 = model.k4();
+      camera.p1 = model.p1();
+      camera.p2 = model.p2();
+      return true;
+    }
+    case DISTORTION_MODEL_NUKE:
+      return false;
+  }
+  return false;
+}
+
+/* For directions that need a solver, which is in C++. */
+template<typename WarpFunction>
+void compute_solved(const CameraIntrinsics& intrinsics,
+                    const blender_libmv_warp_WarpImage& image,
+                    BloodOffset* offsets)
+{
+  parallel_for(0, image.height, [&](const int y) {
+    std::vector<double> points(size_t(image.width) * 2);
+    double(*row)[2] = reinterpret_cast<double(*)[2]>(points.data());
+    bld_libmv_warp_camera_row(&image, y, row, size_t(image.width));
+    for (int x = 0; x < image.width; x++) {
+      double warp_x, warp_y;
+      WarpFunction(intrinsics, row[x][0], row[x][1], &warp_x, &warp_y);
+      row[x][0] = warp_x;
+      row[x][1] = warp_y;
+    }
+    bld_libmv_warp_solved_row(&image,
+                              y,
+                              row,
+                              size_t(image.width),
+                              offsets + size_t(y) * image.width,
+                              size_t(image.width));
+  });
+}
+
+}  // namespace
+
+template<>
+void LookupWarpGrid::Compute<InvertIntrinsicsFunction>(const CameraIntrinsics& intrinsics,
+                                                       int width,
+                                                       int height,
+                                                       double overscan)
+{
+  static_assert(sizeof(Offset) == sizeof(BloodOffset), "");
+  compute_solved<InvertIntrinsicsFunction>(intrinsics,
+                                           to_blood(intrinsics, width, height, overscan),
+                                           reinterpret_cast<BloodOffset*>(offset_));
+}
+
+template<>
+void LookupWarpGrid::Compute<ApplyIntrinsicsFunction>(const CameraIntrinsics& intrinsics,
+                                                      int width,
+                                                      int height,
+                                                      double overscan)
+{
+  const blender_libmv_warp_WarpImage image = to_blood(intrinsics, width, height, overscan);
+  BloodOffset* offsets = reinterpret_cast<BloodOffset*>(offset_);
+  blender_libmv_warp_WarpCamera camera;
+  if (!to_blood(intrinsics, camera)) {
+    compute_solved<ApplyIntrinsicsFunction>(intrinsics, image, offsets);
+    return;
+  }
+  parallel_for(0, height, [&](const int y) {
+    bld_libmv_warp_undistort_row(
+        &image, &camera, y, offsets + size_t(y) * width, size_t(width));
+  });
+}
+
+template<>
+void LookupWarpGrid::Apply(const unsigned char* input_buffer,
+                           int width,
+                           int height,
+                           int channels,
+                           unsigned char* output_buffer)
+{
+  const size_t row_size = size_t(width) * channels;
+  parallel_for(0, height, [&](const int y) {
+    bld_libmv_warp_bytes(input_buffer,
+                         row_size * height,
+                         width,
+                         channels,
+                         y,
+                         reinterpret_cast<const BloodOffset*>(offset_) + size_t(y) * width,
+                         size_t(width),
+                         output_buffer + row_size * y,
+                         row_size);
+  });
+}
+
+template<>
+void LookupWarpGrid::Apply(const float* input_buffer,
+                           int width,
+                           int height,
+                           int channels,
+                           float* output_buffer)
+{
+  const size_t row_size = size_t(width) * channels;
+  parallel_for(0, height, [&](const int y) {
+    bld_libmv_warp_floats(input_buffer,
+                          row_size * height,
+                          width,
+                          channels,
+                          y,
+                          reinterpret_cast<const BloodOffset*>(offset_) + size_t(y) * width,
+                          size_t(width),
+                          output_buffer + row_size * y,
+                          row_size);
+  });
+}
+
+}  // namespace internal
+}  // namespace libmv
+
+#include "intern/camera_intrinsics.cc"
