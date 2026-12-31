@@ -2,10 +2,11 @@
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// port-of: source/blender/blenlib/intern/length_parameterize.cc@f110560704e9dd14ea73c44866372d05b1b1706f
+// port-uses: source/blender/blenlib/intern/length_parameterize.cc@f110560704e9dd14ea73c44866372d05b1b1706f
 // port-uses: source/blender/blenlib/BLI_length_parameterize.hh@b675911f8235af37a955aaaa20ed6badc9e4a5a5
 
-// Finds samples along a line of segments by their length.
+// Finds samples along a line of segments by their length, for other Blood files. The C++ code has its own version, because
+// calling Blood once for every curve was slower with many short ones.
 
 namespace blender.length_parameterize
 
@@ -58,30 +59,21 @@ priv fn Sampler.sample(mut s: Sampler, lengths: [f32], length: f32) -> Sample {
     Sample { segment: s.segment, factor: (length - start) * length_inv }
 }
 
-/// The samples from `first` of evenly spaced ones, or from the end if `reverse`.
-@export("bld_length_parameterize_uniform")
-pub fn c_uniform(lengths: [f32], step_length: f32, reverse: bool, first: i32, mut r_segments: [i32], mut r_factors: [f32]) {
+/// `sample_uniform`, for a number of samples `step_length` apart.
+pub fn sample_uniform(lengths: [f32], step_length: f32, mut r_segments: [i32], mut r_factors: [f32]) {
     let total = lengths[lengths.len() - 1]
     let sampler = NEW_SAMPLER
     for i in 0..r_segments.len() {
-        let offset = (first + i.to_i32()).to_f32() * step_length
+        let offset = i.to_i32().to_f32() * step_length
         // Avoid issues with floating point accuracy.
-        let length = if reverse {
-            let from_end = total - offset
-            if 0.0 < from_end { from_end } else { 0.0 }
-        } else if offset < total {
-            offset
-        } else {
-            total
-        }
-        let result = sampler.sample(lengths, length)
+        let result = sampler.sample(lengths, if offset < total { offset } else { total })
         r_segments[i] = result.segment
         r_factors[i] = result.factor
     }
 }
 
-@export("bld_length_parameterize_at_lengths")
-pub fn c_at_lengths(lengths: [f32], sample_lengths: [f32], mut r_segments: [i32], mut r_factors: [f32]) {
+/// `sample_at_lengths`
+pub fn sample_at_lengths(lengths: [f32], sample_lengths: [f32], mut r_segments: [i32], mut r_factors: [f32]) {
     let sampler = NEW_SAMPLER
     for i in 0..sample_lengths.len() {
         let result = sampler.sample(lengths, sample_lengths[i])
