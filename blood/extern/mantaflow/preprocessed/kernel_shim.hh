@@ -97,4 +97,67 @@ struct IndexKernel : public KernelBase {
   }
 };
 
+/**
+ * Loops over cells like #CellKernel and collects a result. `fn` continues from the result of the cells before the
+ * range, so that sums are rounded like in C++.
+ */
+template<typename Result, typename Fn, typename Join> struct CellReduceBody : public KernelBase {
+  const blender_manta_Range &whole;
+  const Result &start;
+  const Fn &fn;
+  const Join &join_results;
+  Result result;
+
+  CellReduceBody(const KernelBase &base,
+                 const blender_manta_Range &whole,
+                 const Result &start,
+                 const Fn &fn,
+                 const Join &join_results)
+      : KernelBase(base), whole(whole), start(start), fn(fn), join_results(join_results), result(start)
+  {
+  }
+  CellReduceBody(CellReduceBody &o, tbb::split)
+      : KernelBase(o), whole(o.whole), start(o.start), fn(o.fn), join_results(o.join_results), result(o.start)
+  {
+  }
+  void operator()(const tbb::blocked_range<IndexInt> &r)
+  {
+    blender_manta_Range range = whole;
+    range.begin = int(r.begin());
+    range.end = int(r.end());
+    fn(range, result);
+  }
+  void join(const CellReduceBody &o)
+  {
+    join_results(result, o.result);
+  }
+};
+
+struct CellReduce : public KernelBase {
+  CellReduce(const GridBase &grid, const int border) : KernelBase(&grid, border) {}
+
+  template<typename Result, typename Fn, typename Join>
+  static Result run(const char *name,
+                    const GridBase &grid,
+                    const int border,
+                    const Result &start,
+                    const Fn &fn,
+                    const Join &join)
+  {
+    const CellReduce base(grid, border);
+    debMsg("Executing kernel " << name << " ", 3);
+    debMsg("Kernel range"
+               << " x " << base.maxX << " y " << base.maxY << " z " << base.minZ << " - " << base.maxZ << " ",
+           4);
+    const bool along_z = base.maxZ > 1;
+    const blender_manta_Range whole = {
+        blood_size(grid), border, base.maxX, base.maxY, along_z, 0, 0};
+    CellReduceBody<Result, Fn, Join> body(base, whole, start, fn, join);
+    tbb::parallel_reduce(along_z ? tbb::blocked_range<IndexInt>(base.minZ, base.maxZ) :
+                                   tbb::blocked_range<IndexInt>(border, base.maxY),
+                         body);
+    return body.result;
+  }
+};
+
 }  // namespace Manta
