@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-of: source/blender/nodes/composite/nodes/node_composite_dilate_erode.cc@d564b0972fa4017875ce04b09036f492441c80b1
+// port-uses: source/blender/compositor/algorithms/COM_algorithm_jump_flooding.hh@64060e6201141359da3a1547f644ffbd5be5d9b2
 
 namespace blender.nodes.composite.dilate_erode
 

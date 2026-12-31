@@ -12,6 +12,7 @@ endfunction()
 
 function(cycles_add_library target library_deps)
   set(_sources ${ARGN})
+  set(_has_blood FALSE)
   if(COMMAND blood_swap_sources)
     blood_swap_sources(_sources _has_blood)
   endif()

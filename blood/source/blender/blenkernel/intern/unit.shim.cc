@@ -238,10 +238,12 @@ bool BKE_unit_replace_string(
 
 void BKE_unit_name_to_alt(MutableCStr str, const char *orig_str, int system, int type)
 {
+  /* Blood does not allow the texts to overlap. */
+  const std::string orig = orig_str;
   bld_unit_name_to_alt(text_data(str.data()),
                        size_t(str.size()),
-                       text_data(orig_str),
-                       strlen(orig_str),
+                       text_data(orig.c_str()),
+                       orig.size(),
                        system,
                        type);
 }

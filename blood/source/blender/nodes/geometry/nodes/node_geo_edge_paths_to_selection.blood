@@ -6,8 +6,8 @@
 
 namespace blender.nodes.geo.edge_paths_to_selection
 
-/// Selects the vertices of the paths from some start vertices. Other threads can do the same for other
-/// starts: when a vertex is selected already, someone is on the way along the rest of its path.
+/// Selects the vertices of the paths from some start vertices. When a vertex is selected already, so is
+/// the rest of its path.
 pub fn select_verts(offset: i64, starts: [i16], next: [i32], mut selection: [u8]) {
     for i in starts {
         let vert = offset + i.to_i64()
