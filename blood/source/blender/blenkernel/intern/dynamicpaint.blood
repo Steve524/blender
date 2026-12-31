@@ -1,0 +1,1640 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenkernel/intern/dynamicpaint.cc@5f89e4636569486511864ae816074f7afa57e3f4
+// port-uses: source/blender/blenkernel/BKE_dynamicpaint.h@5cbfc887393e68387794d6afaa3c99c3bd61050f
+// port-uses: source/blender/makesdna/DNA_dynamicpaint_types.h@7eed0aa9dcd12f2b3a3fd812a153f8ded47b3ceb
+// port-uses: source/blender/blenlib/intern/math_vector_inline.cc@324f696b11cd5a226207164705c9d19b48dc0814
+// port-uses: source/blender/blenlib/intern/math_vector.cc@e9e556092168708ac542509aa097be61785fc2a5
+// port-uses: source/blender/blenlib/intern/math_matrix_c.cc@3fc9daf0844fdfb52e5f853a1768f5558259bb02
+// port-uses: source/blender/blenlib/intern/math_base_inline.cc@ccc897c0bd5d3b4497a7b39fe5fea3f17304ac8e
+// port-uses: source/blender/blenlib/intern/math_color_inline.cc@1eb0bc28ae3750f2410c0319611aadca7855b6d7
+
+// What happens to the points of a surface: setup, drying, effects, waves and output. Brushes are in
+// `dynamicpaint_brush.blood`, and surfaces for images in `dynamicpaint_uv.blood`.
+//
+// The C++ side keeps the settings, meshes, caches and memory, and splits the work over threads.
+// Functions that take a `start` do a part of the points. They get the arrays of all points, and
+// only write what belongs to theirs.
+
+namespace blender.dynamicpaint
+
+/// A color, not premultiplied.
+@repr(C)
+@derive(Copy)
+pub struct Rgba {
+    rgb: blender.geom.V3
+    a: f32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Rgba8 {
+    r: u8
+    g: u8
+    b: u8
+    a: u8
+}
+
+/// `PaintPoint`
+@repr(C)
+@derive(Copy)
+pub struct PaintPoint {
+    /// The wet layer, mixed into `color` when it dries.
+    e_color: Rgba
+    wetness: f32
+    state: i16
+    color: Rgba
+}
+
+/// `PaintWavePoint`
+@repr(C)
+@derive(Copy)
+pub struct WavePoint {
+    height: f32
+    velocity: f32
+    brush_isect: f32
+    state: i16
+}
+
+/// A normalized direction, and how strong something is that way.
+@repr(C)
+@derive(Copy)
+pub struct Arrow {
+    dir: blender.geom.V3
+    strength: f32
+}
+
+/// `BakeAdjPoint`: where a neighbor is.
+@repr(C)
+@derive(Copy)
+pub struct Neighbor {
+    dir: blender.geom.V3
+    dist: f32
+}
+
+/// `PaintBakeNormal`
+@repr(C)
+@derive(Copy)
+pub struct PointNormal {
+    /// Points into the surface, in world space.
+    inverted: blender.geom.V3
+    /// From world to local size, to displace along the normal.
+    scale: f32
+}
+
+/// `Bounds3D`
+@repr(C)
+@derive(Copy)
+pub struct Bounds {
+    min: blender.geom.V3
+    max: blender.geom.V3
+    valid: bool
+}
+
+@repr(C)
+@derive(Copy)
+pub struct V4 {
+    x: f32
+    y: f32
+    z: f32
+    w: f32
+}
+
+/// `float[4][4]`
+@repr(C)
+@derive(Copy)
+pub struct M4 {
+    x: V4
+    y: V4
+    z: V4
+    w: V4
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Edge {
+    a: i32
+    b: i32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Tri {
+    a: i32
+    b: i32
+    c: i32
+}
+
+/// The settings of a `DynamicPaintSurface`.
+@repr(C)
+@derive(Copy)
+pub struct Surface {
+    kind: i32
+    format: i32
+    flags: i32
+    dry_speed: i32
+    diss_speed: i32
+    color_dry_threshold: f32
+    depth_clamp: f32
+    displaces: bool
+    color_spread_speed: f32
+    drip_vel: f32
+    drip_acc: f32
+    influence_scale: f32
+    wave_spring: f32
+}
+
+// `eDynamicPaint_SurfaceType`
+const T_PAINT: i32 = 0
+const T_DISPLACE: i32 = 1
+const T_WEIGHT: i32 = 2
+const T_WAVE: i32 = 3
+
+// `eDynamicPaint_SurfaceFormat`
+const F_VERTEX: i32 = 1
+const F_IMAGESEQ: i32 = 2
+
+// `eDynamicPaint_SurfaceFlags`
+const ANTIALIAS: i32 = 1 << 1
+const DISSOLVE: i32 = 1 << 2
+const MULALPHA: i32 = 1 << 3
+const DISSOLVE_LOG: i32 = 1 << 4
+const DRY_LOG: i32 = 1 << 5
+const WAVE_OPEN_BORDERS: i32 = 1 << 7
+const DISP_INCREMENTAL: i32 = 1 << 8
+const USE_DRYING: i32 = 1 << 9
+
+// States of a `PaintPoint` and a `WavePoint`.
+const PAINT_DRY: i16 = 0
+const PAINT_WET: i16 = 1
+const PAINT_NEW: i16 = 2
+const WAVE_ISECT_CHANGED: i16 = -1
+const WAVE_NONE: i16 = 0
+const WAVE_OBSTACLE: i16 = 1
+const WAVE_REFLECT_ONLY: i16 = 2
+
+// Flags in the adjacency data.
+const ON_MESH_EDGE: i32 = 1 << 0
+const BORDER_PIXEL: i32 = 1 << 1
+
+/// Movement of paint effects per frame, in global units.
+const EFF_MOVEMENT_PER_FRAME: f32 = 0.05
+const CANVAS_REL_SIZE: f32 = 5.0
+const MIN_WETNESS: f32 = 0.001
+const MAX_WETNESS: f32 = 5.0
+
+// The helpers pick the same argument as C++ when one is `nan`, or for two zeros.
+
+@inline(always)
+priv fn has(flags: i32, flag: i32) -> bool { flags & flag != 0 }
+
+/// `min_ff`
+@inline(always)
+priv fn min_f(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+/// `max_ff`
+@inline(always)
+priv fn max_f(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+/// `std::min`
+@inline(always)
+priv fn std_min(a: f32, b: f32) -> f32 {
+    if b < a { b } else { a }
+}
+
+/// `std::max`
+@inline(always)
+priv fn std_max(a: f32, b: f32) -> f32 {
+    if a < b { b } else { a }
+}
+
+/// `CLAMP_MIN`
+@inline(always)
+priv fn at_least(a: f32, low: f32) -> f32 {
+    if a < low { low } else { a }
+}
+
+/// `CLAMP_MAX`
+@inline(always)
+priv fn at_most(a: f32, high: f32) -> f32 {
+    if a > high { high } else { a }
+}
+
+/// `CLAMP`
+@inline(always)
+priv fn clamp(a: f32, low: f32, high: f32) -> f32 {
+    if a < low {
+        low
+    } else if a > high {
+        high
+    } else {
+        a
+    }
+}
+
+/// Rounds up to a count between `low` and `high`. `nan` and infinity give `low`, as on x86 in C++.
+@inline(always)
+priv fn count_of(v: f64, low: i32, high: i32) -> i32 {
+    let up = v.ceil()
+    if !(up > low.to_f64()) || up >= 2147483648.0 {
+        low
+    } else if up > high.to_f64() {
+        high
+    } else {
+        up.to_i32()
+    }
+}
+
+@inline(always)
+priv fn negated(a: blender.geom.V3) -> blender.geom.V3 { blender.geom.v3(-a.x, -a.y, -a.z) }
+
+/// `normalize_v3_v3`: the direction and the length.
+@inline(always)
+priv fn arrow(a: blender.geom.V3) -> Arrow {
+    let d = a.dot(a)
+    if d > 1.0e-35 {
+        let l = d.sqrt()
+        Arrow { dir: a.scale(1.0 / l), strength: l }
+    } else {
+        Arrow { dir: blender.geom.ZERO, strength: 0.0 }
+    }
+}
+
+/// `interp_v3_v3v3v3`
+@inline(always)
+priv fn interpolate(
+    a: blender.geom.V3,
+    b: blender.geom.V3,
+    c: blender.geom.V3,
+    w: blender.geom.V3
+) -> blender.geom.V3 {
+    blender.geom.v3(
+        a.x * w.x + b.x * w.y + c.x * w.z,
+        a.y * w.x + b.y * w.y + c.y * w.z,
+        a.z * w.x + b.z * w.y + c.z * w.z
+    )
+}
+
+/// `mul_m4_v3`
+@inline(always)
+pub fn M4.point(m: M4, p: blender.geom.V3) -> blender.geom.V3 {
+    blender.geom.v3(
+        p.x * m.x.x + p.y * m.y.x + m.z.x * p.z + m.w.x,
+        p.x * m.x.y + p.y * m.y.y + m.z.y * p.z + m.w.y,
+        p.x * m.x.z + p.y * m.y.z + m.z.z * p.z + m.w.z
+    )
+}
+
+/// `mul_mat3_m4_v3`
+@inline(always)
+pub fn M4.direction(m: M4, p: blender.geom.V3) -> blender.geom.V3 {
+    blender.geom.v3(
+        p.x * m.x.x + p.y * m.y.x + m.z.x * p.z,
+        p.x * m.x.y + p.y * m.y.y + m.z.y * p.z,
+        p.x * m.x.z + p.y * m.y.z + m.z.z * p.z
+    )
+}
+
+@inline(always)
+priv fn V4.equals(a: V4, b: V4) -> bool { a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w }
+
+@inline(always)
+pub fn Bounds.insert(mut b: Bounds, p: blender.geom.V3) {
+    if !b.valid {
+        b.min = p
+        b.max = p
+        b.valid = true
+        return
+    }
+    b.min = blender.geom.v3(std_min(b.min.x, p.x), std_min(b.min.y, p.y), std_min(b.min.z, p.z))
+    b.max = blender.geom.v3(std_max(b.max.x, p.x), std_max(b.max.y, p.y), std_max(b.max.z, p.z))
+}
+
+// Colors.
+
+/// The wet color `s` over the dry color `t`.
+@inline(always)
+priv fn blend(t: Rgba, s: Rgba) -> Rgba {
+    let i_alpha = 1.0 - s.a
+    let alpha = t.a * i_alpha + s.a
+    if alpha == 0.0 {
+        return Rgba { rgb: t.rgb, a: alpha }
+    }
+    let rgb = blender.geom.v3(
+        (t.rgb.x * t.a * i_alpha + s.rgb.x * s.a) / alpha,
+        (t.rgb.y * t.a * i_alpha + s.rgb.y * s.a) / alpha,
+        (t.rgb.z * t.a * i_alpha + s.rgb.z * s.a) / alpha
+    )
+    Rgba { rgb: rgb, a: alpha }
+}
+
+/// Mixes some of `b` into `a`, weighted by alpha. The new alpha is in the result.
+@inline(always)
+priv fn mix(a: Rgba, b: Rgba, ratio: f32) -> Rgba {
+    if b.a == 0.0 {
+        return Rgba { rgb: a.rgb, a: a.a * (1.0 - ratio) }
+    }
+    if a.a == 0.0 {
+        return Rgba { rgb: b.rgb, a: b.a * ratio }
+    }
+    let weight = b.a / (a.a + b.a)
+    let factor = if ratio <= 0.5 {
+        weight * (ratio * 2.0)
+    } else {
+        let r = ratio * 2.0 - 1.0
+        weight * (1.0 - r) + r
+    }
+    let s = 1.0 - factor
+    let rgb = blender.geom.v3(
+        s * a.rgb.x + factor * b.rgb.x,
+        s * a.rgb.y + factor * b.rgb.y,
+        s * a.rgb.z + factor * b.rgb.z
+    )
+    Rgba { rgb: rgb, a: s * a.a + factor * b.a }
+}
+
+/// `unit_float_to_uchar_clamp`. `to_u8` stops at 0 and 255, and turns `nan` into 0. This is the same
+/// as C++ for every other `f32`.
+@inline(always)
+priv fn to_byte(v: f32) -> u8 { (255.0 * v + 0.5).to_u8() }
+
+@inline(always)
+pub fn Rgba8.to_float(c: Rgba8) -> Rgba {
+    let f: f32 = 1.0 / 255.0
+    Rgba { rgb: blender.geom.v3(c.r.to_f32() * f, c.g.to_f32() * f, c.b.to_f32() * f), a: c.a.to_f32() * f }
+}
+
+// Neighbors.
+
+/// Neighbors of point `i` go from `index[i]`, for `num[i]` items of `target`.
+@derive(Copy)
+priv struct Adjacency {
+    index: view [i32]
+    num: view [i32]
+    target: view [i32]
+}
+
+/// Points of a mesh are neighbors when an edge connects them. `num`, `flags` and `temp` start as
+/// zero, and `temp` ends up with the number of neighbors.
+pub fn adjacency_from_edges(
+    edges: [Edge],
+    corner_verts: [i32],
+    mut index: [i32],
+    mut num: [i32],
+    mut target: [i32],
+    mut flags: [i32],
+    mut temp: [i32]
+) {
+    for e in edges {
+        num[e.a.to_u64()] += 1
+        num[e.b.to_u64()] += 1
+        temp[e.a.to_u64()] += 1
+        temp[e.b.to_u64()] += 1
+    }
+    for v in corner_verts {
+        temp[v.to_u64()] += 1
+    }
+    let next: i32 = 0
+    for i in 0..index.len() {
+        // Inside a closed surface a vertex has as many faces as edges.
+        if temp[i] % 2 != 0 || temp[i] < 4 {
+            flags[i] |= ON_MESH_EDGE
+        }
+        temp[i] = 0
+        index[i] = next
+        next += num[i]
+    }
+    for e in edges {
+        let a = e.a.to_u64()
+        let b = e.b.to_u64()
+        target[(index[a] + temp[a]).to_u64()] = e.b
+        temp[a] += 1
+        target[(index[b] + temp[b]).to_u64()] = e.a
+        temp[b] += 1
+    }
+}
+
+/// Distances and directions to the neighbors, for this frame.
+priv fn measure_neighbors(
+    start: u64,
+    stop: u64,
+    adj: Adjacency,
+    s_pos: [i32],
+    coords: [blender.geom.V3],
+    mut neighbors: [Neighbor]
+) {
+    for i in start..stop {
+        let from = coords[s_pos[i].to_u64()]
+        let first = adj.index[i].to_u64()
+        for n in first..first + adj.num[i].to_u64() {
+            let a = arrow(coords[s_pos[adj.target[n].to_u64()].to_u64()].sub(from))
+            neighbors[n] = Neighbor { dir: a.dir, dist: a.strength }
+        }
+    }
+}
+
+/// The sum of all distances between neighbors.
+pub fn total_distance(index: [i32], num: [i32], neighbors: [Neighbor]) -> f64 {
+    let total: f64 = 0.0
+    for i in 0..index.len() {
+        let first = index[i].to_u64()
+        for n in first..first + num[i].to_u64() {
+            total += neighbors[n].dist.to_f64()
+        }
+    }
+    total
+}
+
+// Initial color.
+
+/// `samples` has the texture at the corners of each triangle. Every vertex gets the color with the
+/// highest alpha.
+pub fn color_from_samples(corner_tris: [Tri], corner_verts: [i32], samples: [Rgba], mut points: [PaintPoint]) {
+    for i in 0..corner_tris.len() {
+        let t = corner_tris[i]
+        let corners: [i32; 3] = [t.c, t.b, t.a]
+        for j in 0..3 {
+            let v = corner_verts[corners[j].to_u64()].to_u64()
+            let s = samples[i * 3 + 2 - j]
+            if s.a > points[v].color.a {
+                points[v].color = s
+            }
+        }
+    }
+}
+
+pub fn color_from_corners(corner_verts: [i32], colors: [Rgba8], mut points: [PaintPoint]) {
+    for i in 0..corner_verts.len() {
+        points[corner_verts[i].to_u64()].color = colors[i].to_float()
+    }
+}
+
+// The space partitioning grid.
+
+@repr(C)
+@derive(Copy)
+pub struct GridSize {
+    x: i32
+    y: i32
+    z: i32
+}
+
+/// Chooses the number of cells for about 10000 points per cell. False when there is no useful grid.
+priv fn grid_size(
+    bounds: Bounds,
+    total_points: i32,
+    mut dim: blender.geom.V3,
+    mut size: GridSize
+) -> bool needs { blender.libm.F64 } {
+    dim = bounds.max.sub(bounds.min)
+    let real: [f32; 3] = [dim.x, dim.y, dim.z]
+    let td = real
+    let min_dim = std_max(std_max(td[0], td[1]), td[2]) / 1000.0
+    // Leave out axes that are flat.
+    let axes: i32 = 3
+    for i in 0..3 {
+        if td[i] < min_dim {
+            td[i] = 1.0
+            axes -= 1
+        }
+    }
+    if axes == 0 || std_max(std_max(td[0], td[1]), td[2]) < 0.0001 {
+        return false
+    }
+    let volume = td[0] * td[1] * td[2]
+    let factor = blender.libm.F64.pow(
+        volume.to_f64() / (total_points.to_f64() / 10000.0),
+        1.0 / axes.to_f64()
+    ).to_f32()
+    let cells: [i32; 3] = [1, 1, 1]
+    for i in 0..3 {
+        let low: i32 = if real[i] >= min_dim { 3 } else { 1 }
+        cells[i] = cell_at(td[i] / factor, low, 100)
+    }
+    size = GridSize { x: cells[0], y: cells[1], z: cells[2] }
+    true
+}
+
+/// Rounds down to between `low` and `high`. `nan` and infinity give `low`, as on x86 in C++.
+@inline(always)
+priv fn cell_at(v: f32, low: i32, high: i32) -> i32 {
+    let down = v.floor()
+    if !(down > low.to_f32()) || down >= 2147483648.0 {
+        low
+    } else if down > high.to_f32() {
+        high
+    } else {
+        down.to_i32()
+    }
+}
+
+/// Finds the cell of each point, and counts the points per cell.
+pub fn grid_cells(
+    start: u64,
+    s_pos: [i32],
+    coords: [blender.geom.V3],
+    min: blender.geom.V3,
+    dim: blender.geom.V3,
+    size: GridSize,
+    mut cells: [i32],
+    mut counts: [i32]
+) {
+    for i in 0..cells.len() {
+        let p = coords[s_pos[start + i].to_u64()]
+        let x = cell_at((p.x - min.x) / dim.x * size.x.to_f32(), 0, size.x - 1)
+        let y = cell_at((p.y - min.y) / dim.y * size.y.to_f32(), 0, size.y - 1)
+        let z = cell_at((p.z - min.z) / dim.z * size.z.to_f32(), 0, size.z - 1)
+        let cell = x + y * size.x + z * size.x * size.y
+        cells[i] = cell
+        counts[cell.to_u64()] += 1
+    }
+}
+
+/// Orders the points by cell. `temp` starts as zero.
+pub fn grid_sort(cells: [i32], counts: [i32], mut first: [i32], mut temp: [i32], mut points: [i32]) {
+    for i in 1..counts.len() {
+        first[i] = first[i - 1] + counts[i - 1]
+    }
+    for i in 0..cells.len() {
+        let cell = cells[i].to_u64()
+        points[(first[cell] + temp[cell]).to_u64()] = i.to_i32()
+        temp[cell] += 1
+    }
+}
+
+/// Bounds of the cells with this `x`.
+pub fn grid_cell_bounds(x: i32, min: blender.geom.V3, dim: blender.geom.V3, size: GridSize, mut bounds: [Bounds]) {
+    let step = blender.geom.v3(dim.x / size.x.to_f32(), dim.y / size.y.to_f32(), dim.z / size.z.to_f32())
+    for y in 0..size.y {
+        for z in 0..size.z {
+            let i = (x + y * size.x + z * size.x * size.y).to_u64()
+            let low = blender.geom.v3(step.x * x.to_f32(), step.y * y.to_f32(), step.z * z.to_f32())
+            let high = blender.geom.v3(
+                step.x * (x + 1).to_f32(),
+                step.y * (y + 1).to_f32(),
+                step.z * (z + 1).to_f32()
+            )
+            bounds[i] = Bounds { min: min.add(low), max: min.add(high), valid: true }
+        }
+    }
+}
+
+// Prepare the points for a step.
+
+priv fn has_moved(before: M4, now: M4, positions_before: [blender.geom.V3], positions: [blender.geom.V3]) -> bool {
+    if !(before.x.equals(now.x) && before.y.equals(now.y) && before.z.equals(now.z) && before.w.equals(now.w)) {
+        return true
+    }
+    for i in 0..positions.len() {
+        let a = positions_before[i]
+        let b = positions[i]
+        if !(a.x == b.x && a.y == b.y && a.z == b.z) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn to_world(mat: M4, positions: [blender.geom.V3], mut world: [blender.geom.V3], mut bounds: Bounds) {
+    for i in 0..positions.len() {
+        let p = mat.point(positions[i])
+        world[i] = p
+        bounds.insert(p)
+    }
+}
+
+/// How the points of a surface are sampled.
+@repr(C)
+@derive(Copy)
+pub struct Placing {
+    mat: M4
+    /// Of the object.
+    scale: blender.geom.V3
+    has_adjacency: bool
+    /// Not in the first frame.
+    write_velocity: bool
+    /// The points were sampled before.
+    has_before: bool
+}
+
+/// Places the samples of the points in the world. Without velocities, `velocity` is empty.
+priv fn place_points(
+    start: u64,
+    stop: u64,
+    s: Surface,
+    p: Placing,
+    verts: [blender.geom.V3],
+    normals: [blender.geom.V3],
+    adj: Adjacency,
+    uv_points: [UvPoint],
+    weights: [blender.geom.V3],
+    mut s_pos: [i32],
+    mut s_num: [i32],
+    mut coords: [blender.geom.V3],
+    mut out_normals: [PointNormal],
+    mut velocity: [blender.geom.V3]
+) {
+    let third: f32 = 1.0 / 3.0
+    let two_thirds: f32 = 2.0 / 3.0
+    let antialias = has(s.flags, ANTIALIAS)
+    for i in start..stop {
+        let before = if p.has_before { coords[s_pos[i].to_u64()] } else { blender.geom.ZERO }
+        let normal = blender.geom.ZERO
+        let first: u64 = 0
+        if s.format == F_IMAGESEQ {
+            let samples: u64 = if antialias { 5 } else { 1 }
+            first = i * samples
+            s_num[i] = samples.to_i32()
+            let t = uv_points[i]
+            let a = t.v1.to_u64()
+            let b = t.v2.to_u64()
+            let c = t.v3.to_u64()
+            for k in first..first + samples {
+                coords[k] = interpolate(verts[a], verts[b], verts[c], weights[k])
+            }
+            normal = interpolate(normals[a], normals[b], normals[c], weights[first]).normalized()
+        } else {
+            first = i
+            s_num[i] = 1
+            if antialias && p.has_adjacency {
+                // A sample at a third of every edge.
+                let from = adj.index[i].to_u64()
+                let num = adj.num[i].to_u64()
+                first = from + i
+                s_num[i] = num.to_i32() + 1
+                for k in 0..num {
+                    let other = verts[adj.target[from + k].to_u64()]
+                    coords[first + 1 + k] = verts[i].scale(two_thirds).add(other.scale(third))
+                }
+            }
+            coords[first] = verts[i]
+            normal = normals[i]
+        }
+        s_pos[i] = first.to_i32()
+        if s.kind == T_DISPLACE || s.kind == T_WAVE {
+            let scaled = blender.geom.v3(normal.x * p.scale.x, normal.y * p.scale.y, normal.z * p.scale.z)
+            out_normals[i].scale = scaled.length()
+        }
+        out_normals[i].inverted = negated(p.mat.direction(normal).normalized())
+        if p.write_velocity {
+            velocity[i] = coords[first].sub(before)
+        }
+    }
+}
+
+// Drying.
+
+/// Makes a value smaller, by a factor or by a fixed amount.
+@derive(Copy)
+priv struct Fade {
+    by_factor: bool
+    amount: f32
+}
+
+priv fn Fade.new(time: i32, scale: f32, by_factor: bool) -> Fade needs { blender.libm.F32 } {
+    let t = time.to_f32()
+    let amount = if by_factor {
+        blender.libm.F32.pow(MIN_WETNESS, 1.0 / (1.2 * t / scale))
+    } else {
+        1.0 / t * scale
+    }
+    Fade { by_factor, amount }
+}
+
+@inline(always)
+priv fn Fade.apply(f: Fade, v: f32) -> f32 {
+    at_least(if f.by_factor { v * f.amount } else { v - f.amount }, 0.0)
+}
+
+/// Moves paint from the wet to the dry layer.
+@inline(always)
+priv fn dry_point(mut p: PaintPoint, fade: Fade, threshold: f32) {
+    if p.wetness >= MIN_WETNESS {
+        let before = p.wetness
+        p.wetness = fade.apply(p.wetness)
+        if p.wetness < threshold {
+            let ratio = p.wetness / before
+            p.color.a = clamp(p.color.a, 0.0, 1.0)
+            p.e_color.a = clamp(p.e_color.a, 0.0, 1.0)
+            let final = blend(p.color, p.e_color)
+            // Lower the alpha of the wet layer, then find the dry layer that keeps the final color.
+            p.e_color.a *= ratio
+            let wet = p.e_color
+            let alpha = (final.a - wet.a) / (1.0 - wet.a)
+            p.color.a = alpha
+            if alpha != 0.0 {
+                let d = alpha * (1.0 - wet.a)
+                p.color.rgb = blender.geom.v3(
+                    (final.rgb.x * final.a - wet.rgb.x * wet.a) / d,
+                    (final.rgb.y * final.a - wet.rgb.y * wet.a) / d,
+                    (final.rgb.z * final.a - wet.rgb.z * wet.a) / d
+                )
+            }
+        }
+        p.state = PAINT_WET
+    } else if p.state > 0 {
+        // It just dried.
+        p.color = blend(p.color, p.e_color)
+        p.wetness = 0.0
+        p.e_color.a = 0.0
+        p.state = PAINT_DRY
+    }
+}
+
+priv fn dry(s: Surface, timescale: f32, mut points: [PaintPoint]) needs { blender.libm.F32 } {
+    if has(s.flags, USE_DRYING) {
+        let fade = Fade.new(s.dry_speed, timescale, has(s.flags, DRY_LOG))
+        for p in mut points {
+            dry_point(mut p, fade, s.color_dry_threshold)
+        }
+    }
+    if has(s.flags, DISSOLVE) {
+        let fade = Fade.new(s.diss_speed, timescale, has(s.flags, DISSOLVE_LOG))
+        for p in mut points {
+            p.color.a = fade.apply(p.color.a)
+            p.e_color.a = fade.apply(p.e_color.a)
+        }
+    }
+}
+
+priv fn dissolve(s: Surface, timescale: f32, mut values: [f32]) needs { blender.libm.F32 } {
+    let fade = Fade.new(s.diss_speed, timescale, has(s.flags, DISSOLVE_LOG))
+    for v in mut values {
+        v = fade.apply(v)
+    }
+}
+
+// Effects.
+
+/// Up to two neighbors that a force pushes paint to, as indices of `Adjacency.target`, and how much.
+/// -1 when there is none.
+@derive(Copy)
+priv struct Targets {
+    id: [i64; 2]
+    amount: [f32; 2]
+}
+
+const HALF_PI: f32 = 1.57079632679489661923
+
+priv fn find_targets(
+    adj: Adjacency,
+    neighbors: [Neighbor],
+    i: u64,
+    force: blender.geom.V3
+) -> Targets needs { blender.libm.F32 } {
+    let r = Targets { id: [-1, -1], amount: [-1.0, -1.0] }
+    let first = adj.index[i].to_u64()
+    let stop = first + adj.num[i].to_u64()
+    for n in first..stop {
+        let d = neighbors[n].dir.dot(force)
+        if d > r.amount[0] && d > 0.0 {
+            r.amount[0] = d
+            r.id[0] = n.to_i64()
+        }
+    }
+    if r.amount[0] < 0.0 {
+        return r
+    }
+    let a = neighbors[r.id[0].to_u64()].dir
+    for n in first..stop {
+        if n.to_i64() == r.id[0] {
+            continue
+        }
+        let dir = neighbors[n].dir
+        let d = dir.dot(force)
+        // Only on the other side of the force, so further from the first one than the force is.
+        if d > r.amount[1] && dir.dot(a) < r.amount[0] && d > 0.0 {
+            r.amount[1] = d
+            r.id[1] = n.to_i64()
+        }
+    }
+    if r.id[1] == -1 {
+        r.amount[0] = 1.0 - blender.libm.F32.acos(r.amount[0]) / HALF_PI
+        return r
+    }
+    // Divide the force by the angles, on the plane of the two neighbors.
+    let b = neighbors[r.id[1].to_u64()].dir
+    let angle = blender.libm.F32.acos(a.dot(b))
+    let tangent = a.cross(b).normalized()
+    let depth = force.dot(tangent)
+    let flat = force.add(tangent.scale(-1.0 * depth)).normalized()
+    let second = blender.libm.F32.acos(clamp(a.dot(flat), -1.0, 1.0)) / angle
+    // Less when the force goes into the surface.
+    let f = blender.libm.F32.acos(clamp(depth.abs(), 0.0, 1.0)) / HALF_PI
+    r.amount[0] = (1.0 - second) * f
+    r.amount[1] = second * f
+    r
+}
+
+/// Moves paint along with a brush.
+priv fn smudge(
+    adj: Adjacency,
+    flags: [i32],
+    neighbors: [Neighbor],
+    velocity: [Arrow],
+    average_dist: f64,
+    strength: f32,
+    timescale: f32,
+    mut points: [PaintPoint]
+) needs { blender.libm.F32 } {
+    let fastest: f32 = 0.0
+    for v in velocity {
+        fastest = at_least(fastest, v.strength)
+    }
+    let steps = count_of(fastest.to_f64() / average_dist * timescale.to_f64(), 0, 12)
+    let scale = strength / steps.to_f32() * timescale
+    for _ in 0..steps {
+        for i in 0..points.len() {
+            let v = velocity[i]
+            if has(flags[i], BORDER_PIXEL) || v.strength == 0.0 {
+                continue
+            }
+            let to = find_targets(adj, neighbors, i, v.dir)
+            for k in 0..2 {
+                if to.id[k] == -1 || !(to.amount[k] > 0.0) {
+                    continue
+                }
+                let n = to.id[k].to_u64()
+                let f = at_most(to.amount[k] * (scale * v.strength / neighbors[n].dist), strength)
+                let t = adj.target[n].to_u64()
+                let p = points[i]
+                points[t].color = smudge_layer(points[t].color, p.color, f)
+                points[t].e_color = smudge_layer(points[t].e_color, p.e_color, f)
+                points[i].wetness *= 1.0 - f
+            }
+        }
+    }
+}
+
+@inline(always)
+priv fn smudge_layer(to: Rgba, from: Rgba, f: f32) -> Rgba {
+    Rgba { rgb: mix(to, from, f).rgb, a: to.a * (1.0 - f) + from.a * f }
+}
+
+/// Effects are slower when the neighbor is further than they get in a step.
+@inline(always)
+priv fn slow_down(limit: f32, dist: f32) -> f32 {
+    if dist < limit { 1.0 } else { limit / dist }
+}
+
+/// Wet paint spreads to points that are less wet.
+priv fn spread(
+    start: u64,
+    stop: u64,
+    adj: Adjacency,
+    flags: [i32],
+    neighbors: [Neighbor],
+    before: [PaintPoint],
+    limit: f32,
+    color_speed: f32,
+    mut points: [PaintPoint]
+) {
+    for i in start..stop {
+        if has(flags[i], BORDER_PIXEL) {
+            continue
+        }
+        let first = adj.index[i].to_u64()
+        let num = adj.num[i]
+        let color = points[i].e_color
+        let wetness = points[i].wetness
+        for n in first..first + num.to_u64() {
+            let other = before[adj.target[n].to_u64()]
+            let color_mix = std_min(std_min(other.wetness, wetness), 1.0) * 0.25 * color_speed
+            if color_mix != 0.0 {
+                color.rgb = mix(color, other.e_color, color_mix).rgb
+            }
+            if other.wetness < wetness || other.wetness < MIN_WETNESS {
+                continue
+            }
+            let speed = slow_down(limit, neighbors[n].dist)
+            let f = clamp(1.0 / num.to_f32() * min_f(other.wetness, 1.0) * speed, 0.0, 1.0)
+            wetness = wetness + f * (other.wetness - wetness)
+            color = mix(color, other.e_color, f)
+        }
+        points[i].e_color = color
+        points[i].wetness = wetness
+    }
+}
+
+/// Paint gets less where a neighbor has less.
+priv fn shrink(
+    start: u64,
+    stop: u64,
+    adj: Adjacency,
+    flags: [i32],
+    neighbors: [Neighbor],
+    before: [PaintPoint],
+    limit: f32,
+    mut points: [PaintPoint]
+) {
+    for i in start..stop {
+        if has(flags[i], BORDER_PIXEL) {
+            continue
+        }
+        let first = adj.index[i].to_u64()
+        let num = adj.num[i]
+        let dry_a = points[i].color.a
+        let wet_a = points[i].e_color.a
+        let wetness = points[i].wetness
+        for n in first..first + num.to_u64() {
+            if dry_a <= 0.0 && wet_a <= 0.0 && wetness <= 0.0 {
+                break
+            }
+            let speed = slow_down(limit, neighbors[n].dist)
+            let other = before[adj.target[n].to_u64()]
+            let o_dry = other.color.a
+            let o_wet = other.e_color.a
+            let a = max_f((1.0 - o_dry) / num.to_f32() * (dry_a - o_dry) * speed, 0.0)
+            let ea = max_f((1.0 - o_wet) / 8.0 * (wet_a - o_wet) * speed, 0.0)
+            let w = max_f((1.0 - other.wetness) / 8.0 * (wetness - other.wetness) * speed, 0.0)
+            dry_a = at_least(dry_a - a, 0.0)
+            wet_a = at_least(wet_a - ea, 0.0)
+            wetness = at_least(wetness - w, 0.0)
+        }
+        points[i].color.a = dry_a
+        points[i].e_color.a = wet_a
+        points[i].wetness = wetness
+    }
+}
+
+/// Locks for the points, so that threads can change points that are not theirs.
+extern service Locks {
+    @indirect fn lock(fp: u64, locks: u64, point: u64)
+    @indirect fn unlock(fp: u64, locks: u64, point: u64)
+}
+
+/// Addresses for `Locks`.
+@repr(C)
+@derive(Copy)
+pub struct LockFns {
+    lock: u64
+    unlock: u64
+    locks: u64
+}
+
+/// Wet paint runs along the force. This changes the neighbors too, so other threads can change the
+/// same points.
+priv fn drip(
+    start: u64,
+    stop: u64,
+    adj: Adjacency,
+    flags: [i32],
+    neighbors: [Neighbor],
+    before: [PaintPoint],
+    force: [Arrow],
+    limit: f32,
+    locks: LockFns,
+    points: std.ffi.MutPtr<PaintPoint>
+) needs { std.Unsafe, Locks, blender.libm.F32 } {
+    for i in start..stop {
+        if has(flags[i], BORDER_PIXEL) {
+            continue
+        }
+        let p = before[i]
+        // Wet paint is faster.
+        let w = p.wetness - 0.025
+        if w <= 0.0 {
+            continue
+        }
+        w = clamp(w, 0.0, 1.0)
+        let lost: f32 = 0.0
+        let to = find_targets(adj, neighbors, i, force[i].dir)
+        for k in 0..2 {
+            if to.id[k] == -1 || !(to.amount[k] > 0.0) {
+                continue
+            }
+            let n = to.id[k].to_u64()
+            let speed = limit * force[i].strength / neighbors[n].dist
+            let f = min_f(0.5, to.amount[k] * min_f(speed, 1.0) * w)
+            let t = adj.target[n].to_u64()
+            Locks.lock(locks.lock, locks.locks, t)
+            let color = color_of(points, t)
+            let wetness = wetness_of(points, t)
+            let e = color.read()
+            let was = wetness.read()
+            let wet = clamp(was + f, 0.0, MAX_WETNESS)
+            let a = clamp(f / p.wetness, 0.0, 1.0)
+            let alpha = e.a
+            // Dripping keeps the alpha.
+            if p.e_color.a > alpha {
+                alpha = at_most(alpha + a * p.e_color.a, p.e_color.a)
+            }
+            color.write(Rgba { rgb: mix(e, p.e_color, a).rgb, a: alpha })
+            wetness.write(wet)
+            Locks.unlock(locks.unlock, locks.locks, t)
+            lost += wet - was
+        }
+        Locks.lock(locks.lock, locks.locks, i)
+        let wetness = wetness_of(points, i)
+        wetness.write(clamp(wetness.read() - lost, 0.0, MAX_WETNESS))
+        Locks.unlock(locks.unlock, locks.locks, i)
+    }
+}
+
+@inline(always)
+priv fn color_of(points: std.ffi.MutPtr<PaintPoint>, i: u64) -> std.ffi.MutPtr<Rgba> needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<Rgba>(points.add(i).raw())
+}
+
+@inline(always)
+priv fn wetness_of(points: std.ffi.MutPtr<PaintPoint>, i: u64) -> std.ffi.MutPtr<f32> needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<f32>(points.add(i).raw() + 16)
+}
+
+/// Pixels at the border of an UV island get the average of their neighbors, which are never border
+/// pixels.
+priv fn fill_border(border: [i32], adj: Adjacency, mut points: [PaintPoint]) {
+    for b in border {
+        let i = b.to_u64()
+        let num = adj.num[i]
+        let first = adj.index[i].to_u64()
+        // Premultiplied.
+        let color = Rgba { rgb: blender.geom.ZERO, a: 0.0 }
+        let e_color = color
+        let wetness: f32 = 0.0
+        for n in first..first + num.to_u64() {
+            let p = points[adj.target[n].to_u64()]
+            color.rgb = color.rgb.add(p.color.rgb.scale(p.color.a))
+            color.a += p.color.a
+            e_color.rgb = e_color.rgb.add(p.e_color.rgb.scale(p.e_color.a))
+            e_color.a += p.e_color.a
+            wetness += p.wetness
+        }
+        let f = 1.0 / num.to_f32()
+        average_layer(mut points[i].color, color, f)
+        average_layer(mut points[i].e_color, e_color, f)
+        points[i].wetness = wetness / num.to_f32()
+    }
+}
+
+@inline(always)
+priv fn average_layer(mut layer: Rgba, sum: Rgba, f: f32) {
+    if sum.a != 0.0 {
+        layer.a = sum.a * f
+        layer.rgb = sum.rgb.scale(f / layer.a)
+    } else {
+        layer.a = 0.0
+    }
+}
+
+/// The force on a point: from `forces` when there are effectors, plus gravity and movement.
+@repr(C)
+@derive(Copy)
+pub struct Drip {
+    /// Already scaled. Not added when it is off.
+    gravity: blender.geom.V3
+    gravity_scale: f32
+    has_gravity: bool
+}
+
+/// Turns the forces of effectors in `force` into the final ones. `velocity` and `velocity_before` are
+/// empty when there are none.
+pub fn add_forces(
+    s: Surface,
+    d: Drip,
+    velocity: [blender.geom.V3],
+    velocity_before: [blender.geom.V3],
+    mut force: [Arrow]
+) {
+    for i in 0..force.len() {
+        let f = force[i].dir
+        if d.has_gravity {
+            f = f.add(d.gravity.scale(d.gravity_scale))
+        }
+        if !velocity.is_empty() {
+            if s.drip_vel != 0.0 {
+                f = f.add(velocity[i].scale(s.drip_vel * -1.0))
+            }
+            if !velocity_before.is_empty() && s.drip_acc != 0.0 {
+                f = f.add(velocity[i].sub(velocity_before[i]).scale(s.drip_acc * -1.0))
+            }
+        }
+        force[i] = arrow(f)
+    }
+}
+
+/// How many steps the effects need, so that the fastest one does not skip points. Uses the average
+/// distance, so that a few points close together do not make it slow.
+pub fn effect_steps(
+    force: [Arrow],
+    spread_speed: f32,
+    shrink_speed: f32,
+    average_dist: f64,
+    size: f32,
+    timescale: f32
+) -> i32 {
+    let average: f64 = 0.0
+    if !force.is_empty() {
+        for f in force {
+            average += f.strength.to_f64()
+        }
+        average /= force.len().to_f64()
+    }
+    let fastest = std_max(std_max(spread_speed, shrink_speed), average.to_f32())
+    let dist = (average_dist * CANVAS_REL_SIZE.to_f64() / size.to_f64()).to_f32()
+    count_of((1.5 * EFF_MOVEMENT_PER_FRAME * fastest / dist * timescale).to_f64(), 1, 20)
+}
+
+// Waves.
+
+@repr(C)
+@derive(Copy)
+pub struct Wave {
+    speed: f32
+    scale: f32
+    /// 0 for no limit.
+    max_slope: f32
+    dt: f32
+    min_dist: f32
+    damping: f32
+    /// The last step clears the marks of brushes.
+    last: bool
+}
+
+priv fn wave_step(
+    start: u64,
+    stop: u64,
+    s: Surface,
+    wave: Wave,
+    adj: Adjacency,
+    flags: [i32],
+    neighbors: [Neighbor],
+    before: [WavePoint],
+    mut points: [WavePoint]
+) {
+    let dt = wave.dt
+    for i in start..stop {
+        let state = points[i].state
+        if state > 0 {
+            continue
+        }
+        let height = points[i].height
+        let force: f32 = 0.0
+        let dist_sum: f32 = 0.0
+        let height_sum: f32 = 0.0
+        let inner_sum: f32 = 0.0
+        let count: i32 = 0
+        let inner_count: i32 = 0
+        let first = adj.index[i].to_u64()
+        for n in first..first + adj.num[i].to_u64() {
+            let dist = neighbors[n].dist * wave.scale
+            let t = adj.target[n].to_u64()
+            let other = before[t]
+            if dist == 0.0 || other.state > 0 {
+                continue
+            }
+            dist = at_least(dist, wave.min_dist)
+            dist_sum += dist
+            count += 1
+            if !has(flags[t], ON_MESH_EDGE) {
+                inner_sum += other.height
+                inner_count += 1
+            }
+            force += (other.height - height) / (dist * dist)
+            height_sum += other.height
+        }
+        let dist = if count != 0 { dist_sum / count.to_f32() } else { 0.0 }
+        if has(s.flags, WAVE_OPEN_BORDERS) && has(flags[i], ON_MESH_EDGE) {
+            // Continue the wave past the edge.
+            let inner = if inner_count != 0 { inner_sum / inner_count.to_f32() } else { 0.0 }
+            points[i].height = (dt * wave.speed * inner + height * dist) / (dist + dt * wave.speed)
+        } else {
+            if dist != 0.0 {
+                force += (0.0 - height) * s.wave_spring / (dist * dist) / 2.0
+            }
+            let velocity = (points[i].velocity + force * dt * wave.speed * wave.speed) * wave.damping
+            points[i].velocity = velocity
+            height += velocity * dt
+            if wave.max_slope != 0.0 && dist != 0.0 {
+                let limit = wave.max_slope * dist
+                let offset = if count != 0 { height_sum / count.to_f32() - height } else { 0.0 }
+                if offset > limit {
+                    height += offset - limit
+                } else if offset < -limit {
+                    height += offset + limit
+                }
+            }
+            points[i].height = height
+        }
+        if wave.last {
+            if state == WAVE_NONE {
+                points[i].brush_isect = 0.0
+            }
+            points[i].state = WAVE_NONE
+        }
+    }
+}
+
+// Output.
+
+/// Moves vertices along their normals.
+pub fn displace(values: [f32], factor: f32, normals: [blender.geom.V3], mut positions: [blender.geom.V3]) {
+    for i in 0..positions.len() {
+        positions[i] = positions[i].add(normals[i].scale(-(values[i] * factor)))
+    }
+}
+
+pub fn displace_waves(points: [WavePoint], normals: [blender.geom.V3], mut positions: [blender.geom.V3]) {
+    for i in 0..positions.len() {
+        positions[i] = positions[i].add(normals[i].scale(points[i].height))
+    }
+}
+
+/// The dry and the wet layer together.
+pub fn blend_layers(points: [PaintPoint], mut colors: [Rgba]) {
+    for i in 0..colors.len() {
+        colors[i] = blend(points[i].color, points[i].e_color)
+    }
+}
+
+pub fn corner_colors(corner_verts: [i32], colors: [Rgba], mut out: [Rgba8]) {
+    let verts = corner_verts[..out.len()]
+    for i in 0..verts.len() {
+        let c = colors[verts[i].to_u64()]
+        out[i] = Rgba8 { r: to_byte(c.rgb.x), g: to_byte(c.rgb.y), b: to_byte(c.rgb.z), a: to_byte(c.a) }
+    }
+}
+
+pub fn corner_wetness(corner_verts: [i32], points: [PaintPoint], mut out: [Rgba8]) {
+    for i in 0..out.len() {
+        let c = to_byte(points[corner_verts[i].to_u64()].wetness)
+        out[i] = Rgba8 { r: c, g: c, b: c, a: 255 }
+    }
+}
+
+pub fn image_paint(s: Surface, uv_points: [UvPoint], points: [PaintPoint], mut image: [Rgba]) {
+    for i in 0..points.len() {
+        let c = blend(points[i].color, points[i].e_color)
+        if has(s.flags, MULALPHA) {
+            c.rgb = c.rgb.scale(c.a)
+        }
+        image[uv_points[i].pixel.to_u64()] = c
+    }
+}
+
+@inline(always)
+priv fn gray(v: f32) -> Rgba { Rgba { rgb: blender.geom.v3(v, v, v), a: 1.0 } }
+
+pub fn image_wetness(uv_points: [UvPoint], points: [PaintPoint], mut image: [Rgba]) {
+    for i in 0..points.len() {
+        image[uv_points[i].pixel.to_u64()] = gray(at_most(points[i].wetness, 1.0))
+    }
+}
+
+pub fn image_displace(s: Surface, uv_points: [UvPoint], values: [f32], mut image: [Rgba]) {
+    for i in 0..values.len() {
+        let depth = values[i]
+        if s.depth_clamp != 0.0 {
+            depth /= s.depth_clamp
+        }
+        if s.displaces {
+            depth = 0.5 - depth / 2.0
+        }
+        image[uv_points[i].pixel.to_u64()] = gray(clamp(depth, 0.0, 1.0))
+    }
+}
+
+pub fn image_waves(s: Surface, uv_points: [UvPoint], points: [WavePoint], mut image: [Rgba]) {
+    for i in 0..points.len() {
+        let depth = points[i].height
+        if s.depth_clamp != 0.0 {
+            depth /= s.depth_clamp
+        }
+        image[uv_points[i].pixel.to_u64()] = gray(clamp(0.5 + depth / 2.0, 0.0, 1.0))
+    }
+}
+
+// Exports.
+
+@export("bld_dynamicpaint_adjacency_from_edges")
+pub fn export_adjacency_from_edges(
+    edges: [Edge],
+    corner_verts: [i32],
+    mut index: [i32],
+    mut num: [i32],
+    mut target: [i32],
+    mut flags: [i32],
+    mut temp: [i32]
+) {
+    adjacency_from_edges(edges, corner_verts, mut index, mut num, mut target, mut flags, mut temp)
+}
+
+@export("bld_dynamicpaint_measure_neighbors")
+pub fn export_measure_neighbors(
+    start: u64,
+    stop: u64,
+    index: [i32],
+    num: [i32],
+    target: [i32],
+    s_pos: [i32],
+    coords: [blender.geom.V3],
+    mut neighbors: [Neighbor]
+) {
+    measure_neighbors(start, stop, Adjacency { index, num, target }, s_pos, coords, mut neighbors)
+}
+
+@export("bld_dynamicpaint_total_distance")
+pub fn export_total_distance(index: [i32], num: [i32], neighbors: [Neighbor]) -> f64 {
+    total_distance(index, num, neighbors)
+}
+
+@export("bld_dynamicpaint_color_from_samples")
+pub fn export_color_from_samples(
+    corner_tris: [Tri],
+    corner_verts: [i32],
+    samples: [Rgba],
+    mut points: [PaintPoint]
+) {
+    color_from_samples(corner_tris, corner_verts, samples, mut points)
+}
+
+@export("bld_dynamicpaint_color_from_corners")
+pub fn export_color_from_corners(corner_verts: [i32], colors: [Rgba8], mut points: [PaintPoint]) {
+    color_from_corners(corner_verts, colors, mut points)
+}
+
+/// Adds the center samples of some points.
+@export("bld_dynamicpaint_bounds_of")
+pub fn export_bounds_of(s_pos: [i32], coords: [blender.geom.V3], mut bounds: Bounds) {
+    for i in s_pos {
+        bounds.insert(coords[i.to_u64()])
+    }
+}
+
+@export("bld_dynamicpaint_bounds_join")
+pub fn export_bounds_join(other: Bounds, mut bounds: Bounds) {
+    bounds.insert(other.min)
+    bounds.insert(other.max)
+}
+
+@export("bld_dynamicpaint_grid_size")
+pub fn export_grid_size(
+    bounds: Bounds,
+    total_points: i32,
+    mut dim: blender.geom.V3,
+    mut size: GridSize
+) -> bool {
+    provide { blender.libm.F64 } { grid_size(bounds, total_points, mut dim, mut size) }
+}
+
+@export("bld_dynamicpaint_grid_cells")
+pub fn export_grid_cells(
+    start: u64,
+    s_pos: [i32],
+    coords: [blender.geom.V3],
+    min: blender.geom.V3,
+    dim: blender.geom.V3,
+    size: GridSize,
+    mut cells: [i32],
+    mut counts: [i32]
+) {
+    grid_cells(start, s_pos, coords, min, dim, size, mut cells, mut counts)
+}
+
+@export("bld_dynamicpaint_grid_sort")
+pub fn export_grid_sort(cells: [i32], counts: [i32], mut first: [i32], mut temp: [i32], mut points: [i32]) {
+    grid_sort(cells, counts, mut first, mut temp, mut points)
+}
+
+@export("bld_dynamicpaint_grid_cell_bounds")
+pub fn export_grid_cell_bounds(
+    x: i32,
+    min: blender.geom.V3,
+    dim: blender.geom.V3,
+    size: GridSize,
+    mut bounds: [Bounds]
+) {
+    grid_cell_bounds(x, min, dim, size, mut bounds)
+}
+
+@export("bld_dynamicpaint_has_moved")
+pub fn export_has_moved(
+    before: M4,
+    now: M4,
+    positions_before: [blender.geom.V3],
+    positions: [blender.geom.V3]
+) -> bool {
+    has_moved(before, now, positions_before, positions)
+}
+
+@export("bld_dynamicpaint_to_world")
+pub fn export_to_world(mat: M4, positions: [blender.geom.V3], mut world: [blender.geom.V3], mut bounds: Bounds) {
+    to_world(mat, positions, mut world, mut bounds)
+}
+
+@export("bld_dynamicpaint_place_points")
+pub fn export_place_points(
+    start: u64,
+    stop: u64,
+    s: Surface,
+    p: Placing,
+    verts: [blender.geom.V3],
+    normals: [blender.geom.V3],
+    index: [i32],
+    num: [i32],
+    target: [i32],
+    uv_points: [UvPoint],
+    weights: [blender.geom.V3],
+    mut s_pos: [i32],
+    mut s_num: [i32],
+    mut coords: [blender.geom.V3],
+    mut out_normals: [PointNormal],
+    mut velocity: [blender.geom.V3]
+) {
+    place_points(
+        start,
+        stop,
+        s,
+        p,
+        verts,
+        normals,
+        Adjacency { index, num, target },
+        uv_points,
+        weights,
+        mut s_pos,
+        mut s_num,
+        mut coords,
+        mut out_normals,
+        mut velocity
+    )
+}
+
+@export("bld_dynamicpaint_dry")
+pub fn export_dry(s: Surface, timescale: f32, mut points: [PaintPoint]) {
+    provide { blender.libm.F32 } { dry(s, timescale, mut points) }
+}
+
+@export("bld_dynamicpaint_dissolve")
+pub fn export_dissolve(s: Surface, timescale: f32, mut values: [f32]) {
+    provide { blender.libm.F32 } { dissolve(s, timescale, mut values) }
+}
+
+@export("bld_dynamicpaint_smudge")
+pub fn export_smudge(
+    index: [i32],
+    num: [i32],
+    target: [i32],
+    flags: [i32],
+    neighbors: [Neighbor],
+    velocity: [Arrow],
+    average_dist: f64,
+    strength: f32,
+    timescale: f32,
+    mut points: [PaintPoint]
+) {
+    let adj = Adjacency { index, num, target }
+    provide { blender.libm.F32 } {
+        smudge(adj, flags, neighbors, velocity, average_dist, strength, timescale, mut points)
+    }
+}
+
+@export("bld_dynamicpaint_spread")
+pub fn export_spread(
+    start: u64,
+    stop: u64,
+    index: [i32],
+    num: [i32],
+    target: [i32],
+    flags: [i32],
+    neighbors: [Neighbor],
+    before: [PaintPoint],
+    limit: f32,
+    color_speed: f32,
+    mut points: [PaintPoint]
+) {
+    let adj = Adjacency { index, num, target }
+    spread(start, stop, adj, flags, neighbors, before, limit, color_speed, mut points)
+}
+
+@export("bld_dynamicpaint_shrink")
+pub fn export_shrink(
+    start: u64,
+    stop: u64,
+    index: [i32],
+    num: [i32],
+    target: [i32],
+    flags: [i32],
+    neighbors: [Neighbor],
+    before: [PaintPoint],
+    limit: f32,
+    mut points: [PaintPoint]
+) {
+    shrink(start, stop, Adjacency { index, num, target }, flags, neighbors, before, limit, mut points)
+}
+
+@export("bld_dynamicpaint_drip")
+pub fn export_drip(
+    start: u64,
+    stop: u64,
+    index: [i32],
+    num: [i32],
+    target: [i32],
+    flags: [i32],
+    neighbors: [Neighbor],
+    before: [PaintPoint],
+    force: [Arrow],
+    limit: f32,
+    locks: LockFns,
+    points: std.ffi.MutPtr<PaintPoint>
+) {
+    let adj = Adjacency { index, num, target }
+    provide { std.Unsafe } {
+        provide { Locks, blender.libm.F32 } {
+            drip(start, stop, adj, flags, neighbors, before, force, limit, locks, points)
+        }
+    }
+}
+
+@export("bld_dynamicpaint_fill_border")
+pub fn export_fill_border(border: [i32], index: [i32], num: [i32], target: [i32], mut points: [PaintPoint]) {
+    fill_border(border, Adjacency { index, num, target }, mut points)
+}
+
+@export("bld_dynamicpaint_add_forces")
+pub fn export_add_forces(
+    s: Surface,
+    d: Drip,
+    velocity: [blender.geom.V3],
+    velocity_before: [blender.geom.V3],
+    mut force: [Arrow]
+) {
+    add_forces(s, d, velocity, velocity_before, mut force)
+}
+
+@export("bld_dynamicpaint_effect_steps")
+pub fn export_effect_steps(
+    force: [Arrow],
+    spread_speed: f32,
+    shrink_speed: f32,
+    average_dist: f64,
+    size: f32,
+    timescale: f32
+) -> i32 {
+    effect_steps(force, spread_speed, shrink_speed, average_dist, size, timescale)
+}
+
+@export("bld_dynamicpaint_wave_step")
+pub fn export_wave_step(
+    start: u64,
+    stop: u64,
+    s: Surface,
+    wave: Wave,
+    index: [i32],
+    num: [i32],
+    target: [i32],
+    flags: [i32],
+    neighbors: [Neighbor],
+    before: [WavePoint],
+    mut points: [WavePoint]
+) {
+    wave_step(start, stop, s, wave, Adjacency { index, num, target }, flags, neighbors, before, mut points)
+}
+
+@export("bld_dynamicpaint_displace")
+pub fn export_displace(values: [f32], factor: f32, normals: [blender.geom.V3], mut positions: [blender.geom.V3]) {
+    displace(values, factor, normals, mut positions)
+}
+
+@export("bld_dynamicpaint_displace_waves")
+pub fn export_displace_waves(points: [WavePoint], normals: [blender.geom.V3], mut positions: [blender.geom.V3]) {
+    displace_waves(points, normals, mut positions)
+}
+
+@export("bld_dynamicpaint_blend_layers")
+pub fn export_blend_layers(points: [PaintPoint], mut colors: [Rgba]) { blend_layers(points, mut colors) }
+
+@export("bld_dynamicpaint_corner_colors")
+pub fn export_corner_colors(corner_verts: [i32], colors: [Rgba], mut out: [Rgba8]) {
+    corner_colors(corner_verts, colors, mut out)
+}
+
+@export("bld_dynamicpaint_corner_wetness")
+pub fn export_corner_wetness(corner_verts: [i32], points: [PaintPoint], mut out: [Rgba8]) {
+    corner_wetness(corner_verts, points, mut out)
+}
+
+@export("bld_dynamicpaint_image_paint")
+pub fn export_image_paint(s: Surface, uv_points: [UvPoint], points: [PaintPoint], mut image: [Rgba]) {
+    image_paint(s, uv_points, points, mut image)
+}
+
+@export("bld_dynamicpaint_image_wetness")
+pub fn export_image_wetness(uv_points: [UvPoint], points: [PaintPoint], mut image: [Rgba]) {
+    image_wetness(uv_points, points, mut image)
+}
+
+@export("bld_dynamicpaint_image_displace")
+pub fn export_image_displace(s: Surface, uv_points: [UvPoint], values: [f32], mut image: [Rgba]) {
+    image_displace(s, uv_points, values, mut image)
+}
+
+@export("bld_dynamicpaint_image_waves")
+pub fn export_image_waves(s: Surface, uv_points: [UvPoint], points: [WavePoint], mut image: [Rgba]) {
+    image_waves(s, uv_points, points, mut image)
+}
