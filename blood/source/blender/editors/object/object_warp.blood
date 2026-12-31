@@ -1,0 +1,101 @@
+// SPDX-FileCopyrightText: 2013 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/editors/object/object_warp.cc@2cda291117bf7ad0f1f7c4c5321ec9fa9cb417ba
+// port-uses: source/blender/editors/include/ED_transverts.hh@fcbd68a7749fad9b6aeec31ddfed4181cd882467
+
+// The C++ side gets the settings, and gets and frees the vertices.
+
+namespace blender.object_warp
+
+/// `TransVert`. `loc` is the address of the location that changes.
+@repr(C)
+@derive(Copy)
+pub struct TransVert {
+    pub loc: u64
+    pub oldloc: blender.mod_math.V3
+    pub maploc: blender.mod_math.V3
+    pub normal: blender.mod_math.V3
+    pub flag: i32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Settings {
+    pub to_view: blender.mod_math.M4
+    pub from_view: blender.mod_math.M4
+    pub center: blender.mod_math.V2
+    /// For all of the range.
+    pub angle: f32
+    /// The range on the X axis of the view.
+    pub min: f32
+    pub max: f32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Range {
+    pub min: f32
+    pub max: f32
+}
+
+/// Where the vertices are on the X axis of the view.
+pub fn range_x(to_view: blender.mod_math.M4, center_x: f32, verts: [TransVert]) -> Range needs { std.Unsafe } {
+    let row = blender.mod_math.V3 { x: to_view.x.x, y: to_view.y.x, z: to_view.z.x }
+    let lo = blender.mod_math.FLT_MAX
+    let hi = -blender.mod_math.FLT_MAX
+    for v in verts {
+        let on_x = row.dot(std.ffi.Ptr.from_raw<blender.mod_math.V3>(v.loc).read())
+        lo = blender.mod_math.min_ff(lo, on_x)
+        hi = blender.mod_math.max_ff(hi, on_x)
+    }
+    let offset = to_view.loc.x - center_x
+    Range { min: lo + offset, max: hi + offset }
+}
+
+/// Bends the vertices around the center.
+pub fn warp(s: Settings, verts: [TransVert]) needs { std.Unsafe, blender.libm.F32 } {
+    let angle = -s.angle
+    let range = s.max - s.min
+    let range_inv = 1.0 / range
+    let middle = s.min + 0.5 * range
+    // Outside of the range it goes on in a straight line.
+    let phi_max = angle * 0.5
+    let dir = blender.mod_math.V2 { x: blender.libm.F32.cos(phi_max), y: blender.libm.F32.sin(phi_max) }
+    for v in verts {
+        let co = s.to_view.apply(std.ffi.Ptr.from_raw<blender.mod_math.V3>(v.loc).read())
+        let x = co.x - s.center.x
+        let y = co.y - s.center.y
+        let add_x: f32 = 0.0
+        let add_y: f32 = 0.0
+        if x < s.min {
+            add_x = -dir.x * (s.min - x)
+            add_y = dir.y * (s.min - x)
+            x = s.min
+        } else if x > s.max {
+            add_x = dir.x * (x - s.max)
+            add_y = dir.y * (x - s.max)
+            x = s.max
+        }
+        let phi = (x - middle) * range_inv * angle
+        let moved = blender.mod_math.V3 {
+            x: -blender.libm.F32.sin(phi) * y + add_x + s.center.x,
+            y: blender.libm.F32.cos(phi) * y + add_y + s.center.y,
+            z: co.z,
+        }
+        std.ffi.MutPtr.from_raw<blender.mod_math.V3>(v.loc).write(s.from_view.apply(moved))
+    }
+}
+
+@export("bld_object_warp_range_x")
+pub fn export_range_x(to_view: blender.mod_math.M4, center_x: f32, verts: [TransVert]) -> Range {
+    provide { std.Unsafe } { range_x(to_view, center_x, verts) }
+}
+
+@export("bld_object_warp")
+pub fn export_warp(s: Settings, verts: [TransVert]) {
+    provide { std.Unsafe } {
+        provide { blender.libm.F32 } { warp(s, verts) }
+    }
+}
