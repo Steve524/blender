@@ -1,0 +1,27 @@
+// SPDX-FileCopyrightText: 2009-2016 Jörg Müller
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// port-of: extern/audaspace/src/generator/SawtoothReader.cpp@3664b8d3b613a5371d8ce0232bc4f57e14b6d74d
+// port-uses: extern/audaspace/include/generator/SawtoothReader.h@b4045eb8820d94bfd9e3ea7ec2ef605a83c7a84f
+
+/// A wave that goes up and then jumps back.
+namespace blender.aud_sawtooth
+
+/// Not in the loop, as it does not happen for most samples.
+@inline(never)
+priv fn jump_back(x: f32) -> f32 { x - (x.floor() + 1.0) }
+
+/// `phase` is where the wave is, and moves by `step` for each sample.
+@export("bld_aud_sawtooth")
+pub fn generate(step: f32, mut phase: f32, mut r: [f32]) {
+    let x = phase
+    for i in 0..r.len() {
+        x += step
+        if x >= 1.0 {
+            x = jump_back(x)
+        }
+        r[i] = x
+    }
+    phase = x
+}
