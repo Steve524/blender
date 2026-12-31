@@ -292,10 +292,17 @@ pub struct ParallelFns {
     pub advance: u64
     pub next_direction: u64
     pub fill_matrix: u64
+    /// False if Blender only has one thread. Then the way for small cloths is faster for all.
+    pub use_threads: bool
 }
 
 /// Use threads for more vertices than this.
 const PARALLEL_LIMIT: u64 = 1024
+
+@inline
+pub fn ParallelFns.use_for(fns: ParallelFns, verts: u64) -> bool {
+    fns.use_threads && verts > PARALLEL_LIMIT
+}
 
 pub fn Solver.create(verts: u64, springs: u64) -> Solver {
     let total = verts + springs
@@ -497,7 +504,7 @@ priv fn solve_filtered(fns: ParallelFns, mut d: Solver) -> SolverResult needs { 
     let limit: i32 = 100
     let epsilon: f32 = 0.01
     let num = d.x.len()
-    let parallel = num > PARALLEL_LIMIT
+    let parallel = fns.use_for(num)
 
     // `d0 = filter(B)^T * P * filter(B)`
     let bnorm2: f32 = 0.0
@@ -573,7 +580,7 @@ priv fn slice(mut v: Vec<Vec3>) -> [Vec3] {
 pub fn Solver.solve_velocities(mut d: Solver, fns: ParallelFns, dt: f32) -> SolverResult needs { SolverCallbacks } {
     let num = d.x.len()
     let dt2 = dt * dt
-    if num > PARALLEL_LIMIT {
+    if fns.use_for(num) {
         if !d.layout.matches(d.blocks) {
             d.layout = Layout.new(d.blocks, num)
         }

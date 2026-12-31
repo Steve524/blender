@@ -10,6 +10,7 @@
 #include <cstdint>
 
 #include "BLI_task.hh"
+#include "BLI_task_c.hh"
 
 #include "SIM_mass_spring.h"
 #include "implicit.h"
@@ -148,6 +149,7 @@ inline blender_implicit_ParallelFns solver_parallel_fns()
   fns.advance = uint64_t(&solver_parallel::advance);
   fns.next_direction = uint64_t(&solver_parallel::next_direction);
   fns.fill_matrix = uint64_t(&solver_parallel::fill_matrix);
+  fns.use_threads = BLI_task_scheduler_num_threads() > 1;
   return fns;
 }
 
