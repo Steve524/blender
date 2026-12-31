@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // port-of: extern/mantaflow/preprocessed/plugin/waveletturbulence.cpp@7d867542132cb05e00d763e0aedccff203f5a62d
+// port-uses: extern/mantaflow/preprocessed/grid.h@2c4296e78dd49e7ca80c076c30431161abe3b27d
 // port-uses: extern/mantaflow/preprocessed/noisefield.h@6ed8ac0012d6ff4c1331ce8f733e8ebef435caaf
 // Adds noise to the flow, and copies grids to other sizes, for the Mantaflow solver.
 //
@@ -19,6 +20,14 @@ fn place(i: i32, j: i32, k: i32, scale: blender.manta.Vec3, offset: blender.mant
 }
 
 @inline(always)
+fn value_at<T: blender.manta.Value + std.Copy>(
+    cells: [T], s: blender.manta.Size, p: blender.manta.Vec3, cubic: bool
+) -> T {
+    if cubic { blender.manta.interpolate_cubic(cells, s, p) } else { blender.manta.around(s, p).of(cells) }
+}
+
+/// If `source` has no cells, this changes `target` in place, and reads cells that it already changed, like C++.
+@inline(always)
 fn resize<T: blender.manta.Value + std.Copy>(
     r: blender.manta.Range, mut target: [T], source: [T], source_size: blender.manta.Size, scale: blender.manta.Vec3
     offset: blender.manta.Vec3, cubic: bool
@@ -31,10 +40,10 @@ fn resize<T: blender.manta.Value + std.Copy>(
                 if !source_size.is_3d() {
                     p.z = 0.0
                 }
-                target[s.index(i, j, k)] = if cubic {
-                    blender.manta.interpolate_cubic(source, source_size, p)
+                target[s.index(i, j, k)] = if source.len() == 0 {
+                    value_at(target, source_size, p, cubic)
                 } else {
-                    blender.manta.around(source_size, p).of(source)
+                    value_at(source, source_size, p, cubic)
                 }
             }
         }
@@ -70,6 +79,18 @@ fn mac_at<A: blender.manta.Axis>(
     )
 }
 
+@inline(always)
+fn velocity_at(
+    vel: [blender.manta.Vec3], s: blender.manta.Size, p: blender.manta.Vec3, cubic: bool
+) -> blender.manta.Vec3 {
+    blender.manta.vec3(
+        mac_at<blender.manta.X>(vel, s, p, cubic)
+        mac_at<blender.manta.Y>(vel, s, p, cubic)
+        if s.is_3d() { mac_at<blender.manta.Z>(vel, s, p, cubic) } else { 0.0 }
+    )
+}
+
+/// If `source` has no cells, this changes `target` in place, and reads cells that it already changed, like C++.
 @export("bld_waveletturbulence_resize_mac")
 pub fn resize_mac(
     r: blender.manta.Range, mut target: [blender.manta.Vec3], source: [blender.manta.Vec3]
@@ -80,11 +101,11 @@ pub fn resize_mac(
         for j in r.first_y()..r.end_y() {
             for i in r.border..r.max_x {
                 let p = place(i, j, k, scale, offset)
-                target[s.index(i, j, k)] = blender.manta.vec3(
-                    mac_at<blender.manta.X>(source, source_size, p, cubic)
-                    mac_at<blender.manta.Y>(source, source_size, p, cubic)
-                    if source_size.is_3d() { mac_at<blender.manta.Z>(source, source_size, p, cubic) } else { 0.0 }
-                )
+                target[s.index(i, j, k)] = if source.len() == 0 {
+                    velocity_at(target, source_size, p, cubic)
+                } else {
+                    velocity_at(source, source_size, p, cubic)
+                }
             }
         }
     }

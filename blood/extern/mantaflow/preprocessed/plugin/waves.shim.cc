@@ -27,7 +27,7 @@ namespace Manta {
 static void knCalcSecDeriv2d(const Grid<Real> &v, Grid<Real> &ret)
 {
   CellKernel("knCalcSecDeriv2d", v, 1, [&](const blender_manta_Range &r) {
-    bld_waves_second_derivative(&r, GRID(v), GRID(ret));
+    bld_waves_second_derivative(&r, GRID_UNLESS_SAME(v, ret), GRID(ret));
   });
 };
 

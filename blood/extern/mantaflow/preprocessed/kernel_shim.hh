@@ -5,7 +5,8 @@
 /** \file
  * Runs kernels of the Mantaflow solver that are written in Blood.
  *
- * It splits the cells like the kernels that Mantaflow generates, and calls a function with each range of them.
+ * It splits the cells like the kernels that Mantaflow generates, and calls a function with each
+ * range of them.
  */
 
 #pragma once
@@ -15,6 +16,9 @@
 #include "particle.h"
 
 #include "blender_blood.h"
+
+#include <initializer_list>
+#include <memory>
 
 namespace Manta {
 
@@ -45,7 +49,59 @@ template<typename T> const typename BloodType<T>::type *blood_data(const Grid<T>
 
 #define GRID(grid) blood_data(grid), cells_num(grid)
 /** The same for a pointer that can be null. Then there are no cells. */
-#define GRID_OR_NONE(grid) ((grid) ? blood_data(*(grid)) : nullptr), ((grid) ? cells_num(*(grid)) : 0)
+#define GRID_OR_NONE(grid) \
+  ((grid) ? blood_data(*(grid)) : nullptr), ((grid) ? cells_num(*(grid)) : 0)
+/* Blood doesn't change a list that is also passed as another argument, while C++ kernels can get
+ * the same grid twice. */
+
+template<typename A, typename B> bool is_same_grid(const Grid<A> *a, const Grid<B> *b)
+{
+  return a && b && static_cast<const void *>(blood_data(*a)) == blood_data(*b);
+}
+inline bool has_same_grid(const std::initializer_list<const Grid<Real> *> grids)
+{
+  for (const Grid<Real> *const *a = grids.begin(); a != grids.end(); a++) {
+    for (const Grid<Real> *const *b = a + 1; b != grids.end(); b++) {
+      if (is_same_grid(*a, *b)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+/** No cells if a kernel changes the grid `changed` in place. */
+#define GRID_UNLESS_SAME(grid, changed) \
+  (is_same_grid(&(grid), &(changed)) ? nullptr : blood_data(grid)), \
+      (is_same_grid(&(grid), &(changed)) ? 0 : cells_num(grid))
+
+/**
+ * A copy of a grid if it is the same as one of the `others`, or else the grid itself. This is for
+ * kernels that only look at the same cell of both, or that write values which the others replace.
+ */
+template<typename T> class SeparateGrid {
+  std::unique_ptr<Grid<T>> copy;
+  Grid<T> *grid;
+
+ public:
+  template<typename... Others>
+  SeparateGrid(const Grid<T> *grid, const Grid<Others> *...others)
+      : grid(const_cast<Grid<T> *>(grid))
+  {
+    if ((is_same_grid(grid, others) || ...)) {
+      copy = std::make_unique<Grid<T>>(*grid);
+      this->grid = copy.get();
+    }
+  }
+  Grid<T> *get() const
+  {
+    return grid;
+  }
+  Grid<T> &operator*() const
+  {
+    return *grid;
+  }
+};
+
 /** The cells that a part of an #IndexKernel is for. */
 #define PART(grid) (blood_data(grid) + begin), num
 #define PART_OR_NONE(grid) ((grid) ? blood_data(*(grid)) + begin : nullptr), ((grid) ? num : 0)
@@ -90,8 +146,8 @@ struct CellKernel : public KernelBase {
       : KernelBase(&grid, border)
   {
     debMsg("Executing kernel " << name << " ", 3);
-    debMsg("Kernel range"
-               << " x " << maxX << " y " << maxY << " z " << minZ << " - " << maxZ << " ",
+    debMsg("Kernel range" << " x " << maxX << " y " << maxY << " z " << minZ << " - " << maxZ
+                          << " ",
            4);
     const bool along_z = maxZ > 1;
     const blender_manta_Size size = blood_size(grid);
@@ -111,8 +167,8 @@ struct IndexKernel : public KernelBase {
   IndexKernel(const char *name, const GridBase &grid, const Fn &fn) : KernelBase(&grid, 0)
   {
     debMsg("Executing kernel " << name << " ", 3);
-    debMsg("Kernel range"
-               << " x " << maxX << " y " << maxY << " z " << minZ << " - " << maxZ << " ",
+    debMsg("Kernel range" << " x " << maxX << " y " << maxY << " z " << minZ << " - " << maxZ
+                          << " ",
            4);
     tbb::parallel_for(tbb::blocked_range<IndexInt>(0, size),
                       [&](const tbb::blocked_range<IndexInt> &r) {
@@ -127,9 +183,7 @@ struct NumberKernel : public KernelBase {
   NumberKernel(const char *name, const IndexInt num, const Fn &fn) : KernelBase(num)
   {
     debMsg("Executing kernel " << name << " ", 3);
-    debMsg("Kernel range"
-               << " size " << size << " ",
-           4);
+    debMsg("Kernel range" << " size " << size << " ", 4);
     tbb::parallel_for(tbb::blocked_range<IndexInt>(0, size),
                       [&](const tbb::blocked_range<IndexInt> &r) {
                         fn(size_t(r.begin()), size_t(r.end() - r.begin()));
@@ -138,8 +192,8 @@ struct NumberKernel : public KernelBase {
 };
 
 /**
- * Loops over cells like #CellKernel and collects a result. `fn` continues from the result of the cells before the
- * range, so that sums are rounded like in C++.
+ * Loops over cells like #CellKernel and collects a result. `fn` continues from the result of the
+ * cells before the range, so that sums are rounded like in C++.
  */
 template<typename Result, typename Fn, typename Join> struct CellReduceBody : public KernelBase {
   const blender_manta_Range &whole;
@@ -153,11 +207,21 @@ template<typename Result, typename Fn, typename Join> struct CellReduceBody : pu
                  const Result &start,
                  const Fn &fn,
                  const Join &join_results)
-      : KernelBase(base), whole(whole), start(start), fn(fn), join_results(join_results), result(start)
+      : KernelBase(base),
+        whole(whole),
+        start(start),
+        fn(fn),
+        join_results(join_results),
+        result(start)
   {
   }
   CellReduceBody(CellReduceBody &o, tbb::split)
-      : KernelBase(o), whole(o.whole), start(o.start), fn(o.fn), join_results(o.join_results), result(o.start)
+      : KernelBase(o),
+        whole(o.whole),
+        start(o.start),
+        fn(o.fn),
+        join_results(o.join_results),
+        result(o.start)
   {
   }
   void operator()(const tbb::blocked_range<IndexInt> &r)
@@ -186,8 +250,8 @@ struct CellReduce : public KernelBase {
   {
     const CellReduce base(grid, border);
     debMsg("Executing kernel " << name << " ", 3);
-    debMsg("Kernel range"
-               << " x " << base.maxX << " y " << base.maxY << " z " << base.minZ << " - " << base.maxZ << " ",
+    debMsg("Kernel range" << " x " << base.maxX << " y " << base.maxY << " z " << base.minZ
+                          << " - " << base.maxZ << " ",
            4);
     const bool along_z = base.maxZ > 1;
     const blender_manta_Range whole = {

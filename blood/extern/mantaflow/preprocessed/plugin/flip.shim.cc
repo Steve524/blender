@@ -1589,9 +1589,11 @@ static void knCombineVels(MACGrid &vel,
                           Real narrowBand,
                           Real thresh)
 {
+  /* The velocity is written last, so it stays if both are the same grid. */
+  const SeparateGrid<Vec3> weights(&w, &vel, &combineVel), combined(&combineVel, &vel);
   CellKernel("knCombineVels", vel, 0, [&](const blender_manta_Range &r) {
     bld_flip_combine_velocity(
-        &r, GRID(vel), GRID(w), GRID(combineVel), GRID_OR_NONE(phi), narrowBand, thresh);
+        &r, GRID(vel), GRID(*weights), GRID(*combined), GRID_OR_NONE(phi), narrowBand, thresh);
   });
 }
 

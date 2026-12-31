@@ -174,6 +174,50 @@ pub fn spread_weighted(
     }
 }
 
+// C++ can also get the same grid for the velocity and the weights. Then the velocity replaces the layer.
+@inline(always)
+fn spread_shared_on<A: blender.manta.Axis>(
+    r: blender.manta.Range, mut vel: [blender.manta.Vec3], layer: i32
+) {
+    let own = layer.to_f32()
+    let s = r.size
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let at = s.index(i, j, k)
+                if A.of(vel[at]) != 0.0 {
+                    continue
+                }
+                let cells = cells_beside(at, row, slab)
+                let count: i32 = 0
+                let sum: f32 = 0.0
+                for n in 0..sides(s) {
+                    if A.of(vel[cells[n]]) == own {
+                        sum += A.of(vel[cells[n]])
+                        count += 1
+                    }
+                }
+                if count > 0 {
+                    vel[at] = A.with(vel[at], sum / count.to_f32())
+                }
+            }
+        }
+    }
+}
+
+@export("bld_fastmarch_spread_shared")
+pub fn spread_shared(r: blender.manta.Range, mut vel: [blender.manta.Vec3], layer: i32, axis: i32) {
+    if axis == 0 {
+        spread_shared_on<blender.manta.X>(r, mut vel, layer)
+    } else if axis == 1 {
+        spread_shared_on<blender.manta.Y>(r, mut vel, layer)
+    } else {
+        spread_shared_on<blender.manta.Z>(r, mut vel, layer)
+    }
+}
+
 /// Copies the velocity to the cells at the border from the ones next to them. Flow into obstacles becomes 0.
 @export("bld_fastmarch_spread_to_border")
 pub fn spread_to_border(

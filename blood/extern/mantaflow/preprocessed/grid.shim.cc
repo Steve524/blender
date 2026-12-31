@@ -407,8 +407,9 @@ template<class T> static void knGridMultConst(Grid<T> &me, T val)
 
 template<class T> static void knGridSafeDiv(Grid<T> &me, const Grid<T> &other)
 {
+  const SeparateGrid<T> by(&other, &me);
   IndexKernel("knGridSafeDiv", me, [&](const size_t begin, const size_t num) {
-    Calls<T>::divide(PART(me), PART(other));
+    Calls<T>::divide(PART(me), PART(*by));
   });
 }
 // KERNEL(idx) template<class T> void gridSafeDiv (Grid<T>& me, const Grid<T>& other) { me[idx] =
@@ -508,8 +509,9 @@ template<class T> struct knPermuteAxes : public KernelBase {
 
 template<class T> static void join_grids(Grid<T> &a, const Grid<T> &b, bool keepMax)
 {
+  const SeparateGrid<T> others(&b, &a);
   IndexKernel("knJoin", a, [&](const size_t begin, const size_t num) {
-    Calls<T>::join(PART(a), PART(b), keepMax);
+    Calls<T>::join(PART(a), PART(*others), keepMax);
   });
 }
 
@@ -1333,8 +1335,10 @@ static void knCopyVec3ToReal(Grid<Vec3> &source,
                              Grid<Real> &targetY,
                              Grid<Real> &targetZ)
 {
+  /* If grids are the same, the last component stays. */
+  const SeparateGrid<Real> x(&targetX, &targetY, &targetZ), y(&targetY, &targetZ);
   IndexKernel("knCopyVec3ToReal", source, [&](const size_t begin, const size_t num) {
-    bld_grid_vec3_to_reals(PART(source), PART(targetX), PART(targetY), PART(targetZ));
+    bld_grid_vec3_to_reals(PART(source), PART(*x), PART(*y), PART(targetZ));
   });
 }
 
