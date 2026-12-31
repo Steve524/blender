@@ -153,3 +153,171 @@ pub fn update_branches(nodes_start: u64, tree_type: u64, leaf_num: u64, children
         bounds[at + 25] = std.simd.f32x4.lane(g, 1)
     }
 }
+
+// -----------------------------------------------------------------------------
+// Overlap.
+
+/// `BVHTreeOverlap`
+@repr(C)
+@derive(Copy)
+pub struct BvhOverlap {
+    pub index_a: i32
+    pub index_b: i32
+}
+
+/// The size of a tree.
+@repr(C)
+@derive(Copy)
+pub struct BvhSize {
+    /// Address of the first node.
+    pub nodes_start: u64
+    /// Leafs come first, then the branches.
+    pub leaf_num: u64
+    /// Maximum number of children per node.
+    pub tree_type: u64
+}
+
+/// Gets the pairs of leafs that overlap, some at a time.
+pub extern service BvhOutput {
+    @indirect fn overlaps(fp: u64, user_data: u64, overlaps: [BvhOverlap]);
+}
+
+@derive(Copy)
+priv struct Tree {
+    size: BvhSize
+    nodes: view [BvhNode]
+    children: view [u64]
+    bounds: view [f32]
+}
+
+/// The child as an index, or `NONE` after the last one.
+@inline(always)
+priv fn Tree.child(t: Tree, node: u64, i: u64) -> u64 {
+    let child = t.children[node * t.size.tree_type + i]
+    if child == 0 { NONE } else { (child - t.size.nodes_start) / std.mem.size_of<BvhNode>() }
+}
+
+const NONE: u64 = std.u64.MAX
+
+const PAIRS_NUM: u64 = 512
+
+priv struct Pairs {
+    fp: u64
+    user_data: u64
+    num: u64
+    items: [BvhOverlap; 512]
+}
+
+priv fn Pairs.flush(mut p: Pairs) needs { BvhOutput } {
+    if p.num != 0 {
+        BvhOutput.overlaps(p.fp, p.user_data, p.items[0..p.num])
+        p.num = 0
+    }
+}
+
+/// True if two axes of the nodes don't overlap: a minimum is above the maximum of the other node.
+@inline(always)
+priv fn apart(a: [f32], b: [f32], at: u64) -> bool {
+    let x = std.simd.f32x4.load_slice(a, at)
+    let y = std.simd.f32x4.from_array([b[at + 1], b[at], b[at + 3], b[at + 2]])
+    (std.simd.boolx4.bitmask(x > y) & 5) | (std.simd.boolx4.bitmask(x < y) & 10) != 0
+}
+
+/// `tree_overlap_test`
+@inline(always)
+priv fn overlaps(t1: Tree, t2: Tree, node1: u64, node2: u64) -> bool {
+    let a = t1.bounds[node1 * BOUNDS..(node1 + 1) * BOUNDS]
+    let b = t2.bounds[node2 * BOUNDS..(node2 + 1) * BOUNDS]
+    if apart(a, b, 0) || apart(a, b, 4) || apart(a, b, 8) || apart(a, b, 12) || apart(a, b, 16) || apart(a, b, 20) {
+        return false
+    }
+    !(a[24] > b[25] || b[24] > a[25])
+}
+
+/// `tree_overlap_traverse`, for nodes that overlap.
+priv fn traverse(t1: Tree, t2: Tree, node1: u64, node2: u64, mut out: Pairs) needs { BvhOutput } {
+    if node1 >= t1.size.leaf_num {
+        for i in 0..t1.size.tree_type {
+            let child = t1.child(node1, i)
+            if child == NONE {
+                break
+            }
+            if overlaps(t1, t2, child, node2) {
+                traverse(t1, t2, child, node2, mut out)
+            }
+        }
+    } else if node2 >= t2.size.leaf_num {
+        for i in 0..t2.size.tree_type {
+            let child = t2.child(node2, i)
+            if child == NONE {
+                break
+            }
+            if overlaps(t1, t2, node1, child) {
+                traverse(t1, t2, node1, child, mut out)
+            }
+        }
+    } else if t1.size.nodes_start != t2.size.nodes_start || node1 != node2 {
+        if out.num == PAIRS_NUM {
+            out.flush()
+        }
+        out.items[out.num] = BvhOverlap { index_a: t1.nodes[node1].index, index_b: t2.nodes[node2].index }
+        out.num += 1
+    }
+}
+
+/// `tree_overlap_traverse_self`
+priv fn traverse_self(t: Tree, node: u64, mut out: Pairs) needs { BvhOutput } {
+    if node < t.size.leaf_num {
+        return
+    }
+    for i in 0..t.size.tree_type {
+        let child = t.child(node, i)
+        if child == NONE {
+            break
+        }
+        traverse_self(t, child, mut out)
+        // Test each pair of children only once.
+        for j in i + 1..t.size.tree_type {
+            let other = t.child(node, j)
+            if other == NONE {
+                break
+            }
+            if overlaps(t, t, child, other) {
+                traverse(t, t, child, other, mut out)
+            }
+        }
+    }
+}
+
+/// Finds the pairs of leafs below two nodes that overlap, always in the same order.
+/// Pairs within one node if `is_self` is true.
+@export("bld_kdopbvh_overlap")
+pub fn overlap(
+    size1: BvhSize,
+    nodes1: [BvhNode],
+    children1: [u64],
+    bounds1: [f32],
+    node1: u64,
+    size2: BvhSize,
+    nodes2: [BvhNode],
+    children2: [u64],
+    bounds2: [f32],
+    node2: u64,
+    is_self: bool,
+    output: u64,
+    user_data: u64
+) {
+    let t1 = Tree { size: size1, nodes: nodes1, children: children1, bounds: bounds1 }
+    let t2 = Tree { size: size2, nodes: nodes2, children: children2, bounds: bounds2 }
+    let out = Pairs { fp: output, user_data, num: 0, items: [BvhOverlap { index_a: 0, index_b: 0 }; 512] }
+    provide { std.Unsafe } {
+        provide { BvhOutput } {
+            if is_self {
+                traverse_self(t1, node1, mut out)
+            } else if overlaps(t1, t2, node1, node2) {
+                traverse(t1, t2, node1, node2, mut out)
+            }
+            out.flush()
+        }
+    }
+}
