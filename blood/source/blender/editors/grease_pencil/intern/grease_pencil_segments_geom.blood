@@ -1,0 +1,739 @@
+// SPDX-FileCopyrightText: 2025 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/editors/grease_pencil/intern/grease_pencil_segments_geom.cc@51d86fa13dca48adf8ec8831505ea099df0a46ef
+// port-uses: source/blender/editors/grease_pencil/intern/grease_pencil_segments_intern.hh@95651442e2154bb5e2d9f2a541a319ab211f4f21
+// port-uses: source/blender/blenlib/BLI_bounds.hh@b49e320d88e1932f7e4f530602c844c1ce9aaeac
+// port-uses: source/blender/blenlib/intern/math_vec.cc@b5c36e87273714d8e8018a60b9dc8bf98f65dee5
+
+// Splits curves where they cross, and joins the parts that are kept to new curves.
+
+namespace blender.gp.segments
+
+pub const START: u64 = 0
+pub const END: u64 = 1
+
+/// Without some room around the boxes, curves could be missed that cross for the eye, but not in the numbers.
+const BOX_PADDING: f32 = 2.0
+
+/// Same as the C++ `IndexRange`.
+@repr(C)
+@derive(Copy)
+pub struct Range {
+    pub start: i64
+    pub size: i64
+}
+
+/// A part of a curve. It can go past the end of the curve and continue at the start. Same as the C++ `Segment`.
+@repr(C)
+@derive(Copy)
+pub struct Segment {
+    pub curve: i32
+    /// All points of the curve.
+    pub src_points: Range
+    /// The points before the crossings at both ends.
+    pub points: [i32; 2]
+    /// It is a whole cyclic curve, that can start at a crossing.
+    pub full_wrap_loop: bool
+    /// Where on the edge after the point the crossings are.
+    pub factor: [f32; 2]
+    /// -1 when there is none.
+    pub crossing: [i32; 2]
+}
+
+/// Same as the C++ `IntersectionPoint`.
+@repr(C)
+@derive(Copy)
+pub struct Crossing {
+    pub point_i: i32
+    pub point_j: i32
+    pub factor_i: f32
+    pub factor_j: f32
+    pub curve_i: i32
+    pub curve_j: i32
+    pub segment_i: [i32; 2]
+    pub segment_j: [i32; 2]
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Box {
+    pub min: blender.geom.V2
+    pub max: blender.geom.V2
+}
+
+/// Functions of the caller, that get the results while they still exist. `fp` is a pointer to the C++ function.
+pub extern service Results {
+    @indirect
+    fn crossings(fp: u64, userdata: u64, crossings: [Crossing])
+    @indirect
+    fn curves(fp: u64, userdata: u64, segments: [Segment], offsets: [i32], reversed: [bool], cyclic: [bool])
+}
+
+@inline(always)
+pub fn at(i: i32) -> u64 { i.to_i64().to_u64() }
+
+/// `std::min(a, b)`
+@inline(always)
+pub fn min_f(a: f32, b: f32) -> f32 { if b < a { b } else { a } }
+
+/// `std::max(a, b)`
+@inline(always)
+pub fn max_f(a: f32, b: f32) -> f32 { if a < b { b } else { a } }
+
+@inline(always)
+pub fn distance(a: blender.geom.V2, b: blender.geom.V2) -> f32 { a.sub(b).length() }
+
+/// `math::interpolate`
+@inline(always)
+pub fn mix(a: blender.geom.V2, b: blender.geom.V2, t: f32) -> blender.geom.V2 {
+    a.scale(1.0 - t).add(b.scale(t))
+}
+
+/// `math::normalize`, which divides by the length.
+@inline(always)
+pub fn normalize(a: blender.geom.V2) -> blender.geom.V2 {
+    let d = a.dot(a)
+    if d > 1.0e-35 {
+        let len = d.sqrt()
+        blender.geom.v2(a.x / len, a.y / len)
+    } else {
+        blender.geom.v2(0.0, 0.0)
+    }
+}
+
+/// Boxes that only touch don't overlap.
+@inline(always)
+pub fn Box.overlaps(a: Box, b: Box) -> bool {
+    let lo_x = max_f(a.min.x, b.min.x)
+    let hi_x = min_f(a.max.x, b.max.x)
+    let lo_y = max_f(a.min.y, b.min.y)
+    let hi_y = min_f(a.max.y, b.max.y)
+    !(hi_x <= lo_x || hi_y <= lo_y)
+}
+
+@inline(always)
+pub fn Box.merge(a: Box, b: Box) -> Box {
+    Box {
+        min: blender.geom.v2(min_f(a.min.x, b.min.x), min_f(a.min.y, b.min.y)),
+        max: blender.geom.v2(max_f(a.max.x, b.max.x), max_f(a.max.y, b.max.y))
+    }
+}
+
+@inline(always)
+pub fn Box.padded(b: Box) -> Box {
+    Box {
+        min: blender.geom.v2(b.min.x - BOX_PADDING, b.min.y - BOX_PADDING),
+        max: blender.geom.v2(b.max.x + BOX_PADDING, b.max.y + BOX_PADDING)
+    }
+}
+
+/// `points` can't be empty.
+pub fn box_of(points: [blender.geom.V2]) -> Box {
+    let b = Box { min: points[0], max: points[0] }
+    for p in points {
+        b = b.merge(Box { min: p, max: p })
+    }
+    b
+}
+
+pub fn Segment.has_crossing(s: Segment, side: u64) -> bool { s.crossing[side & 1] != -1 }
+
+/// Continues at the start of the curve after the last point.
+@overflow(wrap)
+pub fn Segment.wrap(s: Segment, i: i64) -> i32 {
+    let size = s.src_points.size
+    let offset = i - s.src_points.start
+    if offset >= 0 && offset < size {
+        return i.to_i32()
+    }
+    if size <= 0 {
+        return s.src_points.start.to_i32()
+    }
+    (((offset % size) + size) % size + s.src_points.start).to_i32()
+}
+
+/// The points before and after the crossing at an end.
+pub fn Segment.edge(s: Segment, side: u64) -> [i32; 2] {
+    let point = s.points[side & 1]
+    [point, s.wrap(point.to_i64() + 1)]
+}
+
+@overflow(wrap)
+priv fn between(first: i64, last: i64) -> Range { Range { start: first, size: last - first + 1 } }
+
+/// The points between the ends. They can go past the end of the curve, see `wrap`.
+@overflow(wrap)
+pub fn Segment.point_range(s: Segment) -> Range {
+    if s.full_wrap_loop {
+        return s.src_points
+    }
+    let first = s.points[START].to_i64()
+    let last = s.points[END].to_i64()
+    if !s.has_crossing(START) {
+        return if s.has_crossing(END) { between(s.src_points.start, last) } else { s.src_points }
+    }
+    if first == last {
+        // Both ends are on the same edge, so there are either no points between them or all.
+        return if s.factor[START] > s.factor[END] {
+            Range { start: first + 1, size: s.src_points.size }
+        } else {
+            Range { start: 0, size: 0 }
+        }
+    }
+    if first > last {
+        return between(first + 1, last + s.src_points.size)
+    }
+    between(first + 1, last)
+}
+
+@inline(always)
+pub fn curve_range(offsets: [i32], curve: u64) -> Range {
+    let start = offsets[curve].to_i64()
+    Range { start, size: offsets[curve + 1].to_i64() - start }
+}
+
+@overflow(wrap)
+pub fn segment_of_curve(curve: i32, points: Range, cyclic: bool) -> Segment {
+    Segment {
+        curve,
+        src_points: points,
+        points: [points.start.to_i32(), (points.start + points.size - 1).to_i32()],
+        full_wrap_loop: cyclic,
+        factor: [0.0, if cyclic { 1.0 } else { 0.0 }],
+        crossing: [-1, -1]
+    }
+}
+
+/// Where a curve is crossed. The point is a `float` in C++, so large ones are rounded.
+@derive(Copy)
+priv struct Cut {
+    point: f32
+    factor: f32
+    crossing: i32
+}
+
+@inline(always)
+priv fn Cut.parameter(c: Cut) -> f32 { c.point + c.factor }
+
+@inline(always)
+priv fn cut_of(crossings: [Crossing], crossing: i32, curve: i32) -> Cut {
+    let c = crossings[at(crossing)]
+    if curve == c.curve_i {
+        Cut { point: c.point_i.to_f32(), factor: c.factor_i, crossing }
+    } else {
+        Cut { point: c.point_j.to_f32(), factor: c.factor_j, crossing }
+    }
+}
+
+/// Where on its curve a crossing is, to sort them.
+pub fn parameter(crossings: [Crossing], crossing: i32, curve: i32) -> f32 {
+    cut_of(crossings, crossing, curve).parameter()
+}
+
+/// The ends of the curve have no cut.
+priv fn segment_between(curve: i32, points: Range, start: Option<Cut>, end: Option<Cut>) -> Segment {
+    let s = segment_of_curve(curve, points, false)
+    match start {
+        .Some(cut) => {
+            s.points[START] = cut.point.to_i32()
+            s.factor[START] = cut.factor
+            s.crossing[START] = cut.crossing
+        }
+        .None => {}
+    }
+    match end {
+        .Some(cut) => {
+            s.points[END] = cut.point.to_i32()
+            s.factor[END] = cut.factor
+            s.crossing[END] = cut.crossing
+        }
+        .None => {}
+    }
+    s
+}
+
+/// Splits one curve at its `crossings`. `sorted` are the ones of this curve, in order of their `parameter`.
+/// Gives the number of segments, which is at most one more than the crossings.
+pub fn split_curve(curve: i32, points: Range, cyclic: bool, sorted: [i32], crossings: [Crossing], mut out: Vec<Segment>) -> i32 {
+    let before = out.len()
+    let num = sorted.len()
+    if num == 0 {
+        out.push(segment_of_curve(curve, points, cyclic))
+        return 1
+    }
+    let first = cut_of(crossings, sorted[0], curve)
+    if num == 1 && cyclic {
+        let s = segment_between(curve, points, .Some(first), .Some(first))
+        s.full_wrap_loop = true
+        out.push(s)
+        return 1
+    }
+    let last = cut_of(crossings, sorted[num - 1], curve)
+    if cyclic {
+        out.push(segment_between(curve, points, .Some(last), .Some(first)))
+    } else if first.parameter() != points.start.to_i32().to_f32() {
+        out.push(segment_between(curve, points, .None, .Some(first)))
+    }
+    let previous = first
+    for i in 1..num {
+        let next = cut_of(crossings, sorted[i], curve)
+        if previous.parameter() != next.parameter() {
+            out.push(segment_between(curve, points, .Some(previous), .Some(next)))
+        }
+        previous = next
+    }
+    if !cyclic && last.parameter() != (points.start + points.size - 1).to_i32().to_f32() {
+        out.push(segment_between(curve, points, .Some(last), .None))
+    }
+    (out.len() - before).to_i32()
+}
+
+/// An edge between two points on the screen.
+@derive(Copy)
+priv struct Edge {
+    a: blender.geom.V2
+    b: blender.geom.V2
+    /// A bit longer, otherwise a crossing could just be missed.
+    long_a: blender.geom.V2
+    long_b: blender.geom.V2
+}
+
+@inline(always)
+priv fn edge_between(a: blender.geom.V2, b: blender.geom.V2) -> Edge {
+    let padding = normalize(b.sub(a))
+    Edge { a, b, long_a: a.sub(padding), long_b: b.add(padding) }
+}
+
+@inline(always)
+priv fn edge_box(a: blender.geom.V2, b: blender.geom.V2) -> Box {
+    Box {
+        min: blender.geom.v2(min_f(a.x, b.x), min_f(a.y, b.y)),
+        max: blender.geom.v2(max_f(a.x, b.x), max_f(a.y, b.y))
+    }.padded()
+}
+
+/// `math::isect_seg_seg`
+@inline(always)
+priv fn segments_touch(v1: blender.geom.V2, v2: blender.geom.V2, v3: blender.geom.V2, v4: blender.geom.V2) -> bool {
+    let div = (v2.x - v1.x) * (v4.y - v3.y) - (v2.y - v1.y) * (v4.x - v3.x)
+    if div == 0.0 {
+        return false
+    }
+    let lambda = ((v1.y - v3.y) * (v4.x - v3.x) - (v1.x - v3.x) * (v4.y - v3.y)) / div
+    let mu = ((v1.y - v3.y) * (v2.x - v1.x) - (v1.x - v3.x) * (v2.y - v1.y)) / div
+    lambda >= 0.0 && lambda <= 1.0 && mu >= 0.0 && mu <= 1.0
+}
+
+/// Where the line c-d crosses a-b, from 0 at `a` to 1 at `b`.
+priv fn crossing_factor(a: blender.geom.V2, b: blender.geom.V2, c: blender.geom.V2, d: blender.geom.V2) -> f32 {
+    let a1 = b.y - a.y
+    let b1 = a.x - b.x
+    let c1 = a1 * a.x + b1 * a.y
+
+    let a2 = d.y - c.y
+    let b2 = c.x - d.x
+    let c2 = a2 * c.x + b2 * c.y
+
+    let det = a1 * b2 - a2 * b1
+    if det == 0.0 {
+        return 0.0
+    }
+    let hit = blender.geom.v2((b2 * c1 - b1 * c2) / det, (a1 * c2 - a2 * c1) / det)
+
+    let length = distance(b, a)
+    let factor = if length != 0.0 { distance(hit, a) / length } else { 0.0 }
+
+    // Snap to the ends if very close.
+    if factor.abs() < 0.0001 {
+        return 0.0
+    }
+    if (factor - 1.0).abs() < 0.0001 {
+        return 1.0
+    }
+    factor
+}
+
+/// How many edges a curve has.
+@inline(always)
+pub fn edges_num(points: Range, cyclic: bool) -> u64 {
+    if points.size <= 0 {
+        return 0
+    }
+    points.size.to_u64() - (if cyclic { 0 } else { 1 })
+}
+
+@inline(always)
+pub fn next_in(points: Range, i: u64) -> u64 {
+    points.start.to_u64() + (if i + 1 == points.size.to_u64() { 0 } else { i + 1 })
+}
+
+/// Finds all crossings between the `visible` curves, also of a curve with itself.
+pub fn find_crossings(
+    positions: [blender.geom.V2], boxes: [Box], offsets: [i32], cyclic: [bool], visible: [i32]
+) -> Vec<Crossing> {
+    let out: Vec<Crossing> = Vec.new()
+    // The boxes of the edges are compared for each other edge. An edge is at the index of its first point.
+    let edge_boxes: Vec<Box> = Vec.with_capacity(positions.len())
+    for curve in 0..boxes.len() {
+        let points = curve_range(offsets, curve)
+        let start = points.start.to_u64()
+        for i in 0..points.size.to_u64() {
+            edge_boxes.push(edge_box(positions[start + i], positions[next_in(points, i)]))
+        }
+    }
+
+    for index_i in 0..visible.len() {
+        let curve_i = visible[index_i]
+        let points_i = curve_range(offsets, at(curve_i))
+        for i in 0..edges_num(points_i, cyclic[at(curve_i)]) {
+            let i1 = points_i.start.to_u64() + i
+            let i2 = next_in(points_i, i)
+            let box_i = edge_boxes[i1]
+            let edge_i = edge_between(positions[i1], positions[i2])
+
+            // The curves before this one were already compared with it.
+            for index_j in index_i..visible.len() {
+                let curve_j = visible[index_j]
+                if !box_i.overlaps(boxes[at(curve_j)]) {
+                    continue
+                }
+                let points_j = curve_range(offsets, at(curve_j))
+                let start_j = points_j.start.to_u64()
+                let is_self = curve_i == curve_j
+                for j in 0..edges_num(points_j, cyclic[at(curve_j)]) {
+                    let j1 = start_j + j
+                    if !box_i.overlaps(edge_boxes[j1]) {
+                        continue
+                    }
+                    let j2 = next_in(points_j, j)
+                    if is_self && (i1 == j1 || i1 == j2 || i2 == j1 || i2 == j2) {
+                        continue
+                    }
+                    let edge_j = edge_between(positions[j1], positions[j2])
+                    if !segments_touch(edge_i.long_a, edge_i.long_b, edge_j.long_a, edge_j.long_b) {
+                        continue
+                    }
+                    let factor_i = crossing_factor(edge_i.a, edge_i.b, edge_j.a, edge_j.b)
+                    let factor_j = crossing_factor(edge_j.a, edge_j.b, edge_i.a, edge_i.b)
+                    // Exactly at the end of an edge is fine.
+                    if factor_i < 0.0 || factor_i > 1.0 || factor_j < 0.0 || factor_j > 1.0 {
+                        continue
+                    }
+                    out.push(crossing(i1.to_i32(), j1.to_i32(), factor_i, factor_j, curve_i, curve_j))
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn crossing(point_i: i32, point_j: i32, factor_i: f32, factor_j: f32, curve_i: i32, curve_j: i32) -> Crossing {
+    Crossing { point_i, point_j, factor_i, factor_j, curve_i, curve_j, segment_i: [-1, -1], segment_j: [-1, -1] }
+}
+
+/// Tells each crossing which segments end and start there.
+pub fn store_segments(segments: [Segment], mut crossings: [Crossing]) {
+    for i in 0..segments.len() {
+        let s = segments[i]
+        for side in 0u64..2 {
+            if s.has_crossing(side) {
+                let k = at(s.crossing[side])
+                if s.curve == crossings[k].curve_i {
+                    crossings[k].segment_i[1 - side] = i.to_i32()
+                } else {
+                    crossings[k].segment_j[1 - side] = i.to_i32()
+                }
+            }
+        }
+    }
+}
+
+// What an end of a segment is connected to: the index of the other segment plus one, negative for its end. Zero
+// for nothing. The start of segment `i` is at `2 * i`, and its end after that.
+
+pub const NOT_CONNECTED: i32 = 0
+
+@inline(always)
+@overflow(wrap)
+pub fn encode(index: i32, side: u64) -> i32 { if side == START { index + 1 } else { -(index + 1) } }
+
+@inline(always)
+@overflow(wrap)
+pub fn decode_index(encoded: i32) -> i32 { (if encoded < 0 { -encoded } else { encoded }) - 1 }
+
+@inline(always)
+pub fn decode_side(encoded: i32) -> u64 { if encoded < 0 { END } else { START } }
+
+/// Connects the kept segments of a curve that follow each other. `offsets` are the segments of the curves.
+pub fn connect_curves(from: u64, to: u64, offsets: [i32], keep: [bool], cyclic: [bool], mut connections: [i32]) {
+    for curve in from..to {
+        let first = at(offsets[curve])
+        let end = at(offsets[curve + 1])
+        if end <= first {
+            continue
+        }
+        let last = end - 1
+        if first == last {
+            if keep[first] {
+                connections[first * 2] = NOT_CONNECTED
+                connections[first * 2 + 1] = NOT_CONNECTED
+            }
+            continue
+        }
+        for i in first..last {
+            if !keep[i] {
+                continue
+            }
+            if keep[i + 1] {
+                connections[i * 2 + 1] = encode((i + 1).to_i32(), START)
+                connections[(i + 1) * 2] = encode(i.to_i32(), END)
+            } else {
+                connections[i * 2 + 1] = NOT_CONNECTED
+            }
+        }
+        if !keep[last] {
+            continue
+        }
+        if !cyclic[curve] {
+            connections[first * 2] = NOT_CONNECTED
+            connections[last * 2 + 1] = NOT_CONNECTED
+        } else if keep[first] {
+            connections[first * 2] = encode(last.to_i32(), END)
+            connections[last * 2 + 1] = encode(first.to_i32(), START)
+        } else {
+            connections[last * 2 + 1] = NOT_CONNECTED
+        }
+    }
+}
+
+@inline(always)
+priv fn Segment.parameter(s: Segment, side: u64) -> f32 { s.points[side & 1].to_f32() + s.factor[side & 1] }
+
+/// Whether `side_a` of `a` is at the same place as `side_b` of `b`.
+priv fn is_joined(a: Segment, side_a: u64, b: Segment, side_b: u64) -> bool {
+    a.parameter(side_a) == b.parameter(side_b)
+        || (a.crossing[side_a & 1] == b.crossing[side_b & 1] && a.crossing[side_a & 1] != -1)
+}
+
+priv fn Segment.move_end(mut s: Segment, side: u64, other: Segment) {
+    let i = side & 1
+    s.points[i] = other.points[i]
+    s.factor[i] = other.factor[i]
+    s.crossing[i] = other.crossing[i]
+}
+
+/// Adds `other` to `s` if they are next to each other on the same curve.
+priv fn Segment.join(mut s: Segment, other: Segment) -> bool {
+    if s.curve != other.curve {
+        return false
+    }
+    if is_joined(s, END, other, START) {
+        s.move_end(END, other)
+        return true
+    }
+    if is_joined(s, START, other, END) {
+        s.move_end(START, other)
+        return true
+    }
+    false
+}
+
+/// The new curves.
+pub struct Curves {
+    pub segments: Vec<Segment>
+    /// Which segments the curves have.
+    pub offsets: Vec<i32>
+    /// For each segment, if the curve goes from its end to its start.
+    pub reversed: Vec<bool>
+    /// For each curve.
+    pub cyclic: Vec<bool>
+}
+
+pub fn no_curves() -> Curves {
+    Curves { segments: Vec.new(), offsets: Vec.new(), reversed: Vec.new(), cyclic: Vec.new() }
+}
+
+/// Follows the connections of the kept segments until they end or loop.
+pub fn follow(all: [Segment], keep: [bool], connections: [i32]) -> Curves {
+    let out = no_curves()
+    out.offsets.push(0)
+
+    let done: Vec<bool> = Vec.filled(all.len(), false)
+    for i in 0..all.len() {
+        done[i] = !keep[i]
+    }
+
+    for start in 0..all.len() {
+        if done[start] {
+            continue
+        }
+        // Go back to the first segment.
+        let backwards = true
+        let current = start
+        while true {
+            let next = connections[current * 2 + (if backwards { START } else { END })]
+            if next == NOT_CONNECTED {
+                break
+            }
+            current = at(decode_index(next))
+            backwards = decode_side(next) == END
+            if current == start {
+                break
+            }
+        }
+
+        // Then forwards, until the curve ends or loops.
+        backwards = !backwards
+        let first = current
+        let curve_start = out.segments.len()
+        let closed = false
+        while !done[current] {
+            done[current] = true
+            let segment = all[current]
+            let num = out.segments.len()
+            if num == curve_start || !out.segments[num - 1].join(segment) {
+                out.segments.push(segment)
+                out.reversed.push(backwards)
+            }
+            let last = out.segments.len() - 1
+
+            let next = connections[current * 2 + (if backwards { START } else { END })]
+            if next == NOT_CONNECTED {
+                closed = last == curve_start && out.segments[last].full_wrap_loop
+                break
+            }
+            current = at(decode_index(next))
+            backwards = decode_side(next) == END
+            if current == first {
+                closed = true
+                let s = out.segments[last]
+                if last == curve_start {
+                    if is_joined(s, END, s, START) && s.factor[START] == s.factor[END] {
+                        out.segments[last].full_wrap_loop = true
+                    }
+                } else if out.segments[curve_start].join(s) {
+                    out.segments.truncate(last)
+                    out.reversed.truncate(last)
+                }
+                break
+            }
+        }
+        out.offsets.push(out.segments.len().to_i32())
+        out.cyclic.push(closed)
+    }
+    out
+}
+
+const CAP_FLAT: i8 = 1
+
+/// Makes the ends of the new curves `from..to` flat where they were cut. The caps are only those of these curves.
+pub fn flatten_caps(
+    from: u64, segments: [Segment], reversed: [bool], cyclic: [bool], offsets: [i32], mut start_caps: [i8], mut end_caps: [i8]
+) {
+    for i in 0..start_caps.len() {
+        let curve = from + i
+        if cyclic[curve] {
+            continue
+        }
+        let first = at(offsets[curve])
+        let last = at(offsets[curve + 1]) - 1
+        if segments[first].has_crossing(if reversed[first] { END } else { START }) {
+            start_caps[i] = CAP_FLAT
+        }
+        if segments[last].has_crossing(if reversed[last] { START } else { END }) {
+            end_caps[i] = CAP_FLAT
+        }
+    }
+}
+
+@export("bld_grease_pencil_segments_find_crossings")
+pub fn export_find_crossings(
+    positions: [blender.geom.V2], boxes: [Box], offsets: [i32], cyclic: [bool], visible: [i32], done: u64, userdata: u64
+) {
+    let crossings = find_crossings(positions, boxes, offsets, cyclic, visible)
+    provide { std.Unsafe } {
+        provide { Results } { Results.crossings(done, userdata, crossings) }
+    }
+}
+
+@export("bld_grease_pencil_segments_store")
+pub fn export_store(segments: [Segment], mut crossings: [Crossing]) {
+    store_segments(segments, mut crossings)
+}
+
+/// Where on the curve its crossings are.
+@export("bld_grease_pencil_segments_parameters")
+pub fn export_parameters(curve: i32, ids: [i32], crossings: [Crossing], mut parameters: [f32]) {
+    for i in 0..ids.len() {
+        parameters[i] = parameter(crossings, ids[i], curve)
+    }
+}
+
+/// `segments` needs room for one more than the crossings. Gives how many there are.
+@export("bld_grease_pencil_segments_split_curve")
+pub fn export_split_curve(
+    curve: i32, start: i32, end: i32, cyclic: bool, sorted: [i32], crossings: [Crossing], mut segments: [Segment]
+) -> i32 {
+    let out: Vec<Segment> = Vec.with_capacity(segments.len())
+    let points = Range { start: start.to_i64(), size: end.to_i64() - start.to_i64() }
+    let num = split_curve(curve, points, cyclic, sorted, crossings, mut out)
+    for i in 0..out.len() {
+        segments[i] = out[i]
+    }
+    num
+}
+
+@export("bld_grease_pencil_segments_connect_curves")
+pub fn export_connect_curves(from: u64, to: u64, offsets: [i32], keep: [bool], cyclic: [bool], mut connections: [i32]) {
+    connect_curves(from, to, offsets, keep, cyclic, mut connections)
+}
+
+@export("bld_grease_pencil_segments_follow")
+pub fn export_follow(all: [Segment], keep: [bool], connections: [i32], done: u64, userdata: u64) {
+    let c = follow(all, keep, connections)
+    provide { std.Unsafe } {
+        provide { Results } { Results.curves(done, userdata, c.segments, c.offsets, c.reversed, c.cyclic) }
+    }
+}
+
+@export("bld_grease_pencil_segments_flatten_caps")
+pub fn export_flatten_caps(
+    from: u64, segments: [Segment], reversed: [bool], cyclic: [bool], offsets: [i32], mut start_caps: [i8], mut end_caps: [i8]
+) {
+    flatten_caps(from, segments, reversed, cyclic, offsets, mut start_caps, mut end_caps)
+}
+
+/// The boxes of the curves from `from`, with some room around them.
+@export("bld_grease_pencil_segments_curve_boxes")
+pub fn export_curve_boxes(from: u64, offsets: [i32], positions: [blender.geom.V2], mut boxes: [Box]) {
+    for i in 0..boxes.len() {
+        boxes[i] = box_of(positions[at(offsets[from + i])..at(offsets[from + i + 1])]).padded()
+    }
+}
+
+/// The boxes of the shapes from `from`. Shape `i` has the curves `shapes[shape_offsets[i]..shape_offsets[i + 1]]`.
+pub fn shape_boxes(
+    from: u64, offsets: [i32], shape_offsets: [i32], shapes: [i32], positions: [blender.geom.V2], mut boxes: [Box]
+) {
+    for i in 0..boxes.len() {
+        let curves = shapes[at(shape_offsets[from + i])..at(shape_offsets[from + i + 1])]
+        let b = curve_box(offsets, positions, curves[0])
+        for k in 1..curves.len() {
+            b = b.merge(curve_box(offsets, positions, curves[k]))
+        }
+        boxes[i] = b.padded()
+    }
+}
+
+priv fn curve_box(offsets: [i32], positions: [blender.geom.V2], curve: i32) -> Box {
+    box_of(positions[at(offsets[at(curve)])..at(offsets[at(curve) + 1])])
+}
+
+@export("bld_grease_pencil_segments_shape_boxes")
+pub fn export_shape_boxes(
+    from: u64, offsets: [i32], shape_offsets: [i32], shapes: [i32], positions: [blender.geom.V2], mut boxes: [Box]
+) {
+    shape_boxes(from, offsets, shape_offsets, shapes, positions, mut boxes)
+}
