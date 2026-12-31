@@ -103,7 +103,25 @@ fn cube(
     sum / 12.0
 }
 
-/// Writes how much liquid there is in the cells of a grid with twice the size of `phi`.
+/// The part of a box that is liquid, from the distances at its corners.
+@inline(always)
+fn part_inside(
+    phi: [f32], s: blender.manta.Size, x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32
+) -> f32 {
+    cube(
+        blender.manta.around(s, blender.manta.vec3(x0, y0, z0)).of(phi)
+        blender.manta.around(s, blender.manta.vec3(x1, y0, z0)).of(phi)
+        blender.manta.around(s, blender.manta.vec3(x0, y1, z0)).of(phi)
+        blender.manta.around(s, blender.manta.vec3(x1, y1, z0)).of(phi)
+        blender.manta.around(s, blender.manta.vec3(x0, y0, z1)).of(phi)
+        blender.manta.around(s, blender.manta.vec3(x1, y0, z1)).of(phi)
+        blender.manta.around(s, blender.manta.vec3(x0, y1, z1)).of(phi)
+        blender.manta.around(s, blender.manta.vec3(x1, y1, z1)).of(phi)
+    )
+}
+
+/// Writes how much liquid there is in the cells of a grid with twice the size of `phi`. If `phi` has no cells, this
+/// changes `volumes` in place, and reads cells that it already changed, like C++.
 @export("bld_viscosity_estimate_volumes")
 pub fn estimate_volumes(
     r: blender.manta.Range, mut volumes: [f32], phi: [f32], phi_size: blender.manta.Size, start: blender.manta.Vec3
@@ -123,16 +141,11 @@ pub fn estimate_volumes(
                 let x1 = x + offset
                 let y1 = y + offset
                 let z1 = z + offset
-                volumes[s.index(i, j, k)] = cube(
-                    blender.manta.around(phi_size, blender.manta.vec3(x0, y0, z0)).of(phi)
-                    blender.manta.around(phi_size, blender.manta.vec3(x1, y0, z0)).of(phi)
-                    blender.manta.around(phi_size, blender.manta.vec3(x0, y1, z0)).of(phi)
-                    blender.manta.around(phi_size, blender.manta.vec3(x1, y1, z0)).of(phi)
-                    blender.manta.around(phi_size, blender.manta.vec3(x0, y0, z1)).of(phi)
-                    blender.manta.around(phi_size, blender.manta.vec3(x1, y0, z1)).of(phi)
-                    blender.manta.around(phi_size, blender.manta.vec3(x0, y1, z1)).of(phi)
-                    blender.manta.around(phi_size, blender.manta.vec3(x1, y1, z1)).of(phi)
-                )
+                volumes[s.index(i, j, k)] = if phi.len() == 0 {
+                    part_inside(volumes, phi_size, x0, y0, z0, x1, y1, z1)
+                } else {
+                    part_inside(phi, phi_size, x0, y0, z0, x1, y1, z1)
+                }
             }
         }
     }

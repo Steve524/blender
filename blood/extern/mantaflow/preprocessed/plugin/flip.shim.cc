@@ -556,6 +556,33 @@ void PbRegister_debugIntToReal()
 // the particles in a cell i,j,k are particles[index(i,j,k)] to particles[index(i+1,j,k)-1]
 // (ie,  particles[index(i+1,j,k)] already belongs to cell i+1,j,k)
 
+/** Fills the index if the counter is the same grid. C++ then writes outside of the list with more
+ * particles than fit, which this leaves out. */
+static void sort_particles_shared(const BasicParticleSystem &parts,
+                                  Grid<int> &index,
+                                  int64_t *sorted,
+                                  const IndexInt sorted_num)
+{
+  int first = 0;
+  FOR_IDX(index)
+  {
+    const int num = index[idx];
+    index[idx] = first;
+    first += num;
+  }
+  for (IndexInt i = 0; i < IndexInt(parts.size()); i++) {
+    const Vec3i p = toVec3iFloor(parts.getPos(i));
+    if (!parts.isActive(i) || !index.isInBounds(p)) {
+      continue;
+    }
+    const IndexInt place = index(p) + index(p);
+    if (place >= 0 && place < sorted_num) {
+      sorted[place] = i;
+    }
+    index(p)++;
+  }
+}
+
 void gridParticleIndex(const BasicParticleSystem &parts,
                        ParticleIndexSystem &indexSys,
                        const FlagGrid &flags,
@@ -581,8 +608,13 @@ void gridParticleIndex(const BasicParticleSystem &parts,
 
   int64_t *sorted = const_cast<int64_t *>(
       indexSys.size() ? reinterpret_cast<const int64_t *>(&indexSys[0]) : nullptr);
-  bld_flip_sort_particles(
-      &size, PARTICLES(parts), GRID(index), GRID(*counter), sorted, indexSys.size());
+  if (is_same_grid(&index, counter)) {
+    sort_particles_shared(parts, index, sorted, indexSys.size());
+  }
+  else {
+    bld_flip_sort_particles(
+        &size, PARTICLES(parts), GRID(index), GRID(*counter), sorted, indexSys.size());
+  }
 
   if (delCounter)
     delete counter;

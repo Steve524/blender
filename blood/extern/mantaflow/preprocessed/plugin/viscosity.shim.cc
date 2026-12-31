@@ -28,7 +28,8 @@ static void KnEstimateVolumeFraction(Grid<Real> &volumes,
   CellKernel("KnEstimateVolumeFraction", volumes, 0, [&](const blender_manta_Range &r) {
     const blender_manta_Size size = blood_size(phi);
     const blender_manta_Vec3 start = blood_vec(startCentre);
-    bld_viscosity_estimate_volumes(&r, GRID(volumes), GRID(phi), &size, &start, dx);
+    bld_viscosity_estimate_volumes(
+        &r, GRID(volumes), GRID_UNLESS_SAME(phi, volumes), &size, &start, dx);
   });
 }
 
