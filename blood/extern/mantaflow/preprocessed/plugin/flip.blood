@@ -5,6 +5,8 @@
 // port-of: extern/mantaflow/preprocessed/plugin/flip.cpp@b82aa69003b591a1b18edbb0e1161d4656e9afee
 // port-uses: extern/mantaflow/helper/util/matrixbase.h@9875998f0be9a487754b9039dedb55eccd49a7fe
 // port-uses: extern/mantaflow/preprocessed/general.h@8bf1c2e25de8e510f04baa8ea1ae836b20a05768
+// port-uses: extern/mantaflow/preprocessed/grid.h@2c4296e78dd49e7ca80c076c30431161abe3b27d
+// port-uses: extern/mantaflow/preprocessed/particle.h@7e0c64e6d030c2f3c446e0df9d06ad82a276c46b
 
 // Liquids made of particles: marks the cells they are in, finds their surface, and moves velocities between them and
 // the grid, for the Mantaflow solver.

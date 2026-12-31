@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // port-of: extern/mantaflow/preprocessed/plugin/waveletturbulence.cpp@7d867542132cb05e00d763e0aedccff203f5a62d
+// port-uses: extern/mantaflow/preprocessed/grid.h@2c4296e78dd49e7ca80c076c30431161abe3b27d
 // port-uses: extern/mantaflow/preprocessed/noisefield.h@6ed8ac0012d6ff4c1331ce8f733e8ebef435caaf
 // Adds noise to the flow, and copies grids to other sizes, for the Mantaflow solver.
 //
