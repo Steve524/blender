@@ -1,0 +1,1095 @@
+// SPDX-FileCopyrightText: 2018 Jingwei Huang, Yichao Zhou, Matthias Niessner, Jonathan Shewchuk and Leonidas Guibas
+//
+// SPDX-License-Identifier: MIT
+
+// port-of: extern/quadriflow/src/optimizer.cpp@5e14f3298054adcfc140eb831ac916b28fa97b2c
+// port-uses: extern/quadriflow/src/field-math.hpp@3f4fe3fa097abfe5658a7c83324a9867b639b2c2
+// port-uses: extern/quadriflow/src/adjacent-matrix.hpp@e3eb2e12a47aea5f68d5646b8e7f7eaccd5d52d2
+
+/// Smooth directions and positions for the quads, on each level of a hierarchy of meshes.
+namespace blender.qflow
+
+/// How often each vertex moves.
+const ITERATIONS: u64 = 6
+
+/// `qflow::Link`: a vertex next to another one.
+@repr(C)
+@derive(Copy)
+pub struct Link {
+    id: i32
+    weight: f64
+}
+
+// ---------------------------------------------------------------------------
+// Directions.
+
+/// Makes the directions `q` of the vertices like those around them. `offsets` says where the links of
+/// each vertex are. `order` is the order to visit them. The vertices with a weight in `fixed_weight` are
+/// drawn to the direction in `fixed`. Both are empty when there are none.
+@export("bld_qflow_orientations")
+pub fn orientations(n: [[f64; 3]], links: [Link], offsets: [u32], order: [i32], fixed: [[f64; 3]], fixed_weight: [f64], mut q: [[f64; 3]]) {
+    // At 90 degrees of them.
+    let qt: Vec<[f64; 3]> = Vec.with_capacity(q.len())
+    for i in 0..q.len() {
+        qt.push(cross(n[i], q[i]))
+    }
+    for _ in 0..ITERATIONS {
+        for vertex in order {
+            let i = vertex.to_u64()
+            let ni = n[i]
+            let sum = q[i]
+            let weight_sum: f64 = 0.0
+            for link in links[offsets[i].to_u64()..offsets[i + 1].to_u64()] {
+                if link.weight == 0.0 {
+                    continue
+                }
+                let j = link.id.to_u64()
+                let m = match_directions(sum, cross(ni, sum), q[j], qt[j])
+                sum = flatten(add(mul(m.a, weight_sum), mul(m.b, link.weight)), ni)
+                weight_sum += link.weight
+                let l = norm(sum)
+                if l > TINY {
+                    sum = div(sum, l)
+                }
+            }
+            if fixed_weight.len() > 0 {
+                let w = fixed_weight[i].to_f32()
+                if w != 0.0 {
+                    let m = match_directions(sum, cross(ni, sum), fixed[i], cross(ni, fixed[i]))
+                    sum = flatten(add(mul(m.a, (1.0 - w).to_f64()), mul(m.b, w.to_f64())), ni)
+                    let l = norm(sum).to_f32()
+                    if l.to_f64() > TINY {
+                        sum = div(sum, l.to_f64())
+                    }
+                }
+            }
+            if weight_sum > 0.0 {
+                q[i] = sum
+                qt[i] = cross(ni, sum)
+            }
+        }
+    }
+}
+
+/// Copies directions to the next finer level. `to_upper` has the one or two vertices there, or -1.
+@export("bld_qflow_orientations_down")
+pub fn orientations_down(q: [[f64; 3]], to_upper: [[i32; 2]], n: [[f64; 3]], mut r: [[f64; 3]]) {
+    for i in 0..q.len() {
+        for vertex in to_upper[i] {
+            if vertex != -1 {
+                r[vertex.to_u64()] = flatten(q[i], n[vertex.to_u64()])
+            }
+        }
+    }
+}
+
+/// Joins directions for the next coarser level, which has the normals `n_next`.
+@export("bld_qflow_orientations_up")
+pub fn orientations_up(q: [[f64; 3]], n: [[f64; 3]], to_upper: [[i32; 2]], n_next: [[f64; 3]], mut r: [[f64; 3]]) {
+    for i in 0..to_upper.len() {
+        let a = to_upper[i][0].to_u64()
+        let sum = q[a]
+        if to_upper[i][1] != -1 {
+            let b = to_upper[i][1].to_u64()
+            let m = match_directions(q[a], cross(n[a], q[a]), q[b], cross(n[b], q[b]))
+            sum = add(m.a, m.b)
+        }
+        sum = flatten(sum, n_next[i])
+        let l = dot(sum, sum)
+        r[i] = if l > TINY { div(sum, l.sqrt()) } else { sum }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Positions.
+
+/// What stays the same of a vertex while the positions move.
+@derive(Copy)
+priv struct Frame {
+    /// The directions of the grid.
+    q: [f64; 3]
+    t: [f64; 3]
+    scale_x: f64
+    scale_y: f64
+    inv_x: f64
+    inv_y: f64
+    /// The corners of a grid cell.
+    corners: [[f64; 3]; 4]
+}
+
+priv fn make_frame(q: [f64; 3], n: [f64; 3], scale_x: f64, scale_y: f64) -> Frame {
+    let u = normalized(q)
+    let t = cross(n, u)
+    let zero_q = mul(mul(u, 0.0), scale_x)
+    let zero_t = mul(mul(t, 0.0), scale_y)
+    let one_q = mul(u, scale_x)
+    let one_t = mul(t, scale_y)
+    Frame {
+        q: u
+        t
+        scale_x
+        scale_y
+        inv_x: 1.0 / scale_x
+        inv_y: 1.0 / scale_y
+        corners: [add(zero_q, zero_t), add(one_q, zero_t), add(zero_q, one_t), add(one_q, one_t)]
+    }
+}
+
+/// The point that is near both `p0` and `p1`, in the planes with the normals `n0` and `n1`.
+@inline
+priv fn middle_point(p0: [f64; 3], n0: [f64; 3], p1: [f64; 3], n1: [f64; 3]) -> [f64; 3] {
+    let n0p0 = dot(n0, p0)
+    let n0p1 = dot(n0, p1)
+    let n1p0 = dot(n1, p0)
+    let n1p1 = dot(n1, p1)
+    let n0n1 = dot(n0, n1)
+    // The last one is a 32 bit number in C++.
+    let denom = 1.0 / (1.0 - n0n1 * n0n1 + 0.0000999999974737875163555145263671875)
+    let lambda0 = 2.0 * (n0p1 - n0p0 - n0n1 * (n1p0 - n1p1)) * denom
+    let lambda1 = 2.0 * (n1p0 - n1p1 - n0n1 * (n0p1 - n0p0)) * denom
+    sub(mul(add(p0, p1), 0.5), mul(add(mul(n0, lambda0), mul(n1, lambda1)), 0.25))
+}
+
+/// The corner of the grid through `o` that is just below `p`.
+@inline
+priv fn grid_floor(o: [f64; 3], f: Frame, p: [f64; 3]) -> [f64; 3] {
+    let d = sub(p, o)
+    let x = (dot(f.q, d) * f.inv_x).floor()
+    let y = (dot(f.t, d) * f.inv_y).floor()
+    add(add(o, mul(mul(f.q, x), f.scale_x)), mul(mul(f.t, y), f.scale_y))
+}
+
+/// Rounds halves away from zero.
+@inline
+priv fn round(v: f64) -> f64 { v.round() }
+
+/// Moves the grids of the vertices, so that they fit those around them. `o` has one corner of each. See
+/// `orientations` for the other arguments. `sizes` has the size of the cells, or is empty.
+@export("bld_qflow_positions")
+pub fn positions(
+    v: [[f64; 3]],
+    n: [[f64; 3]],
+    q: [[f64; 3]],
+    sizes: [[f64; 2]],
+    scale: f64,
+    links: [Link],
+    offsets: [u32],
+    order: [i32],
+    fixed: [[f64; 3]],
+    fixed_direction: [[f64; 3]],
+    fixed_weight: [f64],
+    mut o: [[f64; 3]]
+) {
+    let frames: Vec<Frame> = Vec.with_capacity(v.len())
+    for i in 0..v.len() {
+        let has_size = sizes.len() > 0
+        frames.push(make_frame(q[i], n[i], if has_size { scale * sizes[i][0] } else { scale }, if has_size { scale * sizes[i][1] } else { scale }))
+    }
+    let middles: Vec<[f64; 3]> = Vec.with_capacity(links.len())
+    for i in 0..v.len() {
+        for link in links[offsets[i].to_u64()..offsets[i + 1].to_u64()] {
+            let j = link.id.to_u64()
+            middles.push(middle_point(v[i], n[i], v[j], n[j]))
+        }
+    }
+    for _ in 0..ITERATIONS {
+        for vertex in order {
+            let i = vertex.to_u64()
+            let ni = n[i]
+            let vi = v[i]
+            let fi = frames[i]
+            let sum = o[i]
+            let weight_sum: f64 = 0.0
+            for k in offsets[i].to_u64()..offsets[i + 1].to_u64() {
+                let link = links[k]
+                if link.weight == 0.0 {
+                    continue
+                }
+                let j = link.id.to_u64()
+                let fj = frames[j]
+                let a = grid_floor(sum, fi, middles[k])
+                let b = grid_floor(o[j], fj, middles[k])
+                // The two corners that are the nearest to each other.
+                let ends: [[f64; 3]; 4] = [add(b, fj.corners[0]), add(b, fj.corners[1]), add(b, fj.corners[2]), add(b, fj.corners[3])]
+                let best = 1.0 / 0.0
+                let best_a: u64 = 3
+                let best_b: u64 = 3
+                for x in 0..4 {
+                    let start = add(a, fi.corners[x])
+                    for y in 0..4 {
+                        let d = sub(start, ends[y])
+                        let cost = dot(d, d)
+                        if cost < best {
+                            best = cost
+                            best_a = x
+                            best_b = y
+                        }
+                    }
+                }
+                sum = add(mul(add(a, fi.corners[best_a]), weight_sum), mul(ends[best_b], link.weight))
+                weight_sum += link.weight
+                if weight_sum > TINY {
+                    sum = div(sum, weight_sum)
+                }
+                sum = sub(sum, mul(ni, dot(ni, sub(sum, vi))))
+            }
+            if fixed_weight.len() > 0 {
+                let w = fixed_weight[i].to_f32()
+                if w != 0.0 {
+                    let d = flatten(sub(fixed[i], sum), fixed_direction[i])
+                    sum = add(sum, mul(d, w.to_f64()))
+                    sum = sub(sum, mul(ni, dot(ni, sub(sum, vi))))
+                }
+            }
+            if weight_sum > 0.0 {
+                let d = sub(vi, sum)
+                let x = round(dot(fi.q, d) * fi.inv_x)
+                let y = round(dot(fi.t, d) * fi.inv_y)
+                o[i] = add(add(sum, mul(mul(fi.q, x), fi.scale_x)), mul(mul(fi.t, y), fi.scale_y))
+            }
+        }
+    }
+}
+
+/// Copies positions to the next finer level.
+@export("bld_qflow_positions_down")
+pub fn positions_down(o: [[f64; 3]], to_upper: [[i32; 2]], n: [[f64; 3]], v: [[f64; 3]], mut r: [[f64; 3]]) {
+    for i in 0..o.len() {
+        for vertex in to_upper[i] {
+            if vertex != -1 {
+                let k = vertex.to_u64()
+                r[k] = sub(o[i], mul(n[k], dot(n[k], sub(o[i], v[k]))))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fitting positions with least squares. Eigen solves the equations.
+
+pub extern service Solver {
+    /// Solves for `x`. The equations have the numbers in `rows`, which are `columns` and `values`, and
+    /// `b`. The unknowns in `is_fixed` keep what they have in `x`. `result` gets the rest.
+    @indirect
+    fn solve(
+        fp: u64,
+        userdata: u64,
+        rows: [u32],
+        columns: [i32],
+        values: [f64],
+        b: [f64],
+        x: [f64],
+        is_fixed: [i32],
+        mut result: [f64]
+    )
+}
+
+/// The left side of the equations. Each row has its numbers in the order that they were added.
+priv struct Equations {
+    rows: Vec<Vec<Term>>
+    b: Vec<f64>
+}
+
+@derive(Copy)
+priv struct Term {
+    column: i32
+    value: f64
+}
+
+priv fn new_equations(count: u64) -> Equations {
+    let e = Equations { rows: Vec.with_capacity(count), b: Vec.with_capacity(count) }
+    for _ in 0..count {
+        e.rows.push([])
+        e.b.push(0.0)
+    }
+    e
+}
+
+/// Wants the vectors `weights`, times the unknowns `ids`, to add up to `target`.
+priv fn add_equation(mut e: Equations, ids: [i32; 4], weights: [[f64; 3]; 4], target: [f64; 3]) {
+    for i in 0..4 {
+        let row = ids[i].to_u64()
+        for j in 0..4 {
+            let v = dot(weights[i], weights[j])
+            let n = e.rows[row].len()
+            let k: u64 = 0
+            while k < n && e.rows[row][k].column != ids[j] {
+                k += 1
+            }
+            if k < n {
+                e.rows[row][k].value += v
+            } else {
+                e.rows[row].push(Term { column: ids[j], value: v })
+            }
+        }
+        e.b[row] += dot(weights[i], target)
+    }
+}
+
+priv fn solve(e: Equations, x: [f64], is_fixed: [i32], fp: u64, userdata: u64) -> Vec<f64> needs { Solver } {
+    let rows: Vec<u32> = [0]
+    let columns: Vec<i32> = []
+    let values: Vec<f64> = []
+    for i in 0..e.rows.len() {
+        for t in e.rows[i].view_of() {
+            columns.push(t.column)
+            values.push(t.value)
+        }
+        rows.push(columns.len().to_u32())
+    }
+    let result: Vec<f64> = Vec.with_capacity(x.len())
+    for v in x {
+        result.push(v)
+    }
+    Solver.solve(fp, userdata, rows.view_of(), columns.view_of(), values.view_of(), e.b.view_of(), x, is_fixed, mut result[..])
+    result
+}
+
+/// `DisajointTree`: groups of vertices.
+priv struct Groups {
+    parent: Vec<i32>
+    size: Vec<i32>
+}
+
+priv fn find_root(mut g: Groups, i: i32) -> i32 {
+    let root = i
+    while g.parent[root.to_u64()] != root {
+        root = g.parent[root.to_u64()]
+    }
+    let k = i
+    while g.parent[k.to_u64()] != k {
+        let next = g.parent[k.to_u64()]
+        g.parent[k.to_u64()] = root
+        k = next
+    }
+    root
+}
+
+priv fn join(mut g: Groups, a: i32, b: i32) {
+    let x = find_root(mut g, a)
+    let y = find_root(mut g, b)
+    if x == y {
+        return
+    }
+    if g.size[x.to_u64()] < g.size[y.to_u64()] {
+        g.size[y.to_u64()] += g.size[x.to_u64()]
+        g.parent[x.to_u64()] = y
+    } else {
+        g.size[x.to_u64()] += g.size[y.to_u64()]
+        g.parent[y.to_u64()] = x
+    }
+}
+
+/// The group of each vertex, where all vertices are together that have an edge without a length between
+/// them. Returns how many there are.
+priv fn group_vertices(count: u64, edges: [[i32; 2]], lengths: [[i32; 2]], mut group: Vec<i32>) -> u64 {
+    let g = Groups { parent: Vec.with_capacity(count), size: Vec.with_capacity(count) }
+    for i in 0..count {
+        g.parent.push(i.to_i32())
+        g.size.push(1)
+    }
+    for e in 0..lengths.len() {
+        if lengths[e][0] == 0 && lengths[e][1] == 0 {
+            join(mut g, edges[e][0], edges[e][1])
+        }
+    }
+    let number: Vec<i32> = Vec.with_capacity(count)
+    let n: i32 = 0
+    for i in 0..count {
+        number.push(n)
+        if g.parent[i] == i.to_i32() {
+            n += 1
+        }
+    }
+    for i in 0..count {
+        group.push(number[find_root(mut g, i.to_i32()).to_u64()])
+    }
+    n.to_u64()
+}
+
+/// Directions that vertices at sharp edges keep. Zero is for corners, which don't move.
+@derive(Copy)
+priv struct Constraint {
+    vertex: i32
+    direction: [f64; 3]
+}
+
+/// Where a vertex is in a sorted list.
+priv fn find_vertex(list: [i32], vertex: i32) -> Option<u64> {
+    let low: u64 = 0
+    let high = list.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if list[middle] < vertex {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    if low < list.len() && list[low] == vertex { .Some(low) } else { .None }
+}
+
+/// The sum of the offsets from one group to another one, and how many edges it is from.
+@derive(Copy)
+priv struct Offset {
+    group: i32
+    count: i32
+    sum: [f64; 3]
+}
+
+/// Finds positions `o` where all edges have the wanted lengths `lengths`, in cells of the grid. `sharp`
+/// has the vertices that stay on sharp edges, and `constrained` those with a direction in `directions`.
+/// Both are sorted. `v` gets the positions of the sharp ones.
+priv fn fit_positions(
+    edges: [[i32; 2]],
+    lengths: [[i32; 2]],
+    mut v: [[f64; 3]],
+    n: [[f64; 3]],
+    q: [[f64; 3]],
+    sizes: [[f64; 2]],
+    scale: f64,
+    sharp: [i32],
+    constrained: [i32],
+    directions: [[f64; 3]],
+    solver: u64,
+    userdata: u64,
+    mut o: [[f64; 3]]
+) needs { Solver } {
+    let group: Vec<i32> = Vec.with_capacity(v.len())
+    let count = group_vertices(v.len(), edges, lengths, mut group)
+
+    // The vertex that is the nearest to the center of its group.
+    let centers: Vec<[f64; 3]> = Vec.with_capacity(count)
+    let members: Vec<i32> = Vec.with_capacity(count)
+    let nearest: Vec<f64> = Vec.with_capacity(count)
+    let index: Vec<i32> = Vec.with_capacity(count)
+    for _ in 0..count {
+        centers.push([0.0; 3])
+        members.push(0)
+        nearest.push(1e30)
+        index.push(-1)
+    }
+    for i in 0..v.len() {
+        let g = group[i].to_u64()
+        centers[g] = add(centers[g], o[i])
+        members[g] += 1
+    }
+    for g in 0..count {
+        if members[g] > 0 {
+            centers[g] = div(centers[g], members[g].to_f64())
+        }
+    }
+    for i in 0..v.len() {
+        let g = group[i].to_u64()
+        let d = sub(centers[g], v[i])
+        let distance = dot(d, d)
+        if distance < nearest[g] {
+            nearest[g] = distance
+            index[g] = i.to_i32()
+        }
+    }
+    for vertex in sharp {
+        let i = vertex.to_u64()
+        let g = group[i].to_u64()
+        centers[g] = o[i]
+        index[g] = vertex
+        v[i] = o[i]
+    }
+
+    // How the groups should be from each other. Sorted, for each group.
+    let offsets: Vec<Vec<Offset>> = Vec.with_capacity(count)
+    for _ in 0..count {
+        offsets.push([])
+    }
+    for e in 0..lengths.len() {
+        let v1 = edges[e][0].to_u64()
+        let v2 = edges[e][1].to_u64()
+        let g1 = group[v1].to_u64()
+        let g2 = group[v2]
+        let turns = match_turns(q[v1], n[v1], q[v2], n[v2])
+        let t = (turns.b + 4 - turns.a) % 4
+        let size_x: f64 = 1.0
+        let size_y: f64 = 1.0
+        if sizes.len() > 0 {
+            let other: [f64; 2] = if t % 2 == 1 { [sizes[v2][1], sizes[v2][0]] } else { sizes[v2] }
+            size_x = 0.5 * (sizes[v1][0] + other[0])
+            size_y = 0.5 * (sizes[v1][1] + other[1])
+        }
+        let x = mul(add(turn(q[v2], n[v2], t), q[v1]), 0.5)
+        let y = mul(add(turn(cross(n[v2], q[v2]), n[v2], t), cross(n[v1], q[v1])), 0.5)
+        let along_x = mul(x, lengths[e][0].to_f64() * (size_x * scale))
+        let along_y = mul(y, lengths[e][1].to_f64() * (size_y * scale))
+        let c = sub(add(add(along_x, along_y), v[index[g1].to_u64()]), v[index[g2.to_u64()].to_u64()])
+        let k: u64 = 0
+        while k < offsets[g1].len() && offsets[g1][k].group < g2 {
+            k += 1
+        }
+        if k < offsets[g1].len() && offsets[g1][k].group == g2 {
+            offsets[g1][k].count += 1
+            offsets[g1][k].sum = add(offsets[g1][k].sum, c)
+        } else {
+            offsets[g1].push(Offset { group: g2, count: 1, sum: c })
+            let i = offsets[g1].len() - 1
+            while i > k {
+                let last = offsets[g1][i]
+                offsets[g1][i] = offsets[g1][i - 1]
+                offsets[g1][i - 1] = last
+                i -= 1
+            }
+        }
+    }
+
+    let equations = new_equations(count * 2)
+    for g in 0..count {
+        let v1 = index[g].to_u64()
+        for k in 0..offsets[g].len() {
+            let offset = offsets[g][k]
+            let v2 = index[offset.group.to_u64()].to_u64()
+            let q1 = q[v1]
+            let q2 = q[v2]
+            if find_vertex(constrained, v1.to_i32()) is .Some(c) {
+                if !is_zero(directions[c]) {
+                    q1 = directions[c]
+                }
+            }
+            if find_vertex(constrained, v2.to_i32()) is .Some(c) {
+                if !is_zero(directions[c]) {
+                    q2 = directions[c]
+                }
+            }
+            let ids: [i32; 4] = [offset.group * 2, offset.group * 2 + 1, g.to_i32() * 2, g.to_i32() * 2 + 1]
+            let weights: [[f64; 3]; 4] = [q2, cross(n[v2], q2), neg(q1), neg(cross(n[v1], q1))]
+            add_equation(mut equations, ids, weights, div(offset.sum, offset.count.to_f64()))
+        }
+    }
+
+    let is_fixed: Vec<i32> = Vec.with_capacity(count * 2)
+    let x: Vec<f64> = Vec.with_capacity(count * 2)
+    let axes: Vec<[f64; 3]> = Vec.with_capacity(count)
+    for g in 0..count {
+        let p = index[g].to_u64()
+        let axis = q[p]
+        if find_vertex(constrained, p.to_i32()) is .Some(c) {
+            let has_direction = !is_zero(directions[c])
+            if has_direction {
+                axis = directions[c]
+            }
+            is_fixed.push(if has_direction { 0 } else { 1 })
+            is_fixed.push(1)
+        } else {
+            is_fixed.push(0)
+            is_fixed.push(0)
+        }
+        let d = sub(centers[g], v[p])
+        x.push(dot(d, axis))
+        x.push(dot(d, cross(n[p], axis)))
+        axes.push(axis)
+    }
+    let result = solve(equations, x.view_of(), is_fixed.view_of(), solver, userdata)
+    for i in 0..x.len() {
+        if !result[i].is_nan() {
+            x[i] = result[i]
+        }
+    }
+    for i in 0..o.len() {
+        let g = group[i].to_u64()
+        let c = index[g].to_u64()
+        o[i] = add(add(v[c], mul(axes[g], x[g * 2])), mul(cross(n[c], axes[g]), x[g * 2 + 1]))
+    }
+}
+
+/// See `fit_positions`. `solver` is the address of a function like `Solver.solve`.
+@export("bld_qflow_positions_fixed")
+pub fn positions_fixed(
+    edges: [[i32; 2]],
+    lengths: [[i32; 2]],
+    mut v: [[f64; 3]],
+    n: [[f64; 3]],
+    q: [[f64; 3]],
+    sizes: [[f64; 2]],
+    scale: f64,
+    sharp: [i32],
+    constrained: [i32],
+    directions: [[f64; 3]],
+    solver: u64,
+    userdata: u64,
+    mut o: [[f64; 3]]
+) {
+    provide { std.Unsafe } {
+        provide { Solver } {
+            fit_positions(edges, lengths, mut v, n, q, sizes, scale, sharp, constrained, directions, solver, userdata, mut o)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Smoothing the quads.
+
+const PI: f64 = 3.141592654
+
+/// The quads around a vertex: an edge of each, that starts at it. They are in order.
+priv fn edges_around(first_edge: i32, opposite: [i32]) -> Vec<i32> {
+    let r: Vec<i32> = []
+    if first_edge == -1 {
+        return r
+    }
+    let e = first_edge
+    while true {
+        r.push(e)
+        e = opposite[(e / 4 * 4 + (e + 3) % 4).to_u64()]
+        if e == -1 || e == first_edge {
+            break
+        }
+    }
+    if e == first_edge {
+        return r
+    }
+    // At a boundary, some are before the first one.
+    let before: Vec<i32> = []
+    e = first_edge
+    while true {
+        e = opposite[e.to_u64()]
+        if e == -1 {
+            break
+        }
+        e = e / 4 * 4 + (e + 1) % 4
+        before.push(e)
+    }
+    before.reverse()
+    for x in r {
+        before.push(x)
+    }
+    before
+}
+
+/// A turn by `angle` around `axis`. Like in C++, that does not have to have a length of one.
+priv fn rotation(angle: f64, a: [f64; 3]) -> [[f64; 3]; 3] needs { blender.libm.F64 } {
+    let s = mul(a, blender.libm.F64.sin(angle))
+    let cosine = blender.libm.F64.cos(angle)
+    let c = mul(a, 1.0 - cosine)
+    let xy = c[0] * a[1]
+    let xz = c[0] * a[2]
+    let yz = c[1] * a[2]
+    [[c[0] * a[0] + cosine, xy - s[2], xz + s[1]], [xy + s[2], c[1] * a[1] + cosine, yz - s[0]], [xz - s[1], yz + s[0], c[2] * a[2] + cosine]]
+}
+
+/// The offset along the edges of the quads. `known` is 0 for those that are not known yet.
+priv struct Offsets {
+    known: Vec<i32>
+    offset: Vec<[f64; 3]>
+}
+
+/// Finds the vertex of the surface that is the nearest to `p`, by walking there from `start`. The offsets
+/// turn with the surface.
+priv fn walk(v: [[f64; 3]], n: [[f64; 3]], next: Vec<Vec<i32>>, p: [f64; 3], start: i32, around: Vec<i32>, mut offsets: Offsets) -> i32 needs { blender.libm.F64 } {
+    let limit = blender.libm.F64.cos(10.0 / 180.0 * PI)
+    let current = start
+    // Like in C++, only vertices with a normal like the first one.
+    let normal = n[start.to_u64()]
+    let d = sub(p, v[start.to_u64()])
+    let best = dot(d, d)
+    while true {
+        let found: i32 = -1
+        for x in next[current.to_u64()].view_of() {
+            if dot(n[x.to_u64()], normal) < limit {
+                continue
+            }
+            let to = sub(p, v[x.to_u64()])
+            let distance = dot(to, to)
+            if distance < best {
+                best = distance
+                found = x
+            }
+        }
+        if found == -1 {
+            return current
+        }
+        let n1 = n[current.to_u64()]
+        let n2 = n[found.to_u64()]
+        let axis = cross(n1, n2)
+        let m = rotation(blender.libm.F64.atan2(norm(axis), dot(n1, n2)), axis)
+        for e in around.view_of() {
+            let x = offsets.offset[e.to_u64()]
+            // Eigen adds the last one up from the other end.
+            offsets.offset[e.to_u64()] = [dot(m[0], x), dot(m[1], x), m[2][0] * x[0] + (m[2][1] * x[1] + m[2][2] * x[2])]
+        }
+        current = found
+    }
+    current
+}
+
+/// Fills in the offsets of the edges of one vertex that are not known, from the ones next to them.
+/// Returns false when less than two are known.
+priv fn fill_offsets(around: Vec<i32>, opposite: [i32], normal: [f64; 3], mut offsets: Offsets) -> bool needs { blender.libm.F64 } {
+    let count = around.len()
+    let is_known: Vec<bool> = Vec.with_capacity(count)
+    let known: u64 = 0
+    for e in around.view_of() {
+        let k = offsets.known[e.to_u64()] != 0
+        is_known.push(k)
+        known += if k { 1 } else { 0 }
+    }
+    if known <= 1 {
+        return false
+    }
+    for i in 0..count {
+        if is_known[i] {
+            continue
+        }
+        // All that are next to each other and not known.
+        let first = i
+        while !is_known[(first + count - 1) % count] {
+            first = (first + count - 1) % count
+        }
+        let missing: u64 = 1
+        while !is_known[(first + missing) % count] {
+            missing += 1
+        }
+        let left = offsets.offset[around[(first + count - 1) % count].to_u64()]
+        let right = offsets.offset[around[(first + missing) % count].to_u64()]
+        let left_length = norm(left)
+        let right_length = norm(right)
+        left = div(left, left_length)
+        right = div(right, right_length)
+        let c = cross(left, right)
+        let axis = normalized(c)
+        let angle = blender.libm.F64.atan2(norm(c), dot(left, right))
+        if angle < 0.0 {
+            angle += 2.0 * PI
+        }
+        if dot(axis, normal) < 0.0 {
+            angle = 2.0 * PI - angle
+        }
+        let parts = (missing + 1).to_f64()
+        let step = (right_length - left_length) / parts
+        angle = angle / parts
+        let side = normalized(cross(normal, left))
+        for t in 1..missing + 1 {
+            let k = (first + t - 1) % count
+            is_known[k] = true
+            let a = angle * t.to_f64()
+            let e = around[k].to_u64()
+            let direction = add(mul(left, blender.libm.F64.cos(a)), mul(side, blender.libm.F64.sin(a)))
+            let offset = mul(direction, left_length + step * t.to_f64())
+            offsets.known[e] = 2
+            offsets.offset[e] = offset
+            let other = opposite[e]
+            if other != -1 {
+                offsets.known[other.to_u64()] = 2
+                offsets.offset[other.to_u64()] = neg(offset)
+            }
+        }
+    }
+    true
+}
+
+/// An edge from a vertex of a quad to another one, and its number. Sorted by both.
+@repr(C)
+@derive(Copy)
+pub struct QuadEdge {
+    from: i32
+    to: i32
+    edge: i32
+}
+
+/// Moves the vertices `o` of the quads to where their edges have the offsets in `offset`. `count` says
+/// how many edges of the triangles those are from. `members` has the vertices of the triangles that each
+/// one is from, with `members_start` where those of each start. `is_sharp` are ones that stay, and
+/// `constrained` has those on sharp edges, with the points and directions of those.
+@export("bld_qflow_positions_dynamic")
+pub fn positions_dynamic(
+    triangles: [[i32; 3]],
+    v: [[f64; 3]],
+    n: [[f64; 3]],
+    q: [[f64; 3]],
+    members: [i32],
+    members_start: [u32],
+    quads: [[i32; 4]],
+    first_edges: [i32],
+    opposite: [i32],
+    offset: [[f64; 3]],
+    count: [i32],
+    quad_edges: [QuadEdge],
+    is_sharp: [i32],
+    constrained: [i32],
+    points: [[f64; 3]],
+    directions: [[f64; 3]],
+    solver: u64,
+    userdata: u64,
+    mut o: [[f64; 3]]
+) {
+    provide { std.Unsafe } {
+        provide { blender.libm.F64, Solver } {
+            let num = o.len()
+            let offsets = Offsets { known: Vec.with_capacity(count.len()), offset: Vec.with_capacity(count.len()) }
+            for i in 0..count.len() {
+                offsets.known.push(count[i])
+                offsets.offset.push(offset[i])
+            }
+            let next: Vec<Vec<i32>> = Vec.with_capacity(v.len())
+            for _ in 0..v.len() {
+                next.push([])
+            }
+            for t in triangles {
+                for j in 0..3 {
+                    next[t[j].to_u64()].push(t[(j + 1) % 3])
+                }
+            }
+            let around: Vec<Vec<i32>> = Vec.with_capacity(num)
+            let nearest: Vec<i32> = Vec.with_capacity(num)
+            let is_uncertain: Vec<bool> = Vec.with_capacity(num)
+            // Where the edges of each vertex are in `quad_edges`.
+            let edges_start: Vec<u64> = Vec.with_capacity(num + 1)
+            // Edges that are not in there use the first one, like in C++.
+            let uses_first: Vec<bool> = Vec.with_capacity(num)
+            let k: u64 = 0
+            for i in 0..num {
+                around.push(edges_around(first_edges[i], opposite))
+                nearest.push(-1)
+                is_uncertain.push(false)
+                uses_first.push(false)
+                while k < quad_edges.len() && quad_edges[k].from.to_u64() < i {
+                    k += 1
+                }
+                edges_start.push(k)
+            }
+            edges_start.push(quad_edges.len())
+            for e in quad_edges {
+                if count[e.edge.to_u64()] == 0 {
+                    is_uncertain[e.from.to_u64()] = true
+                    is_uncertain[e.to.to_u64()] = true
+                }
+            }
+            let is_fixed: Vec<i32> = Vec.with_capacity(num * 2)
+            for _ in 0..num * 2 {
+                is_fixed.push(0)
+            }
+            for i in 0..constrained.len() {
+                let c = constrained[i].to_u64()
+                is_fixed[c * 2 + 1] = 1
+                if norm(directions[i]) < 0.5 {
+                    is_fixed[c * 2] = 1
+                }
+            }
+
+            for iteration in 0..10 {
+                for i in 0..num {
+                    if nearest[i] != -1 {
+                        nearest[i] = walk(v, n, next, o[i], nearest[i], around[i], mut offsets)
+                        continue
+                    }
+                    let best = 1e30
+                    for m in members[members_start[i].to_u64()..members_start[i + 1].to_u64()] {
+                        let d = sub(v[m.to_u64()], o[i])
+                        let distance = dot(d, d)
+                        if distance < best {
+                            best = distance
+                            nearest[i] = m
+                        }
+                    }
+                    if nearest[i] == -1 {
+                        // It is from no vertices. C++ reads before the start of the lists here.
+                        nearest[i] = 0
+                        continue
+                    }
+                    let m = nearest[i].to_u64()
+                    o[i] = sub(o[i], mul(n[m], dot(sub(o[i], v[m]), n[m])))
+                }
+
+                // Each time a bit further from the offsets that are known.
+                let unknown: Vec<u64> = []
+                for i in 0..num {
+                    let is_unknown = uses_first[i] && offsets.known[0] == 0
+                    for e in quad_edges[edges_start[i]..edges_start[i + 1]] {
+                        is_unknown = is_unknown || offsets.known[e.edge.to_u64()] == 0
+                    }
+                    if is_unknown {
+                        unknown.push(i)
+                    }
+                }
+                while true {
+                    let left: Vec<u64> = []
+                    for i in unknown.view_of() {
+                        if !fill_offsets(around[i], opposite, n[nearest[i].to_u64()], mut offsets) {
+                            left.push(i)
+                        }
+                    }
+                    if left.len() == unknown.len() {
+                        break
+                    }
+                    unknown = move left
+                }
+
+                // The directions that each vertex can move in.
+                let axes: Vec<[f64; 3]> = Vec.with_capacity(num)
+                let sides: Vec<[f64; 3]> = Vec.with_capacity(num)
+                let origins: Vec<[f64; 3]> = Vec.with_capacity(num)
+                let x: Vec<f64> = Vec.with_capacity(num * 2)
+                for i in 0..num {
+                    let m = nearest[i].to_u64()
+                    let axis = q[m]
+                    let origin = v[m]
+                    if is_fixed[i * 2 + 1] != 0 && is_fixed[i * 2] == 0 {
+                        if find_vertex(constrained, i.to_i32()) is .Some(c) {
+                            axis = directions[c]
+                            origin = points[c]
+                        }
+                    }
+                    let side = cross(n[m], axis)
+                    x.push(dot(sub(o[i], origin), axis))
+                    x.push(dot(sub(o[i], origin), side))
+                    axes.push(axis)
+                    sides.push(side)
+                    origins.push(origin)
+                }
+                let equations = new_equations(num * 2)
+                for i in 0..num {
+                    for e in around[i].view_of() {
+                        let j = quads[(e / 4).to_u64()][((e + 1) % 4).to_u64()]
+                        let edge: i32 = -1
+                        for x in quad_edges[edges_start[i]..edges_start[i + 1]] {
+                            if x.to == j {
+                                edge = x.edge
+                                break
+                            }
+                        }
+                        if edge == -1 {
+                            edge = 0
+                            uses_first[i] = true
+                        }
+                        let b = j.to_u64()
+                        let ids: [i32; 4] = [j * 2, j * 2 + 1, i.to_i32() * 2, i.to_i32() * 2 + 1]
+                        let target = sub(offsets.offset[edge.to_u64()], sub(origins[b], origins[i]))
+                        add_equation(mut equations, ids, [axes[b], sides[b], neg(axes[i]), neg(sides[i])], target)
+                    }
+                }
+                let result = solve(equations, x.view_of(), is_fixed.view_of(), solver, userdata)
+                for i in 0..num {
+                    o[i] = add(add(origins[i], mul(axes[i], result[i * 2])), mul(sides[i], result[i * 2 + 1]))
+                }
+                if iteration < 9 {
+                    continue
+                }
+                // What is not certain gets smooth.
+                for _ in 0..5 {
+                    for i in 0..num {
+                        if is_sharp[i] != 0 || (around[i].len() == 4 && !is_uncertain[i]) {
+                            continue
+                        }
+                        let normal: [f64; 3] = [0.0; 3]
+                        let sum: [f64; 3] = [0.0; 3]
+                        let center = o[i]
+                        for e in around[i].view_of() {
+                            let quad = quads[(e / 4).to_u64()]
+                            let v1 = o[quad[((e + 1) % 4).to_u64()].to_u64()]
+                            let v2 = o[quad[((e + 3) % 4).to_u64()].to_u64()]
+                            normal = add(normal, cross(sub(v1, center), sub(v2, center)))
+                            sum = add(sum, v1)
+                        }
+                        normal = normalized(normal)
+                        let move_by = sub(div(sum, around[i].len().to_f64()), center)
+                        move_by = sub(move_by, mul(normal, dot(move_by, normal)))
+                        o[i] = add(o[i], move_by)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Making the lengths of the edges fit together, as a flow in a graph.
+
+/// An edge of the graph from `from` to `to`, where `capacity` can flow and `back` the other way.
+@repr(C)
+@derive(Copy)
+pub struct Arc {
+    from: i32
+    to: i32
+    capacity: i32
+    back: i32
+    /// The length that it changes, or -1.
+    variable: i32
+}
+
+/// Makes the graph. Each face has two nodes, one for each axis: the lengths of its edges have to add up
+/// to zero. Node 0 is where the flow starts and the last one is where it ends. `turns` says how to get
+/// from the space of each edge to that of the face. `can_change` is 0 for lengths that stay, and 2 for
+/// those that can't get to zero. Returns the number of arcs. `supply` gets how much has to flow.
+@export("bld_qflow_arcs")
+pub fn arcs(turns: [[i32; 3]], face_edges: [[i32; 3]], lengths: [[i32; 2]], can_change: [i32], limit: i32, mut supply: i32, mut r: [Arc]) -> u64 {
+    // The nodes at both sides of each length, and its sign there.
+    let sides: Vec<[i32; 4]> = Vec.with_capacity(lengths.len() * 2)
+    for _ in 0..lengths.len() * 2 {
+        sides.push([-1, 0, -1, 0])
+    }
+    let sums: Vec<i32> = Vec.with_capacity(face_edges.len() * 2)
+    for i in 0..face_edges.len() {
+        let sum: [i32; 2] = [0, 0]
+        for j in 0..3 {
+            let e = face_edges[i][j]
+            let index = turn_int([e * 2 + 1, e * 2 + 2], turns[i][j])
+            for k in 0..2 {
+                let sign: i32 = if index[k] < 0 { -1 } else { 1 }
+                let variable = (index[k] * sign - 1).to_u64()
+                let node = (i * 2 + k).to_i32()
+                if sides[variable][0] == -1 {
+                    sides[variable][0] = node
+                    sides[variable][1] = sign
+                } else {
+                    sides[variable][2] = node
+                    sides[variable][3] = sign
+                }
+                sum[k] += sign * lengths[variable / 2][variable % 2]
+            }
+        }
+        sums.push(sum[0])
+        sums.push(sum[1])
+    }
+    let count: u64 = 0
+    for i in 0..sides.len() {
+        let s = sides[i]
+        if can_change[i] == 0 || s[0] == -1 || s[2] == -1 || s[1] != -s[3] {
+            continue
+        }
+        let from = if s[1] < 0 { s[2] } else { s[0] }
+        let to = if s[1] < 0 { s[0] } else { s[2] }
+        let c = lengths[i / 2][i % 2]
+        let capacity = std.num.max(0, c + limit)
+        let back = std.num.max(0, limit - c)
+        if can_change[i] != 1 {
+            if c > 0 {
+                capacity = std.num.max(0, c - 1)
+            } else {
+                back = std.num.max(0, -c - 1)
+            }
+        }
+        r[count] = Arc { from: from + 1, to: to + 1, capacity, back, variable: i.to_i32() }
+        count += 1
+    }
+    supply = 0
+    for i in 0..sums.len() {
+        if sums[i] > 0 {
+            r[count] = Arc { from: 0, to: i.to_i32() + 1, capacity: sums[i], back: 0, variable: -1 }
+            supply += sums[i]
+            count += 1
+        } else if sums[i] < 0 {
+            r[count] = Arc { from: i.to_i32() + 1, to: sums.len().to_i32() + 1, capacity: -sums[i], back: 0, variable: -1 }
+            count += 1
+        }
+    }
+    count
+}
+
+/// Copies lengths to the next finer level. `to_upper` says which edge each one is there, or is negative.
+/// Then the length is zero, or stays when `keeps` is true.
+@export("bld_qflow_lengths_down")
+pub fn lengths_down(lengths: [[i32; 2]], to_upper: [i32], turns: [i32], keeps: bool, mut r: [[i32; 2]]) {
+    for i in 0..to_upper.len() {
+        if to_upper[i] >= 0 {
+            r[i] = turn_int(lengths[to_upper[i].to_u64()], (4 - turns[i]) % 4)
+        } else if !keeps {
+            r[i] = [0, 0]
+        }
+    }
+}

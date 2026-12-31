@@ -1,0 +1,140 @@
+// SPDX-FileCopyrightText: 2018 Jingwei Huang, Yichao Zhou, Matthias Niessner, Jonathan Shewchuk and Leonidas Guibas
+//
+// SPDX-License-Identifier: MIT
+
+// port-uses: extern/quadriflow/src/field-math.hpp@3f4fe3fa097abfe5658a7c83324a9867b639b2c2
+// port-uses: extern/quadriflow/src/hierarchy.hpp@8403038de4f940a92db4231118fa9e5055ff936a
+
+/// Vectors, and directions that are the same after turning by 90 degrees.
+///
+/// Sums go from left to right, like Eigen does them, so the results are the same to the last bit.
+namespace blender.qflow
+
+/// `RCPOVERFLOW`, which is 2 to the power of -128.
+pub const TINY: f64 = 2.938735877055718769921841343055614194546663891930218803771879265696e-39
+const INFINITY: f64 = 1.0 / 0.0
+
+@inline
+pub fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[0] + b[0], a[1] + b[1], a[2] + b[2]] }
+
+@inline
+pub fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+
+@inline
+pub fn mul(a: [f64; 3], b: f64) -> [f64; 3] { [a[0] * b, a[1] * b, a[2] * b] }
+
+@inline
+pub fn div(a: [f64; 3], b: f64) -> [f64; 3] { [a[0] / b, a[1] / b, a[2] / b] }
+
+@inline
+pub fn neg(a: [f64; 3]) -> [f64; 3] { [-a[0], -a[1], -a[2]] }
+
+@inline
+pub fn dot(a: [f64; 3], b: [f64; 3]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+
+@inline
+pub fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+
+@inline
+pub fn norm(a: [f64; 3]) -> f64 { dot(a, a).sqrt() }
+
+@inline
+pub fn is_zero(a: [f64; 3]) -> bool { a[0] == 0.0 && a[1] == 0.0 && a[2] == 0.0 }
+
+/// Keeps vectors without a length.
+@inline
+pub fn normalized(a: [f64; 3]) -> [f64; 3] {
+    let l = dot(a, a)
+    if l > 0.0 { div(a, l.sqrt()) } else { a }
+}
+
+/// Moves a vector into the plane with the normal `n`.
+@inline
+pub fn flatten(a: [f64; 3], n: [f64; 3]) -> [f64; 3] { sub(a, mul(n, dot(n, a))) }
+
+/// Of two directions and what is at 90 degrees of them, the two that fit the best.
+@derive(Copy)
+pub struct Match {
+    a: [f64; 3]
+    b: [f64; 3]
+}
+
+/// `at` and `bt` are at 90 degrees of `a` and `b`.
+@inline
+pub fn match_directions(a: [f64; 3], at: [f64; 3], b: [f64; 3], bt: [f64; 3]) -> Match {
+    let r = Match { a, b }
+    let best = -INFINITY
+    let sign: f64 = 1.0
+    let d = dot(a, b)
+    if d.abs() > best + 1e-6 {
+        best = d.abs()
+        sign = d
+    } else {
+        sign = d
+    }
+    d = dot(a, bt)
+    if d.abs() > best + 1e-6 {
+        best = d.abs()
+        sign = d
+        r.b = bt
+    }
+    d = dot(at, b)
+    if d.abs() > best + 1e-6 {
+        best = d.abs()
+        sign = d
+        r.a = at
+        r.b = b
+    }
+    d = dot(at, bt)
+    if d.abs() > best + 1e-6 {
+        sign = d
+        r.a = at
+        r.b = bt
+    }
+    r.b = mul(r.b, if is_sign_negative(sign) { -1.0 } else { 1.0 })
+    r
+}
+
+/// Also for zeros.
+@inline
+pub fn is_sign_negative(v: f64) -> bool { (v.to_bits() >> 63) != 0 }
+
+/// The two that fit the best by number: how often to turn them by 90 degrees.
+@derive(Copy)
+pub struct Turns {
+    a: i32
+    b: i32
+}
+
+pub fn match_turns(q0: [f64; 3], n0: [f64; 3], q1: [f64; 3], n1: [f64; 3]) -> Turns {
+    let a: [[f64; 3]; 2] = [q0, cross(n0, q0)]
+    let b: [[f64; 3]; 2] = [q1, cross(n1, q1)]
+    let best = -INFINITY
+    let r = Turns { a: 0, b: 0 }
+    let d = dot(a[0], b[0])
+    for i in 0..2 {
+        for j in 0..2 {
+            let score = dot(a[i], b[j])
+            if score.abs() > best {
+                best = score.abs()
+                d = score
+                r = Turns { a: i.to_i32(), b: j.to_i32() }
+            }
+        }
+    }
+    if d < 0.0 {
+        r.b += 2
+    }
+    r
+}
+
+/// Turns `q` around `n` by 90 degrees, `turns` times. That is from 0 to 3.
+@inline
+pub fn turn(q: [f64; 3], n: [f64; 3], turns: i32) -> [f64; 3] { mul(if (turns & 1) != 0 { cross(n, q) } else { q }, if turns < 2 { 1.0 } else { -1.0 }) }
+
+/// The same for numbers.
+@inline
+pub fn turn_int(v: [i32; 2], turns: i32) -> [i32; 2] {
+    let r: [i32; 2] = if (turns & 1) != 0 { [-v[1], v[0]] } else { v }
+    if turns >= 2 { [-r[0], -r[1]] } else { r }
+}
