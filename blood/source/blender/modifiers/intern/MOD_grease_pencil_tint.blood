@@ -1,0 +1,200 @@
+// SPDX-FileCopyrightText: 2024 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/modifiers/intern/MOD_grease_pencil_tint.cc@a625ed6a410b8a941e4f41b9ad0591d7a897078b
+
+// The C++ side evaluates the color ramp between the steps here.
+
+namespace blender.mod_grease_pencil_tint
+
+@repr(C)
+@derive(Copy)
+pub struct Settings {
+    pub color: blender.mod_math.V3
+    pub factor: f32
+    pub weight_as_factor: bool
+}
+
+/// When the alpha of the color is zero, the material is used.
+@inline(always)
+priv fn base_color(color: blender.mod_grease_pencil.Color, material: blender.mod_grease_pencil.Color) -> blender.mod_grease_pencil.Color {
+    if color.a == 0.0 && material.a > 0.0 { material } else { color }
+}
+
+@inline(always)
+priv fn mix_color(c: blender.mod_grease_pencil.Color, r: f32, g: f32, b: f32, t: f32, alpha: f32) -> blender.mod_grease_pencil.Color {
+    blender.mod_grease_pencil.Color {
+        r: blender.mod_grease_pencil.mix(c.r, r, t),
+        g: blender.mod_grease_pencil.mix(c.g, g, t),
+        b: blender.mod_grease_pencil.mix(c.b, b, t),
+        a: alpha,
+    }
+}
+
+@inline(always)
+priv fn uniform(s: Settings, color: blender.mod_grease_pencil.Color, material: blender.mod_grease_pencil.Color, factor: f32) -> blender.mod_grease_pencil.Color {
+    let c = base_color(color, material)
+    mix_color(c, s.color.x, s.color.y, s.color.z, factor, c.a)
+}
+
+/// Uses the factor for the alpha, but not for the color, like old versions.
+@inline(always)
+priv fn gradient(
+    s: Settings,
+    color: blender.mod_grease_pencil.Color,
+    material: blender.mod_grease_pencil.Color,
+    ramp: blender.mod_grease_pencil.Color,
+    factor: f32,
+) -> blender.mod_grease_pencil.Color {
+    mix_color(base_color(color, material), ramp.r, ramp.g, ramp.b, s.factor * ramp.a, factor)
+}
+
+@inline(always)
+priv fn point_factor(s: Settings, weight: f32) -> f32 { if s.weight_as_factor { weight } else { s.factor * weight } }
+
+/// The factor of a fill is from the first point of the stroke, or 0 without points.
+@inline(always)
+priv fn fill_factor(s: Settings, offsets: [i32], stroke: i32, first_point: i32, weights: [f32]) -> f32 {
+    let first = offsets[stroke.to_u64()]
+    if first >= offsets[stroke.to_u64() + 1] {
+        return 0.0
+    }
+    let weight = weights[(first - first_point).to_u64()]
+    if weight <= 0.0 { 0.0 } else { point_factor(s, weight) }
+}
+
+@inline(always)
+priv fn tint_stroke(
+    s: Settings,
+    curve: blender.curve_mapping.Mapping,
+    table: [blender.mod_grease_pencil.CurvePoint],
+    weights: [f32],
+    material: blender.mod_grease_pencil.Color,
+    mut colors: [blender.mod_grease_pencil.Color],
+) {
+    let num = colors.len()
+    for i in 0..num {
+        colors[i] = uniform(s, colors[i], material, point_factor(s, weights[i]) * blender.mod_grease_pencil.curve_factor(curve, table, i, num))
+    }
+}
+
+/// `materials` has the color for each entry of `strokes`. `weights` starts at point `first`.
+@export("bld_gp_tint_points")
+pub fn tint_points(
+    s: Settings,
+    curve: blender.curve_mapping.Mapping,
+    table: [blender.mod_grease_pencil.CurvePoint],
+    offsets: [i32],
+    strokes: [i32],
+    first: i32,
+    weights: [f32],
+    materials: [blender.mod_grease_pencil.Color],
+    mut colors: [blender.mod_grease_pencil.Color],
+) {
+    for n in 0..strokes.len() {
+        let start = offsets[strokes[n].to_u64()]
+        let end = offsets[strokes[n].to_u64() + 1]
+        tint_stroke(s, curve, table, weights[(start - first).to_u64()..(end - first).to_u64()], materials[n], mut colors[start.to_u64()..end.to_u64()])
+    }
+}
+
+@export("bld_gp_tint_fills")
+pub fn tint_fills(
+    s: Settings,
+    offsets: [i32],
+    strokes: [i32],
+    first: i32,
+    weights: [f32],
+    materials: [blender.mod_grease_pencil.Color],
+    mut colors: [blender.mod_grease_pencil.Color],
+) {
+    for n in 0..strokes.len() {
+        let i = strokes[n]
+        colors[i.to_u64()] = uniform(s, colors[i.to_u64()], materials[n], fill_factor(s, offsets, i, first, weights))
+    }
+}
+
+@inline(always)
+priv fn ramp_factor(mat: blender.mod_math.M4, radius: f32, co: blender.mod_math.V3) -> f32 {
+    if radius != 0.0 { blender.mod_math.clamp_f(mat.apply(co).length() / radius, 0.0, 1.0) } else { 0.0 }
+}
+
+/// Where the points of the strokes are in the color ramp, one stroke after the other.
+@export("bld_gp_tint_ramp_points")
+pub fn ramp_points(mat: blender.mod_math.M4, radius: f32, offsets: [i32], strokes: [i32], positions: [blender.mod_math.V3], mut r: [f32]) {
+    let at: u64 = 0
+    for stroke in strokes {
+        for co in positions[offsets[stroke.to_u64()].to_u64()..offsets[stroke.to_u64() + 1].to_u64()] {
+            r[at] = ramp_factor(mat, radius, co)
+            at += 1
+        }
+    }
+}
+
+/// The same for the first point of each stroke, or the origin without points.
+@export("bld_gp_tint_ramp_fills")
+pub fn ramp_fills(mat: blender.mod_math.M4, radius: f32, offsets: [i32], strokes: [i32], positions: [blender.mod_math.V3], mut r: [f32]) {
+    for n in 0..strokes.len() {
+        let first = offsets[strokes[n].to_u64()]
+        let co = if first < offsets[strokes[n].to_u64() + 1] { positions[first.to_u64()] } else { blender.mod_math.ZERO }
+        r[n] = ramp_factor(mat, radius, co)
+    }
+}
+
+@inline(always)
+priv fn gradient_stroke(s: Settings, material: blender.mod_grease_pencil.Color, ramp: [blender.mod_grease_pencil.Color], weights: [f32], mut colors: [blender.mod_grease_pencil.Color]) {
+    for i in 0..colors.len() {
+        colors[i] = gradient(s, colors[i], material, ramp[i], point_factor(s, weights[i]))
+    }
+}
+
+/// `ramp` has the colors for the result of `ramp_points`.
+@export("bld_gp_tint_gradient_points")
+pub fn gradient_points(
+    s: Settings,
+    offsets: [i32],
+    strokes: [i32],
+    first: i32,
+    weights: [f32],
+    materials: [blender.mod_grease_pencil.Color],
+    ramp: [blender.mod_grease_pencil.Color],
+    mut colors: [blender.mod_grease_pencil.Color],
+) {
+    let at: u64 = 0
+    for n in 0..strokes.len() {
+        let start = offsets[strokes[n].to_u64()]
+        let end = offsets[strokes[n].to_u64() + 1]
+        let num = (end - start).to_u64()
+        gradient_stroke(s, materials[n], ramp[at..at + num], weights[(start - first).to_u64()..(end - first).to_u64()], mut colors[start.to_u64()..end.to_u64()])
+        at += num
+    }
+}
+
+/// `ramp` has the colors for the result of `ramp_fills`.
+@export("bld_gp_tint_gradient_fills")
+pub fn gradient_fills(
+    s: Settings,
+    offsets: [i32],
+    strokes: [i32],
+    first: i32,
+    weights: [f32],
+    materials: [blender.mod_grease_pencil.Color],
+    ramp: [blender.mod_grease_pencil.Color],
+    mut colors: [blender.mod_grease_pencil.Color],
+) {
+    for n in 0..strokes.len() {
+        let i = strokes[n]
+        colors[i.to_u64()] = gradient(s, colors[i.to_u64()], materials[n], ramp[n], fill_factor(s, offsets, i, first, weights))
+    }
+}
+
+/// A factor above one also makes the points less transparent.
+@export("bld_gp_tint_opacity")
+pub fn change_opacity(factor: f32, offsets: [i32], strokes: [i32], mut opacities: [f32]) {
+    for stroke in strokes {
+        for i in offsets[stroke.to_u64()]..offsets[stroke.to_u64() + 1] {
+            opacities[i.to_u64()] = blender.mod_math.clamp_f(opacities[i.to_u64()] + factor - 1.0, 0.0, 1.0)
+        }
+    }
+}
