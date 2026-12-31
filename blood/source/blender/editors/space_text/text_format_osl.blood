@@ -1,0 +1,119 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/editors/space_text/text_format_osl.cc@957c1e71f9d5da7fd176d51046b63f4bdca1f899
+
+/// Syntax highlighting of Open Shading Language.
+namespace blender.text_format.osl
+
+/// Built-in functions, from https://github.com/imageworks/OpenShadingLanguage.
+const KEYWORD: [[u8]; 24] = [
+    b"break"
+    b"closure"
+    b"color"
+    b"continue"
+    b"do"
+    b"else"
+    b"emit"
+    b"float"
+    b"for"
+    b"if"
+    b"illuminance"
+    b"illuminate"
+    b"int"
+    b"matrix"
+    b"normal"
+    b"output"
+    b"point"
+    b"public"
+    b"return"
+    b"string"
+    b"struct"
+    b"vector"
+    b"void"
+    b"while"
+]
+
+/// Reserved words, from the same place.
+const RESERVED: [[u8]; 36] = [
+    b"bool"
+    b"case"
+    b"catch"
+    b"char"
+    b"const"
+    b"default"
+    b"delete"
+    b"double"
+    b"enum"
+    b"extern"
+    b"false"
+    b"friend"
+    b"goto"
+    b"inline"
+    b"long"
+    b"new"
+    b"operator"
+    b"private"
+    b"protected"
+    b"short"
+    b"signed"
+    b"sizeof"
+    b"static"
+    b"switch"
+    b"template"
+    b"this"
+    b"throw"
+    b"true"
+    b"try"
+    b"typedef"
+    b"uniform"
+    b"union"
+    b"unsigned"
+    b"varying"
+    b"virtual"
+    b"volatile"
+]
+
+/// Shader types.
+const SPECIAL: [[u8]; 4] = [
+    b"displacement"
+    b"shader"
+    b"surface"
+    b"volume"
+]
+
+const NO_WORDS: [[u8]; 0] = []
+
+const RULES: blender.text_format.Rules = blender.text_format.Rules {
+    line_comment: .Slashes
+    has_block_comments: true
+    block_end: '*'
+    block_end_2: '/'
+    hash_is_delim: false
+    has_preprocessor: true
+}
+
+@export("bld_text_format_osl_identifier")
+pub fn format_identifier(text: [u8]) -> u8 {
+    let words = blender.text_format.Words {
+        special: SPECIAL[..]
+        keyword: KEYWORD[..]
+        reserved: RESERVED[..]
+        directive: NO_WORDS[..]
+        bools: NO_WORDS[..]
+    }
+    blender.text_format.format_identifier(RULES, words, text)
+}
+
+@export("bld_text_format_osl_line")
+pub fn format_line(text: [u8], mut format: [u8], cont: u8) -> u8 {
+    let words = blender.text_format.Words {
+        special: SPECIAL[..]
+        keyword: KEYWORD[..]
+        reserved: RESERVED[..]
+        directive: NO_WORDS[..]
+        bools: NO_WORDS[..]
+    }
+    blender.text_format.format_line(RULES, words, text, mut format, cont)
+}
