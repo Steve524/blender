@@ -18,7 +18,9 @@ fn back(i: i32, j: i32, k: i32, v: blender.manta.Vec3, dt: f32) -> blender.manta
 
 /// Follows the flow back to where the value of a cell comes from.
 @inline(always)
-fn origin(s: blender.manta.Size, vel: [blender.manta.Vec3], i: i32, j: i32, k: i32, dt: f32, midpoint: bool) -> blender.manta.Vec3 {
+fn origin(
+    s: blender.manta.Size, vel: [blender.manta.Vec3], i: i32, j: i32, k: i32, dt: f32, midpoint: bool
+) -> blender.manta.Vec3 {
     let v = blender.manta.centered(vel, s, s.index(i, j, k))
     if midpoint {
         let half = blender.manta.vec3(v.x * dt * 0.5, v.y * dt * 0.5, v.z * dt * 0.5)
@@ -37,7 +39,11 @@ fn semi_lagrange<T: blender.manta.Value + std.Copy>(
         for j in r.first_y()..r.end_y() {
             for i in r.border..r.max_x {
                 let p = origin(s, vel, i, j, k, dt, midpoint)
-                dst[s.index(i, j, k)] = if cubic { blender.manta.interpolate_cubic(src, s, p) } else { blender.manta.around(s, p).of(src) }
+                dst[s.index(i, j, k)] = if cubic {
+                    blender.manta.interpolate_cubic(src, s, p)
+                } else {
+                    blender.manta.around(s, p).of(src)
+                }
             }
         }
     }
@@ -52,7 +58,8 @@ pub fn semi_lagrange_real(
 
 @export("bld_advection_semi_lagrange_vec3")
 pub fn semi_lagrange_vec3(
-    r: blender.manta.Range, vel: [blender.manta.Vec3], mut dst: [blender.manta.Vec3], src: [blender.manta.Vec3], dt: f32, cubic: bool, midpoint: bool
+    r: blender.manta.Range, vel: [blender.manta.Vec3], mut dst: [blender.manta.Vec3], src: [blender.manta.Vec3]
+    dt: f32, cubic: bool, midpoint: bool
 ) {
     semi_lagrange(r, vel, mut dst, src, dt, cubic, midpoint)
 }
@@ -60,7 +67,8 @@ pub fn semi_lagrange_vec3(
 /// The new velocity on one face of a cell. `v` is the velocity there, and `face` is where the face is.
 @inline(always)
 fn mac_component<A: blender.manta.Axis>(
-    s: blender.manta.Size, src: [blender.manta.Vec3], i: i32, j: i32, k: i32, v: blender.manta.Vec3, face: blender.manta.Vec3, dt: f32, cubic: bool, midpoint: bool
+    s: blender.manta.Size, src: [blender.manta.Vec3], i: i32, j: i32, k: i32, v: blender.manta.Vec3
+    face: blender.manta.Vec3, dt: f32, cubic: bool, midpoint: bool
 ) -> f32 {
     let p: blender.manta.Vec3 = if midpoint {
         let middle = blender.manta.vec3(face.x - v.x * dt * 0.5, face.y - v.y * dt * 0.5, face.z - v.z * dt * 0.5)
@@ -73,18 +81,24 @@ fn mac_component<A: blender.manta.Axis>(
 }
 
 @inline(never)
-fn cubic_component<A: blender.manta.Axis>(s: blender.manta.Size, src: [blender.manta.Vec3], p: blender.manta.Vec3) -> f32 {
+fn cubic_component<A: blender.manta.Axis>(
+    s: blender.manta.Size, src: [blender.manta.Vec3], p: blender.manta.Vec3
+) -> f32 {
     if A.step(s) == 0 {
         return 0.0
     }
     let shift = A.unit()
-    A.of(blender.manta.interpolate_cubic(src, s, blender.manta.vec3(p.x + 0.5 * shift.x, p.y + 0.5 * shift.y, p.z + 0.5 * shift.z)))
+    let place = blender.manta.vec3(p.x + 0.5 * shift.x, p.y + 0.5 * shift.y, p.z + 0.5 * shift.z)
+    A.of(
+        blender.manta.interpolate_cubic(src, s, place)
+    )
 }
 
 /// With `midpoint`, C++ follows the velocities of `src` instead of `vel`.
 @export("bld_advection_semi_lagrange_mac")
 pub fn semi_lagrange_mac(
-    r: blender.manta.Range, vel: [blender.manta.Vec3], mut dst: [blender.manta.Vec3], src: [blender.manta.Vec3], dt: f32, cubic: bool, midpoint: bool
+    r: blender.manta.Range, vel: [blender.manta.Vec3], mut dst: [blender.manta.Vec3], src: [blender.manta.Vec3]
+    dt: f32, cubic: bool, midpoint: bool
 ) {
     let s = r.size
     let flow = if midpoint { src } else { vel }
@@ -99,9 +113,15 @@ pub fn semi_lagrange_mac(
                 let on_y = blender.manta.vec3(x + 0.5, y, z + 0.5)
                 let on_z = blender.manta.vec3(x + 0.5, y + 0.5, z)
                 dst[at] = blender.manta.vec3(
-                    mac_component<blender.manta.X>(s, src, i, j, k, blender.manta.at_mac_x(flow, s, at), on_x, dt, cubic, midpoint)
-                    mac_component<blender.manta.Y>(s, src, i, j, k, blender.manta.at_mac_y(flow, s, at), on_y, dt, cubic, midpoint)
-                    mac_component<blender.manta.Z>(s, src, i, j, k, blender.manta.at_mac_z(flow, s, at), on_z, dt, cubic, midpoint)
+                    mac_component<blender.manta.X>(
+                        s, src, i, j, k, blender.manta.at_mac_x(flow, s, at), on_x, dt, cubic, midpoint
+                    )
+                    mac_component<blender.manta.Y>(
+                        s, src, i, j, k, blender.manta.at_mac_y(flow, s, at), on_y, dt, cubic, midpoint
+                    )
+                    mac_component<blender.manta.Z>(
+                        s, src, i, j, k, blender.manta.at_mac_z(flow, s, at), on_z, dt, cubic, midpoint
+                    )
                 )
             }
         }
@@ -120,13 +140,18 @@ fn corrected(old: f32, fwd: f32, bwd: f32, half: f64) -> f32 {
 pub fn correct_real(flags: [i32], mut dst: [f32], old: [f32], fwd: [f32], bwd: [f32], strength: f32) {
     let half = strength.to_f64() * 0.5
     for at in 0..dst.len() {
-        dst[at] = if flags[at] & blender.manta.FLUID != 0 { corrected(old[at], fwd[at], bwd[at], half) } else { fwd[at] }
+        dst[at] = if flags[at] & blender.manta.FLUID != 0 { corrected(
+            old[at], fwd[at], bwd[at], half
+        ) } else { fwd[at] }
     }
 }
 
 /// Unlike with single numbers, C++ rounds the correction before it adds it.
 @export("bld_advection_correct_vec3")
-pub fn correct_vec3(flags: [i32], mut dst: [blender.manta.Vec3], old: [blender.manta.Vec3], fwd: [blender.manta.Vec3], bwd: [blender.manta.Vec3], strength: f32) {
+pub fn correct_vec3(
+    flags: [i32], mut dst: [blender.manta.Vec3], old: [blender.manta.Vec3], fwd: [blender.manta.Vec3]
+    bwd: [blender.manta.Vec3], strength: f32
+) {
     let half = strength * 0.5
     for at in 0..dst.len() {
         let f = fwd[at]
@@ -142,7 +167,10 @@ pub fn correct_vec3(flags: [i32], mut dst: [blender.manta.Vec3], old: [blender.m
 
 /// Corrects the faces between two fluid cells.
 @export("bld_advection_correct_mac")
-pub fn correct_mac(r: blender.manta.Range, flags: [i32], mut dst: [blender.manta.Vec3], old: [blender.manta.Vec3], fwd: [blender.manta.Vec3], bwd: [blender.manta.Vec3], strength: f32) {
+pub fn correct_mac(
+    r: blender.manta.Range, flags: [i32], mut dst: [blender.manta.Vec3], old: [blender.manta.Vec3]
+    fwd: [blender.manta.Vec3], bwd: [blender.manta.Vec3], strength: f32
+) {
     let s = r.size
     let half = strength.to_f64() * 0.5
     for k in r.first_z()..r.end_z() {
@@ -205,7 +233,9 @@ fn Limits.add_open<T: blender.manta.Value + std.Copy>(l: Limits<T>, flags: [i32]
 
 /// Adds the 8 cells from `at` on that are not obstacles, or 4 in 2D.
 @inline(always)
-fn Limits.add_around<T: blender.manta.Value + std.Copy>(l: Limits<T>, s: blender.manta.Size, flags: [i32], orig: [T], at: u64) -> Limits<T> {
+fn Limits.add_around<T: blender.manta.Value + std.Copy>(
+    l: Limits<T>, s: blender.manta.Size, flags: [i32], orig: [T], at: u64
+) -> Limits<T> {
     let row = s.x.to_u64()
     let near = l.add_open(flags, orig, at).add_open(flags, orig, at + 1)
         .add_open(flags, orig, at + row).add_open(flags, orig, at + row + 1)
@@ -233,7 +263,8 @@ fn is_blocked(s: blender.manta.Size, flags: [i32], x: f32, y: f32, z: f32) -> bo
 
 @inline(always)
 fn clamp_cells<T: blender.manta.Value + std.Copy>(
-    r: blender.manta.Range, flags: [i32], vel: [blender.manta.Vec3], mut dst: [T], orig: [T], fwd: [T], dt: f32, hard: bool
+    r: blender.manta.Range, flags: [i32], vel: [blender.manta.Vec3], mut dst: [T], orig: [T], fwd: [T], dt: f32
+    hard: bool
 ) {
     let s = r.size
     for k in r.first_z()..r.end_z() {
@@ -245,7 +276,8 @@ fn clamp_cells<T: blender.manta.Value + std.Copy>(
                 let x = i.to_f32()
                 let y = j.to_f32()
                 let z = k.to_f32()
-                let none = Limits { low: blender.manta.Value.all<T>(FAR), high: blender.manta.Value.all<T>(-FAR), found: false }
+                let far = blender.manta.Value.all<T>(FAR)
+                let none = Limits { low: far, high: blender.manta.Value.all<T>(-FAR), found: false }
                 let l = none.add_around(s, flags, orig, cell_at(s, x - v.x, y - v.y, z - v.z))
                 if hard {
                     l = l.add_around(s, flags, orig, cell_at(s, x + v.x, y + v.y, z + v.z))
@@ -266,20 +298,24 @@ fn clamp_cells<T: blender.manta.Value + std.Copy>(
 
 @export("bld_advection_clamp_real")
 pub fn clamp_real(
-    r: blender.manta.Range, flags: [i32], vel: [blender.manta.Vec3], mut dst: [f32], orig: [f32], fwd: [f32], dt: f32, hard: bool
+    r: blender.manta.Range, flags: [i32], vel: [blender.manta.Vec3], mut dst: [f32], orig: [f32], fwd: [f32], dt: f32
+    hard: bool
 ) {
     clamp_cells(r, flags, vel, mut dst, orig, fwd, dt, hard)
 }
 
 @export("bld_advection_clamp_vec3")
 pub fn clamp_vec3(
-    r: blender.manta.Range, flags: [i32], vel: [blender.manta.Vec3], mut dst: [blender.manta.Vec3], orig: [blender.manta.Vec3], fwd: [blender.manta.Vec3], dt: f32, hard: bool
+    r: blender.manta.Range, flags: [i32], vel: [blender.manta.Vec3], mut dst: [blender.manta.Vec3]
+    orig: [blender.manta.Vec3], fwd: [blender.manta.Vec3], dt: f32, hard: bool
 ) {
     clamp_cells(r, flags, vel, mut dst, orig, fwd, dt, hard)
 }
 
 @inline(always)
-fn Limits.add_component<A: blender.manta.Axis>(l: Limits<f32>, s: blender.manta.Size, orig: [blender.manta.Vec3], at: u64) -> Limits<f32> {
+fn Limits.add_component<A: blender.manta.Axis>(
+    l: Limits<f32>, s: blender.manta.Size, orig: [blender.manta.Vec3], at: u64
+) -> Limits<f32> {
     let row = s.x.to_u64()
     let near = l.add(A.of(orig[at])).add(A.of(orig[at + 1])).add(A.of(orig[at + row])).add(A.of(orig[at + row + 1]))
     if !s.is_3d() {
@@ -292,7 +328,8 @@ fn Limits.add_component<A: blender.manta.Axis>(l: Limits<f32>, s: blender.manta.
 /// Limits the velocity on one face of a cell. `c` is the velocity of the flow there.
 @inline(always)
 fn clamp_component<A: blender.manta.Axis>(
-    s: blender.manta.Size, flags: [i32], orig: [blender.manta.Vec3], value: f32, fwd: f32, i: i32, j: i32, k: i32, c: blender.manta.Vec3, dt: f32, hard: bool
+    s: blender.manta.Size, flags: [i32], orig: [blender.manta.Vec3], value: f32, fwd: f32, i: i32, j: i32, k: i32
+    c: blender.manta.Vec3, dt: f32, hard: bool
 ) -> f32 {
     let at = s.index(i, j, k)
     if !hard && !(is_open(flags, at) && is_open(flags, at - A.step(s))) {
@@ -318,7 +355,8 @@ fn clamp_component<A: blender.manta.Axis>(
 
 @export("bld_advection_clamp_mac")
 pub fn clamp_mac(
-    r: blender.manta.Range, flags: [i32], vel: [blender.manta.Vec3], mut dst: [blender.manta.Vec3], orig: [blender.manta.Vec3], fwd: [blender.manta.Vec3], dt: f32, hard: bool
+    r: blender.manta.Range, flags: [i32], vel: [blender.manta.Vec3], mut dst: [blender.manta.Vec3]
+    orig: [blender.manta.Vec3], fwd: [blender.manta.Vec3], dt: f32, hard: bool
 ) {
     let s = r.size
     for k in r.first_z()..r.end_z() {
@@ -327,10 +365,16 @@ pub fn clamp_mac(
                 let at = s.index(i, j, k)
                 let d = dst[at]
                 let f = fwd[at]
-                d.x = clamp_component<blender.manta.X>(s, flags, orig, d.x, f.x, i, j, k, blender.manta.at_mac_x(vel, s, at), dt, hard)
-                d.y = clamp_component<blender.manta.Y>(s, flags, orig, d.y, f.y, i, j, k, blender.manta.at_mac_y(vel, s, at), dt, hard)
+                d.x = clamp_component<blender.manta.X>(
+                    s, flags, orig, d.x, f.x, i, j, k, blender.manta.at_mac_x(vel, s, at), dt, hard
+                )
+                d.y = clamp_component<blender.manta.Y>(
+                    s, flags, orig, d.y, f.y, i, j, k, blender.manta.at_mac_y(vel, s, at), dt, hard
+                )
                 if s.is_3d() {
-                    d.z = clamp_component<blender.manta.Z>(s, flags, orig, d.z, f.z, i, j, k, blender.manta.at_mac_z(vel, s, at), dt, hard)
+                    d.z = clamp_component<blender.manta.Z>(
+                        s, flags, orig, d.z, f.z, i, j, k, blender.manta.at_mac_z(vel, s, at), dt, hard
+                    )
                 }
                 dst[at] = d
             }
@@ -342,7 +386,9 @@ pub fn clamp_mac(
 // Open borders.
 
 /// The mean velocity of the fluid and outflow cells around a cell.
-fn mean_velocity(s: blender.manta.Size, flags: [i32], vel: [blender.manta.Vec3], i: i32, j: i32, k: i32) -> blender.manta.Vec3 {
+fn mean_velocity(
+    s: blender.manta.Size, flags: [i32], vel: [blender.manta.Vec3], i: i32, j: i32, k: i32
+) -> blender.manta.Vec3 {
     let sum = blender.manta.vec3(0.0, 0.0, 0.0)
     let count: i32 = 0
     let depth: i32 = if s.is_3d() { 1 } else { 0 }
@@ -375,7 +421,8 @@ struct Pulled {
 
 /// Adds what comes from the nearest fluid on one axis, up to two cells away. `place` is the cell on that axis.
 fn Pulled.add_from<A: blender.manta.Axis>(
-    p: Pulled, s: blender.manta.Size, flags: [i32], vel: [blender.manta.Vec3], change: blender.manta.Vec3, at: u64, place: i32, size: i32, mean: blender.manta.Vec3, time: f32
+    p: Pulled, s: blender.manta.Size, flags: [i32], vel: [blender.manta.Vec3], change: blender.manta.Vec3, at: u64
+    place: i32, size: i32, mean: blender.manta.Vec3, time: f32
 ) -> Pulled {
     let step = A.step(s)
     let speed = A.of(mean).abs()
@@ -403,7 +450,10 @@ fn Pulled.add_from<A: blender.manta.Axis>(
 
 /// Continues the flow into the outflow cells.
 @export("bld_advection_extrapolate")
-pub fn extrapolate(r: blender.manta.Range, flags: [i32], vel: [blender.manta.Vec3], mut dst: [blender.manta.Vec3], previous: [blender.manta.Vec3], time: f32) {
+pub fn extrapolate(
+    r: blender.manta.Range, flags: [i32], vel: [blender.manta.Vec3], mut dst: [blender.manta.Vec3]
+    previous: [blender.manta.Vec3], time: f32
+) {
     let s = r.size
     for k in r.first_z()..r.end_z() {
         for j in r.first_y()..r.end_y() {

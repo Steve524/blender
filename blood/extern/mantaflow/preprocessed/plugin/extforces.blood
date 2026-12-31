@@ -1,0 +1,462 @@
+// SPDX-FileCopyrightText: 2011 Tobias Pfaff, Nils Thuerey
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// port-of: extern/mantaflow/preprocessed/plugin/extforces.cpp@eaf3e7d39f460e1e4381896a6c505f44b3bb1ff6
+
+// Forces, walls and open sides, for the Mantaflow solver.
+//
+// extforces.shim.cc calls most functions here for a range of cells, from several threads.
+
+namespace blender.manta_extforces
+
+/// Whether a force works on the face between a cell and the one before it.
+@inline(always)
+fn is_pushed(is_fluid: bool, before: i32) -> bool { before & blender.manta.FLUID != 0 || (
+    is_fluid && before & blender.manta.EMPTY != 0
+) }
+
+@inline(always)
+fn changed(old: f32, force: f32, additive: bool) -> f32 { if additive { old + force } else { force } }
+
+/// The mean of a force at two cells. `forces` are on the faces already if `is_mac`.
+@inline(always)
+fn face_force(before: f32, here: f32, is_mac: bool) -> f32 { if is_mac { here } else { 0.5 * (before + here) } }
+
+/// Adds or sets the forces of a grid. `skip` can be empty, the force is only used where it is not above 0.
+@export("bld_extforces_apply_field")
+pub fn apply_field(
+    r: blender.manta.Range, flags: [i32], mut vel: [blender.manta.Vec3], force: [blender.manta.Vec3], skip: [f32]
+    additive: bool, is_mac: bool
+) {
+    let s = r.size
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let at = s.index(i, j, k)
+                let flag = flags[at]
+                if flag & (blender.manta.FLUID | blender.manta.EMPTY) == 0 || (skip.len() > 0 && skip[at] > 0.0) {
+                    continue
+                }
+                let is_fluid = flag & blender.manta.FLUID != 0
+                let f = force[at]
+                let v = vel[at]
+                if is_pushed(is_fluid, flags[at - 1]) {
+                    v.x = changed(v.x, face_force(force[at - 1].x, f.x, is_mac), additive)
+                }
+                if is_pushed(is_fluid, flags[at - row]) {
+                    v.y = changed(v.y, face_force(force[at - row].y, f.y, is_mac), additive)
+                }
+                if s.is_3d() && is_pushed(is_fluid, flags[at - slab]) {
+                    v.z = changed(v.z, face_force(force[at - slab].z, f.z, is_mac), additive)
+                }
+                vel[at] = v
+            }
+        }
+    }
+}
+
+/// Adds or sets the same force everywhere, except where `exclude` is below 0. It can be empty.
+@export("bld_extforces_apply")
+pub fn apply(
+    r: blender.manta.Range, flags: [i32], mut vel: [blender.manta.Vec3], force: blender.manta.Vec3, exclude: [f32]
+    additive: bool
+) {
+    let s = r.size
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let at = s.index(i, j, k)
+                let flag = flags[at]
+                if flag & (blender.manta.FLUID | blender.manta.EMPTY) == 0 || (exclude.len() > 0 && exclude[at] < 0.0) {
+                    continue
+                }
+                let is_fluid = flag & blender.manta.FLUID != 0
+                let v = vel[at]
+                if is_pushed(is_fluid, flags[at - 1]) {
+                    v.x = changed(v.x, force.x, additive)
+                }
+                if is_pushed(is_fluid, flags[at - row]) {
+                    v.y = changed(v.y, force.y, additive)
+                }
+                if s.is_3d() && is_pushed(is_fluid, flags[at - slab]) {
+                    v.z = changed(v.z, force.z, additive)
+                }
+                vel[at] = v
+            }
+        }
+    }
+}
+
+@inline(always)
+fn lifted(v: f32, half: f64, sum: f32) -> f32 { (v.to_f64() + half * sum.to_f64()).to_f32() }
+
+/// Lets the fluid rise or sink, depending on a value like its density.
+@export("bld_extforces_buoyancy")
+pub fn buoyancy(
+    r: blender.manta.Range, flags: [i32], factor: [f32], mut vel: [blender.manta.Vec3], strength: blender.manta.Vec3
+) {
+    let s = r.size
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    let half_x = 0.5 * strength.x.to_f64()
+    let half_y = 0.5 * strength.y.to_f64()
+    let half_z = 0.5 * strength.z.to_f64()
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let at = s.index(i, j, k)
+                if flags[at] & blender.manta.FLUID == 0 {
+                    continue
+                }
+                let f = factor[at]
+                let v = vel[at]
+                if flags[at - 1] & blender.manta.FLUID != 0 {
+                    v.x = lifted(v.x, half_x, f + factor[at - 1])
+                }
+                if flags[at - row] & blender.manta.FLUID != 0 {
+                    v.y = lifted(v.y, half_y, f + factor[at - row])
+                }
+                if s.is_3d() && flags[at - slab] & blender.manta.FLUID != 0 {
+                    v.z = lifted(v.z, half_z, f + factor[at - slab])
+                }
+                vel[at] = v
+            }
+        }
+    }
+}
+
+/// Which sides of the grid are open.
+@repr(C)
+@derive(Copy)
+pub struct Sides {
+    low_x: bool
+    low_y: bool
+    low_z: bool
+    high_x: bool
+    high_y: bool
+    high_z: bool
+}
+
+/// Where a cell is on one axis: next to an open side, or not next to any side.
+@derive(Copy)
+struct Place {
+    is_open: bool
+    is_inner: bool
+}
+
+@inline(always)
+fn Place.new(i: i32, size: i32, width: i32, low: bool, high: bool) -> Place {
+    let last = size - width - 1
+    Place { is_open: (low && i <= width) || (high && i >= last), is_inner: i > width && i < last }
+}
+
+@inline(always)
+fn Place.is_free(p: Place) -> bool { p.is_open || p.is_inner }
+
+/// Opens the walls at some sides of the grid, except for the parts that they share with closed ones.
+@export("bld_extforces_open_sides")
+pub fn open_sides(s: blender.manta.Size, mut flags: [i32], width: i32, open: Sides, kind: i32) {
+    for k in 0..s.z {
+        let z = Place.new(k, s.z, width, open.low_z, open.high_z)
+        if !s.is_3d() {
+            // In 2D, C++ also opens everything that is not next to a side when a z side is open.
+            z.is_inner = true
+        }
+        for j in 0..s.y {
+            let y = Place.new(j, s.y, width, open.low_y, open.high_y)
+            if !y.is_free() || !z.is_free() {
+                continue
+            }
+            for i in 0..s.x {
+                let x = Place.new(i, s.x, width, open.low_x, open.high_x)
+                if x.is_free() && (x.is_open || y.is_open || z.is_open) {
+                    let at = s.index(i, j, k)
+                    if flags[at] & blender.manta.OBSTACLE != 0 {
+                        flags[at] = kind
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Empties the outflow cells. `phi` and `real` can have no cells.
+@export("bld_extforces_reset_outflow")
+pub fn reset_outflow(mut flags: [i32], mut phi: [f32], mut real: [f32]) {
+    for at in 0..flags.len() {
+        if flags[at] & blender.manta.OUTFLOW != 0 {
+            flags[at] = (flags[at] | blender.manta.EMPTY) & ~blender.manta.FLUID
+            if phi.len() > 0 {
+                phi[at] = 0.5
+            }
+            if real.len() > 0 {
+                real[at] = 0.0
+            }
+        }
+    }
+}
+
+/// Sets the velocity in two layers of cells: the ones at `first` on an axis, and the ones after it.
+@export("bld_extforces_set_inflow")
+pub fn set_inflow(
+    r: blender.manta.Range, mut vel: [blender.manta.Vec3], axis: i32, first: i32, value: blender.manta.Vec3
+) {
+    let s = r.size
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            let p = if axis == 0 { first } else if axis == 1 { j } else { k }
+            if p != first && p != first + 1 {
+                continue
+            }
+            let i = if axis == 0 { first } else { r.border }
+            let end = if axis == 0 && first + 2 < r.max_x { first + 2 } else { r.max_x }
+            while i < end {
+                vel[s.index(i, j, k)] = value
+                i += 1
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Walls.
+
+@inline(always)
+fn is_wall(is_obstacle: bool, before: i32) -> bool {
+    before & blender.manta.OBSTACLE != 0 || (is_obstacle && before & blender.manta.FLUID != 0)
+}
+
+/// Stops the flow through walls, or gives it the speed of the wall. `obstacle_vel` can be empty.
+@export("bld_extforces_set_walls")
+pub fn set_walls(
+    r: blender.manta.Range, flags: [i32], mut vel: [blender.manta.Vec3], obstacle_vel: [blender.manta.Vec3]
+) {
+    let s = r.size
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let at = s.index(i, j, k)
+                let flag = flags[at]
+                if flag & (blender.manta.FLUID | blender.manta.OBSTACLE) == 0 {
+                    continue
+                }
+                let is_obstacle = flag & blender.manta.OBSTACLE != 0
+                let v = vel[at]
+                let wall = if obstacle_vel.len() > 0 { obstacle_vel[at] } else { blender.manta.vec3(0.0, 0.0, 0.0) }
+                if i > 0 && is_wall(is_obstacle, flags[at - 1]) {
+                    v.x = wall.x
+                }
+                if j > 0 && is_wall(is_obstacle, flags[at - row]) {
+                    v.y = wall.y
+                }
+                if !s.is_3d() {
+                    v.z = 0.0
+                } else if k > 0 && is_wall(is_obstacle, flags[at - slab]) {
+                    v.z = wall.z
+                }
+                if flag & blender.manta.FLUID != 0 {
+                    if (i > 0 && flags[at - 1] & blender.manta.STICK != 0) || (
+                        i < s.x - 1 && flags[at + 1] & blender.manta.STICK != 0
+                    ) {
+                        v.y = 0.0
+                        v.z = 0.0
+                    }
+                    if (j > 0 && flags[at - row] & blender.manta.STICK != 0) || (
+                        j < s.y - 1 && flags[at + row] & blender.manta.STICK != 0
+                    ) {
+                        v.x = 0.0
+                        v.z = 0.0
+                    }
+                    if s.is_3d()
+                        && (
+                            (k > 0 && flags[at - slab] & blender.manta.STICK != 0)
+                                || (k < s.z - 1 && flags[at + slab] & blender.manta.STICK != 0)
+                        ) {
+                        v.x = 0.0
+                        v.y = 0.0
+                    }
+                }
+                vel[at] = v
+            }
+        }
+    }
+}
+
+/// The mean of the distances at 4 cells: two at a face, and two next to them.
+@inline(always)
+fn mean_beside(phi: [f32], face: f32, at: u64, before: u64) -> f32 { (face + (phi[at] + phi[at - before]) * 0.5) * 0.5 }
+
+/// How the distance changes along a face, from the cells on both sides of it. `before` is the distance to the cell
+/// on the other side of the face.
+@inline(always)
+fn slope_beside(phi: [f32], at: u64, before: u64, side: u64) -> f32 {
+    let face = (phi[at] + phi[at - before]) * 0.5
+    mean_beside(phi, face, at + side, before) - mean_beside(phi, face, at - side, before)
+}
+
+/// Removes the part of the flow that goes into obstacles, from the distance to them.
+@export("bld_extforces_set_walls_smooth")
+pub fn set_walls_smooth(
+    r: blender.manta.Range, flags: [i32], vel: [blender.manta.Vec3], mut target: [blender.manta.Vec3], phi: [f32]
+) {
+    let s = r.size
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let at = s.index(i, j, k)
+                let v = vel[at]
+                let flag = flags[at]
+                let is_inside = i > 0 && j > 0 && i < s.x - 1 && j < s.y - 1 && (!s.is_3d() || (k > 0 && k < s.z - 1))
+                if flag & (blender.manta.FLUID | blender.manta.OBSTACLE) != 0 && is_inside {
+                    let is_obstacle = flag & blender.manta.OBSTACLE != 0
+                    if is_obstacle || flags[at - 1] & blender.manta.OBSTACLE != 0 {
+                        let z: f32 = if s.is_3d() { slope_beside(phi, at, 1, slab) } else { 0.0 }
+                        let n = blender.manta.normalized(
+                            blender.manta.vec3(phi[at] - phi[at - 1], slope_beside(phi, at, 1, row), z)
+                        )
+                        v.x = v.x - blender.manta.dot(n, blender.manta.at_mac_x(vel, s, at)) * n.x
+                    }
+                    if is_obstacle || flags[at - row] & blender.manta.OBSTACLE != 0 {
+                        let z: f32 = if s.is_3d() { slope_beside(phi, at, row, slab) } else { 0.0 }
+                        let n = blender.manta.normalized(
+                            blender.manta.vec3(slope_beside(phi, at, row, 1), phi[at] - phi[at - row], z)
+                        )
+                        v.y = v.y - blender.manta.dot(n, blender.manta.at_mac_y(vel, s, at)) * n.y
+                    }
+                    if s.is_3d() && (is_obstacle || flags[at - slab] & blender.manta.OBSTACLE != 0) {
+                        let x = slope_beside(phi, at, slab, 1)
+                        let y = slope_beside(phi, at, slab, row)
+                        let n = blender.manta.normalized(blender.manta.vec3(x, y, phi[at] - phi[at - slab]))
+                        v.z = v.z - blender.manta.dot(n, blender.manta.at_mac_z(vel, s, at)) * n.z
+                    }
+                }
+                target[at] = v
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+
+/// Adds a force, but not more than what makes the flow as fast as the force.
+@inline(always)
+fn pushed_up_to(v: f32, before: f32, here: f32) -> f32 {
+    let force = 0.5 * (before + here)
+    let sum = v + force
+    if force > 0.0 {
+        let most = if v < force { force } else { v }
+        if most < sum { most } else { sum }
+    } else {
+        let least = if force < v { force } else { v }
+        if sum < least { least } else { sum }
+    }
+}
+
+@export("bld_extforces_add_if_lower")
+pub fn add_if_lower(r: blender.manta.Range, flags: [i32], mut vel: [blender.manta.Vec3], force: [blender.manta.Vec3]) {
+    let s = r.size
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let at = s.index(i, j, k)
+                let flag = flags[at]
+                if flag & (blender.manta.FLUID | blender.manta.EMPTY) == 0 {
+                    continue
+                }
+                let is_fluid = flag & blender.manta.FLUID != 0
+                let f = force[at]
+                let v = vel[at]
+                if is_pushed(is_fluid, flags[at - 1]) {
+                    v.x = pushed_up_to(v.x, force[at - 1].x, f.x)
+                }
+                if is_pushed(is_fluid, flags[at - row]) {
+                    v.y = pushed_up_to(v.y, force[at - row].y, f.y)
+                }
+                if s.is_3d() && is_pushed(is_fluid, flags[at - slab]) {
+                    v.z = pushed_up_to(v.z, force[at - slab].z, f.z)
+                }
+                vel[at] = v
+            }
+        }
+    }
+}
+
+/// The force that keeps vortices from fading. `cell_strength` is added to the strength, and can be empty.
+@export("bld_extforces_confinement")
+pub fn confinement(
+    r: blender.manta.Range, mut force: [blender.manta.Vec3], norm: [f32], curl: [blender.manta.Vec3], strength: f32
+    cell_strength: [f32]
+) {
+    let s = r.size
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let at = s.index(i, j, k)
+                let z: f32 = if s.is_3d() { 0.5 * (norm[at + slab] - norm[at - slab]) } else { 0.0 }
+                let n = blender.manta.normalized(
+                    blender.manta.vec3(0.5 * (norm[at + 1] - norm[at - 1]), 0.5 * (norm[at + row] - norm[at - row]), z)
+                )
+                let f = if cell_strength.len() > 0 { strength + cell_strength[at] } else { strength }
+                force[at] = blender.manta.cross(n, curl[at]).times(f)
+            }
+        }
+    }
+}
+
+/// Moves a value to 0 by a step, without going past it.
+@inline(always)
+fn toward_zero(x: f32, step: f32) -> f32 {
+    if x.abs() < step { 0.0 } else if x > 0.0 { x - step } else if x < 0.0 { x + step } else { x }
+}
+
+/// Lets smoke fade. Without heat or colors, these have no cells.
+@export("bld_extforces_dissolve")
+pub fn dissolve(
+    flags: [i32], mut density: [f32], mut heat: [f32], mut red: [f32], mut green: [f32], mut blue: [f32]
+    logarithmic: bool, step: f32, factor: f32
+) {
+    for at in 0..flags.len() {
+        if flags[at] & blender.manta.FLUID == 0 {
+            continue
+        }
+        let old = density[at]
+        let scale = factor
+        if logarithmic {
+            density[at] = old * factor
+            if heat.len() > 0 {
+                heat[at] = heat[at] * factor
+            }
+        } else {
+            let now = old - step
+            if now < 0.0 {
+                now = 0.0
+            }
+            density[at] = now
+            if heat.len() > 0 {
+                heat[at] = toward_zero(heat[at], step)
+            }
+            if !(old.abs() > blender.manta.EPSILON) {
+                continue
+            }
+            scale = now / old
+        }
+        if red.len() > 0 {
+            red[at] = red[at] * scale
+            green[at] = green[at] * scale
+            blue[at] = blue[at] * scale
+        }
+    }
+}

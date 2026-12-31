@@ -80,6 +80,7 @@ pub const OBSTACLE: i32 = 2
 pub const EMPTY: i32 = 4
 pub const INFLOW: i32 = 8
 pub const OUTFLOW: i32 = 16
+pub const STICK: i32 = 64
 
 @inline(always)
 pub fn vec3(x: f32, y: f32, z: f32) -> Vec3 { Vec3 { x, y, z } }
@@ -206,6 +207,49 @@ impl Axis for Z {
 /// Converts to an integer like C++ on x86: all numbers that don't fit give the lowest one.
 @inline(always)
 pub fn truncate(x: f32) -> i32 { if x.abs() < 2147483648.0 { x.to_i32() } else { i32.MIN } }
+
+/// Lengths from here on are not zero.
+pub const EPSILON: f32 = 1e-6
+
+/// The length of a vector, with the rounding of `std::hypot` on Windows.
+@inline(always)
+pub fn length(v: Vec3) -> f32 {
+    let x = v.x.abs()
+    let y = v.y.abs()
+    let z = v.z.abs()
+    let most = if y > x { y } else { x }
+    let other = if y > x { x } else { y }
+    let high = if z > most { z } else { most }
+    let last = if z > most { most } else { z }
+    let small = high * 1.1920929e-7
+    if small >= other && small >= last {
+        return high
+    }
+    let a = other / high
+    let b = last / high
+    high * (1.0 + a * a + b * b).sqrt()
+}
+
+@inline(always)
+pub fn normalized(v: Vec3) -> Vec3 {
+    let l = length(v)
+    if (l.to_f64() - 1.0).abs() < EPSILON.to_f64() {
+        v
+    } else if l > EPSILON {
+        let f = 1.0 / l
+        vec3(v.x * f, v.y * f, v.z * f)
+    } else {
+        vec3(0.0, 0.0, 0.0)
+    }
+}
+
+@inline(always)
+pub fn dot(a: Vec3, b: Vec3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+@inline(always)
+pub fn cross(a: Vec3, b: Vec3) -> Vec3 {
+    vec3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+}
 
 /// The velocity in the center of a cell.
 @inline(always)

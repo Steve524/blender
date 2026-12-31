@@ -43,6 +43,16 @@ template<typename T> const typename BloodType<T>::type *blood_data(const Grid<T>
 }
 
 #define GRID(grid) blood_data(grid), cells_num(grid)
+/** The same for a pointer that can be null. Then there are no cells. */
+#define GRID_OR_NONE(grid) ((grid) ? blood_data(*(grid)) : nullptr), ((grid) ? cells_num(*(grid)) : 0)
+/** The cells that a part of an #IndexKernel is for. */
+#define PART(grid) (blood_data(grid) + begin), num
+#define PART_OR_NONE(grid) ((grid) ? blood_data(*(grid)) + begin : nullptr), ((grid) ? num : 0)
+
+inline blender_manta_Vec3 blood_vec(const Vec3 &v)
+{
+  return {v.x, v.y, v.z};
+}
 
 inline blender_manta_Size blood_size(const GridBase &grid)
 {
