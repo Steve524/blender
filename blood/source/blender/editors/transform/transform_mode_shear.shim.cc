@@ -1,0 +1,339 @@
+/* SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/** \file
+ * \ingroup edtransform
+ *
+ * C++ side of `transform_mode_shear.blood`: input, texts and threading.
+ */
+
+#include <cstring>
+
+#include "BLI_math_matrix_c.hh"
+#include "BLI_math_vector_c.hh"
+#include "BLI_string_utf8.hh"
+#include "BLI_task.hh"
+
+#include "BKE_unit.hh"
+
+#include "ED_screen.hh"
+
+#include "UI_interface.hh"
+
+#include "BLT_translation.hh"
+#include "RNA_access.hh"
+
+#include "../transform/transform.hh"
+#include "../transform/transform_convert.hh"
+#include "../transform/transform_snap.hh"
+
+#include "../transform/transform_mode.hh"
+
+#include "blender_blood.h"
+
+namespace blender::ed::transform {
+
+/** The elements, for Blood. */
+static const blender_trans_data_Elem *blood_elems(const TransData *data)
+{
+  static_assert(sizeof(blender_trans_data_Elem) == sizeof(TransData));
+  static_assert(offsetof(blender_trans_data_Elem, loc) == offsetof(TransDataBasic, loc));
+  static_assert(offsetof(blender_trans_data_Elem, center) == offsetof(TransDataBasic, center));
+  static_assert(offsetof(blender_trans_data_Elem, flag) == offsetof(TransDataBasic, flag));
+  static_assert(offsetof(blender_trans_data_Elem, dist) == sizeof(TransDataBasic));
+  return reinterpret_cast<const blender_trans_data_Elem *>(data);
+}
+
+/* -------------------------------------------------------------------- */
+/** \name Transform (Shear)
+ * \{ */
+
+struct ShearCustomData {
+  bool update_status_bar;
+};
+
+static void initShear_mouseInputMode(TransInfo *t)
+{
+  float dir[3];
+  bool dir_flip = false;
+  copy_v3_v3(dir, t->spacemtx[t->orient_axis_ortho]);
+
+  /* Needed for axis aligned view gizmo. */
+  if (t->orient[t->orient_curr].type == V3D_ORIENT_VIEW) {
+    if (t->orient_axis_ortho == 0) {
+      if (t->center2d[1] > t->mouse.imval[1]) {
+        dir_flip = !dir_flip;
+      }
+    }
+    else if (t->orient_axis_ortho == 1) {
+      if (t->center2d[0] > t->mouse.imval[0]) {
+        dir_flip = !dir_flip;
+      }
+    }
+
+    /* A flipped view applies to this orientation,
+     * so the input direction must be flipped to match. */
+    if (t->flag & T_VIEW_NEGATIVE) {
+      dir_flip = !dir_flip;
+    }
+  }
+
+  /* Without this, half the gizmo handles move in the opposite direction. */
+  if ((t->orient_axis_ortho + 1) % 3 != t->orient_axis) {
+    dir_flip = !dir_flip;
+  }
+
+  if (dir_flip) {
+    negate_v3(dir);
+  }
+
+  mul_mat3_m4_v3(t->viewmat, dir);
+  if (normalize_v2(dir) == 0.0f) {
+    dir[0] = 1.0f;
+  }
+  setCustomPointsFromDirection(t, &t->mouse, dir);
+
+  initMouseInputMode(t, &t->mouse, INPUT_CUSTOM_RATIO);
+}
+
+static eRedrawFlag handleEventShear(TransInfo *t, const wmEvent *event)
+{
+  eRedrawFlag status = TREDRAW_NOTHING;
+
+  if (event->type == MIDDLEMOUSE && event->val == KM_PRESS) {
+    /* Use custom.mode.data pointer to signal Shear direction. */
+    do {
+      t->orient_axis_ortho = (t->orient_axis_ortho + 1) % 3;
+    } while (t->orient_axis_ortho == t->orient_axis);
+
+    initShear_mouseInputMode(t);
+
+    status = TREDRAW_HARD;
+  }
+  else if (event->type == EVT_XKEY && event->val == KM_PRESS) {
+    t->orient_axis_ortho = (t->orient_axis + 1) % 3;
+    initShear_mouseInputMode(t);
+
+    status = TREDRAW_HARD;
+  }
+  else if (event->type == EVT_YKEY && event->val == KM_PRESS) {
+    t->orient_axis_ortho = (t->orient_axis + 2) % 3;
+    initShear_mouseInputMode(t);
+
+    status = TREDRAW_HARD;
+  }
+
+  ShearCustomData *custom_data = static_cast<ShearCustomData *>(t->custom.mode.data);
+  bool is_event_handled = (event->type != MOUSEMOVE) && (status || t->redraw);
+  custom_data->update_status_bar = custom_data->update_status_bar || is_event_handled;
+
+  return status;
+}
+
+static void apply_shear_value(TransInfo *t, const float value)
+{
+  float smat[3][3];
+  unit_m3(smat);
+  smat[1][0] = value;
+
+  float axismat_inv[3][3];
+  copy_v3_v3(axismat_inv[0], t->spacemtx[t->orient_axis_ortho]);
+  copy_v3_v3(axismat_inv[2], t->spacemtx[t->orient_axis]);
+  cross_v3_v3v3(axismat_inv[1], axismat_inv[0], axismat_inv[2]);
+  float axismat[3][3];
+  invert_m3_m3(axismat, axismat_inv);
+
+  float mat_final[3][3];
+  mul_m3_series(mat_final, axismat_inv, smat, axismat);
+
+  blender_transform_shear_Shear shear = {};
+  static_assert(sizeof(shear.mat) == sizeof(mat_final));
+  memcpy(&shear.mat, mat_final, sizeof(mat_final));
+  shear.local_centers = transdata_check_local_center(t, t->around);
+  shear.has_space = (t->flag & T_EDIT) != 0;
+  shear.has_falloff = (t->options & CTX_GPENCIL_STROKES) != 0;
+
+  FOREACH_TRANS_DATA_CONTAINER (t, tc) {
+    copy_v3_v3(&shear.center.x, tc->center_local);
+    threading::parallel_for(IndexRange(tc->data_len), 1024, [&](const IndexRange range) {
+      bld_transform_mode_shear_apply(
+          blood_elems(tc->data) + range.start(), range.size(), &shear);
+    });
+  }
+}
+
+static bool uv_shear_in_clip_bounds_test(const TransInfo *t, const float value)
+{
+  const int axis = t->orient_axis_ortho;
+  if (axis < 0 || 1 < axis) {
+    return true; /* Non standard axis, nothing to do. */
+  }
+  blender_geom_V3 center = {};
+  copy_v3_v3(&center.x, t->center_global);
+  FOREACH_TRANS_DATA_CONTAINER (t, tc) {
+    /* TODO: UDIM support. */
+    if (!bld_transform_mode_shear_is_inside(
+            blood_elems(tc->data), tc->data_len, &center, axis, value))
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool clip_uv_transform_shear(const TransInfo *t, float *vec, float *vec_inside_bounds)
+{
+  float value = vec[0];
+  if (uv_shear_in_clip_bounds_test(t, value)) {
+    vec_inside_bounds[0] = value; /* Store for next iteration. */
+    return false;                 /* Nothing to do. */
+  }
+  float value_inside_bounds = vec_inside_bounds[0];
+  if (!uv_shear_in_clip_bounds_test(t, value_inside_bounds)) {
+    return false; /* No known way to fix, may as well shear anyway. */
+  }
+  const int max_i = 32; /* Limit iteration, mainly for debugging. */
+  for (int i = 0; i < max_i; i++) {
+    /* Binary search. */
+    const float value_mid = (value_inside_bounds + value) / 2.0f;
+    if (ELEM(value_mid, value_inside_bounds, value)) {
+      break; /* Float precision reached. */
+    }
+    if (uv_shear_in_clip_bounds_test(t, value_mid)) {
+      value_inside_bounds = value_mid;
+    }
+    else {
+      value = value_mid;
+    }
+  }
+
+  vec_inside_bounds[0] = value_inside_bounds; /* Store for next iteration. */
+  vec[0] = value_inside_bounds;               /* Update shear value. */
+  return true;
+}
+
+static void apply_shear(TransInfo *t)
+{
+  float value = t->values[0] + t->values_modal_offset[0];
+  float angle = atanf(value);
+  transform_snap_increment(t, &angle);
+  applyNumInput(&t->num, &angle);
+  value = tanf(angle);
+  t->values_final[0] = value;
+
+  apply_shear_value(t, value);
+
+  if (t->flag & T_CLIP_UV) {
+    if (clip_uv_transform_shear(t, t->values_final, t->values_inside_constraints)) {
+      apply_shear_value(t, t->values_final[0]);
+    }
+
+    /* Not ideal, see #clipUVData code-comment. */
+    if (t->flag & T_PROP_EDIT) {
+      clipUVData(t);
+    }
+  }
+
+  recalc_data(t);
+
+  char str[UI_MAX_DRAW_STR];
+  /* Header print for NumInput. */
+  if (hasNumInput(&t->num)) {
+    char c[NUM_STR_REP_LEN];
+    outputNumInput(&(t->num), c, t->scene->unit);
+    SNPRINTF_UTF8(str, IFACE_("Shear: %s %s"), c, t->proptext);
+  }
+  else {
+    const float angle_deg = RAD2DEGF(angle);
+    /* Default header print. */
+    SNPRINTF_UTF8(str, IFACE_("Shear: %.3f° %s"), angle_deg, t->proptext);
+  }
+
+  ED_area_status_text(t->area, str);
+}
+
+static void shear_status(TransInfo *t)
+{
+  if (t->keymap == nullptr) {
+    return;
+  }
+  const wmKeyMap &keymap = *t->keymap;
+
+  ShearCustomData *custom_data = static_cast<ShearCustomData *>(t->custom.mode.data);
+  if (!custom_data->update_status_bar) {
+    return;
+  }
+  custom_data->update_status_bar = false;
+
+  WorkspaceStatus status(t->context);
+
+  status.modal_keymap(IFACE_("Confirm"), keymap, TFM_MODAL_CONFIRM);
+  status.modal_keymap(IFACE_("Cancel"), keymap, TFM_MODAL_CANCEL);
+
+  status.item_bool({}, t->orient_axis_ortho == (t->orient_axis + 1) % 3, ICON_EVENT_X);
+  status.item_bool({}, t->orient_axis_ortho == (t->orient_axis + 2) % 3, ICON_EVENT_Y);
+  status.item(IFACE_("Shear Axis"), ICON_NONE);
+  status.item(IFACE_("Swap Axes"), ICON_MOUSE_MMB);
+
+  status.modal_keymap(IFACE_("Snap"), keymap, TFM_MODAL_SNAP_TOGGLE, t->modifiers & MOD_SNAP);
+  status.modal_keymap(
+      IFACE_("Snap Invert"), keymap, TFM_MODAL_SNAP_INV_ON, t->modifiers & MOD_SNAP_INVERT);
+  status.modal_keymap(
+      IFACE_("Precision"), keymap, TFM_MODAL_PRECISION, t->modifiers & MOD_PRECISION);
+
+  if (t->proptext[0]) {
+    status.modal_keymap({}, keymap, TFM_MODAL_PROPSIZE_UP);
+    status.modal_keymap(IFACE_("Proportional Size"), keymap, TFM_MODAL_PROPSIZE_DOWN);
+  }
+}
+
+static void initShear(TransInfo *t, wmOperator *op)
+{
+  t->mode = TFM_SHEAR;
+
+  if (t->orient_axis == t->orient_axis_ortho) {
+    t->orient_axis = 2;
+    t->orient_axis_ortho = 1;
+  }
+
+  initShear_mouseInputMode(t);
+
+  t->idx_max = 0;
+  t->num.idx_max = 0;
+  initSnapAngleIncrements(t);
+
+  copy_v3_fl(t->num.val_inc, t->increment[0] * t->increment_precision);
+  t->num.unit_sys = t->scene->unit.system;
+  t->num.unit_use_radians = (t->scene->unit.system_rotation == USER_UNIT_ROT_RADIANS);
+  t->num.unit_type[0] = B_UNIT_ROTATION;
+
+  ShearCustomData *custom_data = MEM_new_zeroed<ShearCustomData>(__func__);
+  t->custom.mode.data = custom_data;
+  t->custom.mode.free_cb = [](TransInfo *, TransDataContainer *, TransCustomData *custom_data) {
+    MEM_delete(static_cast<ShearCustomData *>(custom_data->data));
+    custom_data->data = nullptr;
+  };
+
+  custom_data->update_status_bar = true;
+
+  const float angle = RNA_float_get(op->ptr, "angle");
+  t->values[0] = tanf(angle);
+  transform_mode_default_modal_orientation_set(t, V3D_ORIENT_VIEW);
+}
+
+/** \} */
+
+TransModeInfo TransMode_shear = {
+    /*flags*/ T_NO_CONSTRAINT,
+    /*init_fn*/ initShear,
+    /*transform_fn*/ apply_shear,
+    /*transform_matrix_fn*/ nullptr,
+    /*handle_event_fn*/ handleEventShear,
+    /*snap_distance_fn*/ nullptr,
+    /*snap_apply_fn*/ nullptr,
+    /*draw_fn*/ nullptr,
+    /*status_fn*/ shear_status,
+};
+
+}  // namespace blender::ed::transform

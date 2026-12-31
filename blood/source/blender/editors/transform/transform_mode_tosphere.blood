@@ -1,0 +1,97 @@
+// SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/editors/transform/transform_mode_tosphere.cc@5b9c4dce026150cc05015c3e9646caf09c090df3
+// port-uses: source/blender/blenlib/intern/math_vector_inline.cc@324f696b11cd5a226207164705c9d19b48dc0814
+
+// Moves all selected elements to a sphere with their average distance from the center. Input and texts are in
+// the C++ side.
+
+namespace blender.transform_tosphere
+
+/// What is the same for all elements.
+@repr(C)
+@derive(Copy)
+pub struct Sphere {
+    center: blender.geom.V3
+    radius: f32
+    ratio: f32
+    /// Every element has its own center.
+    local_centers: bool
+    /// Elements are not in the same space as their centers, like the bones of a pose.
+    has_space: bool
+}
+
+/// The sum of distances so far, over several objects.
+@repr(C)
+@derive(Copy)
+pub struct Distances {
+    sum: f32
+    factors: i32
+}
+
+@inline(always)
+priv fn Sphere.center_of(s: Sphere, e: blender.trans_data.Elem) -> blender.geom.V3 {
+    if s.local_centers { e.center } else { s.center }
+}
+
+@inline(always)
+priv fn Sphere.position_of(s: Sphere, e: blender.trans_data.Elem) -> blender.geom.V3 {
+    if s.has_space { e.center } else { e.iloc }
+}
+
+/// Uses the factors of proportional editing when `weighted` is set.
+pub fn add_distances(elems: [blender.trans_data.Elem], s: Sphere, weighted: bool, mut total: Distances) {
+    for e in elems {
+        if weighted && e.factor == 0.0 {
+            continue
+        }
+        let d = s.position_of(e).sub(s.center_of(e)).length()
+        if weighted {
+            total.sum += e.factor * d
+            // A whole number after every element, so this only counts the ones with a factor of 1.
+            total.factors = (total.factors.to_f32() + e.factor).to_i32()
+        } else {
+            total.sum += d
+        }
+    }
+}
+
+pub fn apply(elems: [blender.trans_data.Elem], s: Sphere) needs { std.Unsafe } {
+    for e in elems {
+        if e.flag & blender.trans_data.SKIP != 0 {
+            continue
+        }
+        let center = s.center_of(e)
+        let v = s.position_of(e).sub(center)
+        let d = v.dot(v)
+        let radius: f32 = 0.0
+        let dir = blender.geom.ZERO
+        if d > 1.0e-35 {
+            radius = d.sqrt()
+            dir = v.scale(1.0 / radius)
+        }
+        let ratio = s.ratio * e.factor
+        let p = dir.scale(radius * (1.0 - ratio) + s.radius * ratio).add(center)
+        if s.has_space {
+            p = e.smtx.apply(p.sub(e.center)).add(e.iloc)
+        }
+        e.set_loc(p)
+    }
+}
+
+@export("bld_transform_mode_tosphere_add_distances")
+pub fn export_add_distances(
+    elems: [blender.trans_data.Elem],
+    s: Sphere,
+    weighted: bool,
+    mut total: Distances
+) {
+    add_distances(elems, s, weighted, mut total)
+}
+
+@export("bld_transform_mode_tosphere_apply")
+pub fn export_apply(elems: [blender.trans_data.Elem], s: Sphere) {
+    provide { std.Unsafe } { apply(elems, s) }
+}
