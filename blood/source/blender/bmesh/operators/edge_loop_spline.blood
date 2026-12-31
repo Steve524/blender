@@ -1,0 +1,179 @@
+// SPDX-FileCopyrightText: 2026 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-uses: source/blender/bmesh/operators/bmo_relax_edge_loops.cc@7b7099006a82871e281f66040d6013767f5e2c52
+// port-uses: source/blender/bmesh/operators/bmo_curve_edge_loops_between_selected.cc@b79609f3757a2a737470b2dcf980840ac6a48cf5
+// port-uses: source/blender/blenlib/BLI_length_parameterize.hh@b675911f8235af37a955aaaa20ed6badc9e4a5a5
+
+/// Smooth or straight lines through some vertices of an edge loop, for the operators that move the others there.
+namespace blender.edge_loop_spline
+
+const EPSILON: f32 = 1.0e-8
+
+/// The cubic function of a segment, from where it starts.
+@derive(Copy)
+priv struct Segment {
+    a: f32
+    b: f32
+    c: f32
+    d: f32
+    start: f32
+}
+
+@inline(always)
+priv fn Segment.value(s: Segment, distance: f32) -> f32 {
+    let t = distance - s.start
+    s.a + t * (s.b + t * (s.c + t * s.d))
+}
+
+/// The segments for one axis. Cyclic loops have one more distance than values, for the way back to the first one.
+priv fn axis_segments(distances: [f32], values: [f32], is_closed: bool) -> Vec<Segment> {
+    let num = values.len()
+    let out: Vec<Segment> = Vec.new()
+    if num < 2 {
+        return out
+    }
+    let segments_num = if is_closed { num } else { num - 1 }
+    let lengths: Vec<f32> = Vec.with_capacity(segments_num)
+    for i in 0..segments_num {
+        let length = distances[i + 1] - distances[i]
+        lengths.push(if length > 0.0 { length } else { EPSILON })
+    }
+
+    // The second order terms of all segments depend on each other.
+    let lower: Vec<f32> = Vec.with_capacity(num)
+    let diagonal: Vec<f32> = Vec.with_capacity(num)
+    let upper: Vec<f32> = Vec.with_capacity(num)
+    let right: Vec<f32> = Vec.with_capacity(num)
+    let second: Vec<f32> = Vec.with_capacity(num)
+    for i in (if is_closed { 0u64 } else { 1u64 })..(if is_closed { num } else { num - 1 }) {
+        let previous = if i == 0 { num - 1 } else { i - 1 }
+        let next = if i + 1 == num { 0 } else { i + 1 }
+        lower.push(lengths[previous])
+        diagonal.push(2.0 * (lengths[previous] + lengths[i]))
+        upper.push(lengths[i])
+        right.push(
+            3.0 * ((values[next] - values[i]) / lengths[i] - (values[i] - values[previous]) / lengths[previous])
+        )
+    }
+    if !is_closed {
+        second.push(0.0)
+    }
+    blender.math_solvers.solve_tridiagonal(lower, diagonal, upper, right, is_closed, mut second)
+    if !is_closed {
+        second.push(0.0)
+    }
+
+    for i in 0..segments_num {
+        let next = if i + 1 == num { 0 } else { i + 1 }
+        out.push(Segment {
+            a: values[i],
+            b: (values[next] - values[i]) / lengths[i] - lengths[i] * (second[next] + 2.0 * second[i]) / 3.0,
+            c: second[i],
+            d: (second[next] - second[i]) / (3.0 * lengths[i]),
+            start: distances[i]
+        })
+    }
+    out
+}
+
+/// A place on the line: a segment, and how far on it.
+@derive(Copy)
+priv struct Sample {
+    segment: u64
+    factor: f32
+}
+
+/// `length_parameterize::sample_at_lengths`. Both must be sorted.
+priv fn find_samples(ends: [f32], distances: [f32]) -> Vec<Sample> {
+    let out: Vec<Sample> = Vec.with_capacity(distances.len())
+    let last = ends.len() - 1
+    let segment: u64 = 0
+    let start: f32 = 0.0
+    let inverse_length: f32 = 0.0
+    let has_segment = false
+    for distance in distances {
+        // Most are on the same segment as the one before.
+        let factor = (distance - start) * inverse_length
+        if has_segment && factor >= 0.0 && factor < 1.0 {
+            out.push(Sample { segment, factor })
+            continue
+        }
+        if distance >= ends[last] {
+            out.push(Sample { segment: last, factor: 1.0 })
+            continue
+        }
+        // The first that ends after it.
+        let low: u64 = 0
+        let high = ends.len()
+        while low < high {
+            let middle = (low + high) / 2
+            if distance < ends[middle] {
+                high = middle
+            } else {
+                low = middle + 1
+            }
+        }
+        segment = low
+        start = if low == 0 { 0.0 } else { ends[low - 1] }
+        inverse_length = blender.math3.safe_divide(1.0, ends[low] - start)
+        has_segment = true
+        out.push(Sample { segment, factor: (distance - start) * inverse_length })
+    }
+    out
+}
+
+/// `math::interpolate`
+@inline(always)
+pub fn mix(a: blender.vec3.V3, b: blender.vec3.V3, t: f32) -> blender.vec3.V3 { a.scale(1.0 - t).add(b.scale(t)) }
+
+/// Finds positions on the line through `knots`. `knot_distances` are how far they are along the loop. If it is closed,
+/// there is one more for the way back to the first one, that isn't in `knots`.
+pub fn sample(
+    knots: [blender.vec3.V3], knot_distances: [f32], is_closed: bool, is_linear: bool, distances: [f32]
+) -> Vec<blender.vec3.V3> {
+    let samples = find_samples(knot_distances[1..knot_distances.len()], distances)
+    let out: Vec<blender.vec3.V3> = Vec.with_capacity(samples.len())
+    let num = knots.len()
+    if is_linear {
+        for i in 0..samples.len() {
+            let k = samples[i].segment
+            out.push(mix(knots[k], if k + 1 == num { knots[0] } else { knots[k + 1] }, samples[i].factor))
+        }
+        return out
+    }
+    let x: Vec<f32> = Vec.with_capacity(num)
+    let y: Vec<f32> = Vec.with_capacity(num)
+    let z: Vec<f32> = Vec.with_capacity(num)
+    for p in knots {
+        x.push(p.x)
+        y.push(p.y)
+        z.push(p.z)
+    }
+    let sx = axis_segments(knot_distances, x, is_closed)
+    let sy = axis_segments(knot_distances, y, is_closed)
+    let sz = axis_segments(knot_distances, z, is_closed)
+    for i in 0..samples.len() {
+        let k = samples[i].segment
+        out.push(blender.vec3.V3 {
+            x: sx[k].value(distances[i]), y: sy[k].value(distances[i]), z: sz[k].value(distances[i])
+        })
+    }
+    out
+}
+
+/// How far each vertex is along the loop.
+pub fn accumulate(positions: [blender.vec3.V3], is_closed: bool) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(positions.len() + 1)
+    let total: f32 = 0.0
+    out.push(0.0)
+    for i in 1..positions.len() {
+        total += positions[i - 1].distance(positions[i])
+        out.push(total)
+    }
+    if is_closed && positions.len() > 1 {
+        out.push(total + positions[positions.len() - 1].distance(positions[0]))
+    }
+    out
+}

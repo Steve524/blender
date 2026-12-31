@@ -1,0 +1,908 @@
+// SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/editors/armature/meshlaplacian.cc@f12a4a18dcd8d82aba5c2ab0004729f4033bf818
+// port-uses: source/blender/blenlib/intern/math_geom.cc@18e763eadcaa9fb8e9cdccab7c145f61647707d0
+
+// Automatic bone weights and the binding of the mesh deform modifier. The first sees the bones as sources of heat,
+// based on "Automatic Rigging and Animation of 3D Characters", Ilya Baran and Jovan Popovic, SIGGRAPH 2007. The other
+// is based on "Harmonic Coordinates for Character Articulation", Pushkar Joshi et al, SIGGRAPH 2007.
+
+namespace blender.meshlaplacian
+
+@repr(C)
+@derive(Copy)
+pub struct Tri {
+    pub v: [i32; 3]
+}
+
+/// Something to add to the matrix. The order matters, since they are rounded.
+@repr(C)
+@derive(Copy)
+pub struct Entry {
+    pub row: i32
+    pub column: i32
+    pub value: f32
+}
+
+/// What a ray hit first.
+@repr(C)
+@derive(Copy)
+pub struct Hit {
+    /// The face, or -1.
+    pub face: i32
+    /// From 0 at the start of the ray to 1 at the end.
+    pub factor: f32
+    /// Whether it hit the front of the face.
+    pub is_facing: u8
+}
+
+/// The functions of the caller. The mesh deform binding uses all but the first, and the bone weights the first two.
+@repr(C)
+@derive(Copy)
+pub struct Callbacks {
+    pub is_visible: u64
+    pub matrix: u64
+    pub ray: u64
+    pub solve: u64
+    pub influences: u64
+    pub userdata: u64
+}
+
+extern service Caller {
+    /// If nothing is in the way, from the front.
+    @indirect
+    fn is_visible(fp: u64, userdata: u64, start: blender.vec3.V3, direction: blender.vec3.V3, distance: f32) -> bool
+    @indirect
+    fn matrix(fp: u64, userdata: u64, entries: [Entry], size: i32)
+    @indirect
+    fn ray(fp: u64, userdata: u64, start: blender.vec3.V3, end: blender.vec3.V3, mut hit: Hit)
+    /// Replaces the right side with the solution. Returns false if there is none.
+    @indirect
+    fn solve(fp: u64, userdata: u64, mut rows: [f64]) -> bool
+    /// Cell `i` has the ones from `offsets[i]` to the next offset.
+    @indirect
+    fn influences(fp: u64, userdata: u64, offsets: [i32], influences: [Influence])
+}
+
+@inline(always)
+priv fn at(i: i32) -> u64 { i.to_i64().to_u64() }
+
+// Bone weights.
+
+/// `cotangent_tri_weight_v3`, of the angle at `a`.
+priv fn cotangent(a: blender.vec3.V3, b: blender.vec3.V3, c: blender.vec3.V3) -> f32 {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let length = ab.cross(ac).length()
+    if length > std.f32.EPSILON { ab.dot(ac) / length } else { 0.0 }
+}
+
+const HALF_PI: f32 = 1.5707963267948966
+
+/// Adds the part of the triangle that is closest to each vertex.
+priv fn add_areas(verts: [blender.vec3.V3], t: Tri, mut areas: [f32]) needs { blender.libm.F32 } {
+    let i1 = at(t.v[0])
+    let i2 = at(t.v[1])
+    let i3 = at(t.v[2])
+    let a = verts[i1]
+    let b = verts[i2]
+    let c = verts[i3]
+    let obtuse: i32 = if blender.math3.angle_at(b, a, c) > HALF_PI {
+        1
+    } else if blender.math3.angle_at(a, b, c) > HALF_PI {
+        2
+    } else if blender.math3.angle_at(a, c, b) > HALF_PI {
+        3
+    } else {
+        0
+    }
+    if obtuse > 0 {
+        let area = a.sub(b).cross(b.sub(c)).length() * 0.5
+        areas[i1] += if obtuse == 1 { area } else { area * 0.5 }
+        areas[i2] += if obtuse == 2 { area } else { area * 0.5 }
+        areas[i3] += if obtuse == 3 { area } else { area * 0.5 }
+        return
+    }
+    let length1 = b.distance(c)
+    let length2 = a.distance(c)
+    let length3 = a.distance(b)
+    let t1 = cotangent(a, b, c) * (length1 * length1)
+    let t2 = cotangent(b, c, a) * (length2 * length2)
+    let t3 = cotangent(c, a, b) * (length3 * length3)
+    areas[i1] += (t2 + t3) * 0.25
+    areas[i2] += (t1 + t3) * 0.25
+    areas[i3] += (t1 + t2) * 0.25
+}
+
+/// Counts how many triangles each edge has.
+priv struct EdgeCounts {
+    /// Both vertices plus one, zero is empty.
+    keys: Vec<u64>
+    counts: Vec<i32>
+}
+
+@inline(always)
+priv fn edge_key(a: i32, b: i32) -> u64 {
+    let low = if a < b { a } else { b }
+    let high = if a < b { b } else { a }
+    ((at(low) + 1) << 32) | at(high)
+}
+
+@overflow(wrap)
+priv fn EdgeCounts.slot(e: EdgeCounts, key: u64) -> u64 {
+    let mask = e.keys.len() - 1
+    let i = ((key * 0x9e3779b97f4a7c15) >> 32) & mask
+    while e.keys[i] != 0 && e.keys[i] != key {
+        i = (i + 1) & mask
+    }
+    i
+}
+
+priv fn count_edges(tris: [Tri]) -> EdgeCounts {
+    let size: u64 = 16
+    while size < tris.len() * 6 {
+        size *= 2
+    }
+    let e = EdgeCounts { keys: Vec.filled(size, 0), counts: Vec.filled(size, 0) }
+    for t in tris {
+        for k in 0u64..3 {
+            let key = edge_key(t.v[k], t.v[if k == 2 { 0 } else { k + 1 }])
+            let slot = e.slot(key)
+            e.keys[slot] = key
+            e.counts[slot] += 1
+        }
+    }
+    e
+}
+
+priv fn EdgeCounts.count(e: EdgeCounts, a: i32, b: i32) -> f32 { e.counts[e.slot(edge_key(a, b))].to_f32() }
+
+/// The matrix for how heat flows over the mesh. `heats` is what the sources give to each vertex.
+priv fn heat_matrix(verts: [blender.vec3.V3], tris: [Tri], heats: [f32]) -> Vec<Entry> needs { blender.libm.F32 } {
+    let edges = count_edges(tris)
+    let areas: Vec<f32> = Vec.filled(verts.len(), 0.0)
+    for t in tris {
+        add_areas(verts, t, mut areas[0..verts.len()])
+    }
+    let entries: Vec<Entry> = Vec.with_capacity(verts.len() + tris.len() * 9)
+    for i in 0..verts.len() {
+        if areas[i] != 0.0 {
+            areas[i] = 0.5 / areas[i]
+        }
+        entries.push(Entry { row: i.to_i32(), column: i.to_i32(), value: heats[i] })
+    }
+    for t in tris {
+        let i1 = t.v[0]
+        let i2 = t.v[1]
+        let i3 = t.v[2]
+        let a = verts[at(i1)]
+        let b = verts[at(i2)]
+        let c = verts[at(i3)]
+        let t1 = cotangent(a, b, c) / edges.count(i2, i3)
+        let t2 = cotangent(b, c, a) / edges.count(i3, i1)
+        let t3 = cotangent(c, a, b) / edges.count(i1, i2)
+        let area1 = areas[at(i1)]
+        let area2 = areas[at(i2)]
+        let area3 = areas[at(i3)]
+        entries.push(Entry { row: i1, column: i1, value: (t2 + t3) * area1 })
+        entries.push(Entry { row: i2, column: i2, value: (t1 + t3) * area2 })
+        entries.push(Entry { row: i3, column: i3, value: (t1 + t2) * area3 })
+        entries.push(Entry { row: i1, column: i2, value: -t3 * area1 })
+        entries.push(Entry { row: i2, column: i1, value: -t3 * area2 })
+        entries.push(Entry { row: i2, column: i3, value: -t1 * area2 })
+        entries.push(Entry { row: i3, column: i2, value: -t1 * area3 })
+        entries.push(Entry { row: i3, column: i1, value: -t2 * area3 })
+        entries.push(Entry { row: i1, column: i3, value: -t2 * area1 })
+    }
+    entries
+}
+
+priv fn vert_normals(verts: [blender.vec3.V3], tris: [Tri]) -> Vec<blender.vec3.V3> {
+    let normals: Vec<blender.vec3.V3> = Vec.filled(verts.len(), blender.vec3.splat(0.0))
+    for t in tris {
+        let n = blender.geom3.tri_normal(verts[at(t.v[0])], verts[at(t.v[1])], verts[at(t.v[2])])
+        for k in 0u64..3 {
+            normals[at(t.v[k])] = normals[at(t.v[k])].add(n)
+        }
+    }
+    for i in 0..normals.len() {
+        normals[i] = normals[i].normalized()
+    }
+    normals
+}
+
+/// How far a bone is from a vertex. It is farther if it isn't behind the surface.
+priv fn bone_distance(vert: blender.vec3.V3, normal: blender.vec3.V3, root: blender.vec3.V3, tip: blender.vec3.V3) -> f32 {
+    let d = vert.sub(blender.geom3.closest_on_segment(vert, root, tip)).normalize()
+    d.length / (0.5 * (d.v.dot(normal) + 1.001))
+}
+
+priv fn sees_bone(vert: blender.vec3.V3, root: blender.vec3.V3, tip: blender.vec3.V3, c: Callbacks) -> bool needs { Caller } {
+    // Without the ends, so it doesn't hit the triangles there.
+    let along = blender.geom3.closest_on_segment(vert, root, tip).sub(vert)
+    let start = vert.madd(along, 1.0e-5)
+    let d = along.scale(1.0 - 2.0e-5).normalize()
+    Caller.is_visible(c.is_visible, c.userdata, start, d.v, d.length)
+}
+
+/// Finds the closest bones of each vertex, that also see it. Sets `heats` to how much heat a vertex gets from them,
+/// and `shares` to the part of each. `is_closest` has a bit for each vertex for each bone. After that it gives the
+/// matrix to the caller.
+@export("bld_meshlaplacian_bone_heat")
+pub fn export_bone_heat(
+    verts: [blender.vec3.V3],
+    tris: [Tri],
+    roots: [blender.vec3.V3],
+    tips: [blender.vec3.V3],
+    callbacks: Callbacks,
+    mut heats: [f32],
+    mut shares: [f32],
+    mut is_closest: [u8]
+) {
+    let normals = vert_normals(verts, tris)
+    // Vertices without a triangle see all bones.
+    let has_tri: Vec<bool> = Vec.filled(verts.len(), false)
+    for t in tris {
+        for k in 0u64..3 {
+            has_tri[at(t.v[k])] = true
+        }
+    }
+    let distances: Vec<f32> = Vec.filled(roots.len(), 0.0)
+    provide { std.Unsafe } {
+        provide { Caller, blender.libm.F32 } {
+            for i in 0..verts.len() {
+                let closest: f32 = 1.0e10
+                for k in 0..roots.len() {
+                    let d = bone_distance(verts[i], normals[i], roots[k], tips[k])
+                    distances[k] = d
+                    closest = if closest < d { closest } else { d }
+                }
+                let num: i32 = 0
+                for k in 0..roots.len() {
+                    if distances[k] <= closest * (1.0 + 1.0e-4)
+                        && (!has_tri[i] || sees_bone(verts[i], roots[k], tips[k], callbacks)) {
+                        num += 1
+                        let bit = k * verts.len() + i
+                        is_closest[bit / 8] = is_closest[bit / 8] | (1u8 << (bit & 7).to_u8())
+                    }
+                }
+                if num > 0 {
+                    let near = if closest > 1.0e-4 { closest } else { 1.0e-4 }
+                    shares[i] = 1.0 / num.to_f32()
+                    heats[i] = num.to_f32() / (near * near)
+                } else {
+                    shares[i] = 0.0
+                    heats[i] = 0.0
+                }
+            }
+            let entries = heat_matrix(verts, tris, heats)
+            Caller.matrix(callbacks.matrix, callbacks.userdata, entries, verts.len().to_i32())
+        }
+    }
+}
+
+/// Small weights are removed, with a smooth transition to the others.
+@export("bld_meshlaplacian_limit_weights")
+pub fn export_limit_weights(mut weights: [f32]) {
+    for i in 0..weights.len() {
+        let w = weights[i]
+        if w < 0.025 {
+            weights[i] = 0.0
+        } else if w < 0.05 {
+            weights[i] = (w - 0.025) / (0.05 - 0.025) * 0.05
+        }
+    }
+}
+
+// Mesh deform. Space is a grid of cells, that are inside or outside of the cage or at its boundary.
+
+const BOUNDARY: u8 = 1
+const INTERIOR: u8 = 2
+const EXTERIOR: u8 = 3
+
+/// The neighbors of a cell, two for each axis.
+const OFFSETS: [[i32; 3]; 6] = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]]
+
+/// Weights smaller than this are left out.
+const MIN_INFLUENCE: f32 = 0.0005
+
+@repr(C)
+@derive(Copy)
+pub struct Grid {
+    pub min: blender.vec3.V3
+    pub max: blender.vec3.V3
+    pub width: blender.vec3.V3
+    pub half_width: blender.vec3.V3
+    pub size: i32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Influence {
+    pub vertex: i32
+    pub weight: f32
+}
+
+/// Where the cage is between a cell and a neighbor.
+@derive(Copy)
+priv struct Crossing {
+    face: i32
+    length: f32
+    /// The weights of the vertices of the face.
+    first_weight: u64
+}
+
+/// How much a cage vertex adds to a cell.
+@derive(Copy)
+priv struct Share {
+    vert: i32
+    cell: i32
+    value: f32
+}
+
+priv struct Cage {
+    verts: view [blender.vec3.V3]
+    faces: view [i32]
+    corner_verts: view [i32]
+}
+
+/// Fits a grid with some empty cells around the cage.
+@export("bld_meshlaplacian_make_grid")
+pub fn export_make_grid(verts: [blender.vec3.V3], size: i32, mut grid: Grid) {
+    let min = blender.vec3.splat(1.0e30)
+    let max = blender.vec3.splat(-1.0e30)
+    for v in verts {
+        min = blender.vec3.V3 {
+            x: if v.x < min.x { v.x } else { min.x },
+            y: if v.y < min.y { v.y } else { min.y },
+            z: if v.z < min.z { v.z } else { min.z }
+        }
+        max = blender.vec3.V3 {
+            x: if v.x > max.x { v.x } else { max.x },
+            y: if v.y > max.y { v.y } else { max.y },
+            z: if v.z > max.z { v.z } else { max.z }
+        }
+    }
+    let largest: f32 = -1.0
+    for extent in [max.x - min.x, max.y - min.y, max.z - min.z] {
+        largest = if extent < largest { largest } else { extent }
+    }
+    let x = fit_axis(min.x, max.x, largest, size)
+    let y = fit_axis(min.y, max.y, largest, size)
+    let z = fit_axis(min.z, max.z, largest, size)
+    grid.min = blender.vec3.V3 { x: x[0], y: y[0], z: z[0] }
+    grid.max = blender.vec3.V3 { x: x[1], y: y[1], z: z[1] }
+    grid.width = blender.vec3.V3 { x: x[2], y: y[2], z: z[2] }
+    grid.half_width = grid.width.scale(0.5)
+    grid.size = size
+}
+
+/// The minimum, maximum and width of the cells.
+priv fn fit_axis(min: f32, max: f32, extent: f32, size: i32) -> [f32; 3] {
+    let center = (min + max) * 0.5
+    let low = center - extent * 0.5
+    let high = center + extent * 0.5
+    let width = (high - low) / (size - 4).to_f32()
+    low -= 2.1 * width
+    high += 2.1 * width
+    [low, high, (high - low) / size.to_f32()]
+}
+
+/// The index of a neighbor, or -1 if it is outside of the grid.
+@inline(always)
+priv fn Grid.neighbor(g: Grid, cell: [i32; 3], i: u64) -> i32 {
+    let o = OFFSETS[i]
+    let x = cell[0] + o[0]
+    let y = cell[1] + o[1]
+    let z = cell[2] + o[2]
+    if x < 0 || x >= g.size || y < 0 || y >= g.size || z < 0 || z >= g.size {
+        -1
+    } else {
+        x + y * g.size + z * g.size * g.size
+    }
+}
+
+@inline(always)
+priv fn Grid.center(g: Grid, x: i32, y: i32, z: i32) -> blender.vec3.V3 {
+    blender.vec3.V3 {
+        x: g.min.x + x.to_f32() * g.width.x + g.half_width.x,
+        y: g.min.y + y.to_f32() * g.width.y + g.half_width.y,
+        z: g.min.z + z.to_f32() * g.width.z + g.half_width.z
+    }
+}
+
+@inline(always)
+priv fn cell_at(i: i32, size: i32) -> [i32; 3] {
+    let z = i / (size * size)
+    let y = (i - z * size * size) / size
+    [i - y * size - z * size * size, y, z]
+}
+
+priv fn cast(start: blender.vec3.V3, end: blender.vec3.V3, c: Callbacks) -> Hit needs { Caller } {
+    let hit = Hit { face: -1, factor: 0.0, is_facing: 0 }
+    Caller.ray(c.ray, c.userdata, start, end, mut hit)
+    hit
+}
+
+/// A point is inside if it sees the back of the cage in any direction.
+priv fn is_inside(g: Grid, p: blender.vec3.V3, c: Callbacks) -> bool needs { Caller } {
+    let extent = blender.vec3.V3 { x: g.max.x - g.min.x + 1.0, y: g.max.y - g.min.y + 1.0, z: g.max.z - g.min.z + 1.0 }
+    for o in OFFSETS {
+        let end = blender.vec3.V3 {
+            x: p.x + extent.x * o[0].to_f32(), y: p.y + extent.y * o[1].to_f32(), z: p.z + extent.z * o[2].to_f32()
+        }
+        let hit = cast(p, end, c)
+        if hit.face != -1 && hit.is_facing == 0 {
+            return true
+        }
+    }
+    false
+}
+
+/// The grid with the cage in it.
+priv struct Cells {
+    kinds: Vec<u8>
+    /// For each neighbor of each cell, the index of the crossing or -1.
+    crossed: Vec<i32>
+    crossings: Vec<Crossing>
+    weights: Vec<f32>
+    /// Exterior cells next to the cage.
+    is_beside: Vec<bool>
+    /// The total weight of the neighbors.
+    totals: Vec<f32>
+}
+
+priv fn face_verts(cage: Cage, face: i32) -> Vec<blender.vec3.V3> {
+    let out: Vec<blender.vec3.V3> = Vec.new()
+    for corner in cage.faces[at(face)]..cage.faces[at(face) + 1] {
+        out.push(cage.verts[at(cage.corner_verts[at(corner)])])
+    }
+    out
+}
+
+priv fn Cells.add_crossing(mut s: Cells, cage: Cage, cell: i32, neighbor: u64, start: blender.vec3.V3, end: blender.vec3.V3, hit: Hit) {
+    let p = start.madd(end.sub(start), hit.factor)
+    let length = start.distance(p)
+    s.crossed[at(cell) * 6 + neighbor] = s.crossings.len().to_i32()
+    s.crossings.push(Crossing {
+        face: hit.face, length: if length > 1.0e-6 { length } else { 1.0e-6 }, first_weight: s.weights.len()
+    })
+    blender.geom3.poly_weights(face_verts(cage, hit.face), p, mut s.weights)
+    s.kinds[at(cell)] = BOUNDARY
+}
+
+/// Finds where the cage is between cells.
+priv fn find_crossings(g: Grid, cage: Cage, mut s: Cells, c: Callbacks) needs { Caller } {
+    let cell: i32 = 0
+    for z in 0i32..g.size {
+        for y in 0i32..g.size {
+            for x in 0i32..g.size {
+                let center = g.center(x, y, z)
+                for i in 0u64..6 {
+                    if g.neighbor([x, y, z], i) == -1 {
+                        continue
+                    }
+                    let o = OFFSETS[i]
+                    let end = g.center(x + o[0], y + o[1], z + o[2])
+                    let hit = cast(center, end, c)
+                    if hit.face != -1 {
+                        s.add_crossing(cage, cell, i, center, end, hit)
+                    }
+                }
+                cell += 1
+            }
+        }
+    }
+}
+
+/// Fills the outside from the first cell, up to the cage. All other cells without a kind are inside.
+priv fn fill_kinds(g: Grid, mut s: Cells) {
+    let stack: Vec<i32> = Vec.new()
+    s.kinds[0] = EXTERIOR
+    stack.push(0)
+    while stack.len() > 0 {
+        let cell = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        let position = cell_at(cell, g.size)
+        for i in 0u64..6 {
+            let other = g.neighbor(position, i)
+            if other == -1 {
+                continue
+            }
+            let kind = s.kinds[at(other)]
+            if kind == 0 || (kind == BOUNDARY && s.crossed[at(cell) * 6 + i] == -1) {
+                s.kinds[at(other)] = EXTERIOR
+                stack.push(other)
+            }
+        }
+    }
+    for i in 0..s.kinds.len() {
+        if s.kinds[i] == 0 {
+            s.kinds[i] = INTERIOR
+        }
+    }
+}
+
+priv fn add_totals(g: Grid, mut s: Cells) {
+    for cell in 0..s.kinds.len() {
+        if s.kinds[cell] == EXTERIOR {
+            for i in 0u64..6 {
+                if s.crossed[cell * 6 + i] != -1 {
+                    s.is_beside[cell] = true
+                }
+            }
+        }
+        let position = cell_at(cell.to_i32(), g.size)
+        let total: f32 = 0.0
+        for i in 0u64..6 {
+            if g.neighbor(position, i) == -1 {
+                continue
+            }
+            let k = s.crossed[cell * 6 + i]
+            if k != -1 {
+                total += 1.0 / s.crossings[at(k)].length
+            } else if !s.is_beside[cell] {
+                total += 1.0 / g.width.x
+            }
+        }
+        s.totals[cell] = total
+    }
+}
+
+/// The variable of each cell that isn't outside, or -1.
+priv fn number_cells(kinds: [u8]) -> Vec<i32> {
+    let numbers: Vec<i32> = Vec.with_capacity(kinds.len())
+    let num: i32 = 0
+    for kind in kinds {
+        if kind == EXTERIOR {
+            numbers.push(-1)
+        } else {
+            numbers.push(num)
+            num += 1
+        }
+    }
+    numbers
+}
+
+priv fn cell_matrix(g: Grid, s: Cells, numbers: [i32]) -> Vec<Entry> {
+    let entries: Vec<Entry> = Vec.new()
+    for cell in 0..numbers.len() {
+        if numbers[cell] == -1 {
+            continue
+        }
+        entries.push(Entry { row: numbers[cell], column: numbers[cell], value: 1.0 })
+        let position = cell_at(cell.to_i32(), g.size)
+        for i in 0u64..6 {
+            let other = g.neighbor(position, i)
+            if other == -1 || numbers[at(other)] == -1 || s.crossed[cell * 6 + i] != -1 {
+                continue
+            }
+            entries.push(Entry {
+                row: numbers[cell], column: numbers[at(other)], value: -(1.0 / g.width.x / s.totals[cell])
+            })
+        }
+    }
+    entries
+}
+
+/// What the cage vertices add to the cells next to them, in order of the vertices.
+priv struct Shares {
+    /// Where the ones of each vertex start.
+    offsets: Vec<u64>
+    shares: Vec<Share>
+}
+
+/// Adds the ones of a face. Only the first corner counts if it has a vertex twice.
+priv fn add_shares(faces: [i32], corner_verts: [i32], s: Cells, cell: u64, crossing: Crossing, mut out: Vec<Share>) {
+    let weight = 1.0 / crossing.length / s.totals[cell]
+    let first = at(faces[at(crossing.face)])
+    for corner in first..at(faces[at(crossing.face) + 1]) {
+        let k = first
+        while corner_verts[k] != corner_verts[corner] {
+            k += 1
+        }
+        if k == corner {
+            out.push(Share {
+                vert: corner_verts[corner], cell: cell.to_i32(),
+                value: weight * s.weights[crossing.first_weight + (corner - first)]
+            })
+        }
+    }
+}
+
+/// Either of the exterior cells or the others.
+priv fn find_shares(faces: [i32], corner_verts: [i32], verts_num: u64, s: Cells, is_exterior: bool) -> Shares {
+    let all: Vec<Share> = Vec.new()
+    for cell in 0..s.kinds.len() {
+        if (s.kinds[cell] == EXTERIOR) != is_exterior {
+            continue
+        }
+        for i in 0u64..6 {
+            let k = s.crossed[cell * 6 + i]
+            if k != -1 {
+                add_shares(faces, corner_verts, s, cell, s.crossings[at(k)], mut all)
+            }
+        }
+    }
+    // Sort them, without changing the order of the ones of a vertex.
+    let offsets: Vec<u64> = Vec.filled(verts_num + 2, 0)
+    for i in 0..all.len() {
+        offsets[at(all[i].vert) + 2] += 1
+    }
+    for i in 2..offsets.len() {
+        offsets[i] += offsets[i - 1]
+    }
+    let shares: Vec<Share> = Vec.filled(all.len(), Share { vert: 0, cell: 0, value: 0.0 })
+    for i in 0..all.len() {
+        let slot = at(all[i].vert) + 1
+        shares[offsets[slot]] = all[i]
+        offsets[slot] += 1
+    }
+    Shares { offsets, shares }
+}
+
+/// Exterior cells near the ones beside the cage, and those.
+priv struct Outer {
+    cells: Vec<i32>
+    /// Where the neighbors of each cell start.
+    offsets: Vec<u64>
+    neighbors: Vec<i32>
+}
+
+priv fn find_outer(g: Grid, s: Cells) -> Outer {
+    let o = Outer { cells: Vec.new(), offsets: Vec.new(), neighbors: Vec.new() }
+    o.offsets.push(0)
+    for cell in 0..s.kinds.len() {
+        if s.kinds[cell] != EXTERIOR || s.is_beside[cell] {
+            continue
+        }
+        let position = cell_at(cell.to_i32(), g.size)
+        let before = o.neighbors.len()
+        for i in 0u64..6 {
+            let other = g.neighbor(position, i)
+            if other != -1 && s.is_beside[at(other)] {
+                o.neighbors.push(other)
+            }
+        }
+        if o.neighbors.len() > before {
+            o.cells.push(cell.to_i32())
+            o.offsets.push(o.neighbors.len())
+        }
+    }
+    o
+}
+
+/// Where a vertex is between eight cells.
+@derive(Copy)
+priv struct Place {
+    vert: u64
+    cells: [i32; 8]
+    weights: [f32; 8]
+    total: f32
+}
+
+priv fn place_of(g: Grid, vert: u64, p: blender.vec3.V3) -> Place {
+    let f = [
+        (p.x - g.min.x - g.half_width.x) / g.width.x,
+        (p.y - g.min.y - g.half_width.y) / g.width.y,
+        (p.z - g.min.z - g.half_width.z) / g.width.z
+    ]
+    let low = [
+        blender.imbuf.pixel.to_int(f[0]), blender.imbuf.pixel.to_int(f[1]), blender.imbuf.pixel.to_int(f[2])
+    ]
+    let place = Place { vert, cells: [0; 8], weights: [0.0; 8], total: 0.0 }
+    for i in 0u64..8 {
+        let cell: [i32; 3] = [0; 3]
+        let w: [f32; 3] = [0.0; 3]
+        for axis in 0u64..3 {
+            let t = f[axis] - low[axis].to_f32()
+            let is_high = (i >> axis) & 1 == 1
+            let k = if is_high { low[axis] + 1 } else { low[axis] }
+            w[axis] = if is_high { t } else { 1.0 - t }
+            cell[axis] = if k < 0 { 0 } else if k > g.size - 1 { g.size - 1 } else { k }
+        }
+        place.cells[i] = cell[0] + cell[1] * g.size + cell[2] * g.size * g.size
+        place.weights[i] = w[0] * w[1] * w[2]
+        place.total += place.weights[i]
+    }
+    place
+}
+
+/// Sets the value of all cells for a cage vertex, from the solution for the ones inside.
+priv fn set_values(vert: u64, numbers: [i32], rows: [f64], beside: [i32], shares: Shares, outer: Outer, mut values: [f32]) {
+    for cell in beside {
+        values[at(cell)] = 0.0
+    }
+    for k in shares.offsets[vert]..shares.offsets[vert + 1] {
+        values[at(shares.shares[k].cell)] += shares.shares[k].value
+    }
+    for i in 0..outer.cells.len() {
+        let total: f32 = 0.0
+        for k in outer.offsets[i]..outer.offsets[i + 1] {
+            total += values[at(outer.neighbors[k])]
+        }
+        values[at(outer.cells[i])] = total / (outer.offsets[i + 1] - outer.offsets[i]).to_f32()
+    }
+    for i in 0..numbers.len() {
+        if numbers[i] != -1 {
+            values[i] = rows[at(numbers[i])].to_f32()
+        }
+    }
+}
+
+priv fn set_weights(places: [Place], values: [f32], cage_verts_num: u64, vert: u64, mut weights: [f32]) {
+    for place in places {
+        let value: f32 = 0.0
+        for i in 0u64..8 {
+            value += place.weights[i] * values[at(place.cells[i])]
+        }
+        if place.total > 0.0 {
+            value /= place.total
+        }
+        weights[place.vert * cage_verts_num + vert] = value
+    }
+}
+
+@derive(Copy)
+priv struct CellInfluence {
+    cell: i32
+    influence: Influence
+}
+
+priv fn add_influences(values: [f32], vert: i32, mut out: Vec<CellInfluence>) {
+    for i in 0..values.len() {
+        if values[i] >= MIN_INFLUENCE {
+            out.push(CellInfluence { cell: i.to_i32(), influence: Influence { vertex: vert, weight: values[i] } })
+        }
+    }
+}
+
+priv struct Influences {
+    offsets: Vec<i32>
+    influences: Vec<Influence>
+}
+
+/// Sorts them by cell, the last vertices first, and makes the total one for each cell.
+priv fn group_influences(all: [CellInfluence], cells_num: u64) -> Influences {
+    let offsets: Vec<i32> = Vec.filled(cells_num + 2, 0)
+    for a in all {
+        offsets[at(a.cell) + 2] += 1
+    }
+    for i in 2..offsets.len() {
+        offsets[i] += offsets[i - 1]
+    }
+    let out: Vec<Influence> = Vec.filled(all.len(), Influence { vertex: 0, weight: 0.0 })
+    for i in 0..all.len() {
+        let a = all[all.len() - 1 - i]
+        out[at(offsets[at(a.cell) + 1])] = a.influence
+        offsets[at(a.cell) + 1] += 1
+    }
+    offsets.truncate(cells_num + 1)
+    for cell in 0..cells_num {
+        let first = at(offsets[cell])
+        let end = at(offsets[cell + 1])
+        let total: f32 = 0.0
+        for i in first..end {
+            total += out[i].weight
+        }
+        if total > 0.0 {
+            for i in first..end {
+                out[i].weight /= total
+            }
+        }
+    }
+    Influences { offsets, influences: out }
+}
+
+priv fn build_cells(g: Grid, cage: Cage, c: Callbacks) -> Cells needs { Caller } {
+    let num = at(g.size * g.size * g.size)
+    let s = Cells {
+        kinds: Vec.filled(num, 0), crossed: Vec.filled(num * 6, -1), crossings: Vec.new(), weights: Vec.new(),
+        is_beside: Vec.filled(num, false), totals: Vec.filled(num, 0.0)
+    }
+    find_crossings(g, cage, mut s, c)
+    fill_kinds(g, mut s)
+    add_totals(g, mut s)
+    s
+}
+
+priv fn find_beside(s: Cells) -> Vec<i32> {
+    let cells: Vec<i32> = Vec.new()
+    for i in 0..s.is_beside.len() {
+        if s.is_beside[i] {
+            cells.push(i.to_i32())
+        }
+    }
+    cells
+}
+
+priv fn find_places(g: Grid, verts: [blender.vec3.V3], inside: [i32]) -> Vec<Place> {
+    let places: Vec<Place> = Vec.new()
+    for i in 0..verts.len() {
+        if inside[i] != 0 {
+            places.push(place_of(g, i, verts[i]))
+        }
+    }
+    places
+}
+
+priv fn count_numbers(numbers: [i32]) -> i32 {
+    let num: i32 = 0
+    for n in numbers {
+        if n >= num {
+            num = n + 1
+        }
+    }
+    num
+}
+
+priv fn set_rows(numbers: [i32], shares: Shares, vert: u64, mut rows: [f64]) {
+    for i in 0..rows.len() {
+        rows[i] = 0.0
+    }
+    for k in shares.offsets[vert]..shares.offsets[vert + 1] {
+        rows[at(numbers[at(shares.shares[k].cell)])] += shares.shares[k].value.to_f64()
+    }
+}
+
+/// Binds the vertices to the cage. Sets `inside`, and `weights` with one for each cage vertex for each vertex. If
+/// `weights` is empty, the caller gets the influences for the cells instead. Returns false if there is no solution for
+/// a cage vertex, then it stops there.
+@export("bld_meshlaplacian_bind_cage")
+pub fn export_bind_cage(
+    grid: Grid,
+    cage_verts: [blender.vec3.V3],
+    cage_faces: [i32],
+    cage_corner_verts: [i32],
+    verts: [blender.vec3.V3],
+    is_dynamic: bool,
+    callbacks: Callbacks,
+    mut inside: [i32],
+    mut weights: [f32]
+) -> bool {
+    let cage = Cage { verts: cage_verts, faces: cage_faces, corner_verts: cage_corner_verts }
+    let is_solved = true
+    provide { std.Unsafe } {
+        provide { Caller } {
+            for i in 0..verts.len() {
+                inside[i] = if is_inside(grid, verts[i], callbacks) { 1 } else { 0 }
+            }
+            let cells = build_cells(grid, cage, callbacks)
+            let numbers = number_cells(cells.kinds)
+            let rows_num = at(count_numbers(numbers))
+            let all: Vec<CellInfluence> = Vec.new()
+            if rows_num > 0 {
+                let entries = cell_matrix(grid, cells, numbers)
+                Caller.matrix(callbacks.matrix, callbacks.userdata, entries, rows_num.to_i32())
+                let shares = find_shares(cage_faces, cage_corner_verts, cage_verts.len(), cells, false)
+                let beside_shares = find_shares(cage_faces, cage_corner_verts, cage_verts.len(), cells, true)
+                let beside = find_beside(cells)
+                let outer = find_outer(grid, cells)
+                let places = find_places(grid, verts, inside)
+                let rows: Vec<f64> = Vec.filled(rows_num, 0.0)
+                let cells_num = numbers.len()
+                let values: Vec<f32> = Vec.filled(cells_num, 0.0)
+                for vert in 0..cage_verts.len() {
+                    set_rows(numbers, shares, vert, mut rows[0..rows_num])
+                    if !Caller.solve(callbacks.solve, callbacks.userdata, mut rows[0..rows_num]) {
+                        is_solved = false
+                        break
+                    }
+                    set_values(vert, numbers, rows, beside, beside_shares, outer, mut values[0..cells_num])
+                    if is_dynamic {
+                        add_influences(values, vert.to_i32(), mut all)
+                    } else {
+                        set_weights(places, values, cage_verts.len(), vert, mut weights)
+                    }
+                }
+            }
+            if is_dynamic {
+                let i = group_influences(all, numbers.len())
+                Caller.influences(callbacks.influences, callbacks.userdata, i.offsets, i.influences)
+            }
+        }
+    }
+    is_solved
+}

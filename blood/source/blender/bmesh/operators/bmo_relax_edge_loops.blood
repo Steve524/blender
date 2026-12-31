@@ -1,0 +1,139 @@
+// SPDX-FileCopyrightText: 2026 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/bmesh/operators/bmo_relax_edge_loops.cc@7b7099006a82871e281f66040d6013767f5e2c52
+
+// Relaxes edge loops: every second vertex moves closer to a line through the others, and the other way around.
+
+namespace blender.relax_edge_loops
+
+/// Some vertices stay, and the others between them move.
+priv struct Phase {
+    knots: Vec<u64>
+    points: Vec<u64>
+}
+
+priv fn open_phase(num: u64, first: u64) -> Phase {
+    let phase = Phase { knots: Vec.new(), points: Vec.new() }
+    for i in 0..num {
+        if i % 2 == first {
+            phase.knots.push(i)
+        } else if i > 0 && i < num - 1 {
+            phase.points.push(i)
+        }
+    }
+    phase
+}
+
+/// The vertices of a closed loop, with `extra` ones before and after.
+priv fn closed_phase(num: u64, extra: u64, first_knot: u64) -> Phase {
+    let phase = Phase { knots: Vec.new(), points: Vec.new() }
+    let total = num + 2 * extra
+    let i = first_knot
+    while i < total {
+        phase.knots.push((i + num - extra) % num)
+        i += 2
+    }
+    i = first_knot + 1
+    while i < total {
+        let vert = (i + num - extra) % num
+        if phase.points.len() == 0 || phase.points[0] != vert {
+            phase.points.push(vert)
+        }
+        i += 2
+    }
+    let first = phase.knots[0]
+    if phase.knots[phase.knots.len() - 1] != first {
+        phase.knots.push(first)
+    }
+    phase
+}
+
+/// With an odd number of vertices, the second phase of a closed loop has one more at both ends. With an even number,
+/// both have that, but the second starts after it.
+priv fn find_phase(num: u64, is_closed: bool, second: bool) -> Phase {
+    if !is_closed {
+        open_phase(num, if second { 1 } else { 0 })
+    } else if num % 2 == 1 {
+        closed_phase(num, if second { 1 } else { 0 }, 0)
+    } else {
+        closed_phase(num, 1, if second { 1 } else { 0 })
+    }
+}
+
+/// Sets `moved` for the vertices of the phase that move.
+priv fn relax_phase(positions: [blender.vec3.V3], phase: Phase, is_closed: bool, is_linear: bool, is_even: bool, mut moved: [blender.vec3.V3]) {
+    if phase.points.len() == 0 {
+        return
+    }
+    let total = phase.knots.len() + phase.points.len()
+    let order: Vec<blender.vec3.V3> = Vec.with_capacity(total)
+    for i in 0..total {
+        order.push(positions[
+            if i % 2 == 0 {
+                phase.knots[i / 2]
+            } else if i == total - 1 {
+                phase.knots[phase.knots.len() - 1]
+            } else {
+                phase.points[i / 2]
+            }
+        ])
+    }
+    let along = blender.edge_loop_spline.accumulate(order, false)
+    let knot_distances: Vec<f32> = Vec.new()
+    let point_distances: Vec<f32> = Vec.new()
+    for i in 0..total {
+        if i % 2 == 0 || i == total - 1 {
+            knot_distances.push(along[i])
+        } else {
+            point_distances.push(along[i])
+        }
+    }
+    if is_even {
+        point_distances.clear()
+        for i in 0..phase.points.len() {
+            point_distances.push((knot_distances[i] + knot_distances[i + 1]) / 2.0)
+        }
+    }
+
+    // The last knot of a closed loop is the first one again, which a straight line needs too.
+    let knots_num = phase.knots.len() - (if is_closed && !is_linear { 1 } else { 0 })
+    let knots: Vec<blender.vec3.V3> = Vec.with_capacity(knots_num)
+    for i in 0..knots_num {
+        knots.push(positions[phase.knots[i]])
+    }
+    let samples = blender.edge_loop_spline.sample(knots, knot_distances, is_closed, is_linear, point_distances)
+    for i in 0..phase.points.len() {
+        let vert = phase.points[i]
+        moved[vert] = half(positions[vert].add(samples[i]))
+    }
+}
+
+/// Half of it. Divides, like C++.
+@inline(always)
+priv fn half(p: blender.vec3.V3) -> blender.vec3.V3 {
+    blender.vec3.V3 { x: p.x / 2.0, y: p.y / 2.0, z: p.z / 2.0 }
+}
+
+/// Moves the vertices of an edge loop with at least three of them. `is_even` puts them in the middle between the
+/// ones beside them.
+@export("bld_bmo_relax_edge_loops")
+pub fn export_relax(
+    iterations: i32, is_closed: bool, is_linear: bool, is_even: bool, mut positions: [blender.vec3.V3]
+) {
+    let num = positions.len()
+    let first = find_phase(num, is_closed, false)
+    let second = find_phase(num, is_closed, true)
+    let moved: Vec<blender.vec3.V3> = Vec.with_capacity(num)
+    for p in positions {
+        moved.push(p)
+    }
+    for i in 0..iterations {
+        relax_phase(positions, first, is_closed, is_linear, is_even, mut moved[0..num])
+        relax_phase(positions, second, is_closed, is_linear, is_even, mut moved[0..num])
+        for k in 0..num {
+            positions[k] = moved[k]
+        }
+    }
+}
