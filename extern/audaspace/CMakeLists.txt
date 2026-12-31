@@ -964,8 +964,16 @@ set(LIB_DESTINATION "lib${LIB_SUFFIX}")
 
 # library
 
+# Blender only: swaps in the files that are ported to Blood, see `blood/README.md`.
+set(_has_blood FALSE)
+if(COMMAND blood_swap_sources)
+	blood_swap_sources(SRC _has_blood)
+endif()
 add_library(audaspace ${LIBRARY_TYPE} ${SRC} ${HDR})
 target_link_libraries(audaspace ${LIBRARIES})
+if(_has_blood)
+	target_link_libraries(audaspace blender_blood)
+endif()
 set_target_properties(audaspace PROPERTIES SOVERSION ${AUDASPACE_VERSION})
 
 if(AUDASPACE_STANDALONE)
