@@ -1,0 +1,194 @@
+// Copyright (c) 2012 libmv authors.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to
+// deal in the Software without restriction, including without limitation the
+// rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+// sell copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+// FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+// IN THE SOFTWARE.
+
+// port-of: intern/libmv/libmv/tracking/track_region.cc@80d48591125f1d24217007b664bc1d17eff0a7d9
+// port-uses: intern/libmv/libmv/image/sample.h@2b57baf27b9a84bdba93bd5dfedf114ee7b81133
+
+// The loops over pixels of the region tracker. The C++ side has the warps and the solver. That needs its own way of
+// sampling, which also gives the solver the derivatives.
+//
+// Eigen adds the pixels of a window in a certain order, and the order changes the rounding. The sums here use the same
+// order: four sums for the columns that fit in groups of four, and then the other columns one by one.
+
+namespace blender.libmv_track_region
+
+/// What to look for. `mask` tells how much each pixel counts. Both have `width` pixels per row.
+@repr(C)
+@derive(Copy)
+pub struct RegionSearch {
+    pub width: i32
+    pub height: i32
+    pub image_width: i32
+    pub image_height: i32
+    /// Make up for changes in brightness.
+    pub normalize: bool
+    pub mask_sum: f64
+}
+
+@inline(always)
+priv fn add_lanes(v: simd<f32, 4>) -> f32 {
+    let a = std.simd.f32x4.to_array(v)
+    (a[0] + a[2]) + (a[1] + a[3])
+}
+
+/// The sum of `mask * image` for a window that starts at `at`.
+priv fn masked_sum(mask: [f32], image: [f32], at: u64, w: u64, h: u64, stride: u64) -> f32 {
+    let grouped = w / 4 * 4
+    let sum: f32 = 0.0
+    if grouped > 0 {
+        let lanes = std.simd.f32x4.splat(0.0)
+        for r in 0..h {
+            let m: [f32] = mask[r * w..r * w + w]
+            let s: [f32] = image[at + r * stride..at + r * stride + w]
+            let c: u64 = 0
+            while c < grouped {
+                lanes = std.simd.f32x4.add(
+                    lanes,
+                    std.simd.f32x4.mul(std.simd.f32x4.load_slice(m, c), std.simd.f32x4.load_slice(s, c))
+                )
+                c += 4
+            }
+        }
+        sum = add_lanes(lanes)
+    }
+    for r in 0..h {
+        for c in grouped..w {
+            sum += mask[r * w + c] * image[at + r * stride + c]
+        }
+    }
+    sum
+}
+
+/// The sum of `abs(mask * (pattern - image * scale))`, or anything that is at least `limit` if it gets that high.
+/// Stopping early is safe, because the sum never gets lower.
+priv fn difference(
+    pattern: [f32],
+    mask: [f32],
+    image: [f32],
+    at: u64,
+    w: u64,
+    h: u64,
+    stride: u64,
+    scale: f32,
+    limit: f32
+) -> f32 {
+    let grouped = w / 4 * 4
+    let sum: f32 = 0.0
+    if grouped > 0 {
+        let lanes = std.simd.f32x4.splat(0.0)
+        let scales = std.simd.f32x4.splat(scale)
+        for r in 0..h {
+            let p: [f32] = pattern[r * w..r * w + w]
+            let m: [f32] = mask[r * w..r * w + w]
+            let s: [f32] = image[at + r * stride..at + r * stride + w]
+            let c: u64 = 0
+            while c < grouped {
+                let found = std.simd.f32x4.mul(std.simd.f32x4.load_slice(s, c), scales)
+                let d = std.simd.f32x4.sub(std.simd.f32x4.load_slice(p, c), found)
+                lanes = std.simd.f32x4.add(
+                    lanes,
+                    std.simd.f32x4.abs(std.simd.f32x4.mul(std.simd.f32x4.load_slice(m, c), d))
+                )
+                c += 4
+            }
+            sum = add_lanes(lanes)
+            if sum >= limit {
+                return sum
+            }
+        }
+    }
+    for r in 0..h {
+        for c in grouped..w {
+            sum += (mask[r * w + c] * (pattern[r * w + c] - image[at + r * stride + c] * scale)).abs()
+        }
+    }
+    sum
+}
+
+/// Finds where the pattern fits best, by trying all places. `best` gets the column and row of its top left corner.
+/// Returns false when it fits nowhere.
+@export("bld_libmv_track_region_search")
+pub fn search(s: RegionSearch, pattern: [f32], mask: [f32], image: [f32], mut best: [i32]) -> bool {
+    let w = s.width.to_u64()
+    let h = s.height.to_u64()
+    let stride = s.image_width.to_u64()
+    let is_found = false
+    if w == 0 || h == 0 {
+        // Nothing to compare, so the first place is as good as any.
+        best[0] = 0
+        best[1] = 0
+        return s.image_height > s.height && s.image_width > s.width
+    }
+    let lowest = std.f32.INFINITY
+    for r in 0..s.image_height - s.height {
+        for c in 0..s.image_width - s.width {
+            let at = r.to_u64() * stride + c.to_u64()
+            let scale: f32 = 1.0
+            if s.normalize {
+                scale = (s.mask_sum / masked_sum(mask, image, at, w, h, stride).to_f64()).to_f32()
+            }
+            let sum = difference(pattern, mask, image, at, w, h, stride, scale, lowest)
+            if sum < lowest {
+                lowest = sum
+                best[0] = c
+                best[1] = r
+                is_found = true
+            }
+        }
+    }
+    is_found
+}
+
+/// Cuts a patch out of an image. `warp` is a 3 by 3 matrix, row by row, that goes from the patch to the image. `mask`
+/// can be empty.
+@export("bld_libmv_sample_patch")
+@overflow(wrap)
+pub fn sample_patch(
+    image: blender.libmv_sample.MvImage,
+    pixels: [f32],
+    mask_image: blender.libmv_sample.MvImage,
+    mask: [f32],
+    warp: [f64],
+    patch_width: i32,
+    mut patch: [f32]
+) {
+    let channels = image.channels.to_u64()
+    let w = patch_width.to_u64()
+    if w == 0 || channels == 0 {
+        return
+    }
+    let m: [f64] = warp[0..9]
+    for r in 0..patch.len() / channels / w {
+        let v = r.to_f64()
+        for c in 0..w {
+            let u = c.to_f64()
+            let z = m[6] * u + m[7] * v + m[8]
+            let x = ((m[0] * u + m[1] * v + m[2]) / z).to_f32()
+            let y = ((m[3] * u + m[4] * v + m[5]) / z).to_f32()
+            // Multiplying by one changes nothing.
+            let factor: f32 = 1.0
+            if !mask.is_empty() {
+                factor = mask_image.place(y, x).read(mask, 0)
+            }
+            let at = (r * w + c) * channels
+            image.place(y, x).read_all(pixels, factor, mut patch[at..at + channels])
+        }
+    }
+}
