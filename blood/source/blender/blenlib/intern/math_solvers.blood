@@ -133,6 +133,21 @@ priv struct Answer {
     is_finite: bool
 }
 
+/// Thomas algorithm for other ports, with memory of the caller. `rows` holds two values per input. The answer ends up
+/// in its second half.
+pub fn tridiagonal(a: [f32], b: [f32], c: [f32], d: [f32], mut rows: [f64]) -> bool {
+    let n = d.len()
+    eliminate(a, b, c, d, mut rows)
+    let x = rows[n * 2 - 1]
+    let i = n - 1
+    while i > 0 {
+        i -= 1
+        x = rows[n + i] - rows[i] * x
+        rows[n + i] = x
+    }
+    x.is_finite()
+}
+
 /// Thomas algorithm.
 priv fn solve(a: [f32], b: [f32], c: [f32], d: [f32]) -> Answer {
     let n = d.len()
