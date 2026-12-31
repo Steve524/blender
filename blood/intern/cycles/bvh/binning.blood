@@ -1,0 +1,298 @@
+// SPDX-FileCopyrightText: 2009-2011 Intel Corporation
+// SPDX-FileCopyrightText: 2012-2022 Blender Foundation
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+// Adapted code from Intel Corporation.
+
+// port-of: intern/cycles/bvh/binning.cpp@423ccb87787039b378ca896d8a27121e69bff6bf
+// port-uses: intern/cycles/bvh/binning.h@4f42cdfd7f4be71b4942b59c947abf0dffa77c14
+// port-uses: intern/cycles/util/math_float3.h@2bd25a95cbd83377b9f7b64a437cba41433369c0
+
+/// Single threaded object binner. Finds the split with the best SAH heuristic by testing for each
+/// dimension multiple partitionings for regular spaced partition locations. A partitioning for a
+/// partition location is computed, by putting primitives whose centroid is on the left and right of the
+/// split location to different sets. The SAH is evaluated by computing the number of blocks occupied by
+/// the primitives in the partitions.
+namespace cycles.bvh_binning
+
+const MAX_BINS: u64 = 32
+/// Enough for up to 80 primitives, which is most of the nodes.
+const FEW_BINS: u64 = 8
+
+/// What the binner finds.
+@repr(C)
+@derive(Copy)
+pub struct Result {
+    /// SAH cost of the best split.
+    split_sah: f32
+    /// SAH cost of creating a leaf.
+    leaf_sah: f32
+    /// Best split dimension, and position.
+    dim: i32
+    pos: i32
+    bins: u64
+    /// To compute the bin.
+    scale: cycles.boundbox.V4
+}
+
+/// One side of a split.
+@repr(C)
+@derive(Copy)
+pub struct Side {
+    bounds: cycles.boundbox.Stored
+    cent_bounds: cycles.boundbox.Stored
+    size: u64
+    result: Result
+}
+
+/// What `split` starts with, and what comes out of it.
+@repr(C)
+@derive(Copy)
+pub struct Split {
+    parent: Result
+    /// Minimum of the center bounds that `parent` was made with.
+    cent_min: cycles.boundbox.V4
+    left: Side
+    right: Side
+}
+
+/// The bounds of a primitive. They are in `aligned` when the BVH node is not axis aligned.
+@inline(always)
+fn bounds_of(refs: [cycles.boundbox.Reference], aligned: [cycles.boundbox.Stored], i: u64) -> cycles.boundbox.Box {
+    if aligned.is_empty() { refs[i].bounds.load() } else { aligned[i].load() }
+}
+
+/// Adding this rounds a small number to the nearest whole number, or to the even one of two, the way C++
+/// does it here.
+const ROUND: f32 = 12582912.0
+
+/// The bin of a primitive in every dimension, plus `ROUND`. It is not less than `least`, which is also the
+/// result for `nan`: C++ turns that into the lowest integer.
+@inline(always)
+fn bin_of(center2: simd<f32, 4>, min: simd<f32, 4>, scale: simd<f32, 4>, least: f32, most: f32) -> simd<f32, 4> {
+    let offset = std.simd.f32x4.mul(std.simd.f32x4.sub(center2, min), scale)
+    let bin = std.simd.f32x4.max(std.simd.f32x4.sub(offset, std.simd.f32x4.splat(0.5)), std.simd.f32x4.splat(least))
+    std.simd.f32x4.add(std.simd.f32x4.min(bin, std.simd.f32x4.splat(most)), std.simd.f32x4.splat(ROUND))
+}
+
+/// How many blocks of four are needed.
+@inline(always)
+fn blocks(count: simd<i32, 4>) -> simd<f32, 4> {
+    let c = std.simd.i32x4.to_array(std.simd.i32x4.wrapping_add(count, std.simd.i32x4.splat(3)))
+    std.simd.i32x4.to_f32(std.simd.i32x4.from_array([c[0] >> 2, c[1] >> 2, c[2] >> 2, c[3] >> 2]))
+}
+
+/// `half_area` of three boxes. The last one is there twice.
+@inline(always)
+fn half_areas(bx: cycles.boundbox.Box, by: cycles.boundbox.Box, bz: cycles.boundbox.Box) -> simd<f32, 4> {
+    let a = std.simd.f32x4.to_array(bx.size())
+    let b = std.simd.f32x4.to_array(by.size())
+    let c = std.simd.f32x4.to_array(bz.size())
+    let x = std.simd.f32x4.from_array([a[0], b[0], c[0], c[0]])
+    let y = std.simd.f32x4.from_array([a[1], b[1], c[1], c[1]])
+    let z = std.simd.f32x4.from_array([a[2], b[2], c[2], c[2]])
+    std.simd.f32x4.add(std.simd.f32x4.mul(std.simd.f32x4.add(x, y), z), std.simd.f32x4.mul(x, y))
+}
+
+/// Map primitives to bins. The number of bins that there is room for is a power of two.
+@inline(always)
+fn fill(
+    refs: [cycles.boundbox.Reference],
+    aligned: [cycles.boundbox.Stored],
+    min: simd<f32, 4>,
+    scale: simd<f32, 4>,
+    last: f32,
+    mut boxes: [[cycles.boundbox.Box; 3]],
+    mut counts: [[i32; 4]]
+) {
+    let mask = boxes.len().to_u32() - 1
+    for i in 0..refs.len() {
+        let b = bounds_of(refs, aligned, i)
+        // The lowest bits have the bin, because of `ROUND`.
+        let bin = bin_of(b.center2(), min, scale, 0.0, last)
+        let x = (std.simd.f32x4.lane(bin, 0).to_bits() & mask).to_u64()
+        let y = (std.simd.f32x4.lane(bin, 1).to_bits() & mask).to_u64()
+        let z = (std.simd.f32x4.lane(bin, 2).to_bits() & mask).to_u64()
+        counts[x][0] = counts[x][0].wrapping_add(1)
+        counts[y][1] = counts[y][1].wrapping_add(1)
+        counts[z][2] = counts[z][2].wrapping_add(1)
+        boxes[x][0] = boxes[x][0].grow(b)
+        boxes[y][1] = boxes[y][1].grow(b)
+        boxes[z][2] = boxes[z][2].grow(b)
+    }
+}
+
+@inline(always)
+fn safe_divide(a: f32, b: f32) -> f32 { if b != 0.0 { a / b } else { 0.0 } }
+
+@inline(always)
+fn bin_with(
+    refs: [cycles.boundbox.Reference],
+    aligned: [cycles.boundbox.Stored],
+    bounds: cycles.boundbox.Box,
+    cent_bounds: cycles.boundbox.Box,
+    bins: u64,
+    mut boxes: [[cycles.boundbox.Box; 3]],
+    mut counts: [[i32; 4]],
+    mut right: [simd<f32, 4>]
+) -> Result {
+    let size = cent_bounds.size()
+    let extent = std.simd.f32x4.to_array(size)
+    let n = bins.to_f32()
+    let scale = std.simd.f32x4.from_array([safe_divide(n, extent[0]), safe_divide(n, extent[1]), safe_divide(n, extent[2]), 0.0])
+    let last = (bins - 1).to_f32()
+    if aligned.is_empty() {
+        fill(refs, [], cent_bounds.min, scale, last, mut boxes, mut counts)
+    } else {
+        fill(refs, aligned, cent_bounds.min, scale, last, mut boxes, mut counts)
+    }
+
+    // Sweep from right to left, and compute the cost of everything on the right.
+    let count = std.simd.i32x4.splat(0)
+    let bx = cycles.boundbox.empty()
+    let by = bx
+    let bz = bx
+    for k in 1..bins {
+        let i = bins - k
+        count = std.simd.i32x4.wrapping_add(count, std.simd.i32x4.from_array(counts[i]))
+        bx = bx.merge(boxes[i][0])
+        by = by.merge(boxes[i][1])
+        bz = bz.merge(boxes[i][2])
+        right[i] = std.simd.f32x4.mul(half_areas(bx, by, bz), blocks(count))
+    }
+
+    // Sweep from left to right, and compute the SAH.
+    let most = std.simd.f32x4.splat(cycles.boundbox.MAX)
+    let best = most
+    let best_split = std.simd.i32x4.splat(-1)
+    let position = std.simd.i32x4.splat(1)
+    count = std.simd.i32x4.splat(0)
+    bx = cycles.boundbox.empty()
+    by = bx
+    bz = bx
+    for i in 1..bins {
+        count = std.simd.i32x4.wrapping_add(count, std.simd.i32x4.from_array(counts[i - 1]))
+        bx = bx.merge(boxes[i - 1][0])
+        by = by.merge(boxes[i - 1][1])
+        bz = bz.merge(boxes[i - 1][2])
+        let sah = std.simd.f32x4.add(std.simd.f32x4.mul(half_areas(bx, by, bz), blocks(count)), right[i])
+        best_split = std.simd.i32x4.select(sah < best, position, best_split)
+        best = std.simd.f32x4.min(sah, best)
+        position = std.simd.i32x4.wrapping_add(position, std.simd.i32x4.splat(1))
+    }
+    let best = std.simd.f32x4.to_array(std.simd.f32x4.select(size <= std.simd.f32x4.splat(0.0), most, best))
+    let best_split = std.simd.i32x4.to_array(best_split)
+
+    let least = if best[1] < best[2] { best[1] } else { best[2] }
+    least = if best[0] < least { best[0] } else { least }
+    let dim: u64 = if best[0] == least { 0 } else if best[1] == least { 1 } else { 2 }
+    Result {
+        split_sah: best[dim]
+        leaf_sah: bounds.half_area() * ((refs.len() + 3) >> 2).to_i32().to_f32()
+        dim: dim.to_i32()
+        pos: best_split[dim]
+        bins
+        scale: cycles.boundbox.v4(scale)
+    }
+}
+
+pub fn bin(refs: [cycles.boundbox.Reference], aligned: [cycles.boundbox.Stored], bounds: cycles.boundbox.Box, cent_bounds: cycles.boundbox.Box) -> Result {
+    let wanted = (4.0 + 0.05 * refs.len().to_i32().to_f32()).to_u64()
+    let none = cycles.boundbox.empty()
+    let zero = std.simd.f32x4.splat(0.0)
+    if wanted <= FEW_BINS {
+        let boxes: [[cycles.boundbox.Box; 3]; 8] = [[none; 3]; 8]
+        let counts: [[i32; 4]; 8] = [[0; 4]; 8]
+        let right: [simd<f32, 4>; 8] = [zero; 8]
+        return bin_with(refs, aligned, bounds, cent_bounds, wanted, mut boxes, mut counts, mut right)
+    }
+    let bins = if wanted < MAX_BINS { wanted } else { MAX_BINS }
+    let boxes: [[cycles.boundbox.Box; 3]; 32] = [[none; 3]; 32]
+    let counts: [[i32; 4]; 32] = [[0; 4]; 32]
+    let right: [simd<f32, 4>; 32] = [zero; 32]
+    bin_with(refs, aligned, bounds, cent_bounds, bins, mut boxes, mut counts, mut right)
+}
+
+@inline(always)
+fn side(refs: [cycles.boundbox.Reference], bounds: cycles.boundbox.Box, cent_bounds: cycles.boundbox.Box) -> Side {
+    Side {
+        bounds: bounds.store()
+        cent_bounds: cent_bounds.store()
+        size: refs.len()
+        result: bin(refs, [], bounds, cent_bounds)
+    }
+}
+
+/// Moves the primitives on the left to the front, and bins both sides.
+pub fn split(mut s: Split, mut refs: [cycles.boundbox.Reference], mut aligned: [cycles.boundbox.Stored]) {
+    let size = refs.len()
+    let cent_min = s.cent_min.load()
+    let scale = s.parent.scale.load()
+    let dim = s.parent.dim.to_u64()
+    let pos = s.parent.pos.to_f32() + ROUND
+    let l_bounds = cycles.boundbox.empty()
+    let r_bounds = l_bounds
+    let l_cent = l_bounds
+    let r_cent = l_bounds
+
+    let begin: u64 = 0
+    let end = size
+    while begin < end {
+        let prim = refs[begin]
+        let b = prim.bounds.load()
+        let center2 = bounds_of(refs, aligned, begin).center2()
+        if std.simd.f32x4.to_array(bin_of(center2, cent_min, scale, -64.0, 64.0))[dim] < pos {
+            l_bounds = l_bounds.grow(b)
+            l_cent = l_cent.grow_point(b.center2())
+            begin += 1
+        } else {
+            r_bounds = r_bounds.grow(b)
+            r_cent = r_cent.grow_point(b.center2())
+            end -= 1
+            refs[begin] = refs[end]
+            refs[end] = prim
+            if !aligned.is_empty() {
+                aligned[begin] = aligned[end]
+            }
+        }
+    }
+
+    if begin == 0 || begin == size {
+        // No progress, can happen when all primitives have the same centroid.
+        begin = size / 2
+        l_bounds = cycles.boundbox.empty()
+        r_bounds = l_bounds
+        l_cent = l_bounds
+        r_cent = l_bounds
+        for i in 0..size {
+            let b = refs[i].bounds.load()
+            if i < begin {
+                l_bounds = l_bounds.grow(b)
+                l_cent = l_cent.grow_point(b.center2())
+            } else {
+                r_bounds = r_bounds.grow(b)
+                r_cent = r_cent.grow_point(b.center2())
+            }
+        }
+    }
+    s.left = side(refs[0..begin], l_bounds, l_cent)
+    s.right = side(refs[begin..size], r_bounds, r_cent)
+}
+
+/// `aligned` has other bounds for the primitives, or is empty.
+@export("bld_bvh_binning_bin")
+pub fn export_bin(
+    refs: [cycles.boundbox.Reference],
+    aligned: [cycles.boundbox.Stored],
+    bounds: cycles.boundbox.Stored,
+    cent_bounds: cycles.boundbox.Stored,
+    mut result: Result
+) {
+    result = bin(refs, aligned, bounds.load(), cent_bounds.load())
+}
+
+@export("bld_bvh_binning_split")
+pub fn export_split(mut s: Split, mut refs: [cycles.boundbox.Reference], mut aligned: [cycles.boundbox.Stored]) {
+    split(mut s, mut refs, mut aligned)
+}

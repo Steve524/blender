@@ -15,6 +15,13 @@ function(cycles_add_library target library_deps)
   set(_has_blood FALSE)
   if(COMMAND blood_swap_sources)
     blood_swap_sources(_sources _has_blood)
+    # Without the folder of the original file: `util` has a `string.h` and `math.h` that would
+    # replace those of the system.
+    foreach(_source ${_sources})
+      if(_source MATCHES "\\.shim\\.cc$")
+        set_property(SOURCE ${_source} PROPERTY INCLUDE_DIRECTORIES "")
+      endif()
+    endforeach()
   endif()
   add_library(${target} ${_sources})
   if(_has_blood)

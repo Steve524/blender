@@ -36,7 +36,7 @@ priv fn init() -> Ctx {
 
 /// Adds every whole 64-byte block of `data` to the state.
 @overflow(wrap)
-priv fn process(ctx: Ctx, data: [u8]) -> Ctx {
+pub fn process(ctx: Ctx, data: [u8]) -> Ctx {
     let a = ctx.a
     let b = ctx.b
     let c = ctx.c
