@@ -1,0 +1,323 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/nodes/geometry/nodes/node_geo_interpolate_curves.cc@0e1a2b1339dfcd9a9ce487a5ffba8f208becbf3d
+// port-uses: source/blender/blenlib/BLI_length_parameterize.hh@b675911f8235af37a955aaaa20ed6badc9e4a5a5
+// port-uses: source/blender/blenlib/intern/math_rotation_c.cc@a1d3a91ed0b77bc40fbcc32f6e95ecd7eec4f7d7
+
+// Shapes new curves by mixing the guide curves closest to their roots.
+
+namespace blender.nodes.interpolate_curves
+
+/// A guide found around a root, and its squared distance.
+@repr(C)
+@derive(Copy)
+pub struct Nearest {
+    index: i32
+    distance_sq: f32
+}
+
+/// `std::max` with the smallest distance to divide by.
+@inline(always)
+priv fn divisor(distance: f32) -> f32 { if distance < 0.000001 { 0.000001 } else { distance } }
+
+/// `ortho_v3_v3`
+priv fn orthogonal(v: blender.vec3.V3) -> blender.vec3.V3 {
+    let x = v.x.abs()
+    let y = v.y.abs()
+    let z = v.z.abs()
+    if x > y && x > z {
+        blender.vec3.V3 { x: -v.y - v.z, y: v.x, z: v.x }
+    } else if !(x > y) && y > z {
+        blender.vec3.V3 { x: v.y, y: -v.x - v.z, z: v.y }
+    } else {
+        blender.vec3.V3 { x: v.z, y: v.z, z: -v.x - v.y }
+    }
+}
+
+/// `axis_angle_normalized_to_mat3_ex`
+priv fn mat3_from_sin_cos(axis: blender.vec3.V3, s: f32, c: f32) -> blender.rotation.M3 {
+    let ico = 1.0 - c
+    let n = axis.scale(s)
+    let n_00 = axis.x * axis.x * ico
+    let n_01 = axis.x * axis.y * ico
+    let n_11 = axis.y * axis.y * ico
+    let n_02 = axis.x * axis.z * ico
+    let n_12 = axis.y * axis.z * ico
+    let n_22 = axis.z * axis.z * ico
+    blender.rotation.M3 {
+        x: blender.vec3.V3 { x: n_00 + c, y: n_01 + n.z, z: n_02 - n.y },
+        y: blender.vec3.V3 { x: n_01 - n.z, y: n_11 + c, z: n_12 + n.x },
+        z: blender.vec3.V3 { x: n_02 + n.y, y: n_12 - n.x, z: n_22 + c },
+    }
+}
+
+/// `rotation_between_vecs_to_mat3`
+priv fn rotation_between(a: blender.vec3.V3, b: blender.vec3.V3) -> blender.rotation.M3 {
+    let axis = a.cross(b).normalize()
+    let angle_cos = a.dot(b)
+    if axis.length > std.f32.EPSILON {
+        return mat3_from_sin_cos(axis.v, axis.length, angle_cos)
+    }
+    if angle_cos > 0.0 {
+        // Same vectors, zero rotation.
+        return blender.rotation.M3 {
+            x: blender.vec3.V3 { x: 1.0, y: 0.0, z: 0.0 },
+            y: blender.vec3.V3 { x: 0.0, y: 1.0, z: 0.0 },
+            z: blender.vec3.V3 { x: 0.0, y: 0.0, z: 1.0 },
+        }
+    }
+    // Opposite vectors, 180 degrees rotation.
+    mat3_from_sin_cos(orthogonal(a).normalized(), 0.0, -1.0)
+}
+
+@inline(always)
+priv fn is_same(a: blender.vec3.V3, b: blender.vec3.V3) -> bool { a.x == b.x && a.y == b.y && a.z == b.z }
+
+/// The weight of each neighbor of a root. The closer, the higher. With `has_extra` the weight is 0 at the furthest one, so
+/// that curves close by but with different guides still look similar. Returns how many neighbors have a weight.
+priv fn weigh(nearest: [Nearest], has_extra: bool, mut indices: [i32], mut weights: [f32]) -> i32 {
+    if nearest.len() == 0 {
+        return 0
+    }
+    let max_distance: f32 = 0.0
+    if has_extra {
+        let max = nearest[0].distance_sq
+        for n in nearest {
+            if max < n.distance_sq {
+                max = n.distance_sq
+            }
+        }
+        max_distance = max.sqrt()
+        if max_distance == 0.0 {
+            indices[0] = nearest[0].index
+            weights[0] = 1.0
+            return 1
+        }
+    }
+    let total: f32 = 0.0
+    let count: u64 = 0
+    for n in nearest {
+        let distance = n.distance_sq.sqrt()
+        let weight = if has_extra { (max_distance - distance) / divisor(distance) } else { 1.0 / divisor(distance) }
+        if weight > 0.0 {
+            total += weight
+            indices[count] = n.index
+            weights[count] = weight
+            count += 1
+        }
+    }
+    if total > 0.0 {
+        // So their sum is 1.
+        let factor = 1.0 / total
+        for i in 0..count {
+            weights[i] *= factor
+        }
+    }
+    count.to_i32()
+}
+
+priv fn fill(value: blender.vec3.V3, mut result: [blender.vec3.V3]) {
+    for i in 0..result.len() {
+        result[i] = value
+    }
+}
+
+/// Mixes in the control points of a guide with as many points.
+priv fn mix_points(points: [blender.vec3.V3], weight: f32, mut result: [blender.vec3.V3]) {
+    let root = points[0]
+    let from = points[0..result.len()]
+    for i in 0..result.len() {
+        result[i] = result[i].madd(from[i].sub(root), weight)
+    }
+}
+
+priv fn mix_rotated_points(points: [blender.vec3.V3], rotation: blender.rotation.M3, weight: f32, mut result: [blender.vec3.V3]) {
+    let root = points[0]
+    let from = points[0..result.len()]
+    for i in 0..result.len() {
+        result[i] = result[i].madd(rotation.apply(from[i].sub(root)), weight)
+    }
+}
+
+/// Mixes in samples of a guide.
+priv fn mix_samples(points: [blender.vec3.V3], segments: [i32], factors: [f32], weight: f32, mut result: [blender.vec3.V3]) {
+    let root = points[0]
+    let num = result.len()
+    let at = segments[0..num]
+    let factor = factors[0..num]
+    for i in 0..num {
+        let segment = at[i].to_u64()
+        let pair = points[segment..segment + 2]
+        result[i] = result[i].madd(pair[0].interp(pair[1], factor[i]).sub(root), weight)
+    }
+}
+
+priv fn mix_rotated_samples(points: [blender.vec3.V3], segments: [i32], factors: [f32], rotation: blender.rotation.M3, weight: f32, mut result: [blender.vec3.V3]) {
+    let root = points[0]
+    for i in 0..result.len() {
+        let segment = segments[i].to_u64()
+        let sample = points[segment].interp(points[segment + 1], factors[i])
+        result[i] = result[i].madd(rotation.apply(sample.sub(root)), weight)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// C++ interface. `indices` and `weights` have `max_neighbors` values for every new curve, of which it uses the first
+// `counts`.
+
+/// Weights for a number of roots. `nearest` has `max_neighbors + 1` places for each, of which `counts` were found. That
+/// becomes how many have a weight.
+@export("bld_interpolate_curves_weights")
+pub fn c_weights(max_neighbors: i32, nearest: [Nearest], has_extra: [u8], mut counts: [i32], mut indices: [i32], mut weights: [f32]) {
+    let num = max_neighbors.to_u64()
+    for i in 0..counts.len() {
+        let first = i * (num + 1)
+        let at = i * num
+        counts[i] = weigh(nearest[first..first + counts[i].to_u64()], has_extra[i] != 0, mut indices[at..at + num], mut weights[at..at + num])
+    }
+}
+
+/// How many points each new curve gets. `is_direct` is set when all of its guides have the same number of points.
+@export("bld_interpolate_curves_point_counts")
+pub fn c_point_counts(max_neighbors: i32, guide_offsets: [i32], groups: [i32], group_point_counts: [i32], indices: [i32], weights: [f32], counts: [i32], mut point_counts: [i32], mut is_direct: [u8]) {
+    let stride = max_neighbors.to_u64()
+    for i in 0..counts.len() {
+        let count = counts[i].to_u64()
+        if count == 0 {
+            point_counts[i] = 1
+            is_direct[i] = 0
+            continue
+        }
+        let same = group_point_counts[groups[i].to_u64()]
+        if same != -1 {
+            point_counts[i] = same
+            is_direct[i] = 1
+            continue
+        }
+        let sum: f32 = 0.0
+        for at in i * stride..i * stride + count {
+            let guide = indices[at].to_u64()
+            sum += weights[at] * (guide_offsets[guide + 1] - guide_offsets[guide]).to_f32()
+        }
+        let rounded = sum.round()
+        point_counts[i] = if rounded > 1.0 { rounded.to_i32() } else { 1 }
+        is_direct[i] = 0
+    }
+}
+
+/// The lengths of the segments of guides added up, for every guide.
+@export("bld_interpolate_curves_guide_lengths")
+pub fn c_guide_lengths(guide_offsets: [i32], length_offsets: [i32], positions: [blender.vec3.V3], mut lengths: [f32]) {
+    for guide in 0..guide_offsets.len() - 1 {
+        let first = guide_offsets[guide].to_u64()
+        let at = length_offsets[guide].to_u64()
+        let length: f32 = 0.0
+        for i in 0..(length_offsets[guide + 1].to_u64() - at) {
+            length += positions[first + i].distance(positions[first + i + 1])
+            lengths[at + i] = length
+        }
+    }
+}
+
+/// The points of the new curves. `positions` has those of all new curves.
+@export("bld_interpolate_curves_shapes")
+pub fn c_shapes(
+    max_neighbors: i32,
+    child_offsets: [i32],
+    guide_offsets: [i32],
+    guide_positions: [blender.vec3.V3],
+    guides_up: [blender.vec3.V3],
+    length_offsets: [i32],
+    guide_lengths: [f32],
+    roots: [blender.vec3.V3],
+    roots_up: [blender.vec3.V3],
+    indices: [i32],
+    weights: [f32],
+    counts: [i32],
+    is_direct: [u8],
+    mut positions: [blender.vec3.V3]
+) {
+    let stride = max_neighbors.to_u64()
+    let sample_lengths: Vec<f32> = Vec.new()
+    let segments: Vec<i32> = Vec.new()
+    let factors: Vec<f32> = Vec.new()
+    for child in 0..counts.len() {
+        let start = child_offsets[child].to_u64()
+        let end = child_offsets[child + 1].to_u64()
+        let num = end - start
+        fill(roots[child], mut positions[start..end])
+        let up = roots_up[child]
+        for at in child * stride..child * stride + counts[child].to_u64() {
+            let guide = indices[at].to_u64()
+            let weight = weights[at]
+            let points = guide_positions[guide_offsets[guide].to_u64()..guide_offsets[guide + 1].to_u64()]
+            let is_rotated = !is_same(guides_up[guide], up)
+            if is_direct[child] != 0 {
+                // Mix the control points instead of looking at evaluated points. This is much faster.
+                if is_rotated {
+                    mix_rotated_points(points, rotation_between(guides_up[guide], up), weight, mut positions[start..end])
+                } else {
+                    mix_points(points, weight, mut positions[start..end])
+                }
+                continue
+            }
+
+            let lengths = guide_lengths[length_offsets[guide].to_u64()..length_offsets[guide + 1].to_u64()]
+            if lengths.len() == 0 {
+                // Single point curve.
+                let root = points[0]
+                let offset = if is_rotated { rotation_between(guides_up[guide], up).apply(root) } else { root }
+                for i in start..end {
+                    positions[i] = positions[i].madd(offset, weight)
+                }
+                continue
+            }
+
+            // The guides have different amounts of points, so sample them evenly.
+            let step = if num == 1 { 0.0 } else { lengths[lengths.len() - 1] / (num - 1).to_f32() }
+            sample_lengths.clear()
+            for i in 0..num {
+                sample_lengths.push(i.to_f32() * step)
+            }
+            while segments.len() < num {
+                segments.push(0)
+                factors.push(0.0)
+            }
+            blender.length_parameterize.c_at_lengths(lengths, sample_lengths, mut segments[0..num], mut factors[0..num])
+            if is_rotated {
+                mix_rotated_samples(points, segments, factors, rotation_between(guides_up[guide], up), weight, mut positions[start..end])
+            } else {
+                mix_samples(points, segments, factors, weight, mut positions[start..end])
+            }
+        }
+    }
+}
+
+/// The guide with the highest weight for each new curve. Either result can be empty.
+@export("bld_interpolate_curves_closest")
+pub fn c_closest(max_neighbors: i32, indices: [i32], weights: [f32], counts: [i32], mut closest: [i32], mut closest_weight: [f32]) {
+    let stride = max_neighbors.to_u64()
+    for i in 0..counts.len() {
+        let index: i32 = 0
+        let weight: f32 = 0.0
+        if counts[i] != 0 {
+            let first = i * stride
+            index = indices[first]
+            weight = weights[first]
+            for at in first + 1..first + counts[i].to_u64() {
+                if weight < weights[at] {
+                    index = indices[at]
+                    weight = weights[at]
+                }
+            }
+        }
+        if closest.len() != 0 {
+            closest[i] = index
+        }
+        if closest_weight.len() != 0 {
+            closest_weight[i] = weight
+        }
+    }
+}
