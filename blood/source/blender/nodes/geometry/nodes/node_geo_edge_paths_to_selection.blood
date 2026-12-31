@@ -1,0 +1,51 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/nodes/geometry/nodes/node_geo_edge_paths_to_selection.cc@e451845d6cea91d45679ed1a8d9eede3f606bdae
+
+namespace blender.nodes.geo.edge_paths_to_selection
+
+/// Selects the vertices of the paths from some start vertices. Other threads can do the same for other
+/// starts: when a vertex is selected already, someone is on the way along the rest of its path.
+pub fn select_verts(offset: i64, starts: [i16], next: [i32], mut selection: [u8]) {
+    for i in starts {
+        let vert = offset + i.to_i64()
+        while vert >= 0 && vert.to_u64() < selection.len() && selection[vert.to_u64()] == 0 {
+            selection[vert.to_u64()] = 1
+            vert = next[vert.to_u64()].to_i64()
+        }
+    }
+}
+
+/// Selects edges that are part of a path.
+pub fn select_edges(
+    edges: [blender.nodes.geo.mesh.Edge],
+    next: [i32],
+    vert_selection: [u8],
+    mut selection: [u8]
+) {
+    for i in 0..edges.len() {
+        let e = edges[i]
+        let a = e.a.to_u64()
+        let b = e.b.to_u64()
+        if vert_selection[a] != 0 && vert_selection[b] != 0 && (e.a == next[b] || e.b == next[a]) {
+            selection[i] = 1
+        }
+    }
+}
+
+@export("bld_node_edge_paths_select_verts")
+pub fn export_select_verts(offset: i64, starts: [i16], next: [i32], mut selection: [u8]) {
+    select_verts(offset, starts, next, mut selection)
+}
+
+@export("bld_node_edge_paths_select_edges")
+pub fn export_select_edges(
+    edges: [blender.nodes.geo.mesh.Edge],
+    next: [i32],
+    vert_selection: [u8],
+    mut selection: [u8]
+) {
+    select_edges(edges, next, vert_selection, mut selection)
+}
