@@ -1,0 +1,236 @@
+// SPDX-FileCopyrightText: 2020 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenkernel/intern/mesh_fair.cc@7ff29a8eb56e3183c6de3be6903f2e55baf41643
+// port-uses: source/blender/blenkernel/BKE_mesh.hh@b3741c8c287bb6b968b4457e8592ca2460a52ecd
+
+// Moves vertices so the mesh is as fair as possible between the others. That is a linear system with a row for each
+// moved vertex.
+
+namespace blender.mesh_fair
+
+@repr(C)
+@derive(Copy)
+pub struct Edge {
+    pub v: [i32; 2]
+}
+
+/// Something to add to the matrix. The order matters, since they are rounded.
+@repr(C)
+@derive(Copy)
+pub struct Entry {
+    pub row: i32
+    pub column: i32
+    pub value: f64
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Row {
+    pub c: [f64; 3]
+}
+
+/// Solves the system. The right side has a row for each vertex, and is replaced with the solution.
+extern service Solver {
+    @indirect
+    fn solve(fp: u64, userdata: u64, entries: [Entry], mut rows: [Row])
+}
+
+priv struct Mesh {
+    edges: view [Edge]
+    corner_verts: view [i32]
+    corner_edges: view [i32]
+    /// The corners of each vertex.
+    vert_offsets: view [i32]
+    vert_corners: view [i32]
+}
+
+@inline(always)
+priv fn at(i: i32) -> u64 { i.to_i64().to_u64() }
+
+/// The vertex at the other end of the edge of a corner.
+@inline(always)
+priv fn Mesh.other_vert(m: Mesh, corner: i32, vert: i32) -> i32 {
+    let edge = m.edges[at(m.corner_edges[at(corner)])]
+    if edge.v[0] == vert { edge.v[1] } else { edge.v[0] }
+}
+
+priv struct System {
+    entries: Vec<Entry>
+    rows: Vec<Row>
+    /// The row of each vertex, or -1.
+    vert_rows: Vec<i32>
+}
+
+/// Adds a vertex and the ones around it, `depth` edges away.
+priv fn add_vert(mut s: System, m: Mesh, positions: [blender.vec3.V3], weights: [f32], vert: i32, row: i32, factor: f32, depth: i32) {
+    let i = at(vert)
+    if depth == 0 {
+        if s.vert_rows[i] != -1 {
+            s.entries.push(Entry { row, column: s.vert_rows[i], value: (-factor).to_f64() })
+            return
+        }
+        // It doesn't move.
+        let p = positions[i]
+        let r = s.rows[at(row)]
+        r.c[0] += (factor * p.x).to_f64()
+        r.c[1] += (factor * p.y).to_f64()
+        r.c[2] += (factor * p.z).to_f64()
+        s.rows[at(row)] = r
+        return
+    }
+    let first = m.vert_offsets[i]
+    let end = m.vert_offsets[i + 1]
+    for k in first..end {
+        let corner = m.vert_corners[at(k)]
+        add_vert(mut s, m, positions, weights, m.other_vert(corner, vert), row, weights[i] * factor, depth - 1)
+    }
+    add_vert(mut s, m, positions, weights, vert, row, -weights[i] * (end - first).to_f32() * factor, depth - 1)
+}
+
+/// Gives nothing if there are no vertices to move, or nothing else.
+priv fn build(m: Mesh, positions: [blender.vec3.V3], weights: [f32], affected: [u8], depth: i32) -> Option<System> {
+    let s = System { entries: Vec.new(), rows: Vec.new(), vert_rows: Vec.filled(affected.len(), -1) }
+    for i in 0..affected.len() {
+        if affected[i] != 0 {
+            s.vert_rows[i] = s.rows.len().to_i32()
+            s.rows.push(Row { c: [0.0, 0.0, 0.0] })
+        }
+    }
+    if s.rows.len() == 0 || s.rows.len() == affected.len() {
+        return .None
+    }
+    for i in 0..affected.len() {
+        if affected[i] != 0 {
+            let row = s.vert_rows[i]
+            add_vert(mut s, m, positions, weights, i.to_i32(), row, 1.0, depth)
+        }
+    }
+    .Some(s)
+}
+
+priv fn move_verts(rows: [Row], affected: [u8], mut positions: [blender.vec3.V3]) {
+    let row: u64 = 0
+    for i in 0..affected.len() {
+        if affected[i] != 0 {
+            let c = rows[row].c
+            positions[i] = blender.vec3.V3 { x: c[0].to_f32(), y: c[1].to_f32(), z: c[2].to_f32() }
+            row += 1
+        }
+    }
+}
+
+priv fn uniform_weights(vert_offsets: [i32]) -> Vec<f32> {
+    let weights: Vec<f32> = Vec.with_capacity(vert_offsets.len())
+    for i in 1..vert_offsets.len() {
+        let num = vert_offsets[i] - vert_offsets[i - 1]
+        weights.push(if num != 0 { 1.0 / num.to_f32() } else { std.f32.MAX })
+    }
+    weights
+}
+
+/// The point with the same distance to all three.
+priv fn circumcenter(a: blender.vec3.V3, b: blender.vec3.V3, c: blender.vec3.V3) -> blender.vec3.V3 {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let normal = ab.cross(ac)
+    let squared = normal.dot(normal)
+    if squared > 0.0 {
+        let d = normal.cross(ab).scale(ac.dot(ac)).add(ac.cross(normal).scale(ab.dot(ab)))
+        a.add(d.scale(1.0 / (2.0 * squared)))
+    } else {
+        a
+    }
+}
+
+@inline(always)
+priv fn tri_area(a: blender.vec3.V3, b: blender.vec3.V3, c: blender.vec3.V3) -> f32 {
+    a.sub(b).cross(b.sub(c)).length() * 0.5
+}
+
+const HALF_PI: f32 = 1.5707963267948966
+
+/// One divided by the area around each vertex. Each corner of a face has the vertices next to it in the face.
+priv fn area_weights(positions: [blender.vec3.V3], neighbors: [Edge], vert_offsets: [i32], vert_corners: [i32]) -> Vec<f32> needs { blender.libm.F32 } {
+    let weights: Vec<f32> = Vec.with_capacity(positions.len())
+    for i in 0..positions.len() {
+        let a = positions[i]
+        let area: f32 = 0.0
+        for k in at(vert_offsets[i])..at(vert_offsets[i + 1]) {
+            let n = neighbors[at(vert_corners[k])]
+            let b = positions[at(n.v[0])]
+            let c = positions[at(n.v[1])]
+            // The center is outside of the triangle if the angle is obtuse.
+            let d = if blender.math3.angle_at(c, a, b) < HALF_PI {
+                circumcenter(a, b, c)
+            } else {
+                b.add(c).scale(0.5)
+            }
+            area += tri_area(a, a.add(b).scale(0.5), d)
+            area += tri_area(a, d, a.add(c).scale(0.5))
+        }
+        weights.push(if area != 0.0 { 1.0 / area } else { 1.0e12 })
+    }
+    weights
+}
+
+/// The vertices before and after each corner of a face. If a face has a vertex twice, it is for the first one.
+priv fn corner_neighbors(faces: [i32], corner_verts: [i32]) -> Vec<Edge> {
+    let neighbors: Vec<Edge> = Vec.filled(corner_verts.len(), Edge { v: [0, 0] })
+    for face in 1..faces.len() {
+        let first = at(faces[face - 1])
+        let end = at(faces[face])
+        for corner in first..end {
+            let k = first
+            while corner_verts[k] != corner_verts[corner] {
+                k += 1
+            }
+            let previous = if k == first { end - 1 } else { k - 1 }
+            let next = if k + 1 == end { first } else { k + 1 }
+            neighbors[corner] = Edge { v: [corner_verts[previous], corner_verts[next]] }
+        }
+    }
+    neighbors
+}
+
+/// Moves the vertices that aren't zero in `affected`. `depth` is 1 to keep the position at the border, and 2 for the
+/// direction too. `solve` is a pointer to a function, see `Solver`.
+@export("bld_mesh_fair_verts")
+pub fn export_fair_verts(
+    affected: [u8],
+    depth: i32,
+    edges: [Edge],
+    faces: [i32],
+    corner_verts: [i32],
+    corner_edges: [i32],
+    vert_offsets: [i32],
+    vert_corners: [i32],
+    solve: u64,
+    userdata: u64,
+    mut positions: [blender.vec3.V3]
+) {
+    let m = Mesh { edges, corner_verts, corner_edges, vert_offsets, vert_corners }
+    provide { std.Unsafe } {
+        provide { Solver, blender.libm.F32 } {
+            fair(m, uniform_weights(vert_offsets), affected, depth, solve, userdata, mut positions)
+            // Again, with weights for this shape.
+            let weights = area_weights(positions, corner_neighbors(faces, corner_verts), vert_offsets, vert_corners)
+            fair(m, weights, affected, depth, solve, userdata, mut positions)
+        }
+    }
+}
+
+priv fn fair(
+    m: Mesh, weights: [f32], affected: [u8], depth: i32, solve: u64, userdata: u64, mut positions: [blender.vec3.V3]
+) needs { Solver } {
+    match build(m, positions, weights, affected, depth) {
+        .Some(s) => {
+            let system = s
+            let num = system.rows.len()
+            Solver.solve(solve, userdata, system.entries, mut system.rows[0..num])
+            move_verts(system.rows, affected, mut positions)
+        }
+        .None => {}
+    }
+}

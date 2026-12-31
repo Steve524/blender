@@ -68,3 +68,22 @@ pub fn quat_normalize(a: blender.rotation.Quat) -> blender.rotation.Quat {
     let length = quat_dot(a, a).sqrt()
     if length != 0.0 { quat_scale(a, 1.0 / length) } else { blender.rotation.IDENTITY }
 }
+
+/// `angle_normalized_v3v3`, the angle between two directions.
+pub fn angle(a: blender.vec3.V3, b: blender.vec3.V3) -> f32 needs { blender.libm.F32 } {
+    if a.dot(b) >= 0.0 {
+        2.0 * asin(a.distance(b) / 2.0)
+    } else {
+        std.f32.PI - 2.0 * asin(a.distance(b.neg()) / 2.0)
+    }
+}
+
+/// `safe_asinf`
+priv fn asin(f: f32) -> f32 needs { blender.libm.F32 } {
+    blender.libm.F32.asin(if f <= -1.0 { -1.0 } else if f >= 1.0 { 1.0 } else { f })
+}
+
+/// `angle_v3v3v3`, the angle at `b`.
+pub fn angle_at(a: blender.vec3.V3, b: blender.vec3.V3, c: blender.vec3.V3) -> f32 needs { blender.libm.F32 } {
+    angle(b.sub(a).normalized(), b.sub(c).normalized())
+}
