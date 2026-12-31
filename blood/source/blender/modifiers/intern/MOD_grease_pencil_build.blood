@@ -1,0 +1,368 @@
+// SPDX-FileCopyrightText: 2024 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/modifiers/intern/MOD_grease_pencil_build.cc@c36701e6f8cf470e8450795e84fdff318f887745
+
+namespace blender.mod_grease_pencil_build
+
+pub const ALIGN_START: i32 = 0
+pub const ALIGN_END: i32 = 1
+
+/// How long a stroke takes when that is not known, `GP_BUILD_TIME_DEFAULT_STROKES`.
+const DEFAULT_TIME: f32 = 1.0
+
+@repr(C)
+@derive(Copy)
+pub struct Settings {
+    pub factor: f32
+    pub factor_start: f32
+    pub opacity: f32
+    pub radius: f32
+    pub time_alignment: i32
+    /// Not growing, but vanishing or shrinking.
+    pub reverse: bool
+    /// The strokes vanish from their start.
+    pub vanish: bool
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Size {
+    pub curves: i32
+    pub points: i32
+}
+
+/// The selected strokes, and the attributes that fade. `weights` can be empty.
+@derive(Copy)
+struct Fade {
+    amount: f32
+    opacity: f32
+    radius: f32
+}
+
+@inline(always)
+priv fn fade_point(s: Settings, weight: f32, i: i32, mut opacities: [f32], mut radii: [f32], mut weights: [f32]) {
+    opacities[i.to_u64()] = opacities[i.to_u64()] * (1.0 - weight * s.opacity)
+    radii[i.to_u64()] = radii[i.to_u64()] * (1.0 - weight * s.radius)
+    if weights.len() > 0 {
+        weights[i.to_u64()] = weight
+    }
+}
+
+/// How many points of a stroke to keep.
+priv fn points_to_keep(s: Settings, factor: f32, clamped: bool, max_length: f32, length: f32, num: i32) -> i32 {
+    let f: f32 = 0.0
+    if length == 0.0 {
+        f = if factor > 0.5 { 1.0 } else { 0.0 }
+    } else {
+        let max_factor = max_length / length
+        if s.time_alignment == ALIGN_START {
+            f = factor * max_factor
+        } else if s.time_alignment == ALIGN_END {
+            f = factor * max_factor - (max_factor - 1.0)
+        }
+        if clamped {
+            f = blender.mod_math.clamp_f(f, 0.0, 1.0)
+        }
+    }
+    blender.mod_math.to_int(num.to_f32() * f)
+}
+
+/// The number of points to keep for each stroke. `lengths` are of the evaluated strokes. Returns
+/// the size, when it is `clamped`.
+pub fn counts(s: Settings, factor: f32, clamped: bool, offsets: [i32], selection: [bool], lengths: [f32], mut r: [i32]) -> Size {
+    let max_length: f32 = 0.0
+    for length in lengths {
+        max_length = if max_length < length { length } else { max_length }
+    }
+    let keep = if s.reverse { 1.0 - factor } else { factor }
+    if clamped {
+        keep = blender.mod_math.clamp_f(keep, 0.0, 1.0)
+    }
+    let size = Size { curves: 0, points: 0 }
+    for i in 0..r.len() {
+        let num = offsets[i + 1] - offsets[i]
+        r[i] = if selection[i] { points_to_keep(s, keep, clamped, max_length, lengths[i], num) } else { num }
+        if clamped {
+            size.points += r[i]
+            if r[i] > 0 {
+                size.curves += 1
+            }
+        }
+    }
+    size
+}
+
+/// All strokes at once. `starts` and `ends` are empty without fading.
+@overflow(wrap)
+pub fn build_concurrent(
+    s: Settings,
+    offsets: [i32],
+    keep: [i32],
+    starts: [i32],
+    ends: [i32],
+    mut opacities: [f32],
+    mut radii: [f32],
+    mut weights: [f32],
+    mut dst_offsets: [i32],
+    mut src_curves: [i32],
+    mut src_points: [i32],
+) {
+    let curve = 0i32
+    let at = 0i32
+    for i in 0..keep.len() {
+        if keep[i] == 0 {
+            continue
+        }
+        dst_offsets[curve.to_u64()] = at
+        src_curves[curve.to_u64()] = i.to_i32()
+        curve += 1
+        let num = offsets[i + 1] - offsets[i]
+        let skipped = if s.vanish { num - keep[i] } else { 0 }
+        for j in 0..keep[i] {
+            let point = offsets[i] + skipped + j
+            src_points[at.to_u64()] = point
+            at += 1
+            if starts.len() == 0 {
+                continue
+            }
+            let range = (ends[i] - starts[i]).abs().to_f32()
+            let weight = if s.vanish {
+                1.0 - blender.mod_math.clamp_f((skipped + j - num + ends[i]).to_f32() / range, 0.0, 1.0)
+            } else {
+                blender.mod_math.clamp_f((skipped + j - starts[i]).to_f32() / range, 0.0, 1.0)
+            }
+            fade_point(s, weight, point, mut opacities, mut radii, mut weights)
+        }
+    }
+    dst_offsets[curve.to_u64()] = at
+}
+
+/// The size when the selected strokes are built one after the other.
+@overflow(wrap)
+pub fn sequential_size(s: Settings, factor: f32, clamped: bool, offsets: [i32], selection: [bool]) -> Size {
+    let num = selection.len().to_i32()
+    let keep = if s.reverse { 1.0 - factor } else { factor }
+    if clamped {
+        keep = blender.mod_math.clamp_f(keep, 0.0, 1.0)
+    }
+    let selected = 0i32
+    for i in 0..num {
+        if selection[i.to_u64()] {
+            selected += offsets[i.to_u64() + 1] - offsets[i.to_u64()]
+        }
+    }
+    let points = blender.mod_math.to_int(selected.to_f32() * keep) + (offsets[num.to_u64()] - selected)
+    let curves = 0i32
+    let counted = 0i32
+    for i in 0..num {
+        let stroke = if s.vanish { num - i - 1 } else { i }
+        if selection[stroke.to_u64()] && counted >= points {
+            continue
+        }
+        counted += offsets[stroke.to_u64() + 1] - offsets[stroke.to_u64()]
+        curves += 1
+    }
+    Size { curves, points }
+}
+
+priv fn reverse(mut values: [i32], from: i32, to: i32) {
+    let a = from
+    let b = to - 1
+    while a < b {
+        let t = values[a.to_u64()]
+        values[a.to_u64()] = values[b.to_u64()]
+        values[b.to_u64()] = t
+        a += 1
+        b -= 1
+    }
+}
+
+/// One stroke after the other, after those that are not selected. `start_points` and
+/// `end_points` are where the fading is, and are not used without fading. Returns whether the
+/// arrays are filled completely.
+@overflow(wrap)
+pub fn build_sequential(
+    s: Settings,
+    start_points: i32,
+    end_points: i32,
+    offsets: [i32],
+    selection: [bool],
+    mut opacities: [f32],
+    mut radii: [f32],
+    mut weights: [f32],
+    mut dst_offsets: [i32],
+    mut src_curves: [i32],
+    mut src_points: [i32],
+) -> bool {
+    let num = selection.len().to_i32()
+    let points_num = src_points.len().to_i32()
+    let fades = s.factor_start != s.factor
+    let curve = 0i32
+    let at = 0i32
+    dst_offsets[0] = 0
+    for i in 0..num {
+        if selection[i.to_u64()] {
+            continue
+        }
+        for point in offsets[i.to_u64()]..offsets[i.to_u64() + 1] {
+            src_points[at.to_u64()] = point
+            at += 1
+        }
+        src_curves[curve.to_u64()] = i
+        curve += 1
+        dst_offsets[curve.to_u64()] = at
+    }
+    let kept_curves = curve
+    let kept_points = at
+
+    let fade_range = (end_points - start_points).abs().to_f32()
+    for i in 0..num {
+        if at >= points_num {
+            break
+        }
+        if !selection[i.to_u64()] {
+            continue
+        }
+        let stroke = if s.vanish { num - i - 1 } else { i }
+        let first = offsets[stroke.to_u64()]
+        let end = offsets[stroke.to_u64() + 1]
+        for j in first..end {
+            let point = if s.vanish { end - 1 - (j - first) } else { j }
+            src_points[at.to_u64()] = point
+            if fades {
+                let weight = blender.mod_math.clamp_f((at - start_points).to_f32() / fade_range, 0.0, 1.0)
+                fade_point(s, weight, point, mut opacities, mut radii, mut weights)
+            }
+            at += 1
+            if at >= points_num {
+                break
+            }
+        }
+        src_curves[curve.to_u64()] = stroke
+        curve += 1
+        dst_offsets[curve.to_u64()] = at
+    }
+
+    if s.vanish {
+        // The strokes were built backwards, to pick the points to keep.
+        reverse(mut src_points, kept_points, points_num)
+        reverse(mut src_curves, kept_curves, src_curves.len().to_i32())
+        for i in kept_curves..curve {
+            dst_offsets[i.to_u64()] = dst_offsets[i.to_u64() + 1] - dst_offsets[i.to_u64()]
+        }
+        reverse(mut dst_offsets, kept_curves, curve)
+        let total = kept_points
+        for i in kept_curves..curve {
+            let size = dst_offsets[i.to_u64()]
+            dst_offsets[i.to_u64()] = total
+            total += size
+        }
+        dst_offsets[curve.to_u64()] = total
+    }
+    curve == src_curves.len().to_i32() && at == points_num
+}
+
+/// The distance of a stroke from the object that it is built from.
+pub fn distances(center: blender.mod_math.V3, offsets: [i32], positions: [blender.mod_math.V3], mut r: [f32]) {
+    for i in 0..r.len() {
+        let a = positions[(offsets[i]).to_u64()].sub(center).length()
+        let b = positions[(offsets[i + 1] - 1).to_u64()].sub(center).length()
+        r[i] = if a < b { b } else { a }
+    }
+}
+
+/// The part to build after some seconds of drawing. Changes `delta_times`, which are per point.
+pub fn draw_speed_factor(time: f32, speed: f32, max_gap: f32, frame_duration: f32, offsets: [i32], init_times: [f32], mut delta_times: [f32]) -> f32 {
+    let num = init_times.len()
+    // Strokes that complete in zero seconds take the default time.
+    for i in 0..num {
+        let first = offsets[i]
+        let size = offsets[i + 1] - first
+        if delta_times[(first + size - 1).to_u64()] == 0.0 && size != 1 {
+            for j in 0..size {
+                delta_times[(first + j).to_u64()] = DEFAULT_TIME * j.to_f32() / (size - 1).to_f32()
+            }
+        }
+    }
+
+    let start_times: Vec<f32> = Vec.filled(num, 0.0)
+    let shift = init_times[0]
+    for i in 1..num {
+        let previous_end = start_times[i - 1] + delta_times[(offsets[i] - 1).to_u64()]
+        // There is no gap when the time is not known.
+        let start = if init_times[i] == 0.0 { previous_end } else { init_times[i] - shift }
+        let gap = (start - previous_end).abs()
+        start_times[i] = previous_end + (if max_gap < gap { max_gap } else { gap })
+        shift += blender.mod_grease_pencil.not_negative(start - start_times[i])
+    }
+
+    // Goes faster when the frame is too short.
+    let max_time = start_times[num - 1] + delta_times[delta_times.len() - 1]
+    let compress = max_time / speed / frame_duration
+    compress = if compress < 1.0 { 1.0 } else { compress }
+    let limit = time * speed * compress
+    for i in 0..num {
+        for point in offsets[i]..offsets[i + 1] {
+            if start_times[i] + delta_times[point.to_u64()] >= limit {
+                return blender.mod_math.clamp_f(point.to_f32() / delta_times.len().to_f32(), 0.0, 1.0)
+            }
+        }
+    }
+    1.0
+}
+
+@export("bld_gp_build_counts")
+pub fn export_counts(s: Settings, factor: f32, clamped: bool, offsets: [i32], selection: [bool], lengths: [f32], mut r: [i32]) -> Size {
+    counts(s, factor, clamped, offsets, selection, lengths, mut r)
+}
+
+@export("bld_gp_build_concurrent")
+pub fn export_concurrent(
+    s: Settings,
+    offsets: [i32],
+    keep: [i32],
+    starts: [i32],
+    ends: [i32],
+    mut opacities: [f32],
+    mut radii: [f32],
+    mut weights: [f32],
+    mut dst_offsets: [i32],
+    mut src_curves: [i32],
+    mut src_points: [i32],
+) {
+    build_concurrent(s, offsets, keep, starts, ends, mut opacities, mut radii, mut weights, mut dst_offsets, mut src_curves, mut src_points)
+}
+
+@export("bld_gp_build_sequential_size")
+pub fn export_sequential_size(s: Settings, factor: f32, clamped: bool, offsets: [i32], selection: [bool]) -> Size {
+    sequential_size(s, factor, clamped, offsets, selection)
+}
+
+@export("bld_gp_build_sequential")
+pub fn export_sequential(
+    s: Settings,
+    start_points: i32,
+    end_points: i32,
+    offsets: [i32],
+    selection: [bool],
+    mut opacities: [f32],
+    mut radii: [f32],
+    mut weights: [f32],
+    mut dst_offsets: [i32],
+    mut src_curves: [i32],
+    mut src_points: [i32],
+) -> bool {
+    build_sequential(s, start_points, end_points, offsets, selection, mut opacities, mut radii, mut weights, mut dst_offsets, mut src_curves, mut src_points)
+}
+
+@export("bld_gp_build_distances")
+pub fn export_distances(center: blender.mod_math.V3, offsets: [i32], positions: [blender.mod_math.V3], mut r: [f32]) {
+    distances(center, offsets, positions, mut r)
+}
+
+@export("bld_gp_build_draw_speed_factor")
+pub fn export_draw_speed_factor(time: f32, speed: f32, max_gap: f32, frame_duration: f32, offsets: [i32], init_times: [f32], mut delta_times: [f32]) -> f32 {
+    draw_speed_factor(time, speed, max_gap, frame_duration, offsets, init_times, mut delta_times)
+}
