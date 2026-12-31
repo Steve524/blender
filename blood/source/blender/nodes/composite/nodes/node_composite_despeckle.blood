@@ -1,0 +1,72 @@
+// SPDX-FileCopyrightText: 2006 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/nodes/composite/nodes/node_composite_despeckle.cc@380b6d52177f91dfe9fc2db1131ccc41600e6e86
+
+namespace blender.nodes.composite.despeckle
+
+/// Whether a color channel differs by more than the threshold.
+@inline(always)
+priv fn differs(a: simd<f32, 4>, b: simd<f32, 4>, threshold: f32) -> bool {
+    let d = std.simd.f32x4.to_array(blender.nodes.composite.sub(a, b))
+    d[0].abs() > threshold || d[1].abs() > threshold || d[2].abs() > threshold
+}
+
+/// Replaces pixels that stand out from their neighbors, with the average of those that differ.
+pub fn despeckle(
+    input: [f32],
+    factors: [f32],
+    size: blender.nodes.composite.Size,
+    color_threshold: f32,
+    neighbor_threshold: f32,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    let two: f32 = 2.0
+    let corner = 1.0 / two.sqrt()
+    let weights: [f32; 9] = [corner, 1.0, corner, 1.0, 0.0, 1.0, corner, 1.0, corner]
+    let total = 4.0 + corner * 4.0
+    for row in 0..size.row_count(rows, 4) {
+        let y = first_row + row
+        for x in 0..size.width {
+            let center = blender.nodes.composite.color_at(input, size.index(x, y))
+            let sum = blender.nodes.composite.zero()
+            let different = blender.nodes.composite.zero()
+            let different_weight: f32 = 0.0
+            for i in 0i32..9 {
+                let weight = weights[i.to_u64()]
+                let at = size.closest(x + i % 3 - 1, y + i / 3 - 1)
+                let c = blender.nodes.composite.scale(blender.nodes.composite.color_at(input, at), weight)
+                sum = blender.nodes.composite.add(sum, c)
+                if differs(center, c, color_threshold) {
+                    different = blender.nodes.composite.add(different, c)
+                    different_weight += weight
+                }
+            }
+            let result = center
+            // Keep pixels that are like enough of their neighbors, or like the average.
+            if different_weight != 0.0 && !(different_weight / total < neighbor_threshold)
+                && differs(center, blender.nodes.composite.divide(sum, total), color_threshold)
+            {
+                let mean = blender.nodes.composite.divide(different, different_weight)
+                let factor = blender.nodes.composite.value_at(factors, size.index(x, y))
+                result = blender.nodes.composite.mix(center, mean, factor)
+            }
+            blender.nodes.composite.store(mut rows, size.index(x, row), result)
+        }
+    }
+}
+
+@export("bld_node_despeckle")
+pub fn export_despeckle(
+    input: [f32],
+    factors: [f32],
+    size: blender.nodes.composite.Size,
+    color_threshold: f32,
+    neighbor_threshold: f32,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    despeckle(input, factors, size, color_threshold, neighbor_threshold, first_row, mut rows)
+}

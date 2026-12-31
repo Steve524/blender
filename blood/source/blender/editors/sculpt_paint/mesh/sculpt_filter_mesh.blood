@@ -1,0 +1,105 @@
+// SPDX-FileCopyrightText: 2020 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/editors/sculpt_paint/mesh/sculpt_filter_mesh.cc@c037d7c8d957b80c32d0e649816121cb78ac07ff
+// port-uses: source/blender/editors/sculpt_paint/mesh/sculpt.cc@09097240a2bfeed3c45fbc1997541c9067569cf2
+
+/// Filters that move each vertex on its own. The ones that look at neighbors stay in C++.
+namespace blender.sculpt_filter_mesh
+
+/// Along `src`.
+const ALONG: i32 = 0
+/// Towards a sphere with a radius of one.
+const SPHERE: i32 = 1
+/// Along `src`, by a random distance.
+const RANDOM: i32 = 2
+/// To `src`.
+const TOWARDS: i32 = 3
+
+@repr(C)
+@derive(Copy)
+pub struct Matrix {
+    x: blender.geom.V3
+    y: blender.geom.V3
+    z: blender.geom.V3
+}
+
+@inline(always)
+fn Matrix.apply(m: Matrix, v: blender.geom.V3) -> blender.geom.V3 { m.x.scale(v.x).add(m.y.scale(v.y)).add(m.z.scale(v.z)) }
+
+@repr(C)
+@derive(Copy)
+pub struct Settings {
+    kind: i32
+    strength: f32
+    seed: u32
+    /// A bit for each axis where nothing moves.
+    locked_axes: u32
+    /// To the space of those axes, and back.
+    to_axes: Matrix
+    from_axes: Matrix
+}
+
+/// A distance from `-0.5` to `0.5`, that only depends on the position.
+@inline(always)
+fn random(p: blender.geom.V3, seed: u32) -> f32 {
+    let hash = blender.hash.int_2d(p.x.to_bits(), p.y.to_bits()) ^ blender.hash.int_2d(p.z.to_bits(), seed)
+    blender.hash.to_unit(hash) - 0.5
+}
+
+fn lock_axes(s: Settings, mut translations: [blender.geom.V3]) {
+    if s.locked_axes == 0 {
+        return
+    }
+    for i in 0..translations.len() {
+        let v = s.to_axes.apply(translations[i])
+        if s.locked_axes & 1 != 0 {
+            v.x = 0.0
+        }
+        if s.locked_axes & 2 != 0 {
+            v.y = 0.0
+        }
+        if s.locked_axes & 4 != 0 {
+            v.z = 0.0
+        }
+        translations[i] = s.from_axes.apply(v)
+    }
+}
+
+/// `orig_positions` are where the filter starts from, if not from `positions`.
+@export("bld_sculpt_filter_mesh_translations")
+pub fn export_translations(s: Settings, positions: [blender.geom.V3], orig_positions: [blender.geom.V3], src: [blender.geom.V3], factors: [f32], mut translations: [blender.geom.V3]) {
+    match s.kind {
+        ALONG => {
+            for i in 0..translations.len() {
+                translations[i] = src[i].scale(factors[i] * s.strength)
+            }
+        },
+        SPHERE => {
+            for i in 0..translations.len() {
+                let p = positions[i]
+                let middle = blender.sculpt.direction(p).add(blender.geom.v3(-p.x, -p.y, -p.z)).scale(0.5)
+                translations[i] = middle.scale((factors[i] * s.strength).abs())
+            }
+        },
+        RANDOM => {
+            for i in 0..translations.len() {
+                translations[i] = src[i].scale(factors[i] * s.strength * random(positions[i], s.seed))
+            }
+        },
+        _ => {
+            for i in 0..translations.len() {
+                let f = factors[i] * s.strength
+                let factor = if f < -1.0 { -1.0 } else if 1.0 < f { 1.0 } else { f }
+                translations[i] = if orig_positions.is_empty() {
+                    src[i].sub(positions[i]).scale(factor)
+                } else {
+                    let moved = positions[i].sub(orig_positions[i])
+                    src[i].sub(orig_positions[i]).scale(factor).sub(moved)
+                }
+            }
+        },
+    }
+    lock_axes(s, mut translations)
+}

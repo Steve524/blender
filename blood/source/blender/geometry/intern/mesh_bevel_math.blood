@@ -1,0 +1,751 @@
+// SPDX-FileCopyrightText: 2026 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-uses: source/blender/geometry/intern/mesh_bevel.cc@5f5e446ff3d434e6a5e18cdd0e1d968726aa3b5a
+// port-uses: source/blender/blenlib/BLI_math_geom.hh@97740c525c5d422ba2b796095b01bb8dd07ff82c
+// port-uses: source/blender/blenlib/BLI_math_vector.hh@efae354f17f64ace2a1e02b7425aec06a12cfc17
+// port-uses: source/blender/blenlib/intern/math_geom.cc@18e763eadcaa9fb8e9cdccab7c145f61647707d0
+// port-uses: source/blender/blenlib/intern/math_vector.cc@e9e556092168708ac542509aa097be61785fc2a5
+
+// The math of `mesh_bevel.blood`: vectors, intersections, and the shape of the profile.
+// Terms are added in the same order as in C++, so that the rounding is the same.
+
+namespace blender.mesh_bevel
+
+@repr(C)
+@derive(Copy)
+pub struct V2 {
+    pub x: f32
+    pub y: f32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct V3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+const ZERO: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+
+const PI: f32 = 3.14159265358979323846
+
+@inline(always)
+pub fn v3(x: f32, y: f32, z: f32) -> V3 { V3 { x, y, z } }
+
+@inline(always)
+pub fn V3.add(a: V3, b: V3) -> V3 { v3(a.x + b.x, a.y + b.y, a.z + b.z) }
+
+@inline(always)
+pub fn V3.sub(a: V3, b: V3) -> V3 { v3(a.x - b.x, a.y - b.y, a.z - b.z) }
+
+@inline(always)
+pub fn V3.scale(a: V3, f: f32) -> V3 { v3(a.x * f, a.y * f, a.z * f) }
+
+@inline(always)
+pub fn V3.divide(a: V3, f: f32) -> V3 { v3(a.x / f, a.y / f, a.z / f) }
+
+@inline(always)
+pub fn V3.negate(a: V3) -> V3 { v3(-a.x, -a.y, -a.z) }
+
+@inline(always)
+pub fn V3.dot(a: V3, b: V3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+@inline(always)
+pub fn V3.length(a: V3) -> f32 { a.dot(a).sqrt() }
+
+@inline(always)
+pub fn V3.cross(a: V3, b: V3) -> V3 {
+    v3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+}
+
+@inline(always)
+pub fn V3.distance(a: V3, b: V3) -> f32 { a.sub(b).length() }
+
+@inline(always)
+pub fn V3.distance_squared(a: V3, b: V3) -> f32 {
+    let d = a.sub(b)
+    d.dot(d)
+}
+
+/// Also true for NaN, as in C++.
+@inline(always)
+pub fn V3.is_zero(a: V3) -> bool { !(a.x.abs() > 0.0 || a.y.abs() > 0.0 || a.z.abs() > 0.0) }
+
+/// A direction, and how long the vector was before.
+@derive(Copy)
+pub struct Direction {
+    v: V3
+    length: f32
+}
+
+/// Zero for tiny vectors, and when there is a NaN.
+@inline
+pub fn V3.direction(a: V3) -> Direction {
+    let squared = a.dot(a)
+    if squared > 1.0e-35 {
+        let length = squared.sqrt()
+        Direction { v: a.divide(length), length }
+    } else {
+        Direction { v: ZERO, length: 0.0 }
+    }
+}
+
+@inline
+pub fn V3.normalized(a: V3) -> V3 { a.direction().v }
+
+@inline
+pub fn V3.midpoint(a: V3, b: V3) -> V3 { a.add(b).scale(0.5) }
+
+/// `a` at zero, `b` at one.
+@inline
+pub fn V3.lerp(a: V3, b: V3, t: f32) -> V3 { a.scale(1.0 - t).add(b.scale(t)) }
+
+/// One coordinate set, the others zero.
+@inline
+pub fn on_axis(axis: u64, value: f32) -> V3 {
+    if axis == 0 { v3(value, 0.0, 0.0) } else if axis == 1 { v3(0.0, value, 0.0) } else { v3(0.0, 0.0, value) }
+}
+
+/// The angle between two directions, from zero to pi.
+pub fn angle_between(a: V3, b: V3) -> f32 needs { blender.libm.F32 } {
+    let d = a.dot(b)
+    if d <= -1.0 {
+        PI
+    } else if d >= 1.0 {
+        0.0
+    } else {
+        blender.libm.F32.acos(d)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Lines, planes and polygons.
+
+@derive(Copy)
+pub struct Plane {
+    n: V3
+    w: f32
+}
+
+@inline
+pub fn Plane.new(co: V3, normal: V3) -> Plane { Plane { n: normal, w: -normal.dot(co) } }
+
+/// The distance times the length of the normal.
+@inline
+pub fn Plane.side(p: Plane, co: V3) -> f32 { co.x * p.n.x + co.y * p.n.y + co.z * p.n.z + p.w }
+
+pub fn Plane.closest(p: Plane, co: V3) -> V3 { co.sub(p.n.scale(p.side(co) / p.n.dot(p.n))) }
+
+/// For a plane with a normal of length one.
+pub fn Plane.closest_normalized(p: Plane, co: V3) -> V3 { co.sub(p.n.scale(p.n.dot(co) + p.w)) }
+
+pub fn Plane.distance_squared(p: Plane, co: V3) -> f32 {
+    let length_squared = p.n.dot(p.n)
+    let factor = p.side(co) / length_squared
+    length_squared * (factor * factor)
+}
+
+pub fn closest_on_segment(p: V3, a: V3, b: V3) -> V3 {
+    let d = b.sub(a)
+    let length_squared = d.dot(d)
+    if length_squared == 0.0 {
+        return a
+    }
+    let t = p.sub(a).dot(d) / length_squared
+    if t <= 0.0 {
+        a
+    } else if t >= 1.0 {
+        b
+    } else {
+        a.add(d.scale(t))
+    }
+}
+
+pub fn segment_distance_squared(p: V3, a: V3, b: V3) -> f32 { p.distance_squared(closest_on_segment(p, a, b)) }
+
+/// The closest points of two lines.
+@derive(Copy)
+pub struct Meet {
+    /// 0 if the lines are parallel, 1 if they meet, 2 if they pass each other.
+    kind: i32
+    a: V3
+    b: V3
+}
+
+/// `isect_line_line_v3`. Without an intersection, the points are zero.
+pub fn meet_lines(a1: V3, a2: V3, b1: V3, b2: V3) -> Meet {
+    let c = b1.sub(a1)
+    let a = a2.sub(a1)
+    let b = b2.sub(b1)
+    let ab = a.cross(b)
+    let d = c.dot(ab)
+    let div = ab.dot(ab)
+    if div == 0.0 {
+        return Meet { kind: 0, a: ZERO, b: ZERO }
+    }
+    if d.abs() <= 0.000001 {
+        let p = a1.add(a.scale(c.cross(b).dot(ab) / div))
+        return Meet { kind: 1, a: p, b: p }
+    }
+    // Move the second line until both are in one plane.
+    let between = a1.sub(b1)
+    let t = if ab.x == 0.0 && ab.y == 0.0 && ab.z == 0.0 { ZERO } else { ab.scale(between.dot(ab) / div) }
+    let b1t = b1.add(t)
+    let b2t = b2.add(t)
+    c = b1t.sub(a1)
+    b = b2t.sub(b1t)
+    ab = a.cross(b)
+    let p = a1.add(a.scale(c.cross(b).dot(ab) / ab.dot(ab)))
+    Meet { kind: 2, a: p, b: p.sub(t) }
+}
+
+/// Where a line meets a plane, or `fallback` if it is parallel to it.
+pub fn meet_plane(a: V3, b: V3, plane_co: V3, plane_no: V3, fallback: V3) -> V3 {
+    let u = b.sub(a)
+    let d = plane_no.dot(u)
+    if d.abs() > std.f32.EPSILON { a.add(u.scale(-plane_no.dot(a.sub(plane_co)) / d)) } else { fallback }
+}
+
+/// Two axes in the plane of a face, for projecting it to 2D.
+@derive(Copy)
+pub struct Axes {
+    x: V3
+    y: V3
+}
+
+/// `axis_dominant_v3_to_m3`
+pub fn Axes.new(n: V3) -> Axes {
+    let f = n.x * n.x + n.y * n.y
+    if f > std.f32.EPSILON {
+        let d = 1.0 / f.sqrt()
+        let x = v3(n.y * d, -n.x * d, 0.0)
+        Axes { x, y: v3(-n.z * x.y, n.z * x.x, n.x * x.y - n.y * x.x) }
+    } else {
+        Axes { x: v3(if n.z < 0.0 { -1.0 } else { 1.0 }, 0.0, 0.0), y: v3(0.0, 1.0, 0.0) }
+    }
+}
+
+@inline
+pub fn Axes.project(a: Axes, p: V3) -> V2 {
+    V2 { x: p.x * a.x.x + p.y * a.x.y + p.z * a.x.z, y: p.x * a.y.x + p.y * a.y.y + p.z * a.y.z }
+}
+
+pub fn is_inside_polygon(p: V2, polygon: [V2]) -> bool {
+    let inside = false
+    let prev = polygon[polygon.len() - 1]
+    for i in 0..polygon.len() {
+        let curr = polygon[i]
+        if (curr.y > p.y) != (prev.y > p.y)
+            && p.x < (prev.x - curr.x) * (p.y - curr.y) / (prev.y - curr.y) + curr.x {
+            inside = !inside
+        }
+        prev = curr
+    }
+    inside
+}
+
+pub fn polygon_area(polygon: [V2]) -> f32 {
+    let sum: f32 = 0.0
+    let prev = polygon[polygon.len() - 1]
+    for i in 0..polygon.len() {
+        let curr = polygon[i]
+        sum += (prev.x - curr.x) * (curr.y + prev.y)
+        prev = curr
+    }
+    (0.5 * sum).abs()
+}
+
+@derive(Copy)
+pub struct Ray {
+    x: f64
+    y: f64
+    length: f64
+}
+
+@inline
+pub fn Ray.new(to: V2, from: V2) -> Ray {
+    let x = to.x.to_f64() - from.x.to_f64()
+    let y = to.y.to_f64() - from.y.to_f64()
+    Ray { x, y, length: (x * x + y * y).sqrt() }
+}
+
+/// The tangent of half of the angle between two rays.
+pub fn half_tangent(a: Ray, b: Ray) -> f64 {
+    let area = a.x * b.y - a.y * b.x
+    if area != 0.0 {
+        let result = (a.length * b.length - (a.x * b.x + a.y * b.y)) / area
+        if std.f64.is_finite(result) {
+            return result
+        }
+    }
+    0.0
+}
+
+/// How far along the line from `a` to `b` the closest point to `p` is.
+pub fn line_factor(p: V2, a: V2, b: V2) -> f32 {
+    let ux = b.x - a.x
+    let uy = b.y - a.y
+    let d = ux * ux + uy * uy
+    if d > 0.0 { (ux * (p.x - a.x) + uy * (p.y - a.y)) / d } else { 0.0 }
+}
+
+pub fn segment_distance_squared_2d(p: V2, a: V2, b: V2) -> f32 {
+    let t = line_factor(p, a, b)
+    let c = if t <= 0.0 {
+        a
+    } else if t >= 1.0 {
+        b
+    } else {
+        V2 { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t }
+    }
+    let dx = c.x - p.x
+    let dy = c.y - p.y
+    dx * dx + dy * dy
+}
+
+/// `interp_weights_poly_v2`: mean value weights of a point in a polygon.
+pub fn polygon_weights(polygon: [V2], p: V2, mut w: [f32]) {
+    let n = polygon.len()
+    let max: f32 = 0.0
+    for i in 0..n {
+        let dx = (polygon[i].x - p.x).abs()
+        max = if max > dx { max } else { dx }
+        let dy = (polygon[i].y - p.y).abs()
+        max = if max > dy { max } else { dy }
+    }
+    let eps = 16.0 * std.f32.EPSILON * max
+    let eps_squared = eps * eps
+
+    let curr = n - 1
+    let total: f32 = 0.0
+    let ray = Ray.new(polygon[n - 1], p)
+    let tangent = half_tangent(Ray.new(polygon[n - 2], p), ray)
+    for next in 0..n {
+        // The weights below don't work close to a corner or an edge.
+        let on_corner = ray.length < eps.to_f64()
+        if on_corner || segment_distance_squared_2d(p, polygon[curr], polygon[next]) < eps_squared {
+            for i in 0..n {
+                w[i] = 0.0
+            }
+            if on_corner {
+                w[curr] = 1.0
+            } else {
+                let t = line_factor(p, polygon[curr], polygon[next])
+                let factor = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+                w[curr] = 1.0 - factor
+                w[next] = factor
+            }
+            return
+        }
+        let next_ray = Ray.new(polygon[next], p)
+        let next_tangent = half_tangent(ray, next_ray)
+        w[curr] = if ray.length == 0.0 { 0.0 } else { ((tangent + next_tangent) / ray.length).to_f32() }
+        total += w[curr]
+        curr = next
+        ray = next_ray
+        tangent = next_tangent
+    }
+    if total != 0.0 {
+        for i in 0..n {
+            w[i] = w[i] / total
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Transforms.
+
+/// `float4x4`, by columns. The last row is always 0, 0, 0, 1.
+@repr(C)
+@derive(Copy)
+pub struct M4 {
+    pub v: [f32; 16]
+}
+
+pub fn M4.new(x: V3, y: V3, z: V3, location: V3) -> M4 {
+    M4 {
+        v: [
+            x.x, x.y, x.z, 0.0, y.x, y.y, y.z, 0.0, z.x, z.y, z.z, 0.0, location.x, location.y, location.z, 1.0
+        ]
+    }
+}
+
+pub fn M4.transform(m: M4, p: V3) -> V3 {
+    v3(
+        p.x * m.v[0] + p.y * m.v[4] + p.z * m.v[8] + m.v[12]
+        p.x * m.v[1] + p.y * m.v[5] + p.z * m.v[9] + m.v[13]
+        p.x * m.v[2] + p.y * m.v[6] + p.z * m.v[10] + m.v[14]
+    )
+}
+
+/// From C++, because Eigen's inverse of a matrix has its own way of rounding.
+extern service Host {
+    @indirect fn invert(fp: u64, m: M4, mut r_inverse: M4) -> bool
+}
+
+/// Maps the unit square to the corner `a`, `mid`, `b`. There is none if those are on a line.
+pub fn unit_square_map(a: V3, mid: V3, b: V3) -> Option<M4> needs { blender.libm.F32 } {
+    let a_mid = mid.sub(a)
+    let b_mid = mid.sub(b)
+    if a_mid.is_zero() || b_mid.is_zero() {
+        return .None
+    }
+    if (angle_between(a_mid.normalized(), b_mid.normalized()) - PI).abs() <= EPSILON_ANG {
+        return .None
+    }
+    let d = a.sub(b_mid).add(b_mid.cross(a_mid).normalized())
+    .Some(M4.new(mid.sub(a), mid.sub(b), mid.add(d).sub(a).sub(b), a.add(b).sub(mid)))
+}
+
+/// Maps the cube with corners at -1 and 1 to the corner of a bevel: `a`, `b` and `c` are where the profiles
+/// start, and `d` is the original vertex.
+pub fn unit_cube_map(a: V3, b: V3, c: V3, d: V3) -> M4 {
+    M4.new(
+        a.sub(b).sub(c).add(d).scale(0.5)
+        b.sub(a).sub(c).add(d).scale(0.5)
+        c.sub(a).sub(b).add(d).scale(0.5)
+        a.add(b).add(c).sub(d).scale(0.5)
+    )
+}
+
+// -----------------------------------------------------------------------------
+// The profile, as a superellipse `x^r + y^r = 1`.
+
+const EPSILON_D: f32 = 1e-6
+const EPSILON_SQ: f32 = 1e-12
+const EPSILON_BIG: f32 = 1e-4
+/// `pi / 180`
+const DEGREE: f32 = 0.017453292519943295
+/// 2 degrees.
+const EPSILON_ANG: f32 = 2.0 * DEGREE
+/// 10 degrees.
+const SMALL_ANG: f32 = 10.0 * DEGREE
+
+// Exponents with a special case.
+const SQUARE_R: f32 = 1e4
+const CIRCLE_R: f32 = 2.0
+const LINE_R: f32 = 1.0
+const SQUARE_IN_R: f32 = 0.0
+
+const HALF_SQRT2: f64 = 1.41421356237309504880 / 2.0
+
+/// The exponent for a shape from 0 to 1.
+pub fn exponent_from_shape(shape: f32) -> f32 needs { blender.libm.F32 } {
+    let tiny: f32 = 1e-20
+    let ln2: f32 = 0.693147180559945309417
+    let r = -ln2 / blender.libm.F32.log((if shape > 0.0 { shape } else { tiny }).sqrt())
+    if shape >= 0.950 {
+        SQUARE_R
+    } else if (r - CIRCLE_R).abs() < 1e-4 {
+        CIRCLE_R
+    } else if (r - LINE_R).abs() < 1e-4 {
+        LINE_R
+    } else if r.abs() < 1e-4 {
+        SQUARE_IN_R
+    } else {
+        r
+    }
+}
+
+/// `y` for `x`. For exponents up to one, the curve is mirrored.
+pub fn superellipse(x: f64, r: f64) -> f64 needs { blender.libm.F64 } {
+    if r > 1.0 {
+        blender.libm.F64.pow(1.0 - blender.libm.F64.pow(x, r), 1.0 / r)
+    } else {
+        1.0 - blender.libm.F64.pow(1.0 - blender.libm.F64.pow(1.0 - x, r), 1.0 / r)
+    }
+}
+
+@inline
+pub fn distance_2d(x0: f64, y0: f64, x1: f64, y1: f64) -> f64 {
+    ((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0)).sqrt()
+}
+
+/// Finds an `x` further on the curve than `x0`, at the distance `target`.
+///
+/// Uses the false position method with the Illinois variant, because the function is almost linear. The slope of
+/// the curve must be between -1 and 1 here.
+pub fn chord_end(x0: f64, target: f64, r: f64) -> f64 needs { blender.libm.F64 } {
+    let y0 = superellipse(x0, r)
+    let x_min = x0 + HALF_SQRT2 * target
+    if 1.0 < x_min {
+        x_min = 1.0
+    }
+    let x_max = x0 + target
+    if 1.0 < x_max {
+        x_max = 1.0
+    }
+    let error_max = distance_2d(x0, y0, x_max, superellipse(x_max, r)) - target
+    let error_min = distance_2d(x0, y0, x_min, superellipse(x_min, r)) - target
+
+    let x = x_max - error_max * (x_max - x_min) / (error_max - error_min)
+    let updated_max = true
+    for _ in 0..10 {
+        let error = distance_2d(x0, y0, x, superellipse(x, r)) - target
+        if error.abs() < 1e-13 {
+            break
+        }
+        if error < 0.0 {
+            x_min = x
+            error_min = error
+            if !updated_max {
+                x = (error_max / 2.0 * x_min - error_min * x_max) / (error_max / 2.0 - error_min)
+            } else {
+                x = x_max - error_max * (x_max - x_min) / (error_max - error_min)
+            }
+            updated_max = false
+        } else {
+            x_max = x
+            error_max = error
+            if updated_max {
+                x = (error_max * x_min - error_min / 2.0 * x_max) / (error_max - error_min / 2.0)
+            } else {
+                x = x_max - error_max * (x_max - x_min) / (error_max - error_min)
+            }
+            updated_max = true
+        }
+    }
+    x
+}
+
+/// Finds points with the same distance for any exponent, by moving them until they are.
+///
+/// The curve is symmetric, so this only looks at one half and mirrors it.
+pub fn even_chords_general(r_f32: f32, mut xs: [f64], mut ys: [f64]) needs { blender.libm.F64 } {
+    let r = r_f32.to_f64()
+    let seg = xs.len() - 1
+    let last = (seg + 1) / 2 - 1
+    let odd = seg % 2 == 1
+    let is_big = r > 1.0
+    let middle = blender.libm.F64.pow(0.5, 1.0 / r)
+    if !is_big {
+        middle = 1.0 - middle
+    }
+
+    for i in 0..=last {
+        xs[i] = i.to_f64() * middle / seg.to_f64() * 2.0
+        ys[i] = superellipse(xs[i], r)
+    }
+    ys[0] = 1.0
+
+    for _ in 0..10 {
+        let sum: f64 = 0.0
+        let min: f64 = 2.0
+        let max: f64 = 0.0
+        for i in 0..last {
+            let d = distance_2d(xs[i], ys[i], xs[i + 1], ys[i + 1])
+            sum += d
+            max = if d < max { max } else { d }
+            min = if min < d { min } else { d }
+        }
+        let average: f64 = 0.0
+        if odd {
+            sum += HALF_SQRT2 * (ys[last] - xs[last])
+            average = sum / (last.to_f64() + 0.5)
+        } else {
+            sum += distance_2d(middle, middle, xs[last], ys[last])
+            average = sum / (last.to_f64() + 1.0)
+        }
+        if !(max - average > 1e-7) && !(min - average < 1e-7) {
+            break
+        }
+        for i in 1..=last {
+            xs[i] = chord_end(xs[i - 1], average, r)
+            ys[i] = superellipse(xs[i], r)
+        }
+    }
+
+    if !odd {
+        xs[last + 1] = middle
+        ys[last + 1] = middle
+    }
+    for i in last + 1..=seg {
+        ys[i] = xs[seg - i]
+        xs[i] = ys[seg - i]
+    }
+    if !is_big {
+        for i in 0..=seg {
+            let x = xs[i]
+            xs[i] = 1.0 - ys[i]
+            ys[i] = 1.0 - x
+        }
+    }
+}
+
+/// Finds points with the same distance on the profile, from (0, 1) to (1, 0).
+pub fn even_chords(r: f32, mut xs: [f64], mut ys: [f64]) needs { blender.libm.F64 } {
+    let n = xs.len() - 1
+    let half = n / 2
+    if r == LINE_R {
+        for i in 0..=n {
+            xs[i] = i.to_f64() / n.to_f64()
+            ys[i] = 1.0 - i.to_f64() / n.to_f64()
+        }
+    } else if r == CIRCLE_R {
+        let step = std.f64.PI / 2.0 / n.to_f64()
+        for i in 0..=n {
+            xs[i] = blender.libm.F64.sin(i.to_f64() * step)
+            ys[i] = blender.libm.F64.cos(i.to_f64() * step)
+        }
+    } else if r == SQUARE_IN_R || r == SQUARE_R {
+        let step = 1.0 / (half.to_f64() + HALF_SQRT2)
+        for i in 0..=half {
+            let t = if n % 2 == 0 { i.to_f64() / half.to_f64() } else { i.to_f64() * step }
+            xs[i] = if r == SQUARE_R { t } else { 0.0 }
+            ys[i] = if r == SQUARE_R { 1.0 } else { 1.0 - t }
+            // For an even number, the middle one is written over itself.
+            let x = xs[i]
+            xs[n - i] = ys[i]
+            ys[n - i] = x
+        }
+    } else {
+        even_chords_general(r, mut xs, mut ys)
+    }
+}
+
+/// Finds points on a custom profile, which is a list of points itself.
+pub fn custom_chords(samples: [V2], mut xs: [f64], mut ys: [f64]) {
+    let n = xs.len() - 1
+    let last = samples.len().to_i32() - 1
+    for i in 0..=n {
+        let t = i.to_f32() * last.to_f32() / n.to_f32()
+        let low = t.to_i32()
+        if last - 1 < low {
+            low = last - 1
+        }
+        let f = t - low.to_f32()
+        let a = samples[low.to_u64()]
+        let b = samples[(low + 1).to_u64()]
+        xs[i] = ((1.0 - f) * a.x + f * b.x).to_f64()
+        ys[i] = ((1.0 - f) * a.y + f * b.y).to_f64()
+    }
+}
+
+/// How round the profile is for each number of segments, if it is a circle.
+const CIRCLE_FULLNESS: [f32; 11] = [0.0, 0.559, 0.642, 0.551, 0.646, 0.624, 0.646, 0.619, 0.647, 0.639, 0.647]
+
+/// The points of the profile, from (0, 1) to (1, 0).
+pub struct Spacing {
+    xs: Vec<f64>
+    ys: Vec<f64>
+    /// The number of segments for subdivision: a power of two that is not smaller than the real number.
+    fine: u64
+    /// The points for that number.
+    fine_xs: Vec<f64>
+    fine_ys: Vec<f64>
+    /// How far the middle of a corner is on the way from the center of its boundary to the original vertex.
+    fullness: f32
+}
+
+pub fn Spacing.new(segments: u64, shape: f32, r: f32, custom: [V2]) -> Spacing needs { blender.libm.F64 } {
+    let s = Spacing { xs: [], ys: [], fine: 0, fine_xs: [], fine_ys: [], fullness: 0.0 }
+    if segments <= 1 {
+        return s
+    }
+    s.fine = 4
+    while s.fine < segments {
+        s.fine *= 2
+    }
+    s.xs = Vec.filled(segments + 1, 0.0)
+    s.ys = Vec.filled(segments + 1, 0.0)
+    if custom.len() > 0 { custom_chords(custom, mut s.xs, mut s.ys) } else { even_chords(r, mut s.xs, mut s.ys) }
+    if s.fine == segments {
+        s.fine_xs = s.xs.clone()
+        s.fine_ys = s.ys.clone()
+    } else {
+        s.fine_xs = Vec.filled(s.fine + 1, 0.0)
+        s.fine_ys = Vec.filled(s.fine + 1, 0.0)
+        if custom.len() > 0 {
+            custom_chords(custom, mut s.fine_xs, mut s.fine_ys)
+        } else {
+            even_chords(r, mut s.fine_xs, mut s.fine_ys)
+        }
+    }
+
+    let n = segments.to_f32()
+    if custom.len() > 0 {
+        for i in 0..segments {
+            s.fullness += (s.xs[i] + s.ys[i]).to_f32() / (2.0 * n)
+        }
+    } else if r == LINE_R {
+        s.fullness = 0.0
+    } else if r == CIRCLE_R && segments <= CIRCLE_FULLNESS.len() {
+        s.fullness = CIRCLE_FULLNESS[segments - 1]
+    } else if segments % 2 == 0 {
+        // These come from fitting the best values.
+        s.fullness = 2.4506 * shape - 0.00000300 * n - 0.6266
+    } else {
+        s.fullness = 2.3635 * shape + 0.000152 * n - 0.6060
+    }
+    s
+}
+
+/// Moves a point to the superellipsoid `x^r + y^r + z^r = 1`. For square profiles, `z` must be zero. With
+/// `midline`, the result is on the corner of the square.
+pub fn snap_to_superellipsoid(co: V3, r: f32, midline: bool) -> V3 needs { blender.libm.F32 } {
+    if r == CIRCLE_R {
+        return co.normalized()
+    }
+    let a = if 0.0 < co.x { co.x } else { 0.0 }
+    let b = if 0.0 < co.y { co.y } else { 0.0 }
+    let c = if 0.0 < co.z { co.z } else { 0.0 }
+    if r == SQUARE_R || r == SQUARE_IN_R {
+        let x = if a < 1.0 { a } else { 1.0 }
+        let y = if b < 1.0 { b } else { 1.0 }
+        if r == SQUARE_R {
+            return if 1.0 - x < 1.0 - y {
+                v3(1.0, if midline { 1.0 } else { y }, 0.0)
+            } else {
+                v3(if midline { 1.0 } else { x }, 1.0, 0.0)
+            }
+        }
+        return if x < y {
+            v3(0.0, if midline { 0.0 } else { y }, 0.0)
+        } else {
+            v3(if midline { 0.0 } else { x }, 0.0, 0.0)
+        }
+    }
+    let r_inv = 1.0 / r
+    if a == 0.0 {
+        if b == 0.0 {
+            return v3(0.0, 0.0, blender.libm.F32.pow(c, r_inv))
+        }
+        let y = blender.libm.F32.pow(1.0 / (1.0 + blender.libm.F32.pow(c / b, r)), r_inv)
+        return v3(0.0, y, c * y / b)
+    }
+    let sum = 1.0 + blender.libm.F32.pow(b / a, r) + blender.libm.F32.pow(c / a, r)
+    let x = blender.libm.F32.pow(1.0 / sum, r_inv)
+    v3(x, b * x / a, c * x / a)
+}
+
+/// Sabin's value for the center vertex of a corner with `n` sides.
+pub fn sabin_gamma(n: u64) -> f32 needs { blender.libm.F64 } {
+    if n < 3 {
+        return 0.0
+    }
+    if n == 3 {
+        return 0.065247584
+    }
+    if n == 4 {
+        return 0.25
+    }
+    if n == 5 {
+        return 0.401983447
+    }
+    if n == 6 {
+        return 0.523423277
+    }
+    let k = blender.libm.F64.cos(std.f64.PI / n.to_f64())
+    let k2 = k * k
+    let k4 = k2 * k2
+    let k6 = k4 * k2
+    let sqrt3: f64 = 1.73205080756887729352
+    let y = blender.libm.F64.pow(
+        sqrt3 * (64.0 * k6 - 144.0 * k4 + 135.0 * k2 - 27.0).sqrt() + 9.0 * k, 1.0 / 3.0
+    )
+    let x = 0.480749856769136 * y - (0.231120424783545 * (12.0 * k2 - 9.0)) / y
+    ((k * x + 2.0 * k2 - 1.0) / (x * x * (k * x + 1.0))).to_f32()
+}

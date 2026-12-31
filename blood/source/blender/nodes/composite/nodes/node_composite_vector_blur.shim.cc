@@ -139,6 +139,8 @@ static void motion_blur_cpu(const Result &input_image,
   options.tiles = blood_size(max_velocity);
   options.samples = samples_count;
   options.shutter = shutter_speed;
+  options.single_depth = input_depth.is_single_value();
+  options.single_velocity = input_velocity.is_single_value();
 
   const Span<float> color = blood_pixels(input_image);
   const Span<float> depth = blood_pixels(input_depth);

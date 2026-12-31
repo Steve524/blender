@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-uses: source/blender/compositor/COM_result.hh@48fa41f4bd6b984deffdc38241d1cd3e5a009bb7
-// port-uses: source/blender/blenlib/intern/noise.cc@b3492db505974c2677594ceca2e0b04ac1383b5b
 
 // Images for the compositor nodes in this folder. They follow the load and sample functions of
 // `Result`. An image is a flat slice of floats, and one with a single pixel's worth of floats can be a
@@ -81,6 +80,36 @@ pub fn Size.closest(s: Size, x: i32, y: i32) -> u64 {
     s.index(clamp_int(x, 0, s.width - 1), clamp_int(y, 0, s.height - 1))
 }
 
+/// How many rows of an image with this width there are.
+@inline(always)
+pub fn Size.row_count(s: Size, rows: [f32], channels: u64) -> i32 {
+    (rows.len() / channels / s.width.to_u64()).to_i32()
+}
+
+/// Mixes two colors. A factor of 0 gives the first one.
+@inline(always)
+pub fn mix(a: simd<f32, 4>, b: simd<f32, 4>, factor: f32) -> simd<f32, 4> {
+    add(scale(a, 1.0 - factor), scale(b, factor))
+}
+
+/// Replaces the alpha of a color.
+@inline(always)
+pub fn with_alpha(c: simd<f32, 4>, alpha: f32) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([
+        std.simd.f32x4.lane(c, 0),
+        std.simd.f32x4.lane(c, 1),
+        std.simd.f32x4.lane(c, 2),
+        alpha
+    ])
+}
+
+@inline(always)
+pub fn alpha_of(c: simd<f32, 4>) -> f32 { std.simd.f32x4.lane(c, 3) }
+
+/// Loads a color from an image that can be a single value.
+@inline(always)
+pub fn color_or_single(src: [f32], pixel: u64) -> simd<f32, 4> { color_at(src, if src.len() == 4 { 0 } else { pixel }) }
+
 /// Loads a color. The pixel must be inside the image.
 @inline(always)
 pub fn color_at(src: [f32], pixel: u64) -> simd<f32, 4> { std.simd.f32x4.load_slice(src, pixel * 4) }
@@ -127,38 +156,16 @@ pub fn to_int(x: f32) -> i32 { blender.imbuf.pixel.to_int(x) }
 // ---------------------------------------------------------------------------------------------
 // Random numbers
 
-@inline(always)
-@overflow(wrap)
-priv fn rotate(x: u32, k: u32) -> u32 { (x << k) | (x >> (32 - k)) }
-
-@inline(always)
-@overflow(wrap)
-priv fn finish_hash(x: u32, y: u32, z: u32) -> f32 {
-    let a = x
-    let b = y
-    let c = z
-    c = (c ^ b) - rotate(b, 14)
-    a = (a ^ c) - rotate(c, 11)
-    b = (b ^ a) - rotate(a, 25)
-    c = (c ^ b) - rotate(b, 16)
-    a = (a ^ c) - rotate(c, 4)
-    b = (b ^ a) - rotate(a, 14)
-    c = (c ^ b) - rotate(b, 24)
-    c.to_f32() / 4294967296.0
-}
-
 /// `noise::hash_to_float` for two integers.
 @inline
 @overflow(wrap)
 pub fn hash2(x: i32, y: i32) -> f32 {
-    let start: u32 = 0xdeadbeef + 8 + 13
-    finish_hash(start + x.to_u32(), start + y.to_u32(), start)
+    blender.noise_hash.unit(blender.noise_hash.hash2(x.to_u32(), y.to_u32()))
 }
 
 /// `noise::hash_to_float` for three integers.
 @inline
 @overflow(wrap)
 pub fn hash3(x: i32, y: i32, z: i32) -> f32 {
-    let start: u32 = 0xdeadbeef + 12 + 13
-    finish_hash(start + x.to_u32(), start + y.to_u32(), start + z.to_u32())
+    blender.noise_hash.unit(blender.noise_hash.hash3(x.to_u32(), y.to_u32(), z.to_u32()))
 }

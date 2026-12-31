@@ -1,0 +1,83 @@
+// SPDX-FileCopyrightText: 2021 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/draw/intern/mesh_extractors/extract_mesh_vbo_edituv_stretch_angle.cc@5ba1e4156ce997336ac2899d05e23369b068b1b1
+// port-uses: source/blender/blenlib/intern/math_vector.cc@e9e556092168708ac542509aa097be61785fc2a5
+// port-uses: source/blender/blenlib/intern/math_vector_inline.cc@324f696b11cd5a226207164705c9d19b48dc0814
+// port-uses: source/blender/blenlib/intern/math_base_safe_inline.cc@c2957887e7145226a8205bcfdcd6887bfbddcb22
+
+/// Angles of face corners, and the directions of their edges in the UV map.
+namespace blender.extract_edituv_stretch_angle
+
+const PI: f32 = 3.14159265358979323846
+/// `M_1_PI`
+const PI_INV: f32 = 0.318309886183790671538
+
+/// `UVStretchAngle`
+@repr(C)
+@derive(Copy)
+pub struct Angle {
+    angle: f32
+    /// The directions of the previous edge and the next one.
+    uv_prev: i16
+    uv_next: i16
+}
+
+/// An edge from one corner to the next.
+@derive(Copy)
+struct Edge {
+    direction: blender.geom.V3
+    uv_angle: i16
+}
+
+@inline(always)
+fn edge(uv_map: [blender.geom.V2], positions: [blender.geom.V3], corner_verts: [i32], corner: u64, next: u64) -> Edge needs { blender.libm.F32 } {
+    let uv = uv_map[next].sub(uv_map[corner]).normalized()
+    let angle = blender.libm.F32.atan2(uv.y, uv.x) * PI_INV * 32767.0
+    Edge {
+        direction: positions[corner_verts[next].to_u64()].sub(positions[corner_verts[corner].to_u64()]).normalized()
+        uv_angle: angle.to_i32().to_i16()
+    }
+}
+
+@inline(always)
+fn safe_asin(f: f32) -> f32 needs { blender.libm.F32 } {
+    blender.libm.F32.asin(if f < -1.0 { -1.0 } else if f > 1.0 { 1.0 } else { f })
+}
+
+/// The angle between two directions. More accurate than the arc cosine of the dot product.
+@inline(always)
+fn angle_between(a: blender.geom.V3, b: blender.geom.V3) -> f32 needs { blender.libm.F32 } {
+    if a.dot(b) >= 0.0 {
+        2.0 * safe_asin(a.sub(b).length() / 2.0)
+    } else {
+        PI - 2.0 * safe_asin(a.add(b).length() / 2.0)
+    }
+}
+
+@export("bld_extract_mesh_vbo_edituv_stretch_angle")
+pub fn export_angles(positions: [blender.geom.V3], face_offsets: [i32], corner_verts: [i32], uv_map: [blender.geom.V2], mut out: [Angle]) {
+    provide { std.Unsafe } {
+        provide { blender.libm.F32 } {
+            for face in 1..face_offsets.len() {
+                let start = face_offsets[face - 1].to_u64()
+                let end = face_offsets[face].to_u64()
+                if start == end {
+                    continue
+                }
+                let last = edge(uv_map, positions, corner_verts, end - 1, start)
+                let prev = last
+                for corner in start..end {
+                    let next = if corner + 1 == end { last } else { edge(uv_map, positions, corner_verts, corner, corner + 1) }
+                    out[corner] = Angle {
+                        angle: angle_between(prev.direction, next.direction) * PI_INV
+                        uv_prev: prev.uv_angle
+                        uv_next: next.uv_angle
+                    }
+                    prev = next
+                }
+            }
+        }
+    }
+}

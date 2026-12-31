@@ -168,6 +168,9 @@ pub struct Blur {
     pub tiles: blender.nodes.composite.Size
     pub samples: i32
     pub shutter: f32
+    /// Whether the images are a single value. An image with one pixel isn't, since the interpolation rounds.
+    pub single_depth: bool
+    pub single_velocity: bool
 }
 
 /// The images to sample. Depth and velocity can be a single value.
@@ -176,6 +179,8 @@ priv struct Images {
     color: [f32]
     depth: [f32]
     velocity: [f32]
+    single_depth: bool
+    single_velocity: bool
     size: blender.nodes.composite.Size
 }
 
@@ -217,14 +222,14 @@ priv fn gather_sample(
     // Position for the interpolation, in pixels.
     let x = (c.u - offset.x / size.width.to_f32()) * size.width.to_f32() - 0.5
     let y = (c.v - offset.y / size.height.to_f32()) * size.height.to_f32() - 0.5
-    let velocity = if images.velocity.len() == 4 {
+    let velocity = if images.single_velocity {
         blender.nodes.composite.color_at(images.velocity, 0)
     } else {
         blender.imbuf.interp.bilinear_float(images.velocity, size.width, size.height, 4, x, y, false)
     }
     let motion = if is_next { next(velocity).scaled(-shutter) } else { previous(velocity).scaled(shutter) }
     let length = motion.length()
-    let depth = if images.depth.len() == 1 {
+    let depth = if images.single_depth {
         images.depth[0]
     } else {
         std.simd.f32x4.lane(
@@ -309,7 +314,14 @@ pub fn blur(
     mut rows: [f32]
 ) {
     let size = o.size
-    let images = Images { color: color, depth: depth, velocity: velocity, size: size }
+    let images = Images {
+        color: color,
+        depth: depth,
+        velocity: velocity,
+        single_depth: o.single_depth,
+        single_velocity: o.single_velocity,
+        size: size
+    }
     for row in 0..(rows.len() / 4 / size.width.to_u64()).to_i32() {
         let y = first_row + row
         for x in 0..size.width {

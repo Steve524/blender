@@ -1,0 +1,838 @@
+// SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenkernel/intern/vfont_curve.cc@f2d8136d0d986d43fedc387c93057af82c74ffd5
+// port-uses: source/blender/blenkernel/BKE_vfont.hh@819cd4da66c029de1d4f597ab812f3facaee6703
+// port-uses: source/blender/makesdna/DNA_curve_types.h@fff0d15f3eb61d88e4babcaa25a54b40d267dfae
+
+/// Layout of text objects: lines, text boxes, alignment, and scaling to fit. C++ has the fonts, puts
+/// text on curves, and makes the geometry.
+///
+/// Positions are in units of the font size. All lists have one more character than the text, for the
+/// end, as the cursor can be there.
+namespace blender.vfont
+
+/// A character of the text and what the font has for it.
+@repr(C)
+@derive(Copy)
+pub struct Glyph {
+    /// In upper case for small capitals.
+    code: u32
+    width: f32
+    /// The bounds of its shape.
+    xmin: f32
+    xmax: f32
+    ymin: f32
+    ymax: f32
+    kern: f32
+    is_smallcaps: bool
+    /// It is drawn over the character before it.
+    is_combining: bool
+}
+
+// Bits of `CharTrans`.
+const DO_BREAK: u32 = 1
+const IS_OVERFLOW: u32 = 2
+const IS_WRAP: u32 = 4
+const IS_SMALLCAPS: u32 = 8
+
+/// `CharTrans`: where a character is.
+@repr(C)
+@derive(Copy)
+pub struct Char {
+    x: f32
+    y: f32
+    rotate: f32
+    line: i16
+    /// Index in the line.
+    column: i16
+    word: i16
+    bits: u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Line {
+    /// The width of the line, and later the left margin.
+    x_min: f32
+    /// The width of the text box.
+    x_max: f32
+    chars_num: i32
+    /// Number of spaces within the width of the line.
+    spaces_num: i32
+    /// Number of characters within the width of the line. This is not `chars_num` when:
+    /// - The line wraps at a hyphen, which is included since it is visible.
+    /// - The line wraps at a space. Spaces at the end hang past the end of the line, so the text that
+    ///   is visible is aligned, as word processors do.
+    /// - Spaces at the end don't fit in the text box.
+    width_chars_num: i32
+    /// The end of the line, relative to the character that ends it. That one is after the spacing of
+    /// the last character and any spaces at the end.
+    end_relative: f32
+}
+
+/// `TextBox`.
+@repr(C)
+@derive(Copy)
+pub struct Box {
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+}
+
+/// `EditFontSelBox`.
+@repr(C)
+@derive(Copy)
+pub struct Selection {
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    rotate: f32
+}
+
+/// The bounds of the text in a box, for finding the character at the mouse.
+@repr(C)
+@derive(Copy)
+pub struct Bounds {
+    xmin: f32
+    xmax: f32
+    ymin: f32
+    ymax: f32
+    /// The last character in the box, or -1 when it is empty.
+    last: i32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Settings {
+    font_size: f32
+    line_distance: f32
+    spacing: f32
+    word_spacing: f32
+    offset_x: f32
+    offset_y: f32
+    /// The size of the font, and which part of it is above the baseline.
+    em_ratio: f32
+    ascend_ratio: f32
+    align_x: i32
+    align_y: i32
+    overflow: i32
+    /// Off when the text was scaled to fit, so rounding doesn't wrap it.
+    word_wrap: bool
+    /// The first character of `selections`.
+    selection_start: i32
+}
+
+/// What the layout found out.
+@repr(C)
+@derive(Copy)
+pub struct Result {
+    lines_num: i32
+    /// The first line that doesn't fit, or -1.
+    overflow_line: i32
+    last_box: i32
+    /// The size of the last box, relative to the font size.
+    box_width: f32
+    box_height: f32
+    longest_line: f32
+}
+
+const ALIGN_X_LEFT: i32 = 0
+const ALIGN_X_MIDDLE: i32 = 1
+const ALIGN_X_RIGHT: i32 = 2
+const ALIGN_X_JUSTIFY: i32 = 3
+const ALIGN_X_FLUSH: i32 = 4
+
+const ALIGN_Y_TOP_BASELINE: i32 = 0
+const ALIGN_Y_TOP: i32 = 1
+const ALIGN_Y_CENTER: i32 = 2
+const ALIGN_Y_BOTTOM_BASELINE: i32 = 3
+const ALIGN_Y_BOTTOM: i32 = 4
+
+const OVERFLOW_NONE: i32 = 0
+const OVERFLOW_SCALE: i32 = 1
+const OVERFLOW_TRUNCATE: i32 = 2
+
+/// Selections are 25% below the baseline and 75% above it.
+const SELECTION_BELOW: f32 = 0.25
+
+@inline(always)
+priv fn safe_divide(a: f32, b: f32) -> f32 { if b != 0.0 { a / b } else { 0.0 } }
+
+@inline(always)
+priv fn scale_box(b: Box, scale: f32) -> Box { Box { x: b.x * scale, y: b.y * scale, w: b.w * scale, h: b.h * scale } }
+
+/// Same as an assignment to `short`.
+@inline(always)
+priv fn to_short(x: i32) -> i16 { (x & 0xffff).to_u16().to_i16() }
+
+@inline(always)
+priv fn line_index(c: Char) -> u64 { std.num.max(c.line, 0).to_u64() }
+
+/// The state after the last visible character of a line. The line ends there when the spaces after it
+/// hang past the end.
+@derive(Copy)
+priv struct Visible {
+    /// -1 when there is only space. Then there is no place to wrap either, as that would leave a line
+    /// without anything visible.
+    index: i32
+    width: f32
+    chars_num: i32
+    spaces_num: i32
+}
+
+@derive(Copy)
+priv struct LineState {
+    chars_num: i32
+    spaces_num: i32
+    /// Up to the end of the last character or tab, without the spacing after it.
+    width: f32
+    visible: Visible
+}
+
+const EMPTY_LINE: LineState = LineState { chars_num: 0, spaces_num: 0, width: 0.0, visible: Visible { index: -1, width: 0.0, chars_num: 0, spaces_num: 0 } }
+
+/// The state that wrapping goes back to.
+@derive(Copy)
+priv struct State {
+    x: f32
+    y: f32
+    word: i32
+    /// Starts as true, so spaces at the start are ignored.
+    in_space: bool
+    line: LineState
+}
+
+/// Combining characters are placed relative to the character before them.
+@derive(Copy)
+priv struct Base {
+    x: f32
+    has_shape: bool
+    middle: f32
+    top: f32
+    bottom: f32
+}
+
+/// Moves a combining character above or below the shapes before it. Same as `position_mark` of
+/// HarfBuzz. Returns how much.
+priv fn place_mark(mut base: Base, g: Glyph, gap: f32) -> f32 {
+    let height = g.ymax - g.ymin
+    if (g.ymin + g.ymax) * 0.5 > base.middle {
+        base.top += gap
+        let offset = base.top - g.ymin
+        // Don't move marks above it down too much.
+        if (gap > 0.0) != (offset > 0.0) {
+            let correction = -offset * 0.5
+            base.top += correction
+            offset += correction
+        }
+        base.top += height
+        return offset
+    }
+    base.bottom -= gap
+    let offset = base.bottom - g.ymax
+    // Never move marks below it up.
+    if (gap > 0.0) == (offset > 0.0) {
+        base.bottom -= offset
+        offset = 0.0
+    }
+    base.bottom -= height
+    offset
+}
+
+/// Places the characters. `box_starts` gets the first character of each box, and has one more. The
+/// selections and bounds can be empty.
+@export("bld_vfont_layout")
+pub fn layout(
+    s: Settings,
+    glyphs: [Glyph],
+    boxes: [Box],
+    mut chars: [Char],
+    mut lines: [Line],
+    mut box_starts: [i32],
+    mut selections: [Selection],
+    mut bounds: [Bounds]
+) -> Result {
+    let len = glyphs.len() - 1
+    let offset_x = safe_divide(s.offset_x, s.font_size)
+    let offset_y = safe_divide(s.offset_y, s.font_size)
+    let gap = s.em_ratio / 16.0
+
+    let current_box: u64 = 0
+    let b = scale_box(boxes[0], safe_divide(1.0, s.font_size))
+    let has_box = b.w != 0.0
+    let overflow_line: i32 = -1
+    let line: i32 = 0
+
+    // More spacing is added, so the gaps stay even: otherwise there is a lot of space around a "W",
+    // and little around an "i". Less spacing is a factor, so narrow characters don't move to before
+    // the character in front of them.
+    let is_tight = s.spacing < 1.0
+    let spacing = if is_tight { s.spacing - 1.0 } else { 0.5 * s.spacing - 0.5 }
+
+    let state = State { x: offset_x + b.x, y: offset_y + b.y, word: 0, in_space: true, line: EMPTY_LINE }
+    // The last space or hyphen of the line, and the state before it.
+    let wrap_index: i32 = -1
+    let wrap_state = state
+    let base = Base { x: state.x, has_shape: false, middle: 0.0, top: 0.0, bottom: 0.0 }
+
+    // Without the breaks from wrapping.
+    let current_length: f32 = 0.0
+    let longest_line: f32 = 0.0
+
+    let i: u64 = 0
+    while i <= len {
+        let g = glyphs[i]
+        let c = g.code
+        let bits = chars[i].bits | (if g.is_smallcaps { IS_SMALLCAPS } else { 0 })
+        let is_break = (bits & DO_BREAK) != 0
+        let is_space = c == ' ' || c == '\n' || c == '\t'
+        let is_wrap_place = c == ' ' || c == '-'
+        // Only spaces are changed by the word spacing.
+        let advance = g.width * (if c == ' ' { s.word_spacing } else { 1.0 }) * (1.0 + g.kern / 40.0)
+        let extra = if is_tight { spacing * g.width } else { spacing }
+
+        // Wrap when it doesn't fit. Spaces and combining characters always do.
+        if b.w != 0.0 && !is_break && !is_space && !g.is_combining && s.word_wrap {
+            // At the end, only the last visible character needs to fit.
+            let used = if c == 0 { offset_x + state.line.visible.width } else { (state.x - b.x) + g.width }
+            if used > offset_x + b.w {
+                // At the end, only wrap when a visible character is after it.
+                if wrap_index != -1 && (c != 0 || state.line.visible.index > wrap_index) {
+                    i = wrap_index.to_u64()
+                    state = wrap_state
+                    chars[i].bits = chars[i].bits | DO_BREAK | IS_WRAP
+                    if b.h == 0.0 {
+                        chars[i].bits = chars[i].bits | IS_OVERFLOW
+                    }
+                    // Place it again, now as the end of the line.
+                    continue
+                }
+                if line == 0 && i == len {
+                    // A single line that can't wrap is scaled as if the box has no height.
+                    b.h = 0.0
+                }
+            }
+        }
+
+        if is_wrap_place && state.line.visible.index != -1 {
+            // After checking that it fits, as a hyphen is visible at the end of the line.
+            wrap_index = i.to_i32()
+            wrap_state = state
+        }
+
+        if is_space && !state.in_space {
+            state.word += 1
+        }
+        state.in_space = is_space
+
+        let left = offset_x + b.x
+        if c == '\n' || c == 0 || is_break {
+            let place = state
+            state.y -= s.line_distance
+
+            // The end is after the last character, but without the spacing after it.
+            let end = left + state.line.width
+            let width_chars_num = state.line.chars_num
+            let spaces_num = state.line.spaces_num
+            if is_break && c == '-' {
+                end = state.x + advance
+                width_chars_num += 1
+            } else if is_break || (b.w != 0.0 && end - b.x > offset_x + b.w) {
+                // The spaces at the end hang past it, all of them when they don't fit.
+                end = left + state.line.visible.width
+                width_chars_num = state.line.visible.chars_num
+                spaces_num = state.line.visible.spaces_num
+            }
+            lines[line.to_u64()] = Line {
+                x_min: end - b.x
+                x_max: b.w
+                chars_num: state.line.chars_num
+                spaces_num: spaces_num
+                width_chars_num: width_chars_num
+                end_relative: end - state.x
+            }
+            if bounds.len() > 0 {
+                bounds[current_box].last = i.to_i32()
+            }
+
+            let line_width = state.x - left
+            if b.h != 0.0 && -(state.y - b.y) > (b.h - s.line_distance) - offset_y {
+                if boxes.len() > current_box + 1 {
+                    current_box += 1
+                    box_starts[current_box] = i.to_i32() + 1
+                    b = scale_box(boxes[current_box], 1.0 / s.font_size)
+                    state.y = offset_y + b.y
+                    line_width = state.x - (offset_x + b.x)
+                } else if overflow_line == -1 {
+                    overflow_line = line + 1
+                    bits |= IS_OVERFLOW
+                }
+            }
+            chars[i] = Char {
+                x: place.x
+                y: place.y
+                rotate: 0.0
+                line: to_short(line)
+                column: to_short(place.line.chars_num)
+                word: to_short(place.word)
+                bits: bits
+            }
+
+            if is_break {
+                current_length += line_width + advance + extra
+            } else {
+                current_length += state.line.visible.width
+                longest_line = if current_length < longest_line { longest_line } else { current_length }
+                current_length = 0.0
+            }
+            state.x = offset_x + b.x
+            state.line = EMPTY_LINE
+            base = Base { x: state.x, has_shape: false, middle: 0.0, top: 0.0, bottom: 0.0 }
+            wrap_index = -1
+            line += 1
+            i += 1
+            continue
+        }
+
+        let char = Char {
+            x: state.x
+            y: state.y
+            rotate: 0.0
+            line: to_short(line)
+            column: to_short(state.line.chars_num)
+            word: to_short(state.word)
+            bits: bits
+        }
+        state.line.chars_num += 1
+        if c == '\t' {
+            let tab = 2.0 * ((state.x - left + 0.01) / 2.0).ceil()
+            state.x = left + tab
+            state.line.width = tab
+            base = Base { x: state.x, has_shape: false, middle: 0.0, top: 0.0, bottom: 0.0 }
+        } else if g.is_combining {
+            // Centered over the character before it.
+            char.x = (base.x + state.x) * 0.5 - (g.xmin + g.xmax) / 2.0
+            if base.has_shape {
+                char.y = state.y + place_mark(mut base, g, gap)
+            }
+        } else {
+            if c == ' ' {
+                state.line.spaces_num += 1
+            }
+            let start = state.x
+            base = Base { x: start, has_shape: true, middle: (g.ymin + g.ymax) / 2.0, top: g.ymax, bottom: g.ymin }
+            // With less spacing, characters without a width are placed within the one before them, so
+            // that one ends the line.
+            if g.width != 0.0 || !is_tight {
+                state.line.width = (state.x + advance) - left
+            }
+            state.x += advance + extra
+            let k = i.to_i64() - s.selection_start.to_i64()
+            if k >= 0 && k.to_u64() < selections.len() {
+                let height = s.line_distance * s.font_size
+                selections[k.to_u64()].y = (state.y - SELECTION_BELOW) * s.font_size - s.line_distance * s.font_size * 0.1
+                selections[k.to_u64()].h = height
+                selections[k.to_u64()].w = state.x * s.font_size - start * s.font_size
+            }
+        }
+        chars[i] = char
+        if !is_space {
+            state.line.visible = Visible {
+                index: i.to_i32()
+                width: state.line.width
+                chars_num: state.line.chars_num
+                spaces_num: state.line.spaces_num
+            }
+        }
+        i += 1
+    }
+
+    let lines_num = line.to_u64()
+    if s.align_x != ALIGN_X_LEFT {
+        align_horizontal(s.align_x, has_box, offset_x, glyphs, mut chars, mut lines[..lines_num])
+    }
+    if s.align_y != ALIGN_Y_TOP_BASELINE {
+        b = align_vertical(s, boxes, b, box_starts, overflow_line, line, mut chars)
+    }
+    if bounds.len() > 0 {
+        find_bounds(s.font_size, chars, lines, mut bounds)
+    }
+    Result {
+        lines_num: line
+        overflow_line: overflow_line
+        last_box: current_box.to_i32()
+        box_width: b.w
+        box_height: b.h
+        longest_line: longest_line
+    }
+}
+
+priv fn align_horizontal(align: i32, has_box: bool, offset_x: f32, glyphs: [Glyph], mut chars: [Char], mut lines: [Line]) {
+    if align == ALIGN_X_RIGHT || align == ALIGN_X_MIDDLE {
+        for k in 0..lines.len() {
+            let space = (lines[k].x_max - lines[k].x_min) + offset_x
+            lines[k].x_min = if align == ALIGN_X_RIGHT { space } else { space / 2.0 }
+        }
+        for i in 0..chars.len() {
+            chars[i].x += lines[line_index(chars[i])].x_min
+        }
+    } else if align == ALIGN_X_FLUSH && has_box {
+        for k in 0..lines.len() {
+            lines[k].x_min = (lines[k].x_max - lines[k].x_min) + offset_x
+            if lines[k].width_chars_num > 1 {
+                lines[k].x_min = lines[k].x_min / (lines[k].width_chars_num - 1).to_f32()
+            }
+        }
+        for i in 0..chars.len() {
+            // Spaces past the end move with the end of the line.
+            let line = lines[line_index(chars[i])]
+            chars[i].x += std.num.min(chars[i].column.to_i32(), line.width_chars_num).to_f32() * line.x_min
+        }
+    } else if align == ALIGN_X_JUSTIFY && has_box {
+        let len = chars.len() - 1
+        let moved: f32 = 0.0
+        // The end of the line, which is known until it is reached.
+        let end: u64 = 0
+        for i in 0..chars.len() {
+            if i == 0 || end < i {
+                end = i
+                while end < len && glyphs[end].code != 0 && glyphs[end].code != '\n' && (chars[end].bits & DO_BREAK) == 0 {
+                    end += 1
+                }
+            }
+            if glyphs[end].code != '\n' && (chars[end].bits & DO_BREAK) != 0 {
+                let line = lines[line_index(chars[i])]
+                // Only spaces within the width of the line get wider.
+                if glyphs[i].code == ' ' && chars[i].column.to_i32() < line.width_chars_num {
+                    moved += ((line.x_max - line.x_min) + offset_x) / line.spaces_num.to_f32()
+                }
+                chars[i].x += moved
+            }
+            if glyphs[i].code == '\n' || (chars[i].bits & DO_BREAK) != 0 {
+                moved = 0.0
+            }
+        }
+    }
+}
+
+/// Returns the last box that has text.
+priv fn align_vertical(
+    s: Settings, boxes: [Box], last: Box, box_starts: [i32], overflow_line: i32, lines_num: i32, mut chars: [Char]
+) -> Box {
+    let ascent = s.ascend_ratio * s.em_ratio
+    let descent = s.em_ratio - ascent
+    if last.h == 0.0 {
+        let rest = (lines_num - 1).to_f32() * s.line_distance
+        let y: f32 = match s.align_y {
+            ALIGN_Y_TOP => -ascent
+            ALIGN_Y_CENTER => (s.em_ratio + rest) * 0.5 - ascent
+            ALIGN_Y_BOTTOM_BASELINE => rest
+            ALIGN_Y_BOTTOM => rest + descent
+            _ => 0.0
+        }
+        for i in 0..chars.len() {
+            chars[i].y += y
+        }
+        return last
+    }
+    let b = last
+    let len = chars.len() - 1
+    for k in 0..boxes.len() {
+        let start = box_starts[k].to_u64()
+        let next = box_starts[k + 1]
+        let is_last = next == 0 || next.to_u64() == len + 1
+        let end = if is_last { len } else { next.to_u64() - 1 }
+        let first_line = chars[start].line.to_i32()
+        let count = chars[end].line.to_i32() - first_line + 1
+        // Don't center text that is cut off.
+        if s.overflow == OVERFLOW_TRUNCATE && k == boxes.len() - 1 && overflow_line != -1 {
+            count = overflow_line - first_line
+        }
+        b = scale_box(boxes[k], 1.0 / s.font_size)
+        let rest = (count - 1).to_f32() * s.line_distance
+        // The top of the box is at 1.
+        let y: f32 = match s.align_y {
+            ALIGN_Y_TOP => 1.0 - ascent
+            ALIGN_Y_CENTER => ((s.em_ratio + rest) * 0.5 - ascent) - b.h * 0.5 + 1.0
+            ALIGN_Y_BOTTOM_BASELINE => 1.0 + rest - b.h
+            ALIGN_Y_BOTTOM => 1.0 + rest - b.h + descent
+            _ => 0.0
+        }
+        for i in start..end + 1 {
+            chars[i].y += y
+        }
+        if is_last {
+            break
+        }
+    }
+    b
+}
+
+/// The bounds of the text in each box, in the space of the object.
+priv fn find_bounds(font_size: f32, chars: [Char], lines: [Line], mut bounds: [Bounds]) {
+    let next: u64 = 0
+    for k in 0..bounds.len() {
+        if bounds[k].last == -1 {
+            continue
+        }
+        let start = next
+        let end = bounds[k].last.to_u64()
+        let r = bounds[k]
+        r.ymax = chars[start].y
+        r.ymin = chars[end].y
+        let i = start
+        for line in line_index(chars[start])..line_index(chars[end]) + 1 {
+            let last = i + lines[line].chars_num.to_u64()
+            let x0 = chars[i].x
+            // Without the spaces at the end, which can reach into another box.
+            let x1 = chars[last].x + lines[line].end_relative
+            r.xmin = if r.xmin < x0 { r.xmin } else { x0 }
+            r.xmax = if r.xmax > x1 { r.xmax } else { x1 }
+            i = last + 1
+        }
+        bounds[k] = Bounds {
+            xmin: r.xmin * font_size
+            xmax: r.xmax * font_size
+            ymin: r.ymin * font_size
+            ymax: r.ymax * font_size
+            last: r.last
+        }
+        next = end + 1
+    }
+}
+
+/// Places the selection, after the characters may have been put on a curve.
+@export("bld_vfont_place_selection")
+pub fn place_selection(chars: [Char], start: i32, font_size: f32, mut selections: [Selection]) {
+    provide { std.Unsafe } {
+        provide { blender.libm.F32 } {
+            for k in 0..selections.len() {
+                let c = chars[start.to_u64() + k]
+                let x = c.x
+                let y = c.y
+                if c.rotate != 0.0 {
+                    x -= blender.libm.F32.sin(c.rotate) * SELECTION_BELOW
+                    y -= blender.libm.F32.cos(c.rotate) * SELECTION_BELOW
+                } else {
+                    y -= SELECTION_BELOW
+                }
+                selections[k].x = x * font_size
+                selections[k].y = y * font_size
+                selections[k].h = font_size
+            }
+        }
+    }
+}
+
+/// Moves the cursor to the same column `lines` lines further, or as far as possible.
+@export("bld_vfont_move_cursor")
+pub fn move_cursor(chars: [Char], cursor: i32, lines: i32) -> i32 {
+    let from = chars[cursor.to_u64()]
+    let line = from.line.to_i32() + lines
+    let len = chars.len() - 1
+    for i in 0..len {
+        if chars[i].line.to_i32() == line {
+            if chars[i].column == from.column || chars[i + 1].column == 0 {
+                return i.to_i32()
+            }
+        } else if chars[i].line.to_i32() > line {
+            return i.to_i32()
+        }
+    }
+    len.to_i32()
+}
+
+/// Moves the cursor to the start or end of its line.
+@export("bld_vfont_line_limit")
+pub fn line_limit(chars: [Char], cursor: i32, to_end: bool) -> i32 {
+    let i = cursor.to_u64()
+    let line = chars[i].line
+    if to_end {
+        while i + 1 < chars.len() && chars[i + 1].line == line {
+            i += 1
+        }
+    } else {
+        while i > 0 && chars[i - 1].line == line {
+            i -= 1
+        }
+    }
+    i.to_i32()
+}
+
+// ---------------------------------------------------------------------------
+// Scaling to fit.
+
+const STATUS_INIT: i32 = 0
+const STATUS_BISECT: i32 = 1
+/// Run once more with the scale that was found.
+const STATUS_ONCE: i32 = 2
+const STATUS_DONE: i32 = 3
+
+/// The search for the scale.
+@repr(C)
+@derive(Copy)
+pub struct Fit {
+    iteration: i32
+    scale: f32
+    min: f32
+    max: f32
+    word_wrap: bool
+    status: i32
+}
+
+const FIT_THRESHOLD: f32 = 0.0001
+
+/// Finds the next scale to try, after a layout with the current one. `font_size` is without scale.
+@export("bld_vfont_fit")
+pub fn fit(overflow: i32, font_size: f32, line_distance: f32, boxes: [Box], r: Result, mut f: Fit) {
+    if f.status == STATUS_ONCE {
+        f.status = STATUS_DONE
+        return
+    }
+    if overflow != OVERFLOW_SCALE || (r.box_height == 0.0 && r.box_width == 0.0) {
+        return
+    }
+    let is_over = r.overflow_line != -1 && r.lines_num > r.overflow_line
+    let height = r.lines_num.to_f32() * line_distance
+    if boxes.len() == 1 && (r.box_width == 0.0 || r.box_height == 0.0) {
+        // Only one direction is limited, so the scale can be calculated.
+        if r.box_width == 0.0 {
+            if !is_over {
+                return
+            }
+            f.scale = r.box_height / height
+        } else {
+            if !(r.longest_line > r.box_width) {
+                return
+            }
+            f.scale = r.box_width / r.longest_line
+        }
+        f.status = STATUS_ONCE
+        f.word_wrap = false
+        return
+    }
+    // Otherwise search for the largest scale without lines that don't fit.
+    if f.status == STATUS_INIT {
+        for k in 0..r.last_box.to_u64() + 1 {
+            if boxes[k].w == 0.0 || boxes[k].h == 0.0 {
+                return
+            }
+        }
+        if is_over {
+            f.max = 1.0
+            f.min = r.box_height / height
+            f.status = STATUS_BISECT
+        }
+        return
+    }
+    if is_over {
+        f.max = f.scale
+    } else {
+        f.min = f.scale
+    }
+    f.scale = (f.max + f.min) * 0.5
+    let is_last = f.iteration == 0
+    f.iteration -= 1
+    if is_last || f.max - f.min < font_size * FIT_THRESHOLD {
+        if is_over {
+            f.scale = f.min
+            f.status = STATUS_ONCE
+        } else {
+            f.status = STATUS_DONE
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The character at the mouse.
+
+@inline(always)
+priv fn distance_squared(ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let x = ax - bx
+    let y = ay - by
+    x * x + y * y
+}
+
+/// The character that is closest, for text on a curve.
+@export("bld_vfont_closest_char")
+pub fn closest_char(chars: [Char], font_size: f32, x: f32, y: f32) -> i32 {
+    let closest: i32 = -1
+    let least = std.f32.MAX
+    for i in 0..chars.len() {
+        let d = distance_squared(x, y, chars[i].x * font_size, chars[i].y * font_size)
+        if least > d {
+            closest = i.to_i32()
+            least = d
+        }
+    }
+    closest
+}
+
+@inline(always)
+priv fn clamp(x: f32, low: f32, high: f32) -> f32 {
+    // The limits can be the wrong way around, so the order matters.
+    if x > high {
+        high
+    } else if x < low {
+        low
+    } else {
+        x
+    }
+}
+
+/// The character at a position. The widths are negative for combining characters.
+@export("bld_vfont_char_at")
+pub fn char_at(chars: [Char], widths: [f32], bounds: [Bounds], font_size: f32, line_distance: f32, x: f32, y: f32) -> i32 {
+    let first: u64 = 0
+    let last = chars.len() - 1
+
+    // In the closest box.
+    let closest: i32 = -1
+    let least = std.f32.MAX
+    for k in 0..bounds.len() {
+        let r = bounds[k]
+        if r.last == -1 {
+            continue
+        }
+        let d = distance_squared(x, y, clamp(x, r.xmin, r.xmax), clamp(y, r.ymin, r.ymax))
+        if d < least {
+            least = d
+            closest = k.to_i32()
+        }
+    }
+    if closest != -1 {
+        if closest != 0 {
+            first = (bounds[closest.to_u64() - 1].last + 1).to_u64()
+        }
+        last = bounds[closest.to_u64()].last.to_u64()
+    }
+
+    // The first character of the line.
+    let half = ((line_distance - 0.5) / 2.0) * font_size
+    let i = first
+    while i <= last && !(y >= chars[i].y * font_size - half) {
+        i += 1
+    }
+    i = std.num.min(i, last)
+    let line = chars[i].line
+    while i >= first + 1 && chars[i - 1].line == line {
+        i -= 1
+    }
+    // The first one with its middle to the right.
+    while i <= last && chars[i].line == line {
+        // The cursor can't be before a combining character.
+        if widths[i] >= 0.0 && x <= (chars[i].x + widths[i] / 2.0) * font_size {
+            break
+        }
+        i += 1
+    }
+    i = std.num.min(i, last)
+    if i > first && chars[i].line != line {
+        i -= 1
+    }
+    i.to_i32()
+}

@@ -1,0 +1,607 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/nodes/geometry/nodes/node_geo_dual_mesh.cc@28d0d293123a1613d18c39e204b15dd6449e7883
+
+namespace blender.nodes.geo.dual_mesh
+
+/// `EdgeType`, from the number of faces at an edge.
+const EDGE_BOUNDARY: u8 = 1
+const EDGE_NORMAL: u8 = 2
+const EDGE_NON_MANIFOLD: u8 = 3
+
+/// `VertexType`.
+const VERT_LOOSE: u8 = 0
+const VERT_NORMAL: u8 = 1
+/// On a boundary edge.
+const VERT_BOUNDARY: u8 = 2
+/// On a non-manifold edge.
+const VERT_NON_MANIFOLD: u8 = 3
+
+/// Marks edges by the number of their faces, and vertices by the kind of their edges.
+pub fn find_boundaries(
+    edges: [blender.nodes.geo.mesh.Edge],
+    corner_edges: [i32],
+    mut vert_types: [u8],
+    mut edge_types: [u8]
+) {
+    for i in 0..vert_types.len() {
+        vert_types[i] = VERT_LOOSE
+    }
+    for i in 0..edge_types.len() {
+        edge_types[i] = 0
+    }
+    for edge in corner_edges {
+        let i = edge.to_u64()
+        if edge_types[i] < EDGE_NON_MANIFOLD {
+            edge_types[i] = edge_types[i] + 1
+        }
+    }
+    for i in 0..edges.len() {
+        for vert in [edges[i].a.to_u64(), edges[i].b.to_u64()] {
+            if edge_types[i] == EDGE_BOUNDARY {
+                let old = vert_types[vert]
+                vert_types[vert] = if old == VERT_LOOSE {
+                    VERT_NORMAL
+                } else if old == VERT_NORMAL {
+                    VERT_BOUNDARY
+                } else {
+                    VERT_NON_MANIFOLD
+                }
+            } else if edge_types[i] == EDGE_NON_MANIFOLD {
+                vert_types[vert] = VERT_NON_MANIFOLD
+            }
+        }
+    }
+    for i in 0..edges.len() {
+        if edge_types[i] == EDGE_NORMAL {
+            for vert in [edges[i].a.to_u64(), edges[i].b.to_u64()] {
+                if vert_types[vert] == VERT_LOOSE {
+                    vert_types[vert] = VERT_NORMAL
+                }
+            }
+        }
+    }
+}
+
+/// Whether a vertex gets a face in the dual mesh.
+@inline
+priv fn is_used(vert_type: u8, keep_boundaries: bool) -> bool {
+    vert_type == VERT_NORMAL || (keep_boundaries && vert_type == VERT_BOUNDARY)
+}
+
+/// The two corners of a face whose edges have the vertex.
+@derive(Copy)
+priv struct Corners {
+    first: i32
+    second: i32
+}
+
+/// Which face to start with, and the corners in the direction to go.
+@derive(Copy)
+priv struct Start {
+    index: u64
+    corner: i32
+    /// The edge between the face and the next one.
+    shared_edge: i32
+}
+
+/// Finds a face with a boundary edge. If `needs_vert`, the corner of that edge must also have the vertex,
+/// so that the direction fits the one of the face.
+priv fn boundary_start(
+    corners: [Corners],
+    corner_verts: [i32],
+    corner_edges: [i32],
+    edge_types: [u8],
+    vert: i32,
+    needs_vert: bool
+) -> Option<Start> {
+    for i in 0..corners.len() {
+        let first = corners[i].first
+        let second = corners[i].second
+        let edge1 = corner_edges[first.to_u64()]
+        let edge2 = corner_edges[second.to_u64()]
+        if edge_types[edge1.to_u64()] == EDGE_BOUNDARY && (!needs_vert || corner_verts[first.to_u64()] == vert) {
+            return .Some(Start { index: i, corner: first, shared_edge: edge2 })
+        }
+        if edge_types[edge2.to_u64()] == EDGE_BOUNDARY && (!needs_vert || corner_verts[second.to_u64()] == vert) {
+            return .Some(Start { index: i, corner: second, shared_edge: edge1 })
+        }
+    }
+    .None
+}
+
+/// Sorts the faces around a vertex, so that neighbors share an edge. The normals point the same way as in
+/// the original mesh. At a boundary, the first and last face have the boundary edges.
+///
+/// `shared_edges[i]` becomes the edge between face `i` and the next one, and `sorted_corners[i]` the corner
+/// of face `i` that isn't at that edge. Returns false when the faces aren't a loop or a chain.
+priv fn sort_faces(
+    edges: [blender.nodes.geo.mesh.Edge],
+    face_offsets: [i32],
+    corner_verts: [i32],
+    corner_edges: [i32],
+    edge_types: [u8],
+    vert: i32,
+    is_boundary: bool,
+    mut corners: Vec<Corners>,
+    mut faces: [i32],
+    mut shared_edges: [i32],
+    mut sorted_corners: [i32]
+) -> bool {
+    let count = faces.len()
+    if count <= 2 && (!is_boundary || count == 0) {
+        return true
+    }
+    corners.clear()
+    for face in faces {
+        let found = Corners { first: 0, second: 0 }
+        let has_first = false
+        let start = blender.nodes.geo.mesh.face_start(face_offsets, face.to_u64())
+        let end = blender.nodes.geo.mesh.face_end(face_offsets, face.to_u64())
+        for corner in start..end {
+            if edges[corner_edges[corner].to_u64()].has(vert) {
+                if has_first {
+                    found.second = corner.to_i32()
+                    break
+                }
+                found.first = corner.to_i32()
+                has_first = true
+            }
+        }
+        corners.push(found)
+    }
+
+    // The direction of the whole loop depends on the first face. It's probably not worth it to look for
+    // the average direction.
+    let start = Start { index: 0, corner: 0, shared_edge: -1 }
+    if is_boundary {
+        // If the direction of both faces at the boundary doesn't fit, take any of them.
+        match boundary_start(corners.view_of(), corner_verts, corner_edges, edge_types, vert, true) {
+            .Some(s) => { start = s }
+            .None => {
+                match boundary_start(corners.view_of(), corner_verts, corner_edges, edge_types, vert, false) {
+                    .Some(s) => { start = s }
+                    .None => {}
+                }
+            }
+        }
+    } else {
+        let c = corners[0]
+        if corner_verts[c.first.to_u64()] == vert {
+            start = Start { index: 0, corner: c.first, shared_edge: corner_edges[c.second.to_u64()] }
+        } else {
+            start = Start { index: 0, corner: c.second, shared_edge: corner_edges[c.first.to_u64()] }
+        }
+    }
+    swap(mut faces, mut corners, 0, start.index)
+    sorted_corners[0] = start.corner
+    let shared_edge = start.shared_edge
+
+    for i in 0..count - 1 {
+        shared_edges[i] = shared_edge
+        let next = i + 1
+        while next < count {
+            let c = corners[next]
+            if corner_edges[c.first.to_u64()] == shared_edge {
+                sorted_corners[i + 1] = c.first
+                shared_edge = corner_edges[c.second.to_u64()]
+                break
+            }
+            if corner_edges[c.second.to_u64()] == shared_edge {
+                sorted_corners[i + 1] = c.second
+                shared_edge = corner_edges[c.first.to_u64()]
+                break
+            }
+            next += 1
+        }
+        if next == count {
+            return false
+        }
+        swap(mut faces, mut corners, i + 1, next)
+    }
+    if !is_boundary {
+        shared_edges[count - 1] = shared_edge
+    }
+    true
+}
+
+@inline
+priv fn swap(mut faces: [i32], mut corners: Vec<Corners>, a: u64, b: u64) {
+    let face = faces[a]
+    faces[a] = faces[b]
+    faces[b] = face
+    let c = corners[a]
+    corners[a] = corners[b]
+    corners[b] = c
+}
+
+/// Sorts the faces around some vertices. All arrays that this writes are for the whole mesh, and other
+/// threads can write the values of other vertices at the same time.
+pub fn sort_all(
+    edges: [blender.nodes.geo.mesh.Edge],
+    face_offsets: [i32],
+    corner_verts: [i32],
+    corner_edges: [i32],
+    edge_types: [u8],
+    vert_offsets: [i32],
+    keep_boundaries: bool,
+    first_vert: u64,
+    vert_count: u64,
+    mut vert_types: [u8],
+    mut vert_faces: [i32],
+    mut shared_edges: [i32],
+    mut sorted_corners: [i32]
+) {
+    let corners: Vec<Corners> = Vec.new()
+    for vert in first_vert..first_vert + vert_count {
+        if !is_used(vert_types[vert], keep_boundaries) {
+            continue
+        }
+        let start = vert_offsets[vert].to_u64()
+        let end = vert_offsets[vert + 1].to_u64()
+        let is_sorted = sort_faces(
+            edges,
+            face_offsets,
+            corner_verts,
+            corner_edges,
+            edge_types,
+            vert.to_i32(),
+            vert_types[vert] == VERT_BOUNDARY,
+            mut corners,
+            mut vert_faces[start..end],
+            mut shared_edges[start..end],
+            mut sorted_corners[start..end]
+        )
+        if !is_sorted {
+            vert_types[vert] = VERT_NON_MANIFOLD
+        }
+    }
+}
+
+/// The input mesh, and what `sort_all` found.
+@derive(Copy)
+priv struct Source {
+    edges: [blender.nodes.geo.mesh.Edge]
+    face_offsets: [i32]
+    corner_verts: [i32]
+    corner_edges: [i32]
+    edge_types: [u8]
+    vert_offsets: [i32]
+    vert_faces: [i32]
+}
+
+/// Whether a vertex is only at the two faces, and not at a boundary.
+@inline
+priv fn Source.needs_dissolving(s: Source, vert: i32, face1: i32, face2: i32, vert_types: [u8]) -> bool {
+    // The order is the same everywhere, since `sort_faces` ignores such vertices.
+    let start = s.vert_offsets[vert.to_u64()].to_u64()
+    vert_types[vert.to_u64()] != VERT_BOUNDARY && s.vert_offsets[vert.to_u64() + 1].to_u64() - start == 2
+        && s.vert_faces[start] == face1
+        && s.vert_faces[start + 1] == face2
+}
+
+/// The boundary edge of a face that has the vertex.
+priv fn Source.boundary_edge(s: Source, face: i32, vert: i32) -> i32 {
+    let start = blender.nodes.geo.mesh.face_start(s.face_offsets, face.to_u64())
+    let end = blender.nodes.geo.mesh.face_end(s.face_offsets, face.to_u64())
+    for edge in s.corner_edges[start..end] {
+        if s.edge_types[edge.to_u64()] == EDGE_BOUNDARY && s.edges[edge.to_u64()].has(vert) {
+            return edge
+        }
+    }
+    0
+}
+
+/// Both boundary edges of a face that have the vertex, in the direction of the face.
+priv fn Source.boundary_edges(s: Source, face: i32, vert: i32) -> [i32; 2] {
+    let first: i32 = 0
+    let has_first = false
+    let needs_swap = false
+    let start = blender.nodes.geo.mesh.face_start(s.face_offsets, face.to_u64())
+    let end = blender.nodes.geo.mesh.face_end(s.face_offsets, face.to_u64())
+    for corner in start..end {
+        let edge = s.corner_edges[corner]
+        if s.edge_types[edge.to_u64()] == EDGE_BOUNDARY && s.edges[edge.to_u64()].has(vert) {
+            if has_first {
+                return if needs_swap { [edge, first] } else { [first, edge] }
+            }
+            first = edge
+            has_first = true
+            needs_swap = s.corner_verts[corner] == vert
+        }
+    }
+    [first, 0]
+}
+
+/// How many elements the dual mesh has.
+@repr(C)
+@derive(Copy)
+pub struct Counts {
+    pub verts: i32
+    pub edges: i32
+    pub faces: i32
+    pub corners: i32
+    pub boundary_verts: i32
+}
+
+/// A vertex of the dual mesh that doesn't come from a face, and the face to get attributes from.
+@repr(C)
+@derive(Copy)
+pub struct BoundaryVert {
+    pub vert: i32
+    pub face: i32
+}
+
+@inline
+priv fn add_edge(
+    old_edge: i32,
+    a: i32,
+    b: i32,
+    mut counts: Counts,
+    mut edges: [blender.nodes.geo.mesh.Edge],
+    mut old_edges: [i32]
+) -> i32 {
+    let i = counts.edges
+    edges[i.to_u64()] = blender.nodes.geo.mesh.Edge { a: a, b: b }
+    old_edges[i.to_u64()] = old_edge
+    counts.edges = i + 1
+    i
+}
+
+/// Vertices with only two faces can't become a face, and would lead to duplicate edges. Marks them as loose,
+/// and makes one edge between the faces instead of all edges at them.
+priv fn dissolve_verts(
+    s: Source,
+    mut vert_types: [u8],
+    mut new_edges: [i32],
+    mut counts: Counts,
+    mut edges: [blender.nodes.geo.mesh.Edge],
+    mut old_edges: [i32]
+) {
+    for vert in 0..vert_types.len() {
+        let start = s.vert_offsets[vert].to_u64()
+        if s.vert_offsets[vert + 1].to_u64() - start != 2 || vert_types[vert] != VERT_NORMAL {
+            continue
+        }
+        let face1 = s.vert_faces[start]
+        let face2 = s.vert_faces[start + 1]
+        let new_edge = counts.edges
+        let first = blender.nodes.geo.mesh.face_start(s.face_offsets, face1.to_u64())
+        let end = blender.nodes.geo.mesh.face_end(s.face_offsets, face1.to_u64())
+        for edge in s.corner_edges[first..end] {
+            let is_dissolved = false
+            for v in [s.edges[edge.to_u64()].a, s.edges[edge.to_u64()].b] {
+                if s.needs_dissolving(v, face1, face2, vert_types) {
+                    vert_types[v.to_u64()] = VERT_LOOSE
+                    is_dissolved = true
+                }
+            }
+            if is_dissolved {
+                if counts.edges == new_edge {
+                    add_edge(edge, face1, face2, mut counts, mut edges, mut old_edges)
+                }
+                new_edges[edge.to_u64()] = new_edge
+            }
+        }
+    }
+}
+
+/// Makes the dual mesh: a vertex for each face, and a face for each vertex. With `keep_boundaries`, the
+/// boundary edges stay in place, which adds vertices at their middle and their ends.
+///
+/// The output slices must be large enough for:
+/// - faces + edges + verts for `positions`
+/// - edges + 5 * verts for `edges` and `old_edges`
+/// - corners + 3 * verts for `corner_verts`, `corner_edges` and `old_corners`
+/// - verts for `face_sizes`, and 3 * verts for `boundary_verts`
+///
+/// `old_edges` and `old_corners` have the elements of the input to get attributes from.
+pub fn build(
+    src_positions: [blender.vec3.V3],
+    src_edges: [blender.nodes.geo.mesh.Edge],
+    src_face_offsets: [i32],
+    src_corner_verts: [i32],
+    src_corner_edges: [i32],
+    edge_types: [u8],
+    vert_offsets: [i32],
+    vert_faces: [i32],
+    shared_edges: [i32],
+    sorted_corners: [i32],
+    keep_boundaries: bool,
+    mut vert_types: [u8],
+    mut positions: [blender.vec3.V3],
+    mut edges: [blender.nodes.geo.mesh.Edge],
+    mut old_edges: [i32],
+    mut corner_verts: [i32],
+    mut corner_edges: [i32],
+    mut old_corners: [i32],
+    mut face_sizes: [i32],
+    mut boundary_verts: [BoundaryVert]
+) -> Counts {
+    let counts = Counts { verts: 0, edges: 0, faces: 0, corners: 0, boundary_verts: 0 }
+    let s = Source {
+        edges: src_edges,
+        face_offsets: src_face_offsets,
+        corner_verts: src_corner_verts,
+        corner_edges: src_corner_edges,
+        edge_types: edge_types,
+        vert_offsets: vert_offsets,
+        vert_faces: vert_faces
+    }
+    let face_count = if src_face_offsets.len() > 0 { src_face_offsets.len() - 1 } else { 0 }
+    for face in 0..face_count {
+        let start = blender.nodes.geo.mesh.face_start(src_face_offsets, face)
+        let end = blender.nodes.geo.mesh.face_end(src_face_offsets, face)
+        positions[face] = blender.nodes.geo.mesh.face_center(src_positions, src_corner_verts[start..end])
+    }
+    let vert_count = face_count
+
+    // The vertex in the middle of each boundary edge.
+    let midpoints: Vec<i32> = Vec.new()
+    if keep_boundaries {
+        midpoints = Vec.filled(src_edges.len(), 0)
+        for i in 0..src_edges.len() {
+            if edge_types[i] == EDGE_BOUNDARY {
+                let e = src_edges[i]
+                midpoints[i] = vert_count.to_i32()
+                positions[vert_count] = src_positions[e.a.to_u64()].mid(src_positions[e.b.to_u64()])
+                vert_count += 1
+            }
+        }
+    }
+
+    // The new edge of each edge, or -1. The edges at a boundary only get added once anyway.
+    let new_edges: Vec<i32> = Vec.filled(src_edges.len(), -1)
+    dissolve_verts(s, mut vert_types, mut new_edges[0..src_edges.len()], mut counts, mut edges, mut old_edges)
+
+    for vert in 0..vert_types.len() {
+        if !is_used(vert_types[vert], keep_boundaries) {
+            continue
+        }
+        let is_boundary = vert_types[vert] == VERT_BOUNDARY
+        let start = vert_offsets[vert].to_u64()
+        let count = vert_offsets[vert + 1].to_u64() - start
+        if !is_boundary && count <= 2 {
+            continue
+        }
+        let first_corner = counts.corners.to_u64()
+
+        // Edges between the faces, and back to the first one if there is no boundary.
+        for i in 0..(if is_boundary { count - 1 } else { count }) {
+            let old = shared_edges[start + i]
+            if new_edges[old.to_u64()] == -1 {
+                let next = if i + 1 == count { 0 } else { i + 1 }
+                new_edges[old.to_u64()] = add_edge(
+                    old,
+                    vert_faces[start + i],
+                    vert_faces[start + next],
+                    mut counts,
+                    mut edges,
+                    mut old_edges
+                )
+            }
+            corner_edges[first_corner + i] = new_edges[old.to_u64()]
+        }
+        for i in 0..count {
+            corner_verts[first_corner + i] = vert_faces[start + i]
+            old_corners[first_corner + i] = sorted_corners[start + i]
+        }
+        let size = count
+
+        if is_boundary {
+            // Go from the last face to the middle of its boundary edge, to the vertex, to the middle of the
+            // other boundary edge, and to the first face.
+            let first_face = vert_faces[start]
+            let last_face = vert_faces[start + count - 1]
+            let ends = if count >= 2 {
+                [s.boundary_edge(last_face, vert.to_i32()), s.boundary_edge(first_face, vert.to_i32())]
+            } else {
+                s.boundary_edges(first_face, vert.to_i32())
+            }
+            let edge1 = ends[0].to_u64()
+            let edge2 = ends[1].to_u64()
+            let middle1 = midpoints[edge1]
+            let middle2 = midpoints[edge2]
+            let center = vert_count.to_i32()
+            let at = first_corner + count
+
+            if new_edges[edge1] == -1 {
+                new_edges[edge1] = add_edge(ends[0], last_face, middle1, mut counts, mut edges, mut old_edges)
+                boundary_verts[counts.boundary_verts.to_u64()] = BoundaryVert { vert: middle1, face: last_face }
+                counts.boundary_verts = counts.boundary_verts + 1
+            }
+            corner_edges[at - 1] = new_edges[edge1]
+            boundary_verts[counts.boundary_verts.to_u64()] = BoundaryVert { vert: center, face: last_face }
+            counts.boundary_verts = counts.boundary_verts + 1
+            positions[vert_count] = src_positions[vert]
+            vert_count += 1
+            corner_edges[at] = add_edge(ends[0], middle1, center, mut counts, mut edges, mut old_edges)
+            corner_edges[at + 1] = add_edge(ends[1], center, middle2, mut counts, mut edges, mut old_edges)
+            if new_edges[edge2] == -1 {
+                new_edges[edge2] = add_edge(ends[1], middle2, first_face, mut counts, mut edges, mut old_edges)
+                boundary_verts[counts.boundary_verts.to_u64()] = BoundaryVert { vert: middle2, face: first_face }
+                counts.boundary_verts = counts.boundary_verts + 1
+            }
+            corner_edges[at + 2] = new_edges[edge2]
+
+            corner_verts[at] = middle1
+            corner_verts[at + 1] = center
+            corner_verts[at + 2] = middle2
+            // This is a bit arbitrary, but interpolating would be a lot harder.
+            old_corners[at] = sorted_corners[start + count - 1]
+            old_corners[at + 1] = sorted_corners[start]
+            old_corners[at + 2] = sorted_corners[start]
+            size = count + 3
+        }
+        face_sizes[counts.faces.to_u64()] = size.to_i32()
+        counts.faces = counts.faces + 1
+        counts.corners = counts.corners + size.to_i32()
+    }
+    counts.verts = vert_count.to_i32()
+    counts
+}
+
+@export("bld_node_dual_mesh_find_boundaries")
+pub fn export_find_boundaries(
+    edges: [blender.nodes.geo.mesh.Edge],
+    corner_edges: [i32],
+    mut vert_types: [u8],
+    mut edge_types: [u8]
+) {
+    find_boundaries(edges, corner_edges, mut vert_types, mut edge_types)
+}
+
+@export("bld_node_dual_mesh_sort_all")
+pub fn export_sort_all(
+    edges: [blender.nodes.geo.mesh.Edge],
+    face_offsets: [i32],
+    corner_verts: [i32],
+    corner_edges: [i32],
+    edge_types: [u8],
+    vert_offsets: [i32],
+    keep_boundaries: bool,
+    first_vert: u64,
+    vert_count: u64,
+    mut vert_types: [u8],
+    mut vert_faces: [i32],
+    mut shared_edges: [i32],
+    mut sorted_corners: [i32]
+) {
+    sort_all(
+        edges, face_offsets, corner_verts, corner_edges, edge_types, vert_offsets, keep_boundaries, first_vert,
+        vert_count, mut vert_types, mut vert_faces, mut shared_edges, mut sorted_corners
+    )
+}
+
+@export("bld_node_dual_mesh_build")
+pub fn export_build(
+    src_positions: [blender.vec3.V3],
+    src_edges: [blender.nodes.geo.mesh.Edge],
+    src_face_offsets: [i32],
+    src_corner_verts: [i32],
+    src_corner_edges: [i32],
+    edge_types: [u8],
+    vert_offsets: [i32],
+    vert_faces: [i32],
+    shared_edges: [i32],
+    sorted_corners: [i32],
+    keep_boundaries: bool,
+    mut vert_types: [u8],
+    mut positions: [blender.vec3.V3],
+    mut edges: [blender.nodes.geo.mesh.Edge],
+    mut old_edges: [i32],
+    mut corner_verts: [i32],
+    mut corner_edges: [i32],
+    mut old_corners: [i32],
+    mut face_sizes: [i32],
+    mut boundary_verts: [BoundaryVert],
+    mut counts: Counts
+) {
+    counts = build(
+        src_positions, src_edges, src_face_offsets, src_corner_verts, src_corner_edges, edge_types, vert_offsets,
+        vert_faces, shared_edges, sorted_corners, keep_boundaries, mut vert_types, mut positions, mut edges,
+        mut old_edges, mut corner_verts, mut corner_edges, mut old_corners, mut face_sizes, mut boundary_verts
+    )
+}

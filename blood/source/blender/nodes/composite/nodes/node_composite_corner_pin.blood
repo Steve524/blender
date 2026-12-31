@@ -1,0 +1,86 @@
+// SPDX-FileCopyrightText: 2013 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/nodes/composite/nodes/node_composite_corner_pin.cc@a72afb0893ea3be6222f21c9a9c8ba021658fe27
+
+namespace blender.nodes.composite.corner_pin
+
+/// Marks the pixels that show the image. An axis that isn't clipped has no borders.
+pub fn mask(
+    h: blender.nodes.composite.sample.Homography,
+    clip_x: bool,
+    clip_y: bool,
+    size: blender.nodes.composite.Size,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    for row in 0..size.row_count(rows, 1) {
+        let v = ((first_row + row).to_f32() + 0.5) / size.height.to_f32()
+        for x in 0..size.width {
+            let p = h.project((x.to_f32() + 0.5) / size.width.to_f32(), v)
+            let at = p.position()
+            let in_x = !clip_x || (at.x >= 0.0 && at.x <= 1.0)
+            let in_y = !clip_y || (at.y >= 0.0 && at.y <= 1.0)
+            rows[size.index(x, row)] = if p.z != 0.0 && in_x && in_y { 1.0 } else { 0.0 }
+        }
+    }
+}
+
+/// Projects the image, and multiplies it with the mask, unless that is empty.
+pub fn pin(
+    image: [f32],
+    plane_mask: [f32],
+    h: blender.nodes.composite.sample.Homography,
+    mode: blender.nodes.composite.sample.Mode,
+    size: blender.nodes.composite.Size,
+    first_row: i32,
+    mut rows: [f32]
+) needs { blender.libm.F32 } {
+    for row in 0..size.row_count(rows, 4) {
+        let y = first_row + row
+        let v = (y.to_f32() + 0.5) / size.height.to_f32()
+        for x in 0..size.width {
+            let p = h.project((x.to_f32() + 0.5) / size.width.to_f32(), v)
+            let c = blender.nodes.composite.zero()
+            if p.z != 0.0 {
+                c = if mode.interpolation == blender.nodes.composite.sample.ANISOTROPIC {
+                    blender.nodes.composite.sample.sample_projected(image, size, h, p, size)
+                } else {
+                    blender.nodes.composite.sample.sample(image, size, p.position(), mode)
+                }
+                if plane_mask.len() != 0 {
+                    c = blender.nodes.composite.scale(c, plane_mask[size.index(x, y)])
+                }
+            }
+            blender.nodes.composite.store(mut rows, size.index(x, row), c)
+        }
+    }
+}
+
+@export("bld_node_corner_pin_mask")
+pub fn export_mask(
+    h: blender.nodes.composite.sample.Homography,
+    clip_x: bool,
+    clip_y: bool,
+    size: blender.nodes.composite.Size,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    mask(h, clip_x, clip_y, size, first_row, mut rows)
+}
+
+@export("bld_node_corner_pin")
+pub fn export_pin(
+    image: [f32],
+    plane_mask: [f32],
+    h: blender.nodes.composite.sample.Homography,
+    mode: blender.nodes.composite.sample.Mode,
+    size: blender.nodes.composite.Size,
+    first_row: i32,
+    mut rows: [f32]
+) {
+    provide { std.Unsafe } {
+        provide { blender.libm.F32 } { pin(image, plane_mask, h, mode, size, first_row, mut rows) }
+    }
+}

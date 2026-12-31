@@ -70,13 +70,29 @@ pub fn to_floats(values: [f64], mut out: [f32]) {
 /// `offsets` has one more element, which is set already.
 @export("bld_fbx_import_mesh_faces")
 pub fn read_faces(faces: [Face], indices: [u32], mut offsets: [i32], mut corner_verts: [i32]) {
-    for f in 0..faces.len() {
-        let start = faces[f].start.to_u64()
-        let count = faces[f].count.to_u64()
+    // The corners of all faces are usually one after the other, so they can be copied at once.
+    let end: u32 = 0
+    let is_packed = true
+    let n = faces.len()
+    for f in 0..n {
         offsets[f] = faces[f].start.to_i32()
-        for i in start..start + count {
-            corner_verts[i] = indices[i].to_i32()
+        is_packed = is_packed && faces[f].start == end
+        end = faces[f].start.wrapping_add(faces[f].count)
+    }
+    if is_packed {
+        copy_corners(indices, 0, end.to_u64(), mut corner_verts)
+    } else {
+        for f in 0..n {
+            copy_corners(indices, faces[f].start.to_u64(), faces[f].count.to_u64(), mut corner_verts)
         }
+    }
+}
+
+@inline(always)
+priv fn copy_corners(indices: [u32], start: u64, count: u64, mut corner_verts: [i32]) {
+    let src = indices[start..start + count]
+    for i in 0..count {
+        corner_verts[start + i] = src[i].to_i32()
     }
 }
 

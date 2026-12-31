@@ -1,0 +1,20 @@
+// SPDX-FileCopyrightText: 2024 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/editors/sculpt_paint/mesh/brushes/mask.cc@76857ba4feaaf3f3da163a4622b7a77ee0a81808
+// port-uses: source/blender/editors/sculpt_paint/mesh/sculpt.cc@09097240a2bfeed3c45fbc1997541c9067569cf2
+
+/// Paints a mask.
+namespace blender.sculpt_mask
+
+/// Adds to the mask, or removes from it when `strength` is negative.
+@export("bld_mask_brush_apply")
+pub fn export_apply(strength: f32, factors: [f32], mut masks: [f32]) {
+    for i in 0..masks.len() {
+        let mask = masks[i]
+        let left = if strength > 0.0 { 1.0 - mask } else { mask }
+        let moved = mask + factors[i] * left * strength
+        masks[i] = if moved < 0.0 { 0.0 } else if 1.0 < moved { 1.0 } else { moved }
+    }
+}

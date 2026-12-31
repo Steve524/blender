@@ -1,0 +1,1864 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenkernel/intern/unit.cc@2c9b39510994d679ee2730e5ee138013f4ae3b35
+// port-uses: source/blender/blenkernel/BKE_unit.hh@fc03c143b55a7de9844c02b3d6b5e793cde2423e
+// port-uses: source/blender/makesdna/DNA_scene_types.h@d252207b6f2c4401d60a7c8c710687b7b012cfc1
+// port-uses: source/blender/blenlib/BLI_string_utf8_symbols.hh@14619e849478dbfc6d322cdc9efd48ab89a479f0
+
+/// Units: writes numbers with them, and replaces them in expressions so those can be evaluated.
+///
+/// Text ends with a zero, in a slice that is its whole buffer. Units are indices into `UNITS`.
+namespace blender.unit
+
+/// A unit. Texts are empty when there is none.
+pub struct Unit {
+    name: [u8]
+    plural: [u8]
+    /// Used for display.
+    short: [u8]
+    /// For typing it on a keyboard. Needed when `short` is not only ASCII.
+    alt: [u8]
+    display: [u8]
+    identifier: [u8]
+    scalar: f64
+    /// For temperatures.
+    bias: f64
+    flags: u32
+}
+
+/// Not used enough to be converted into.
+const SUPPRESS: u32 = 1
+/// Display it even if the value is 0.1, like 0.1mm instead of 100um.
+const TENTH: u32 = 2
+/// Upper and lower case of `short` are different units, like mW and MW.
+const CASE_SENSITIVE: u32 = 4
+/// No space before `short`.
+const NO_SPACE: u32 = 8
+
+const UNITS: [Unit; 101] = [
+    // Dummy.
+    Unit {
+        name: b""
+        plural: b""
+        short: b""
+        alt: b""
+        display: b""
+        identifier: b""
+        scalar: 1.0
+        bias: 0.0
+        flags: 0
+    }
+    // MetricLen.
+    Unit {
+        name: b"kilometer"
+        plural: b"kilometers"
+        short: b"km"
+        alt: b""
+        display: b"Kilometers"
+        identifier: b"KILOMETERS"
+        scalar: 1000.0
+        bias: 0.0
+        flags: 0
+    }
+    Unit {
+        name: b"hectometer"
+        plural: b"hectometers"
+        short: b"hm"
+        alt: b""
+        display: b"100 Meters"
+        identifier: b"HECTOMETERS"
+        scalar: 100.0
+        bias: 0.0
+        flags: SUPPRESS
+    }
+    Unit {
+        name: b"dekameter"
+        plural: b"dekameters"
+        short: b"dam"
+        alt: b""
+        display: b"10 Meters"
+        identifier: b"DEKAMETERS"
+        scalar: 10.0
+        bias: 0.0
+        flags: SUPPRESS
+    }
+    Unit {
+        name: b"meter"
+        plural: b"meters"
+        short: b"m"
+        alt: b""
+        display: b"Meters"
+        identifier: b"METERS"
+        scalar: 1.0
+        bias: 0.0
+        flags: 0
+    }
+    Unit {
+        name: b"decimeter"
+        plural: b"decimeters"
+        short: b"dm"
+        alt: b""
+        display: b"10 Centimeters"
+        identifier: b"DECIMETERS"
+        scalar: 0.10000000149011612
+        bias: 0.0
+        flags: SUPPRESS
+    }
+    Unit {
+        name: b"centimeter"
+        plural: b"centimeters"
+        short: b"cm"
+        alt: b""
+        display: b"Centimeters"
+        identifier: b"CENTIMETERS"
+        scalar: 0.009999999776482582
+        bias: 0.0
+        flags: 0
+    }
+    Unit {
+        name: b"millimeter"
+        plural: b"millimeters"
+        short: b"mm"
+        alt: b""
+        display: b"Millimeters"
+        identifier: b"MILLIMETERS"
+        scalar: 0.0010000000474974513
+        bias: 0.0
+        flags: 0 | TENTH
+    }
+    Unit {
+        name: b"micrometer"
+        plural: b"micrometers"
+        short: b"\xc2\xb5m"
+        alt: b"um"
+        display: b"Micrometers"
+        identifier: b"MICROMETERS"
+        scalar: 0.0000009999999974752427
+        bias: 0.0
+        flags: 0
+    }
+    // ImperialLen.
+    Unit {
+        name: b"mile"
+        plural: b"miles"
+        short: b"mi"
+        alt: b""
+        display: b"Miles"
+        identifier: b"MILES"
+        scalar: 1609.343994140625
+        bias: 0.0
+        flags: 0
+    }
+    Unit {
+        name: b"furlong"
+        plural: b"furlongs"
+        short: b"fur"
+        alt: b""
+        display: b"Furlongs"
+        identifier: b"FURLONGS"
+        scalar: 201.16799926757812
+        bias: 0.0
+        flags: SUPPRESS
+    }
+    Unit {
+        name: b"chain"
+        plural: b"chains"
+        short: b"ch"
+        alt: b""
+        display: b"Chains"
+        identifier: b"CHAINS"
+        scalar: 20.11680030822754
+        bias: 0.0
+        flags: SUPPRESS
+    }
+    Unit {
+        name: b"yard"
+        plural: b"yards"
+        short: b"yd"
+        alt: b""
+        display: b"Yards"
+        identifier: b"YARDS"
+        scalar: 0.9143999814987183
+        bias: 0.0
+        flags: SUPPRESS
+    }
+    Unit {
+        name: b"foot"
+        plural: b"feet"
+        short: b"'"
+        alt: b"ft"
+        display: b"Feet"
+        identifier: b"FEET"
+        scalar: 0.30480000376701355
+        bias: 0.0
+        flags: 0 | NO_SPACE
+    }
+    Unit {
+        name: b"inch"
+        plural: b"inches"
+        short: b"\""
+        alt: b"in"
+        display: b"Inches"
+        identifier: b"INCHES"
+        scalar: 0.02539999969303608
+        bias: 0.0
+        flags: 0 | NO_SPACE
+    }
+    Unit {
+        name: b"thou"
+        plural: b"thou"
+        short: b"thou"
+        alt: b"mil"
+        display: b"Thou"
+        identifier: b"THOU"
+        scalar: 0.000025400000595254824
+        bias: 0.0
+        flags: 0
+    }
+    // WavelengthLen.
+    Unit {
+        name: b"millimeter"
+        plural: b"millimeters"
+        short: b"mm"
+        alt: b""
+        display: b"Millimeters"
+        identifier: b""
+        scalar: 1000000.0
+        bias: 0.0
+        flags: 0
+    }
+    Unit {
+        name: b"micrometer"
+        plural: b"micrometers"
+        short: b"\xc2\xb5m"
+        alt: b"um"
+        display: b"Micrometers"
+        identifier: b""
+        scalar: 1000.0
+        bias: 0.0
+        flags: 0
+    }
+    Unit {
+        name: b"nanometer"
+        plural: b"nanometers"
+        short: b"nm"
+        alt: b""
+        display: b"Nanometers"
+        identifier: b""
+        scalar: 1.0
+        bias: 0.0
+        flags: 0
+    }
+    Unit {
+        name: b"picometer"
+        plural: b"picometers"
+        short: b"pm"
+        alt: b""
+        display: b"Picometers"
+        identifier: b""
+        scalar: 0.0010000000474974513
+        bias: 0.0
+        flags: 0
+    }
+    // WavelengthLenUm.
+    Unit {
+        name: b"micrometer"
+        plural: b"micrometers"
+        short: b"\xc2\xb5m"
+        alt: b"um"
+        display: b"Micrometers"
+        identifier: b""
+        scalar: 1.0
+        bias: 0.0
+        flags: TENTH
+    }
+    Unit {
+        name: b"nanometer"
+        plural: b"nanometers"
+        short: b"nm"
+        alt: b""
+        display: b"Nanometers"
+        identifier: b""
+        scalar: 0.0010000000474974513
+        bias: 0.0
+        flags: 0
+    }
+    Unit {
+        name: b"picometer"
+        plural: b"picometers"
+        short: b"pm"
+        alt: b""
+        display: b"Picometers"
+        identifier: b""
+        scalar: 0.0000009999999974752427
+        bias: 0.0
+        flags: 0
+    }
+    // MetricArea.
+    Unit {
+        name: b"square kilometer"
+        plural: b"square kilometers"
+        short: b"km\xc2\xb2"
+        alt: b"km2"
+        display: b"Square Kilometers"
+        identifier: b""
+        scalar: 1000000.0
+        bias: 0.0
+        flags: 0
+    }
+    Unit {
+        name: b"square hectometer"
+        plural: b"square hectometers"
+        short: b"hm\xc2\xb2"
+        alt: b"hm2"
+        display: b"Square Hectometers"
+        identifier: b""
+        scalar: 10000.0
+        bias: 0.0
+        flags: SUPPRESS
+    }
+    Unit {
+        name: b"square dekameter"
+        plural: b"square dekameters"
+        short: b"dam\xc2\xb2"
+        alt: b"dam2"
+        display: b"Square Dekameters"
+        identifier: b""
+        scalar: 100.0
+        bias: 0.0
+        flags: SUPPRESS
+    }
+    Unit {
+        name: b"square meter"
+        plural: b"square meters"
+        short: b"m\xc2\xb2"
+        alt: b"m2"
+        display: b"Square Meters"
+        identifier: b""
+        scalar: 1.0
+        bias: 0.0
+        flags: 0
+    }
+    Unit {
+        name: b"square decimeter"
+        plural: b"square decimeters"
+        short: b"dm\xc2\xb2"
+        alt: b"dm2"
+        display: b"Square Decimeters"
+        identifier: b""
+        scalar: 0.010000000707805157
+        bias: 0.0
+        flags: SUPPRESS
+    }
+    Unit {
+        name: b"square centimeter"
+        plural: b"square centimeters"
+        short: b"cm\xc2\xb2"
+        alt: b"cm2"
+        display: b"Square Centimeters"
+        identifier: b""
+        scalar: 0.00009999999747378752
+        bias: 0.0
+        flags: 0
+    }
+    Unit {
+        name: b"square millimeter"
+        plural: b"square millimeters"
+        short: b"mm\xc2\xb2"
+        alt: b"mm2"
+        display: b"Square Millimeters"
+        identifier: b""
+        scalar: 0.0000010000001111620804
+        bias: 0.0
+        flags: 0 | TENTH
+    }
+    Unit {
+        name: b"square micrometer"
+        plural: b"square micrometers"
+        short: b"\xc2\xb5m\xc2\xb2"
+        alt: b"um2"
+        display: b"Square Micrometers"
+        identifier: b""
+        scalar: 0.0000000000009999999960041972
+        bias: 0.0
+        flags: 0
+    }
+    // ImperialArea.
+    Unit {
+        name: b"square mile"
+        plural: b"square miles"
+        short: b"sq mi"
+        alt: b""
+        display: b"Square Miles"
+        identifier: b""
+        scalar: 2589988.0
+        bias: 0.0
+        flags: 0
+    }
+    Unit {
+        name: b"square furlong"
+        plural: b"square furlongs"
+        short: b"sq fur"
+        alt: b""
+        display: b"Square Furlongs"
+        identifier: b""
+        scalar: 40468.5625
+        bias: 0.0
+        flags: SUPPRESS
+    }
+    Unit {
+        name: b"square chain"
+        plural: b"square chains"
+        short: b"sq ch"
+        alt: b""
+        display: b"Square Chains"
+        identifier: b""
+        scalar: 404.6856689453125
+        bias: 0.0
+        flags: SUPPRESS
+    }
+    Unit {
+        name: b"square yard"
+        plural: b"square yards"
+        short: b"sq yd"
+        alt: b""
+        display: b"Square Yards"
+        identifier: b""
+        scalar: 0.8361273407936096
+        bias: 0.0
+        flags: 0
+    }
+    Unit {
+        name: b"square foot"
+        plural: b"square feet"
+        short: b"sq ft"
+        alt: b""
+        display: b"Square Feet"
+        identifier: b""
+        scalar: 0.09290304034948349
+        bias: 0.0
+        flags: 0
+    }
+    Unit {
+        name: b"square inch"
+        plural: b"square inches"
+        short: b"sq in"
+        alt: b""
+        display: b"Square Inches"
+        identifier: b""
+        scalar: 0.0006451599765568972
+        bias: 0.0
+        flags: 0
+    }
+    Unit {
+        name: b"square thou"
+        plural: b"square thou"
+        short: b"sq mil"
+        alt: b""
+        display: b"Square Thou"
+        identifier: b""
+        scalar: 0.0000000006451600365053878
+        bias: 0.0
+        flags: 0
+    }
+    // MetricVol.
+    Unit {
+        name: b"cubic kilometer"
+        plural: b"cubic kilometers"
+        short: b"km\xc2\xb3"
+        alt: b"km3"
+        display: b"Cubic Kilometers"
+        identifier: b""
+        scalar: 1000000000.0
+        bias: 0.0
+        flags: 0
+    }
+    Unit {
+        name: b"cubic hectometer"
+        plural: b"cubic hectometers"
+        short: b"hm\xc2\xb3"
+        alt: b"hm3"
+        display: b"Cubic Hectometers"
+        identifier: b""
+        scalar: 1000000.0
+        bias: 0.0
+        flags: SUPPRESS
+    }
+    Unit {
+        name: b"cubic dekameter"
+        plural: b"cubic dekameters"
+        short: b"dam\xc2\xb3"
+        alt: b"dam3"
+        display: b"Cubic Dekameters"
+        identifier: b""
+        scalar: 1000.0
+        bias: 0.0
+        flags: SUPPRESS
+    }
+    Unit {
+        name: b"cubic meter"
+        plural: b"cubic meters"
+        short: b"m\xc2\xb3"
+        alt: b"m3"
+        display: b"Cubic Meters"
+        identifier: b""
+        scalar: 1.0
+        bias: 0.0
+        flags: 0
+    }
+    Unit {
+        name: b"cubic decimeter"
+        plural: b"cubic decimeters"
+        short: b"dm\xc2\xb3"
+        alt: b"dm3"
+        display: b"Cubic Decimeters"
+        identifier: b""
+        scalar: 0.0010000000474974513
+        bias: 0.0
+        flags: SUPPRESS
+    }
+    Unit {
+        name: b"cubic centimeter"
+        plural: b"cubic centimeters"
+        short: b"cm\xc2\xb3"
+        alt: b"cm3"
+        display: b"Cubic Centimeters"
+        identifier: b""
+        scalar: 0.0000009999999974752427
+        bias: 0.0
+        flags: 0
+    }
+    Unit {
+        name: b"cubic millimeter"
+        plural: b"cubic millimeters"
+        short: b"mm\xc2\xb3"
+        alt: b"mm3"
+        display: b"Cubic Millimeters"
+        identifier: b""
+        scalar: 0.0000000010000001937626735
+        bias: 0.0
+        flags: 0 | TENTH
+    }
+    Unit {
+        name: b"cubic micrometer"
+        plural: b"cubic micrometers"
+        short: b"\xc2\xb5m\xc2\xb3"
+        alt: b"um3"
+        display: b"Cubic Micrometers"
+        identifier: b""
+        scalar: 0.0000000000000000009999999424161284
+        bias: 0.0
+        flags: 0
+    }
+    // ImperialVol.
+    Unit {
+        name: b"cubic mile"
+        plural: b"cubic miles"
+        short: b"cu mi"
+        alt: b""
+        display: b"Cubic Miles"
+        identifier: b""
+        scalar: 4168181760.0
+        bias: 0.0
+        flags: 0
+    }
+    Unit {
+        name: b"cubic furlong"
+        plural: b"cubic furlongs"
+        short: b"cu fur"
+        alt: b""
+        display: b"Cubic Furlongs"
+        identifier: b""
+        scalar: 8140980.0
+        bias: 0.0
+        flags: SUPPRESS
+    }
+    Unit {
+        name: b"cubic chain"
+        plural: b"cubic chains"
+        short: b"cu ch"
+        alt: b""
+        display: b"Cubic Chains"
+        identifier: b""
+        scalar: 8140.98095703125
+        bias: 0.0
+        flags: SUPPRESS
+    }
+    Unit {
+        name: b"cubic yard"
+        plural: b"cubic yards"
+        short: b"cu yd"
+        alt: b""
+        display: b"Cubic Yards"
+        identifier: b""
+        scalar: 0.7645547986030579
+        bias: 0.0
+        flags: 0
+    }
+    Unit {
+        name: b"cubic foot"
+        plural: b"cubic feet"
+        short: b"cu ft"
+        alt: b""
+        display: b"Cubic Feet"
+        identifier: b""
+        scalar: 0.02831684611737728
+        bias: 0.0
+        flags: 0
+    }
+    Unit {
+        name: b"cubic inch"
+        plural: b"cubic inches"
+        short: b"cu in"
+        alt: b""
+        display: b"Cubic Inches"
+        identifier: b""
+        scalar: 0.000016387062714784406
+        bias: 0.0
+        flags: 0
+    }
+    Unit {
+        name: b"cubic thou"
+        plural: b"cubic thou"
+        short: b"cu mil"
+        alt: b""
+        display: b"Cubic Thou"
+        identifier: b""
+        scalar: 0.000000000000016387065315814908
+        bias: 0.0
+        flags: 0
+    }
+    // MetricMass.
+    Unit {
+        name: b"tonne"
+        plural: b"tonnes"
+        short: b"t"
+        alt: b"ton"
+        display: b"Tonnes"
+        identifier: b"TONNES"
+        scalar: 1000.0
+        bias: 0.0
+        flags: 0
+    }
+    Unit {
+        name: b"quintal"
+        plural: b"quintals"
+        short: b"ql"
+        alt: b"q"
+        display: b"100 Kilograms"
+        identifier: b"QUINTALS"
+        scalar: 100.0
+        bias: 0.0
+        flags: SUPPRESS
+    }
+    Unit {
+        name: b"kilogram"
+        plural: b"kilograms"
+        short: b"kg"
+        alt: b""
+        display: b"Kilograms"
+        identifier: b"KILOGRAMS"
+        scalar: 1.0
+        bias: 0.0
+        flags: 0
+    }
+    Unit {
+        name: b"hectogram"
+        plural: b"hectograms"
+        short: b"hg"
+        alt: b""
+        display: b"Hectograms"
+        identifier: b"HECTOGRAMS"
+        scalar: 0.10000000149011612
+        bias: 0.0
+        flags: SUPPRESS
+    }
+    Unit {
+        name: b"dekagram"
+        plural: b"dekagrams"
+        short: b"dag"
+        alt: b""
+        display: b"10 Grams"
+        identifier: b"DEKAGRAMS"
+        scalar: 0.009999999776482582
+        bias: 0.0
+        flags: SUPPRESS
+    }
+    Unit {
+        name: b"gram"
+        plural: b"grams"
+        short: b"g"
+        alt: b""
+        display: b"Grams"
+        identifier: b"GRAMS"
+        scalar: 0.0010000000474974513
+        bias: 0.0
+        flags: 0
+    }
+    Unit {
+        name: b"milligram"
+        plural: b"milligrams"
+        short: b"mg"
+        alt: b""
+        display: b"Milligrams"
+        identifier: b"MILLIGRAMS"
+        scalar: 0.0000009999999974752427
+        bias: 0.0
+        flags: 0
+    }
+    // ImperialMass.
+    Unit {
+        name: b"ton"
+        plural: b"tons"
+        short: b"tn"
+        alt: b""
+        display: b"Tons"
+        identifier: b"TONNES"
+        scalar: 907.1847534179688
+        bias: 0.0
+        flags: 0
+    }
+    Unit {
+        name: b"centum weight"
+        plural: b"centum weights"
+        short: b"cwt"
+        alt: b""
+        display: b"Centum weights"
+        identifier: b"CENTUM_WEIGHTS"
+        scalar: 45.35923767089844
+        bias: 0.0
+        flags: 0
+    }
+    Unit {
+        name: b"stone"
+        plural: b"stones"
+        short: b"st"
+        alt: b""
+        display: b"Stones"
+        identifier: b"STONES"
+        scalar: 6.350293159484863
+        bias: 0.0
+        flags: 0
+    }
+    Unit {
+        name: b"pound"
+        plural: b"pounds"
+        short: b"lb"
+        alt: b""
+        display: b"Pounds"
+        identifier: b"POUNDS"
+        scalar: 0.45359236001968384
+        bias: 0.0
+        flags: 0
+    }
+    Unit {
+        name: b"ounce"
+        plural: b"ounces"
+        short: b"oz"
+        alt: b""
+        display: b"Ounces"
+        identifier: b"OUNCES"
+        scalar: 0.02834952250123024
+        bias: 0.0
+        flags: 0
+    }
+    // MetricVel.
+    Unit {
+        name: b"meter per second"
+        plural: b"meters per second"
+        short: b"m/s"
+        alt: b""
+        display: b"Meters per second"
+        identifier: b""
+        scalar: 1.0
+        bias: 0.0
+        flags: 0
+    }
+    Unit {
+        name: b"kilometer per hour"
+        plural: b"kilometers per hour"
+        short: b"km/h"
+        alt: b"kph"
+        display: b"Kilometers per hour"
+        identifier: b""
+        scalar: 0.2777777910232544
+        bias: 0.0
+        flags: SUPPRESS
+    }
+    // ImperialVel.
+    Unit {
+        name: b"foot per second"
+        plural: b"feet per second"
+        short: b"ft/s"
+        alt: b"fps"
+        display: b"Feet per second"
+        identifier: b""
+        scalar: 0.30480000376701355
+        bias: 0.0
+        flags: 0
+    }
+    Unit {
+        name: b"mile per hour"
+        plural: b"miles per hour"
+        short: b"mph"
+        alt: b""
+        display: b"Miles per hour"
+        identifier: b""
+        scalar: 0.44703999161720276
+        bias: 0.0
+        flags: SUPPRESS
+    }
+    // MetricAcl.
+    Unit {
+        name: b"meter per second squared"
+        plural: b"meters per second squared"
+        short: b"m/s\xc2\xb2"
+        alt: b"m/s2"
+        display: b"Meters per second squared"
+        identifier: b""
+        scalar: 1.0
+        bias: 0.0
+        flags: 0
+    }
+    // ImperialAcl.
+    Unit {
+        name: b"foot per second squared"
+        plural: b"feet per second squared"
+        short: b"ft/s\xc2\xb2"
+        alt: b"ft/s2"
+        display: b"Feet per second squared"
+        identifier: b""
+        scalar: 0.30480000376701355
+        bias: 0.0
+        flags: 0
+    }
+    // NaturalTime.
+    Unit {
+        name: b"day"
+        plural: b"days"
+        short: b"d"
+        alt: b""
+        display: b"Days"
+        identifier: b"DAYS"
+        scalar: 86400.0
+        bias: 0.0
+        flags: 0
+    }
+    Unit {
+        name: b"hour"
+        plural: b"hours"
+        short: b"h"
+        alt: b"hr"
+        display: b"Hours"
+        identifier: b"HOURS"
+        scalar: 3600.0
+        bias: 0.0
+        flags: 0
+    }
+    Unit {
+        name: b"minute"
+        plural: b"minutes"
+        short: b"min"
+        alt: b"m"
+        display: b"Minutes"
+        identifier: b"MINUTES"
+        scalar: 60.0
+        bias: 0.0
+        flags: 0
+    }
+    Unit {
+        name: b"second"
+        plural: b"seconds"
+        short: b"s"
+        alt: b"sec"
+        display: b"Seconds"
+        identifier: b"SECONDS"
+        scalar: 1.0
+        bias: 0.0
+        flags: 0
+    }
+    Unit {
+        name: b"millisecond"
+        plural: b"milliseconds"
+        short: b"ms"
+        alt: b""
+        display: b"Milliseconds"
+        identifier: b"MILLISECONDS"
+        scalar: 0.001
+        bias: 0.0
+        flags: 0
+    }
+    Unit {
+        name: b"microsecond"
+        plural: b"microseconds"
+        short: b"\xc2\xb5s"
+        alt: b"us"
+        display: b"Microseconds"
+        identifier: b"MICROSECONDS"
+        scalar: 0.000001
+        bias: 0.0
+        flags: 0
+    }
+    // NaturalRot.
+    Unit {
+        name: b"degree"
+        plural: b"degrees"
+        short: b"\xc2\xb0"
+        alt: b"d"
+        display: b"Degrees"
+        identifier: b"DEGREES"
+        scalar: 0.017453292519943295
+        bias: 0.0
+        flags: 0 | NO_SPACE
+    }
+    Unit {
+        name: b"arcminute"
+        plural: b"arcminutes"
+        short: b"'"
+        alt: b"amin"
+        display: b"Arcminutes"
+        identifier: b"ARCMINUTES"
+        scalar: 0.0002908882086657216
+        bias: 0.0
+        flags: SUPPRESS | NO_SPACE
+    }
+    Unit {
+        name: b"arcsecond"
+        plural: b"arcseconds"
+        short: b"\""
+        alt: b"asec"
+        display: b"Arcseconds"
+        identifier: b"ARCSECONDS"
+        scalar: 0.00000484813681109536
+        bias: 0.0
+        flags: SUPPRESS | NO_SPACE
+    }
+    Unit {
+        name: b"radian"
+        plural: b"radians"
+        short: b"rad"
+        alt: b"r"
+        display: b"Radians"
+        identifier: b"RADIANS"
+        scalar: 1.0
+        bias: 0.0
+        flags: 0
+    }
+    // CameraLen.
+    Unit {
+        name: b"meter"
+        plural: b"meters"
+        short: b"m"
+        alt: b""
+        display: b"Meters"
+        identifier: b""
+        scalar: 1000.0
+        bias: 0.0
+        flags: 0
+    }
+    Unit {
+        name: b"decimeter"
+        plural: b"decimeters"
+        short: b"dm"
+        alt: b""
+        display: b"10 Centimeters"
+        identifier: b""
+        scalar: 100.0
+        bias: 0.0
+        flags: SUPPRESS
+    }
+    Unit {
+        name: b"centimeter"
+        plural: b"centimeters"
+        short: b"cm"
+        alt: b""
+        display: b"Centimeters"
+        identifier: b""
+        scalar: 10.0
+        bias: 0.0
+        flags: SUPPRESS
+    }
+    Unit {
+        name: b"millimeter"
+        plural: b"millimeters"
+        short: b"mm"
+        alt: b""
+        display: b"Millimeters"
+        identifier: b""
+        scalar: 1.0
+        bias: 0.0
+        flags: 0
+    }
+    Unit {
+        name: b"micrometer"
+        plural: b"micrometers"
+        short: b"\xc2\xb5m"
+        alt: b"um"
+        display: b"Micrometers"
+        identifier: b""
+        scalar: 0.0010000000474974513
+        bias: 0.0
+        flags: SUPPRESS
+    }
+    // Power.
+    Unit {
+        name: b"gigawatt"
+        plural: b"gigawatts"
+        short: b"GW"
+        alt: b""
+        display: b"Gigawatts"
+        identifier: b""
+        scalar: 1000000000.0
+        bias: 0.0
+        flags: 0
+    }
+    Unit {
+        name: b"megawatt"
+        plural: b"megawatts"
+        short: b"MW"
+        alt: b""
+        display: b"Megawatts"
+        identifier: b""
+        scalar: 1000000.0
+        bias: 0.0
+        flags: CASE_SENSITIVE
+    }
+    Unit {
+        name: b"kilowatt"
+        plural: b"kilowatts"
+        short: b"kW"
+        alt: b""
+        display: b"Kilowatts"
+        identifier: b""
+        scalar: 1000.0
+        bias: 0.0
+        flags: SUPPRESS
+    }
+    Unit {
+        name: b"watt"
+        plural: b"watts"
+        short: b"W"
+        alt: b""
+        display: b"Watts"
+        identifier: b""
+        scalar: 1.0
+        bias: 0.0
+        flags: 0
+    }
+    Unit {
+        name: b"milliwatt"
+        plural: b"milliwatts"
+        short: b"mW"
+        alt: b""
+        display: b"Milliwatts"
+        identifier: b""
+        scalar: 0.0010000000474974513
+        bias: 0.0
+        flags: CASE_SENSITIVE
+    }
+    Unit {
+        name: b"microwatt"
+        plural: b"microwatts"
+        short: b"\xc2\xb5W"
+        alt: b"uW"
+        display: b"Microwatts"
+        identifier: b""
+        scalar: 0.0000009999999974752427
+        bias: 0.0
+        flags: 0
+    }
+    Unit {
+        name: b"nanowatt"
+        plural: b"nanowatts"
+        short: b"nW"
+        alt: b""
+        display: b"Nanowatts"
+        identifier: b""
+        scalar: 0.0000000009999999717180685
+        bias: 0.0
+        flags: 0
+    }
+    // MetricTemp.
+    Unit {
+        name: b"kelvin"
+        plural: b"kelvin"
+        short: b"K"
+        alt: b""
+        display: b"Kelvin"
+        identifier: b"KELVIN"
+        scalar: 1.0
+        bias: 0.0
+        flags: 0
+    }
+    Unit {
+        name: b"celsius"
+        plural: b"celsius"
+        short: b"\xc2\xb0C"
+        alt: b"C"
+        display: b"Celsius"
+        identifier: b"CELSIUS"
+        scalar: 1.0
+        bias: 273.15
+        flags: 0
+    }
+    // ImperialTemp.
+    Unit {
+        name: b"kelvin"
+        plural: b"kelvin"
+        short: b"K"
+        alt: b""
+        display: b"Kelvin"
+        identifier: b"KELVIN"
+        scalar: 1.0
+        bias: 0.0
+        flags: 0
+    }
+    Unit {
+        name: b"fahrenheit"
+        plural: b"fahrenheit"
+        short: b"\xc2\xb0F"
+        alt: b"F"
+        display: b"Fahrenheit"
+        identifier: b"FAHRENHEIT"
+        scalar: 0.5555555820465088
+        bias: 459.67
+        flags: 0
+    }
+    // ColorTemp.
+    Unit {
+        name: b"kelvin"
+        plural: b"kelvin"
+        short: b"K"
+        alt: b""
+        display: b"Kelvin"
+        identifier: b"KELVIN"
+        scalar: 1.0
+        bias: 0.0
+        flags: 0
+    }
+    // Frequency.
+    Unit {
+        name: b"hertz"
+        plural: b"hertz"
+        short: b"Hz"
+        alt: b""
+        display: b"Hertz"
+        identifier: b"HERTZ"
+        scalar: 1.0
+        bias: 0.0
+        flags: 0
+    }
+    Unit {
+        name: b"kilohertz"
+        plural: b"kilohertz"
+        short: b"kHz"
+        alt: b""
+        display: b"Kilohertz"
+        identifier: b"KILOHERTZ"
+        scalar: 1000.0
+        bias: 0.0
+        flags: 0
+    }
+    // AudioLevel.
+    Unit {
+        name: b"decibel"
+        plural: b"decibels"
+        short: b"dB"
+        alt: b""
+        display: b"Decibels"
+        identifier: b"DECIBELS"
+        scalar: 1.0
+        bias: 0.0
+        flags: 0
+    }
+]
+
+/// The units of a type in one system, from large to small.
+@derive(Copy)
+pub struct Collection {
+    first: u64
+    count: u64
+    /// The unit of numbers without one.
+    base: u64
+}
+
+const COLLECTIONS: [Collection; 24] = [
+    Collection { first: 0, count: 1, base: 0 },
+    Collection { first: 1, count: 8, base: 3 },
+    Collection { first: 9, count: 7, base: 4 },
+    Collection { first: 16, count: 4, base: 2 },
+    Collection { first: 20, count: 3, base: 0 },
+    Collection { first: 23, count: 8, base: 3 },
+    Collection { first: 31, count: 7, base: 4 },
+    Collection { first: 38, count: 8, base: 3 },
+    Collection { first: 46, count: 7, base: 4 },
+    Collection { first: 53, count: 7, base: 2 },
+    Collection { first: 60, count: 5, base: 3 },
+    Collection { first: 65, count: 2, base: 0 },
+    Collection { first: 67, count: 2, base: 0 },
+    Collection { first: 69, count: 1, base: 0 },
+    Collection { first: 70, count: 1, base: 0 },
+    Collection { first: 71, count: 6, base: 3 },
+    Collection { first: 77, count: 4, base: 0 },
+    Collection { first: 81, count: 5, base: 3 },
+    Collection { first: 86, count: 7, base: 3 },
+    Collection { first: 93, count: 2, base: 0 },
+    Collection { first: 95, count: 2, base: 1 },
+    Collection { first: 97, count: 1, base: 0 },
+    Collection { first: 98, count: 2, base: 0 },
+    Collection { first: 100, count: 1, base: 0 }
+]
+
+/// Not a collection. It has one unit without a name, for numbers without units.
+const DUMMY: u64 = 0
+
+const SYSTEMS_NUM: i32 = 3
+const TYPES_NUM: i32 = 18
+
+/// The collection of each type, for no units, metric and imperial units.
+const SYSTEMS: [[u64; 18]; 3] = [
+    [0, 0, 0, 0, 0, 16, 15, 15, 0, 0, 17, 0, 0, 3, 21, 22, 4, 23],
+    [0, 1, 5, 7, 9, 16, 15, 15, 11, 13, 17, 18, 19, 3, 21, 22, 4, 23],
+    [0, 2, 6, 8, 10, 16, 15, 15, 12, 14, 17, 18, 20, 3, 21, 22, 4, 23]
+]
+
+// `B_UNIT_*`.
+const LENGTH: i32 = 1
+const AREA: i32 = 2
+const VOLUME: i32 = 3
+const MASS: i32 = 4
+const ROTATION: i32 = 5
+const TIME: i32 = 6
+const VELOCITY: i32 = 8
+const ACCELERATION: i32 = 9
+const CAMERA: i32 = 10
+const POWER: i32 = 11
+const TEMPERATURE: i32 = 12
+const WAVELENGTH: i32 = 13
+const WAVELENGTH_UM: i32 = 16
+
+const ADAPTIVE: i32 = 0xff
+const ROTATION_RADIANS: i32 = 2
+
+/// The units of a scene.
+@repr(C)
+@derive(Copy)
+pub struct Preferred {
+    system: i32
+    rotation: i32
+    /// These are an index in the collection, or `ADAPTIVE`.
+    length: i32
+    mass: i32
+    time: i32
+    temperature: i32
+}
+
+@inline(always)
+priv fn collection_of(system: i32, type: i32) -> u64 {
+    if system < 0 || system >= SYSTEMS_NUM || type < 0 || type >= TYPES_NUM {
+        return DUMMY
+    }
+    SYSTEMS[system.to_u64()][type.to_u64()]
+}
+
+@inline(always)
+priv fn base_unit(c: Collection) -> u64 { c.first + c.base }
+
+@inline(always)
+priv fn has_flag(unit: u64, flag: u32) -> bool { (UNITS[unit].flags & flag) != 0 }
+
+// ---------------------------------------------------------------------------
+// Numbers with units.
+
+/// The largest unit that is not more than the value, from `start` on.
+priv fn best_unit(value: f64, c: Collection, start: u64) -> u64 {
+    let size = value.abs()
+    for unit in start..c.first + c.count {
+        if has_flag(unit, SUPPRESS) {
+            continue
+        }
+        // A bit less, so 1cm doesn't become 10mm because of rounding.
+        let least = if has_flag(unit, TENTH) { 0.1 - 0.001 } else { 1.0 - 0.001 }
+        if size >= UNITS[unit].scalar * least {
+            return unit
+        }
+    }
+    base_unit(c)
+}
+
+/// Same as `integer_digits_d`.
+priv fn whole_digits(x: f64) -> i32 needs { blender.libm.F64 } {
+    if x == 0.0 {
+        return 0
+    }
+    let digits = blender.libm.F64.log10(x.abs()).floor()
+    if digits.is_finite() { digits.to_i32() + 1 } else { std.i32.MIN + 1 }
+}
+
+/// Writes a number and its unit. Returns the length.
+priv fn write_value(
+    mut out: [u8],
+    value: f64,
+    precision: i32,
+    variable_width: bool,
+    c: Collection,
+    fixed_unit: Option<u64>,
+    pad: u8,
+    use_suffix: bool,
+    nan: [u8]
+) -> u64 needs { blender.libm.F64 } {
+    let unit = fixed_unit ?? (if value == 0.0 { base_unit(c) } else { best_unit(value, c, c.first) })
+    let shown = value / UNITS[unit].scalar - UNITS[unit].bias
+
+    // Units are used instead of exponents, so very large and small numbers don't matter here.
+    let places = precision
+    if variable_width {
+        places = places.wrapping_sub(whole_digits(shown))
+    }
+    places = std.num.clamp(places, 0, 6)
+
+    let text = std.bytes.Bytes.with_capacity(64)
+    if shown != shown {
+        text.push_bytes(nan)
+    } else {
+        blender.io.numbers.write_f64_fixed(mut text, shown, places.to_u64())
+    }
+    let len = blender.text.copy(mut out, text.view_of())
+    if len == 0 {
+        return 0
+    }
+
+    // Replace zeros at the end with spaces, so the number doesn't move in a button while dragging.
+    let last = len - 1
+    if places > 0 && variable_width {
+        while last > 0 && out[last] == '0' {
+            out[last] = pad
+            last -= 1
+        }
+        if last > 0 && out[last] == '.' {
+            out[last] = pad
+            last -= 1
+        }
+    }
+    let end = last + 1
+    if use_suffix {
+        if !has_flag(unit, NO_SPACE) && end < out.len() {
+            out[end] = ' '
+            end += 1
+        }
+        let short = UNITS[unit].short
+        let k: u64 = 0
+        while k < short.len() && end < out.len() {
+            out[end] = short[k]
+            k += 1
+            end += 1
+        }
+    }
+    end = std.num.min(end, out.len() - 1)
+    out[end] = 0
+    end
+}
+
+/// Writes a number with two units, like "2ft 3in". Returns none when one is enough.
+priv fn write_split(
+    mut out: [u8], value: f64, precision: i32, variable_width: bool, c: Collection, main_unit: Option<u64>, nan: [u8]
+) -> Option<u64> needs { blender.libm.F64 } {
+    let a = main_unit ?? best_unit(value, c, c.first)
+    let value_a = (value / UNITS[a].scalar).trunc() * UNITS[a].scalar
+    let value_b = value - value_a
+    let b = best_unit(value_b, c, a)
+    if b <= a {
+        return .None
+    }
+    // The larger unit is a whole number, so its zeros don't jump around.
+    let i = write_value(mut out, value_a, precision, true, c, .Some(a), 0, true, nan)
+    let places = precision
+    if variable_width {
+        let scalar = UNITS[b].scalar
+        places = std.num.max(places - (whole_digits(value_a / scalar) - whole_digits(value_b / scalar)), 0)
+    }
+    // Is there space for at least one character of the next unit?
+    if i + 2 < out.len() {
+        out[i] = ' '
+        i += 1
+        i += write_value(mut out[i..], value_b, places, variable_width, c, .Some(b), 0, true, nan)
+    }
+    .Some(i)
+}
+
+/// The index of the unit to display in its collection, or -1.
+@export("bld_unit_preferred_index")
+pub fn preferred_index(type: i32, units: Preferred) -> i32 {
+    let collection = collection_of(units.system, type)
+    if collection == DUMMY || is_adaptive(type, units) {
+        return -1
+    }
+    let last = COLLECTIONS[collection].count.to_i32() - 1
+    match type {
+        LENGTH | AREA | VOLUME => std.num.min(units.length, last)
+        MASS => std.num.min(units.mass, last)
+        TIME => std.num.min(units.time, last)
+        TEMPERATURE => std.num.min(units.temperature, last)
+        ROTATION => if units.rotation == 0 { 0 } else if units.rotation == ROTATION_RADIANS { 3 } else { -1 }
+        _ => -1
+    }
+}
+
+@export("bld_unit_is_adaptive")
+pub fn is_adaptive(type: i32, units: Preferred) -> bool {
+    match type {
+        LENGTH | AREA | VOLUME => units.length == ADAPTIVE
+        MASS => units.mass == ADAPTIVE
+        TIME => units.time == ADAPTIVE
+        TEMPERATURE => units.temperature == ADAPTIVE
+        _ => false
+    }
+}
+
+/// Writes a number. A negative precision keeps the number of decimals. `nan` is how C writes what is
+/// not a number, which depends on the platform. Returns the length.
+@export("bld_unit_write")
+pub fn write(
+    mut out: [u8], value: f64, precision: i32, type: i32, split: bool, pad: bool, use_suffix: bool, units: Preferred, nan: [u8]
+) -> u64 {
+    let collection = collection_of(units.system, type)
+    let c = COLLECTIONS[collection]
+    let index = preferred_index(type, units)
+    let main_unit: Option<u64> = if index == -1 { .None } else { .Some(c.first + index.to_u64()) }
+    let places = precision.abs()
+    let variable_width = precision >= 0
+    provide { std.Unsafe } {
+        provide { blender.libm.F64 } {
+            let can_split = match type {
+                LENGTH | MASS | TIME | CAMERA | WAVELENGTH | WAVELENGTH_UM => true
+                _ => false
+            }
+            if split && can_split {
+                if write_split(mut out, value, places, variable_width, c, main_unit, nan) is .Some(len) {
+                    return len
+                }
+            }
+            return write_value(mut out, value, places, variable_width, c, main_unit, if pad { ' ' } else { 0 }, use_suffix, nan)
+        }
+    }
+}
+
+/// Applies the scale of the scene. Focal lengths and wavelengths don't depend on it.
+@export("bld_unit_scale")
+pub fn scale(system: i32, scale_length: f32, type: i32, value: f64) -> f64 {
+    if system == 0 {
+        return value
+    }
+    let s = scale_length.to_f64()
+    provide { std.Unsafe } {
+        provide { blender.libm.F64 } {
+            return match type {
+                LENGTH | VELOCITY | ACCELERATION => value * s
+                AREA | POWER => value * blender.libm.F64.pow(s, 2.0)
+                VOLUME | MASS => value * blender.libm.F64.pow(s, 3.0)
+                _ => value
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Units in expressions.
+
+@inline(always)
+priv fn at(text: [u8], i: u64) -> u8 { if i < text.len() { text[i] } else { 0 } }
+
+@inline(always)
+priv fn is_letter(c: u8) -> bool { c >= 128 || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') }
+
+@inline(always)
+priv fn is_operator(c: u8) -> bool {
+    match c {
+        '+' | '-' | '*' | '/' | '|' | '&' | '~' | '<' | '>' | '^' | '!' | '=' | '%' => true
+        _ => false
+    }
+}
+
+/// Whether `word` is at `i`.
+@inline(always)
+priv fn has_word(text: [u8], i: u64, word: [u8], case_sensitive: bool) -> bool {
+    for k in 0..word.len() {
+        let c = at(text, i + k)
+        if c != word[k] && (case_sensitive || c == 0 || blender.text.to_lower(c) != blender.text.to_lower(word[k])) {
+            return false
+        }
+    }
+    true
+}
+
+/// Finds the name of a unit from `from` on, that is not a part of a longer word.
+priv fn find_name(text: [u8], from: u64, word: [u8], case_sensitive: bool) -> Option<u64> {
+    if word.len() == 0 {
+        return .None
+    }
+    let start = from
+    let i = from
+    while at(text, i) != 0 {
+        if !has_word(text, i, word, case_sensitive) {
+            i += 1
+            continue
+        }
+        // The character before it, which can be longer than a byte.
+        let before = i
+        if before > start {
+            before -= 1
+            while before > start && (text[before] & 0xc0) == 0x80 {
+                before -= 1
+            }
+        }
+        if (i == start || !is_letter(text[before])) && !is_letter(at(text, i + word.len())) {
+            return .Some(i)
+        }
+        // Skip the word that it is a part of.
+        i += 1
+        while is_letter(at(text, i)) {
+            i += 1
+        }
+        start = i
+    }
+    .None
+}
+
+priv fn has_unit(text: [u8], unit: u64) -> bool {
+    let u = UNITS[unit]
+    let case_sensitive = (u.flags & CASE_SENSITIVE) != 0
+    find_name(text, 0, u.short, case_sensitive).is_some() || find_name(text, 0, u.plural, false).is_some() || find_name(text, 0, u.alt, case_sensitive).is_some() || find_name(text, 0, u.name, false).is_some()
+}
+
+/// The first unit of the collection that is in the text.
+priv fn find_unit(c: Collection, text: [u8]) -> Option<u64> {
+    for unit in c.first..c.first + c.count {
+        if has_unit(text, unit) {
+            return .Some(unit)
+        }
+    }
+    .None
+}
+
+@export("bld_unit_is_in_text")
+pub fn is_in_text(text: [u8], type: i32) -> bool {
+    for system in 0..SYSTEMS_NUM {
+        let collection = collection_of(system, type)
+        if collection != DUMMY && find_unit(COLLECTIONS[collection], text).is_some() {
+            return true
+        }
+    }
+    false
+}
+
+/// Same as `memmove` within the buffer.
+priv fn move_bytes(mut text: [u8], to: u64, from: u64, count: u64) {
+    if to > from {
+        let k = count
+        while k > 0 {
+            k -= 1
+            text[to + k] = text[from + k]
+        }
+    } else {
+        for k in 0..count {
+            text[to + k] = text[from + k]
+        }
+    }
+}
+
+/// After the next minus from `from` on, and the space after that. Not the ones of exponents.
+priv fn after_next_minus(text: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while at(text, i) != 0 {
+        if text[i] == '-' && !(i != 0 && (text[i - 1] == 'e' || text[i - 1] == 'E')) {
+            return .Some(if at(text, i + 1) == ' ' { i + 2 } else { i + 1 })
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The next operator from `from` on, or the space before it. Otherwise the end of the text.
+priv fn find_operator(text: [u8], from: u64) -> u64 {
+    let i = from
+    while at(text, i) != 0 {
+        if is_operator(text[i]) {
+            if from != 0 && i != from {
+                let before = text[i - 1]
+                // In "ft/s" or an exponent it is not an operator.
+                let next = at(text, i + 1)
+                let is_speed = text[i] == '/' && (before == 't' || before == 'T' || before == 'm' || before == 'M') && (next == 's' || next == 'S')
+                if is_speed || before == 'e' || before == 'E' {
+                    i += 1
+                    continue
+                }
+                if before == ' ' {
+                    return i - 1
+                }
+            }
+            return i
+        }
+        i += 1
+    }
+    i
+}
+
+/// Inserts a character. What does not fit is cut off, and the text always keeps its end.
+priv fn insert(mut text: [u8], i: u64, c: u8) {
+    if i + 2 < text.len() {
+        move_bytes(mut text, i + 1, i, text.len() - i - 2)
+    }
+    if i + 1 < text.len() {
+        text[i] = c
+        text[text.len() - 1] = 0
+    }
+}
+
+/// Puts brackets around what follows a minus, as there is a plus between units without an operator:
+/// "-1m50cm + 1 - 2m50cm" becomes "-(1m50cm) + 1 - (2m50cm)".
+priv fn group_negatives(mut text: [u8]) -> bool {
+    let changed = false
+    let from: u64 = 0
+    while after_next_minus(text, from) is .Some(start) {
+        // Stop when there is no space for brackets.
+        if text.len() - start <= 2 {
+            return changed
+        }
+        changed = true
+        insert(mut text, start, '(')
+        // Skip operators like in "--90".
+        let i = start + 1
+        while at(text, i) == ' ' || at(text, i) == '+' || at(text, i) == '-' || at(text, i) == '~' {
+            i += 1
+        }
+        let end = find_operator(text, i)
+        insert(mut text, end, ')')
+        // There can be another minus right after it.
+        from = end + 1
+    }
+    changed
+}
+
+/// Replaces the first `name` from `from` on with a factor and a `#`. Returns the end of that relative
+/// to `from`, or zero when there is none.
+priv fn replace_name(mut text: [u8], from: u64, scale: f64, unit: u64, name: [u8], case_sensitive: bool) -> u64 {
+    let size = text.len()
+    let found = find_name(text, from, name, case_sensitive) ?? return 0
+    let len = blender.text.len(text)
+    let bias = UNITS[unit].bias
+
+    // The bias is added before the factor is applied, so there need to be brackets. What doesn't
+    // fit is left out, and then evaluating it fails.
+    if bias != 0.0 {
+        let start = found
+        while start > from && !is_operator(text[start - 1]) && text[start - 1] != '(' && text[start - 1] != ' ' && text[start - 1] != ')' {
+            start -= 1
+        }
+        if len - from + 1 < size - from {
+            move_bytes(mut text, start + 1, start, len - start + 1)
+            text[start] = '('
+            len += 1
+            found += 1
+        }
+        let end = start + 2
+        while end < found && is_value_character(text[end]) {
+            end += 1
+        }
+        end = std.num.min(end, found)
+        let addition = std.bytes.Bytes.with_capacity(32)
+        addition.push_byte('+')
+        blender.io.numbers.write_f64_general(mut addition, bias, 9)
+        addition.push_byte(')')
+        let n = addition.len()
+        if end + n < size {
+            // C++ writes after the buffer when the text doesn't fit, so cut it off instead.
+            let left = std.num.min(len - end + 1, size - end - n)
+            move_bytes(mut text, end + n, end, left)
+            text[size - 1] = 0
+            let _ = std.slice.copy_bytes(mut text[end..end + n], addition.view_of())
+            len = std.num.min(len + n, size - 1)
+            found += n
+        }
+    }
+
+    let factor = std.bytes.Bytes.with_capacity(32)
+    factor.push_byte('*')
+    blender.io.numbers.write_f64_general(mut factor, UNITS[unit].scalar / scale, 9)
+    factor.push_byte('#')
+    let n = std.num.min(factor.len(), size - from)
+    // Move the rest of the text, or what fits of it.
+    let after = std.num.min(found + name.len(), len)
+    let rest = len - after + 1
+    found = std.num.min(found, size - 1)
+    if found + n < size {
+        move_bytes(mut text, found + n, after, std.num.min(rest, size - found - n))
+    }
+    n = std.num.min(n, size - found)
+    let _ = std.slice.copy_bytes(mut text[found..found + n], factor.view_of()[..n])
+    text[size - 1] = 0
+    found + n - from
+}
+
+@inline(always)
+priv fn is_value_character(c: u8) -> bool { (c >= '0' && c <= '9') || c == 'e' || c == 'E' || c == '.' || c == 0 }
+
+/// Replaces each name of the unit once, from `from` on. Returns the end of the last one, relative to it.
+priv fn replace_unit(mut text: [u8], from: u64, scale: f64, unit: u64) -> u64 {
+    let u = UNITS[unit]
+    let case_sensitive = (u.flags & CASE_SENSITIVE) != 0
+    let i = replace_name(mut text, from, scale, unit, u.short, case_sensitive)
+    i += replace_name(mut text, from + i, scale, unit, u.plural, false)
+    i += replace_name(mut text, from + i, scale, unit, u.alt, case_sensitive)
+    i += replace_name(mut text, from + i, scale, unit, u.name, false)
+    i
+}
+
+/// Replaces all units with factors, so "1m1cm" becomes "1*1+1*0.01". Numbers without a unit have the
+/// one that is used in the text or in `previous`. Returns whether something changed.
+@export("bld_unit_replace")
+pub fn replace(mut text: [u8], previous: [u8], preferred_scale: f64, system: i32, type: i32) -> bool {
+    let collection = collection_of(system, type)
+    if collection == DUMMY {
+        return false
+    }
+    let c = COLLECTIONS[collection]
+    let changed = group_negatives(mut text)
+
+    // So "2 + 2mm" is 4mm, and not 2.002m. This does not handle many different units.
+    let default_unit = find_unit(c, text) ?? (find_unit(c, previous) ?? base_unit(c))
+    let scalar = UNITS[default_unit].scalar
+    let scale = preferred_scale * scalar
+
+    // Everything has that unit, and the other ones are relative to it.
+    let whole = std.bytes.Bytes.with_capacity(256)
+    whole.push_byte('(')
+    whole.push_bytes(text[..blender.text.len(text)])
+    whole.push_bytes(b")*")
+    blender.io.numbers.write_f64_general(mut whole, scalar, 9)
+    // The size of the buffer in C++. It also stops this from going on forever.
+    if whole.len() >= 256 {
+        return changed
+    }
+    let _ = blender.text.copy(mut text, whole.view_of())
+
+    for unit in c.first..c.first + c.count {
+        while replace_unit(mut text, 0, scale, unit) != 0 {
+            changed = true
+        }
+    }
+    // Then the other systems, so imperial units work in metric ones. They are never the default.
+    for other in 0..SYSTEMS_NUM {
+        let index = collection_of(other, type)
+        if other == system || index == DUMMY {
+            continue
+        }
+        let d = COLLECTIONS[index]
+        for unit in d.first..d.first + d.count {
+            let i: u64 = 0
+            while true {
+                i = replace_unit(mut text, i, scale, unit)
+                if i == 0 {
+                    break
+                }
+                changed = true
+            }
+        }
+    }
+
+    // A `#` is after each factor. Add them up when no operator is there.
+    let i: u64 = 0
+    while at(text, i) != 0 {
+        if text[i] == '#' {
+            let k = i + 1
+            while at(text, k) == ' ' || at(text, k) == '\t' {
+                k += 1
+            }
+            let next = at(text, k)
+            let is_end = next != 0 && (is_operator(next) || next == ',' || next == ')')
+            text[i] = if is_end { ' ' } else { '+' }
+        }
+        i += 1
+    }
+    changed
+}
+
+/// Copies `text`, with the units as they are on a keyboard. Returns nothing.
+@export("bld_unit_name_to_alt")
+pub fn name_to_alt(mut out: [u8], text: [u8], system: i32, type: i32) {
+    let c = COLLECTIONS[collection_of(system, type)]
+    let i: u64 = 0
+    let used: u64 = 0
+    for unit in c.first..c.first + c.count {
+        if used >= out.len() {
+            break
+        }
+        let u = UNITS[unit]
+        if u.alt.len() == 0 {
+            continue
+        }
+        let found = find_name(text[i..], 0, u.short, (u.flags & CASE_SENSITIVE) != 0) ?? continue
+        if found >= out.len() - used {
+            let _ = blender.text.copy(mut out[used..], text[i..])
+            return
+        }
+        let _ = std.slice.copy_bytes(mut out[used..used + found], text[i..i + found])
+        used += found
+        i += found + u.short.len()
+        used += blender.text.copy(mut out[used..], u.alt)
+    }
+    if used < out.len() {
+        let _ = blender.text.copy(mut out[used..], text[i..])
+    }
+}
+
+/// The scalar of the largest unit that is not more than the value, or -1.
+@export("bld_unit_closest_scalar")
+pub fn closest_scalar(value: f64, system: i32, type: i32) -> f64 {
+    let collection = collection_of(system, type)
+    if collection == DUMMY {
+        return -1.0
+    }
+    let c = COLLECTIONS[collection]
+    UNITS[best_unit(value, c, c.first)].scalar
+}
+
+// ---------------------------------------------------------------------------
+// The units, for C++.
+
+/// The collection of a type, or zero when it has no units.
+@export("bld_unit_collection")
+pub fn collection(system: i32, type: i32, mut count: i32, mut base: i32) -> u64 {
+    let index = collection_of(system, type)
+    count = COLLECTIONS[index].count.to_i32()
+    base = COLLECTIONS[index].base.to_i32()
+    index
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Numbers {
+    scalar: f64
+    bias: f64
+    is_suppressed: bool
+}
+
+@export("bld_unit_numbers")
+pub fn numbers(collection: u64, index: u64) -> Numbers {
+    let u = UNITS[COLLECTIONS[collection].first + index]
+    Numbers { scalar: u.scalar, bias: u.bias, is_suppressed: (u.flags & SUPPRESS) != 0 }
+}
+
+/// Copies one of the texts of a unit: the name, the short one, the one to display or the identifier.
+@export("bld_unit_text")
+pub fn text(collection: u64, index: u64, which: i32, mut out: [u8]) -> u64 {
+    let u = UNITS[COLLECTIONS[collection].first + index]
+    let s = match which {
+        0 => u.name
+        1 => u.short
+        2 => u.display
+        _ => u.identifier
+    }
+    blender.text.copy(mut out, s)
+}

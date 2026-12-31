@@ -1,0 +1,49 @@
+// SPDX-FileCopyrightText: 2026 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-uses: source/blender/blenkernel/intern/mesh_evaluate.cc@fda264fbdefa030e9e524f980e269b6cdab9f431
+// port-uses: source/blender/blenkernel/BKE_mesh.hh@b3741c8c287bb6b968b4457e8592ca2460a52ecd
+
+/// Meshes for the geometry nodes in this folder.
+namespace blender.nodes.geo.mesh
+
+/// `int2`
+@repr(C)
+@derive(Copy)
+pub struct Edge {
+    pub a: i32
+    pub b: i32
+}
+
+@inline
+pub fn Edge.has(e: Edge, vert: i32) -> bool { e.a == vert || e.b == vert }
+
+/// `edge_other_vert`
+@inline
+pub fn Edge.other(e: Edge, vert: i32) -> i32 { if e.a == vert { e.b } else { e.a } }
+
+/// First corner of a face, and the one after its last.
+@inline
+pub fn face_start(face_offsets: [i32], face: u64) -> u64 { face_offsets[face].to_u64() }
+
+@inline
+pub fn face_end(face_offsets: [i32], face: u64) -> u64 { face_offsets[face + 1].to_u64() }
+
+/// `face_center_calc`
+pub fn face_center(positions: [blender.vec3.V3], face_verts: [i32]) -> blender.vec3.V3 {
+    let count = face_verts.len()
+    if count == 3 || count == 4 {
+        let sum = positions[face_verts[0].to_u64()].add(positions[face_verts[1].to_u64()])
+        for i in 2..count {
+            sum = sum.add(positions[face_verts[i].to_u64()])
+        }
+        return blender.math3.divide(sum, count.to_f32())
+    }
+    let weight = 1.0 / count.to_f32()
+    let center = blender.vec3.ZERO
+    for vert in face_verts {
+        center = center.add(positions[vert.to_u64()].scale(weight))
+    }
+    center
+}
