@@ -59,11 +59,12 @@ port and its shim to the matching folder. If upstream removed the code, delete b
 
 ### 3. Compare with the C++ code
 
-This needs two builds: the original C++, and the one with the ports. Make them once, with the same options:
+This needs two builds: the original C++, and the one with the ports. Make them once, with the same options.
+With `WITH_ASSERT_RELEASE=ON`, C++ stops in a few cases that work otherwise, and it is slower:
 
 ```sh
-cmake -S . -B ../build_cpp -G Ninja -DCMAKE_BUILD_TYPE=Release -DWITH_GTESTS=ON -DWITH_BLOOD=OFF
-cmake -S . -B ../build_blood -G Ninja -DCMAKE_BUILD_TYPE=Release -DWITH_GTESTS=ON -DWITH_BLOOD=ON
+cmake -S . -B ../build_cpp -G Ninja -DCMAKE_BUILD_TYPE=Release -DWITH_GTESTS=ON -DWITH_ASSERT_RELEASE=OFF -DWITH_BLOOD=OFF
+cmake -S . -B ../build_blood -G Ninja -DCMAKE_BUILD_TYPE=Release -DWITH_GTESTS=ON -DWITH_ASSERT_RELEASE=OFF -DWITH_BLOOD=ON
 ```
 
 First run only the checks for what changed. If files are missing, this stops and shows the
@@ -92,7 +93,7 @@ Commit when it ends with `All good`. If it doesn't:
 | `DIFFERENT` | Compare C++ with itself: `compare.py ../build_cpp ../build_cpp mesh`. If the same case differs there, it says nothing about Blood: C++ itself is random, so take the case out of the check or make it stable. It may take a few tries to see that. If it never differs, the port is wrong. |
 | `in both builds: ... FAILED` | The check is out of date because Blender changed, or an option is off in both builds. The line number is in `tools/blood/checks/`. For `tests` it is upstream's problem, and doesn't stop `All good`. |
 | `in both builds: ... ERROR` | The program crashed, hung or ran nothing, so it checked nothing. Look in its log. |
-| `in both builds: ... SKIPPED` | Both builds have an option off that this case needs. It says which one. |
+| `SKIPPED`, `NOT fully checked` | What ran is the same, but this computer or both builds lack something that these cases need. The line says what. Turn the option on, or run the check on a computer that has it. |
 | `refused by Blood` | A shim passed something that Blood doesn't allow, see "Rules that bite". |
 
 Blood refuses a bad call by returning zero, which is easy to miss. If a result is different and you can't see why,

@@ -16,9 +16,9 @@ from mathutils import Matrix, Vector
 
 sys.path.append(str(Path(__file__).parent))
 from common import (
-    activate, add, add_camera, attempt, attributes, case, coords, digest, edit_mode, editor, evaluated,
-    evaluated_mesh, jitter, mesh_data, modifier, moved, noise_image, object_mode, pixels, play, primitive, read, render,
-    require, require_distinct, uniform, use_cycles, weights)
+    activate, add, add_camera, attempt, attributes, case, changed, coords, edit_mode, editor, evaluated,
+    evaluated_mesh, jitter, mesh_data, modifier, moved, noise_image, object_mode, pixels, play, primitive, read,
+    render, require, require_distinct, uniform, use_cycles, weights)
 
 choice = random.choice
 Place = namedtuple("Place", "location rotation scale", defaults=((0, 0, 0), (1, 1, 1)))
@@ -30,14 +30,15 @@ def with_modifier(kind, base="monkey", **settings):
     if "vertex_group" in settings:
         weights(obj)
     before = evaluated_mesh(obj)
-    for name, value in settings.items():
-        if isinstance(value, Place):
-            settings[name] = add(None, name, value.location)
-            settings[name].rotation_euler, settings[name].scale = value.rotation, value.scale
+    places = {name: value for name, value in settings.items() if isinstance(value, Place)}
+    objects = {name: add(None, name) for name in places}
     bpy.context.view_layer.update()
-    modifier(obj, kind, **settings)
+    modifier(obj, kind, **settings | objects)
+    # Only now, because a hook starts from where its object is when it gets it.
+    for name, place in places.items():
+        objects[name].location, objects[name].rotation_euler, objects[name].scale = place
     after = evaluated_mesh(obj)
-    require(digest(before) != digest(after))
+    require(changed(before, after))
     return after
 
 
@@ -229,7 +230,7 @@ def surface_deform(sparse):
 
 
 def bound(kind, operator, prop, change, **settings):
-    """Modifiers that remember the shape when they are bound. `change` then moves something."""
+    """Modifiers that remember the shape when they are bound. `change` then moves something for them to follow."""
     obj = primitive("monkey")
     weights(obj)
     cage = primitive("ico_sphere", radius=1.9, subdivisions=2) if kind == 'MESH_DEFORM' else None
@@ -238,8 +239,10 @@ def bound(kind, operator, prop, change, **settings):
     bpy.context.view_layer.update()
     getattr(bpy.ops.object, operator)(modifier=item.name)
     require(getattr(item, prop), "not bound")
-    before = coords(obj)
     change(obj, cage)
+    item.show_viewport = False
+    before = coords(obj)
+    item.show_viewport = True
     require(moved(before, coords(obj)))
     return evaluated_mesh(obj)
 
@@ -450,15 +453,15 @@ def convex_hull(bm):
 
 
 def on_random_meshes(func, triangles):
-    result, changed = [], 0
+    result, count = [], 0
     for _ in range(100):
         bm = random_bmesh(triangles)
-        before = digest(to_data(bm))
+        before = to_data(bm)
         func(bm)
         result.append(to_data(bm))
-        changed += before != digest(result[-1])
+        count += changed(before, result[-1])
         bm.free()
-    require(changed > 25, f"only {changed} changed")
+    require(count > 25, f"only {count} changed")
     return result
 
 

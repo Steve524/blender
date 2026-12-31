@@ -26,6 +26,9 @@ class FakeBuild:
 
 class CompareTest(unittest.TestCase):
     def is_good(self, name, output, code):
+        return self.verdict(name, output, code) == "good"
+
+    def verdict(self, name, output, code):
         """The verdict when both builds do the same."""
         build = FakeBuild(output, code)
         if name == "tests":
@@ -50,12 +53,13 @@ class CompareTest(unittest.TestCase):
         self.assertFalse(self.is_good("mesh", "RES a FAILED line 1: no effect\n", 0))
         self.assertFalse(self.is_good("mesh", "RES a 0123456789abcdef\n", 1), "crashed")
         self.assertFalse(self.is_good("mesh", "", 0), "ran nothing")
-        self.assertTrue(self.is_good("mesh", "RES a 0123456789abcdef\nRES b SKIPPED no fluids\n", 0))
-        self.assertFalse(self.is_good("mesh", "RES b SKIPPED no fluids\n", 0), "skipped everything")
+        for output in ("RES a 0123456789abcdef\nRES b SKIPPED no fluids\n", "RES b SKIPPED no fluids\n"):
+            self.assertEqual(self.verdict("mesh", output, 0), "skipped")
+        self.assertEqual(self.verdict("mesh", "RES a FAILED line 1: no\nRES b SKIPPED no fluids\n", 0), "wrong")
 
     def test_no_cases(self):
         for name in ("mesh", "tests"):
-            self.assertFalse(compare.report(name, {}, {}, []))
+            self.assertEqual(compare.report(name, {}, {}, []), "wrong")
 
     def test_list(self):
         compare_glob = Path.glob

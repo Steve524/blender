@@ -132,6 +132,17 @@ def positions(data):
     return read(data.attributes["position"].data, "vector", 3)
 
 
+def changed(a, b, distance=1e-3):
+    """Like `!=` for any result of a check, but numbers have to differ by more than rounding does."""
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() != b.keys() or any(changed(a[key], b[key], distance) for key in a)
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+        return len(a) != len(b) or any(changed(x, y, distance) for x, y in zip(a, b))
+    if isinstance(a, (float, np.ndarray)) and isinstance(b, (float, np.ndarray)):
+        return np.shape(a) != np.shape(b) or not np.allclose(a, b, rtol=0, atol=distance, equal_nan=True)
+    return a != b
+
+
 def evaluated(obj):
     return obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
 

@@ -12,8 +12,7 @@ from pathlib import Path
 import bpy
 
 sys.path.append(str(Path(__file__).parent))
-from common import (
-    add, attributes, case, digest, evaluated, mesh_data, modifier, moved, primitive, require, uniform)
+from common import add, attributes, case, changed, evaluated, mesh_data, modifier, moved, primitive, require, uniform
 
 choice = random.choice
 
@@ -216,7 +215,7 @@ def on_mesh(func, shape):
         tree = Tree(new_object(shape))
         before = tree.evaluate(tree.input)
         after = tree.evaluate(func(tree, tree.input))
-        effect |= digest(before) != digest(after)
+        effect |= changed(before, after)
         result.append(after)
     require(effect or shape in {"empty", "points", "wire", "loose"})
     return result

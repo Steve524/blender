@@ -14,7 +14,7 @@ from mathutils import Matrix
 
 sys.path.append(str(Path(__file__).parent))
 from common import (
-    add, add_camera, attributes, case, digest, editor, evaluated, modifier, moved, render, require, set_all)
+    add, add_camera, attributes, case, changed, editor, evaluated, modifier, moved, render, require, set_all)
 
 uniform, choice = random.uniform, random.choice
 
@@ -76,10 +76,10 @@ def use_tool(name, x, y, size):
 
 
 def tool(name):
-    result, changed = [], 0
+    result, count = [], 0
     for _ in range(20):
         obj = add_strokes()
-        before = digest(strokes(obj))
+        before = strokes(obj)
         with editor('VIEW_3D'):
             view = bpy.context.space_data.region_3d
             set_all(view, dict(view_perspective='ORTHO', view_matrix=Matrix.Translation((0, 0, -10)), view_distance=10))
@@ -88,9 +88,9 @@ def tool(name):
             use_tool(name, uniform(0.3, 0.7) * width, uniform(0.3, 0.7) * height, height * 0.25)
             bpy.ops.object.mode_set(mode='OBJECT')
         result.append(strokes(obj))
-        changed += digest(result[-1]) != before
+        count += changed(before, result[-1])
         bpy.data.objects.remove(obj)
-    require(changed > 5, f"only {changed} changed")
+    require(count > 5, f"only {count} changed")
     return result
 
 
@@ -206,7 +206,7 @@ def modified(kind, settings, sizes, use_group):
         bpy.context.view_layer.update()
         drawing = evaluated(obj).data.layers[0].current_frame().drawing
         result.append((attributes(drawing), [len(stroke.points) for stroke in drawing.strokes]))
-    require(digest(result[0]) != digest(result[1]))
+    require(changed(*result))
     return result[1]
 
 

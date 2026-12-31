@@ -192,18 +192,20 @@ def run_suite(build: Build, program: Path, suite: str) -> dict[str, str]:
     return results
 
 
-def report(name: str, first: dict[str, str], second: dict[str, str], traps: list[str]) -> bool:
-    """Prints one line for a check, and more only if something is wrong. Returns true if all is well."""
+def report(name: str, first: dict[str, str], second: dict[str, str], traps: list[str]) -> str:
+    """Prints one line for a check, and more only if something is wrong. Returns `good`, `skipped` or `wrong`."""
     cases = sorted(first.keys() | second.keys())
     differ = [case for case in cases if first.get(case) != second.get(case)]
     failed = [case for case in cases if case not in differ and first[case].startswith(("FAILED", "ERROR"))]
-    verdict = f"DIFFERENT in {len(differ)} of {len(cases)}" if differ else f"identical, {len(cases)} cases"
-    print(f"{name:<18} {verdict}")
+    # Upstream's C++ tests may skip what a computer can't do. A skipped case of ours leaves a port unchecked.
+    skipped = [case for case in cases if case not in differ and first[case].startswith("SKIPPED") and name != "tests"]
+    count = len(cases) - len(skipped)
+    verdict = f"DIFFERENT in {len(differ)} of {count}" if differ else f"identical, {count} cases"
+    print(f"{name:<18} {verdict}{f', {len(skipped)} SKIPPED' if skipped else ''}")
     for case in differ[:20]:
         print(f"    {case}: {first.get(case, 'missing')} -> {second.get(case, 'missing')}")
     if len(differ) > 20:
         print(f"    and {len(differ) - 20} more")
-    skipped = [case for case in cases if case not in differ and first[case].startswith("SKIPPED")]
     for case in failed[:20] + skipped[:20]:
         print(f"    in both builds: {case} {first[case]}")
     for trap in sorted(set(traps))[:20]:
@@ -211,7 +213,9 @@ def report(name: str, first: dict[str, str], second: dict[str, str], traps: list
     sys.stdout.flush()
     # A C++ test that fails in both builds is upstream's problem. Anything else that fails didn't check anything.
     tolerated = name == "tests" and all(first[case].startswith("FAILED") for case in failed)
-    return len(cases) > len(skipped) and not differ and not traps and (not failed or tolerated)
+    if not cases or differ or traps or failed and not tolerated:
+        return "wrong"
+    return "skipped" if skipped else "good"
 
 
 def choose_checks(wanted: list[str], since: str | None) -> list[str]:
@@ -274,6 +278,9 @@ def main() -> int:
         values = cpp.options.get(name), blood.options.get(name)
         if name.startswith(("WITH_", "CMAKE_BUILD_TYPE")) and name != "WITH_BLOOD" and values[0] != values[1]:
             problems.append(f"{name} is {values[0]} in one build and {values[1]} in the other")
+    for build in (cpp, blood):
+        if build.options.get("WITH_ASSERT_RELEASE") in {"ON", "TRUE", "1"}:
+            print(f"WARNING: {build.folder} has WITH_ASSERT_RELEASE=ON. Then C++ stops in some cases, and is slow.")
     if args.no_build:
         for problem in ["the builds are used as they are, and may be out of date", *problems]:
             print(f"WARNING: {problem}")
@@ -293,7 +300,7 @@ def main() -> int:
         for old in build.logs.glob("*.traps"):
             old.unlink()
     suites = [test_suites(build) if "tests" in names else [] for build in builds]
-    good = True
+    verdicts = set()
     with ThreadPoolExecutor(args.jobs) as pool:
         # Each check has a list of programs to run in each build. They all run at once, the reports come in order.
         work = {name: [[pool.submit(run_check, build, name)] for build in builds] for name in names if name != "tests"}
@@ -302,9 +309,15 @@ def main() -> int:
         for name, sides in work.items():
             first, second = ({k: v for future in side for k, v in future.result().items()} for side in sides)
             traps = [t for p in blood.logs.glob(f"{name}.*traps") for t in p.read_text(errors="replace").splitlines()]
-            good &= report(name, first, second, traps)
-    print(f"{'All good' if good else 'NOT the same, or not fully checked'}. Logs: {blood.logs}")
-    return 0 if good else 1
+            verdicts.add(report(name, first, second, traps))
+    if "wrong" in verdicts:
+        print("NOT the same, or not checked")
+    elif "skipped" in verdicts:
+        print("NOT fully checked: what ran is the same, but some cases were skipped")
+    else:
+        print("All good")
+    print(f"Logs: {blood.logs}")
+    return 0 if verdicts == {"good"} else 1
 
 
 if __name__ == "__main__":

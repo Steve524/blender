@@ -54,7 +54,7 @@ def image(kind, width, height, special=False):
     return data
 
 
-# For each node: the inputs that get an image, and values for the other inputs. A list means: pick one.
+# For each node: the inputs that get an image, and values for the other inputs. The runs go through a list in turn.
 INTERPOLATION = {"Interpolation": ['Nearest', 'Bilinear', 'Bicubic', 'Anisotropic'],
                  "Extension X": ['Clip', 'Extend', 'Repeat'], "Extension Y": ['Clip', 'Extend', 'Repeat']}
 GLARE = {"Quality": ['High', 'Medium', 'Low'], "Highlights Threshold": [0.0, 0.2, 1.0],
@@ -65,9 +65,8 @@ GLARE = {"Quality": ['High', 'Medium', 'Low'], "Highlights Threshold": [0.0, 0.2
 NODES = {
     **{f"glare_{kind}": ('Glare', {"Image": "bright"}, GLARE | {"Type": kind})
        for kind in ('Bloom', 'Ghosts', 'Streaks', 'Fog Glow', 'Simple Star', 'Sun Beams')},
-    # Not the kernel glare: C++ itself doesn't always give the same result.
     "kuwahara_classic": ('Kuwahara', {"Image": "noise"}, {
-        "Type": 'Classic', "Size": [1.0, 3.7, 11.0], "High Precision": [True, False]}),
+        "Type": 'Classic', "Size": [1.0, 3.7, 11.0], "High Precision": [False, True]}),
     "kuwahara_variable": ('Kuwahara', {"Image": "noise", "Size": "offset"}, {"Type": ['Classic', 'Anisotropic']}),
     "kuwahara_anisotropic": ('Kuwahara', {"Image": "noise"}, {
         "Type": 'Anisotropic', "Size": [1.0, 6.0], "Uniformity": [0, 2, 6], "Sharpness": [0.2, 1.0],
@@ -118,16 +117,26 @@ NODES = {
 }
 
 
+# C++ itself doesn't always give the same result for these on the CPU.
+GPU_NODES = NODES | {
+    f"glare_kernel_{kind}": ('Glare', {"Image": "bright", f"{kind} Kernel": "noise"},
+                             GLARE | {"Type": 'Kernel', "Kernel Data Type": kind}) for kind in ('Float', 'Color')}
+
+
 def composite(build):
-    """Renders a compositor tree. `build` adds nodes to it, and returns the output to show."""
+    """Renders a compositor tree. `build` adds a node to it. Returns an image for each output of that node."""
     tree = bpy.data.node_groups.new("tree", 'CompositorNodeTree')
     tree.interface.new_socket("Image", in_out='OUTPUT', socket_type='NodeSocketColor')
-    tree.links.new(build(tree), tree.nodes.new('NodeGroupOutput').inputs[0])
+    node, target = build(tree), tree.nodes.new('NodeGroupOutput').inputs[0]
     scene = bpy.context.scene
     scene.compositing_node_group = tree
     scene.view_settings.view_transform = 'Raw'
-    result = render(*size, use_compositing=True, use_sequencer=False, compositor_device=device,
-                    compositor_precision='FULL')
+    result = []
+    for output in node.outputs:
+        if output.enabled:
+            tree.links.new(output, target)
+            result.append(render(*size, use_compositing=True, use_sequencer=False, compositor_device=device,
+                                 compositor_precision='FULL'))
     bpy.data.node_groups.remove(tree)
     return result
 
@@ -136,35 +145,35 @@ size = (0, 0)
 device = 'CPU'
 
 
-def run(name, count):
+def run(name):
     global size
-    kind, images, values = NODES[name]
+    kind, images, values = GPU_NODES[name]
     result, effect = [], False
-    for index in range(count):
+    for index in range(8):
         size = choice(((1, 5), (7, 2), (33, 16), (48, 31), (64, 40), (64, 40)))
-        sources = {key: image(value, *size, special=index == 7) for key, value in images.items()}
+        sources = {key: image(value, *size, special=index == 7 and device == 'CPU') for key, value in images.items()}
 
         def build(tree):
             node = tree.nodes.new(f'CompositorNode{kind}')
             if kind == 'Defocus':
-                set_all(node, dict(blur_max=6, f_stop=2, use_zbuffer=choice((True, False)),
-                                   bokeh=choice(('OCTAGON', 'CIRCLE'))))
+                set_all(node, dict(blur_max=6, f_stop=2, use_zbuffer=index % 2 == 0,
+                                   bokeh=('OCTAGON', 'CIRCLE')[index // 2 % 2]))
             for key, value in values.items():
-                node.inputs[key].default_value = choice(value) if isinstance(value, list) else value
+                node.inputs[key].default_value = value[index % len(value)] if isinstance(value, list) else value
             for key, source in sources.items():
                 texture = tree.nodes.new('CompositorNodeImage')
                 texture.image = source
                 tree.links.new(texture.outputs[0], node.inputs[key])
-            return node.outputs[0]
+            return node
 
         result.append(composite(build))
-        effect |= moved(pixels(next(iter(sources.values()))), result[-1], 1e-3)
+        effect |= moved(pixels(next(iter(sources.values()))), result[-1][0], 1e-3)
     require(effect)
     return result
 
 
 for name in NODES:
-    case(name, run, name, 8)
+    case(name, run, name)
 
 
 def plane_track():
@@ -199,9 +208,9 @@ def plane_track():
             texture = tree.nodes.new('CompositorNodeImage')
             texture.image = source
             tree.links.new(texture.outputs[0], node.inputs["Image"])
-            return node.outputs[0]
+            return node
         result.append(composite(build))
-    require(moved(*result))
+    require(moved(result[0][0], result[1][0]))
     return result
 
 
@@ -228,8 +237,8 @@ def mask(solver):
         node = tree.nodes.new('CompositorNodeMask')
         node.mask = data
         node.inputs["Feather"].default_value = True
-        return node.outputs[0]
-    result = composite(build)
+        return node
+    result = composite(build)[0]
     require(len(np.unique(result)) > 50, "empty mask")
     return result
 
@@ -253,8 +262,8 @@ def has_gpu():
 # No port runs there, but the shims have a copy of the C++ code that starts the shaders. A wrong name only shows here.
 device = 'GPU'
 if has_gpu():
-    for name in NODES:
-        case(f"gpu_{name}", run, name, 3)
+    for name in GPU_NODES:
+        case(f"gpu_{name}", run, name)
     case("gpu_plane_track", plane_track)
 else:
     skip("gpu", "this computer has no GPU that works without a window")

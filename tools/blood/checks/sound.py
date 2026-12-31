@@ -14,7 +14,7 @@ import bpy
 import numpy as np
 
 sys.path.append(str(Path(__file__).parent))
-from common import TMP, case, digest, editor, new_file, require, set_all
+from common import TMP, case, changed, editor, new_file, require, set_all
 
 uniform, choice = random.uniform, random.choice
 RATES = ((44100, 1, 2), (48000, 2, 2), (22050, 2, 2), (96000, 1, 3), (8000, 1, 1), (32000, 2, 4), (48000, 6, 2))
@@ -73,7 +73,7 @@ def effect(name):
         before = sound.specs, sound.data()
         sound = EFFECTS[name](sound)
         after = sound.data()
-        require(digest(before) != digest((sound.specs, after)))
+        require(changed(before, (sound.specs, after)))
         if index % 2:
             for other in random.sample(sorted(EFFECTS), 2):
                 sound = EFFECTS[other](sound)

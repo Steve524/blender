@@ -15,7 +15,7 @@ import numpy as np
 
 sys.path.append(str(Path(__file__).parent))
 from common import (
-    TMP, activate, add, case, digest, evaluated, evaluated_mesh, modifier, moved, pixels, play, primitive, require,
+    TMP, activate, add, case, changed, evaluated, evaluated_mesh, modifier, moved, pixels, play, primitive, require,
     require_distinct, set_all, skip, uniform, weights)
 
 
@@ -317,7 +317,7 @@ def paint_vertices(kind, brush={}, **settings):
     if kind == 'PAINT':
         require(result["attributes"]["a"][2].max() > 0.2)
     else:
-        require(digest(before) != digest(result))
+        require(changed(before, result))
     return result
 
 
