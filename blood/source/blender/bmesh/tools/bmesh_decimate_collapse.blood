@@ -1,0 +1,616 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/bmesh/tools/bmesh_decimate_collapse.cc@20fee58325dd0cd9f6be939734f8cef7cd8d833a
+// port-uses: source/blender/blenlib/intern/quadric.cc@f1348980a18468776db8a0837c6fe25321322e5a
+// port-uses: source/blender/blenlib/BLI_quadric.hh@1df0ee4117804713aff6c6e5ae513e151b828d2b
+// port-uses: source/blender/blenlib/intern/math_vector_inline.cc@324f696b11cd5a226207164705c9d19b48dc0814
+
+// BMesh decimator that uses an edge collapse method.
+//
+// This decides which edges to collapse, in which order, and where the vertices go. The mesh stays in C++,
+// which triangulates it, checks the topology and collapses the edges.
+
+namespace blender.bmesh_decimate_collapse
+
+const BOUNDARY_PRESERVE_WEIGHT: f64 = 100.0
+/// Uses double precision, impacts behavior on near-flat surfaces,
+/// cane give issues with very small faces. 1e-2 is too big, see: #48154.
+const OPTIMIZE_EPS: f64 = 1.0e-8
+const COST_INVALID: f32 = std.f32.MAX
+const TOPOLOGY_FALLBACK_EPS: f32 = 1.0e-12
+const EPSILON: f32 = std.f32.EPSILON
+
+@repr(C)
+@derive(Copy)
+pub struct Edge {
+    index: i32
+    v1: i32
+    v2: i32
+    /// If the edge is used by one or two faces and those are triangles.
+    can_collapse: i32
+}
+
+/// An edge used by one face.
+@repr(C)
+@derive(Copy)
+pub struct Border {
+    v1: i32
+    v2: i32
+    face_normal: blender.vec3.V3
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Settings {
+    faces_num: i32
+    faces_target: i32
+    /// The mirror axis, or -1.
+    symmetry_axis: i32
+    weight_factor: f32
+    /// `int *`, the mirrored edge of each edge or -1. Null without symmetry.
+    mirror: u64
+}
+
+/// An array of C++, valid until the next callback.
+@repr(C)
+@derive(Copy)
+pub struct List {
+    items: u64
+    /// Is -1 if the edge can't collapse.
+    num: i32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Collapsed {
+    /// `Edge *`, the edges around the vertex that is left.
+    edges: u64
+    /// Is -1 if the edge didn't collapse.
+    edges_num: i32
+    faces_num: i32
+    /// Other edges that were removed, or -1.
+    removed: [i32; 2]
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Callbacks {
+    find_near: u64
+    fan: u64
+    collapse: u64
+    userdata: u64
+}
+
+extern service DecimateCallbacks {
+    /// Finds the edges that have their center near a point, as `int *`.
+    @indirect fn find_near(fp: u64, userdata: u64, co: blender.vec3.V3, radius: f32) -> List;
+    /// Checks if an edge can collapse. Gets the face corners around it that stay, as `Corner *`.
+    @indirect fn fan(fp: u64, userdata: u64, edge: i32) -> List;
+    /// Moves the second vertex of an edge into the first one, which gets a new location and normal.
+    @indirect fn collapse(fp: u64, userdata: u64, edge: i32, factor: f32, co: blender.vec3.V3, no: blender.vec3.V3) -> Collapsed;
+}
+
+/// A corner of a face, and the vertices of the corners next to it.
+@repr(C)
+@derive(Copy)
+priv struct Corner {
+    vert: i32
+    prev: i32
+    next: i32
+}
+
+// -----------------------------------------------------------------------------
+// Quadrics.
+
+@derive(Copy)
+priv struct D3 {
+    x: f64
+    y: f64
+    z: f64
+}
+
+@derive(Copy)
+priv struct Quadric {
+    a2: f64
+    ab: f64
+    ac: f64
+    ad: f64
+    b2: f64
+    bc: f64
+    bd: f64
+    c2: f64
+    cd: f64
+    d2: f64
+}
+
+const EMPTY: Quadric = Quadric { a2: 0.0, ab: 0.0, ac: 0.0, ad: 0.0, b2: 0.0, bc: 0.0, bd: 0.0, c2: 0.0, cd: 0.0, d2: 0.0 }
+
+/// The plane through a point.
+priv fn quadric_from_plane(n: D3, co: blender.vec3.V3) -> Quadric {
+    let d = -(n.x * co.x.to_f64() + n.y * co.y.to_f64() + n.z * co.z.to_f64())
+    Quadric {
+        a2: n.x * n.x,
+        b2: n.y * n.y,
+        c2: n.z * n.z,
+        ab: n.x * n.y,
+        ac: n.x * n.z,
+        bc: n.y * n.z,
+        ad: n.x * d,
+        bd: n.y * d,
+        cd: n.z * d,
+        d2: d * d,
+    }
+}
+
+@inline
+priv fn Quadric.add(a: Quadric, b: Quadric) -> Quadric {
+    Quadric {
+        a2: a.a2 + b.a2,
+        ab: a.ab + b.ab,
+        ac: a.ac + b.ac,
+        ad: a.ad + b.ad,
+        b2: a.b2 + b.b2,
+        bc: a.bc + b.bc,
+        bd: a.bd + b.bd,
+        c2: a.c2 + b.c2,
+        cd: a.cd + b.cd,
+        d2: a.d2 + b.d2,
+    }
+}
+
+priv fn Quadric.scale(q: Quadric, f: f64) -> Quadric {
+    Quadric {
+        a2: q.a2 * f,
+        ab: q.ab * f,
+        ac: q.ac * f,
+        ad: q.ad * f,
+        b2: q.b2 * f,
+        bc: q.bc * f,
+        bd: q.bd * f,
+        c2: q.c2 * f,
+        cd: q.cd * f,
+        d2: q.d2 * f,
+    }
+}
+
+priv fn Quadric.evaluate(q: Quadric, v: D3) -> f64 {
+    let v00 = v.x * v.x
+    let v01 = v.x * v.y
+    let v02 = v.x * v.z
+    let v11 = v.y * v.y
+    let v12 = v.y * v.z
+    let v22 = v.z * v.z
+    q.a2 * v00 + q.ab * 2.0 * v01 + q.ac * 2.0 * v02 + q.ad * 2.0 * v.x + q.b2 * v11 + q.bc * 2.0 * v12 + q.bd * 2.0 * v.y + q.c2 * v22 + q.cd * 2.0 * v.z + q.d2
+}
+
+/// The point with the lowest error.
+priv fn Quadric.optimize(q: Quadric) -> Option<D3> {
+    let det = q.a2 * (q.b2 * q.c2 - q.bc * q.bc) - q.ab * (q.ab * q.c2 - q.ac * q.bc) + q.ac * (q.ab * q.bc - q.ac * q.b2)
+    if !(det.abs() > OPTIMIZE_EPS) {
+        return .None
+    }
+    // Inverse of the symmetric matrix.
+    let inv = 1.0 / det
+    let m00 = (q.b2 * q.c2 - q.bc * q.bc) * inv
+    let m10 = (q.bc * q.ac - q.ab * q.c2) * inv
+    let m20 = (q.ab * q.bc - q.b2 * q.ac) * inv
+    let m01 = (q.ac * q.bc - q.ab * q.c2) * inv
+    let m11 = (q.a2 * q.c2 - q.ac * q.ac) * inv
+    let m21 = (q.ab * q.ac - q.a2 * q.bc) * inv
+    let m02 = (q.ab * q.bc - q.ac * q.b2) * inv
+    let m12 = (q.ac * q.ab - q.a2 * q.bc) * inv
+    let m22 = (q.a2 * q.b2 - q.ab * q.ab) * inv
+    .Some(D3 {
+        x: -(m00 * q.ad + m10 * q.bd + m20 * q.cd),
+        y: -(m01 * q.ad + m11 * q.bd + m21 * q.cd),
+        z: -(m02 * q.ad + m12 * q.bd + m22 * q.cd),
+    })
+}
+
+// -----------------------------------------------------------------------------
+// State.
+
+priv struct Decimator {
+    settings: Settings
+    callbacks: Callbacks
+    coords: Vec<blender.vec3.V3>
+    normals: Vec<blender.vec3.V3>
+    quadrics: Vec<Quadric>
+    /// The vertices of each edge.
+    edges: Vec<[i32; 2]>
+    /// Weights of the vertices, or empty.
+    weights: Vec<f32>
+    heap: blender.heap.Heap
+    faces_num: i32
+}
+
+priv fn build_quadrics(coords: [blender.vec3.V3], offsets: [i32], corner_verts: [i32], face_normals: [blender.vec3.V3], borders: [Border]) -> Vec<Quadric> {
+    let result: Vec<Quadric> = Vec.filled(coords.len(), EMPTY)
+    for face in 0..face_normals.len() {
+        let first = offsets[face].to_u64()
+        let end = offsets[face + 1].to_u64()
+        let center = blender.vec3.ZERO
+        for corner in first..end {
+            center = center.add(coords[corner_verts[corner].to_u64()])
+        }
+        center = center.scale(1.0 / (end - first).to_f32())
+        let no = face_normals[face]
+        let q = quadric_from_plane(D3 { x: no.x.to_f64(), y: no.y.to_f64(), z: no.z.to_f64() }, center)
+        for corner in first..end {
+            let v = corner_verts[corner].to_u64()
+            result[v] = result[v].add(q)
+        }
+    }
+
+    // Planes at right angles to the faces preserve the border.
+    for b in borders {
+        let v1 = b.v1.to_u64()
+        let v2 = b.v2.to_u64()
+        let plane = coords[v2].sub(coords[v1]).cross(b.face_normal)
+        let x = plane.x.to_f64()
+        let y = plane.y.to_f64()
+        let z = plane.z.to_f64()
+        let length = (x * x + y * y + z * z).sqrt()
+        if !(length > EPSILON.to_f64()) {
+            continue
+        }
+        let f = 1.0 / length
+        let q = quadric_from_plane(D3 { x: x * f, y: y * f, z: z * f }, coords[v1].mid(coords[v2])).scale(BOUNDARY_PRESERVE_WEIGHT)
+        result[v1] = result[v1].add(q)
+        result[v2] = result[v2].add(q)
+    }
+    result
+}
+
+/// Compute an edge contraction target for an edge.
+/// This is computed by summing its vertices quadrics and optimizing the result.
+@inline
+priv fn Decimator.target(d: Decimator, v1: u64, v2: u64) -> D3 {
+    d.quadrics[v1].add(d.quadrics[v2]).optimize() ?? D3 {
+        x: 0.5 * (d.coords[v1].x.to_f64() + d.coords[v2].x.to_f64()),
+        y: 0.5 * (d.coords[v1].y.to_f64() + d.coords[v2].y.to_f64()),
+        z: 0.5 * (d.coords[v1].z.to_f64() + d.coords[v2].z.to_f64()),
+    }
+}
+
+priv fn Decimator.target_co(d: Decimator, edge: u64) -> blender.vec3.V3 {
+    let co = d.target(d.edges[edge][0].to_u64(), d.edges[edge][1].to_u64())
+    blender.vec3.V3 { x: co.x.to_f32(), y: co.y.to_f32(), z: co.z.to_f32() }
+}
+
+/// When the cost is so small that its not useful (flat surfaces),
+/// fallback to using a 'topology' cost.
+///
+/// This avoids cases where a flat (or near flat) areas get very un-even geometry.
+@inline
+priv fn Decimator.topology_cost(d: Decimator, v1: u64, v2: u64, length: f32) -> f32 {
+    d.normals[v1].dot(d.normals[v2]).abs() / blender.vec3.min_f(-length, -EPSILON)
+}
+
+/// Puts an edge in the heap, or updates its cost.
+priv fn Decimator.update_cost(mut d: Decimator, e: Edge) {
+    let index = e.index.to_u64()
+    let v1 = e.v1.to_u64()
+    let v2 = e.v2.to_u64()
+    d.edges[index] = [e.v1, e.v2]
+    let use_weights = d.weights.len() != 0
+    if e.can_collapse == 0 || use_weights && (d.weights[v1] == 0.0 || d.weights[v2] == 0.0) {
+        d.heap.remove(index)
+        return
+    }
+
+    let target = d.target(v1, v2)
+    // The cost shouldn't be negative but happens sometimes with small values.
+    // This can cause faces that make up a flat surface to over-collapse, see #37121.
+    let cost = (d.quadrics[v1].evaluate(target) + d.quadrics[v2].evaluate(target)).to_f32().abs()
+    if cost < TOPOLOGY_FALLBACK_EPS {
+        // Subtract existing cost to further differentiate edges from one another.
+        //
+        // Keep topology cost below 0.0 so their values don't interfere with quadric cost,
+        // (and they get handled first).
+        if use_weights {
+            // With weights we need to use the real length so we can scale them properly.
+            cost = d.topology_cost(v1, v2, d.coords[v1].distance(d.coords[v2])) - cost
+            // This is rather arbitrary max weight is 2 here,
+            // allow for skipping edges 4x the length, based on weights.
+            let weight = d.weights[v1] + d.weights[v2]
+            if weight != 0.0 {
+                cost = cost * (1.0 + weight * d.settings.weight_factor)
+            }
+        } else {
+            let dir = d.coords[v1].sub(d.coords[v2])
+            cost = d.topology_cost(v1, v2, dir.dot(dir)) - cost
+        }
+    } else if use_weights {
+        let weight = 2.0 - (d.weights[v1] + d.weights[v2])
+        if weight != 0.0 {
+            cost = cost + d.coords[v1].distance(d.coords[v2]) * (weight * d.settings.weight_factor)
+        }
+    }
+    d.heap.insert_or_update(index, cost)
+}
+
+/// Use this for degenerate cases - add back to the heap with an invalid cost,
+/// this way it may be calculated again if surrounding geometry changes.
+@inline
+priv fn Decimator.invalidate(mut d: Decimator, edge: u64) {
+    d.heap.insert(edge, COST_INVALID)
+}
+
+/// If a face around the edge would flip.
+priv fn Decimator.would_flip(d: Decimator, fan: List, co: blender.vec3.V3) -> bool needs { std.Unsafe } {
+    let corners = std.ffi.Ptr.from_raw<Corner>(fan.items)
+    for i in 0..fan.num.to_u64() {
+        let c = corners.read_at(i)
+        let prev = d.coords[c.prev.to_u64()]
+        // Line between the two outer verts, re-use for both cross products.
+        let other = prev.sub(d.coords[c.next.to_u64()])
+        let old = other.cross(prev.sub(d.coords[c.vert.to_u64()]))
+        let new = other.cross(prev.sub(co))
+        // Avoid normalize.
+        if old.dot(new) <= (old.dot(old) + new.dot(new)) * 0.01 {
+            return true
+        }
+    }
+    false
+}
+
+/// `compare_v3v3`
+@inline
+priv fn is_equal(a: blender.vec3.V3, b: blender.vec3.V3, limit: f32) -> bool {
+    (a.x - b.x).abs() <= limit && (a.y - b.y).abs() <= limit && (a.z - b.z).abs() <= limit
+}
+
+/// Collapses an edge that was taken from the heap, removing its second vertex.
+priv fn Decimator.collapse(mut d: Decimator, edge: u64, co: blender.vec3.V3) -> bool needs { DecimateCallbacks, std.Unsafe } {
+    let v_keep = d.edges[edge][0].to_u64()
+    let v_clear = d.edges[edge][1].to_u64()
+    // Use for customdata merging. Avoid divide by zero.
+    let is_short = is_equal(d.coords[v_keep], d.coords[v_clear], EPSILON)
+    let factor = if is_short { 0.5 } else { blender.geom3.line_factor(co, d.coords[v_keep], d.coords[v_clear]) }
+    let no = d.normals[v_keep].interp(d.normals[v_clear], factor).normalized()
+
+    let result = DecimateCallbacks.collapse(d.callbacks.collapse, d.callbacks.userdata, edge.to_i32(), factor, co, no)
+    d.faces_num = result.faces_num
+    if result.edges_num == -1 {
+        // Add back with a high cost.
+        d.invalidate(edge)
+        return false
+    }
+
+    if d.weights.len() != 0 {
+        let weight = d.weights[v_keep] * (1.0 - factor) + d.weights[v_clear] * factor
+        d.weights[v_keep] = if weight < 0.0 { 0.0 } else if weight > 1.0 { 1.0 } else { weight }
+    }
+    d.coords[v_keep] = co
+    d.normals[v_keep] = no
+    for i in 0..2 {
+        if result.removed[i] != -1 {
+            d.heap.remove(result.removed[i].to_u64())
+        }
+    }
+    // Update vertex quadric, add kept vertex from killed vertex.
+    d.quadrics[v_keep] = d.quadrics[v_keep].add(d.quadrics[v_clear])
+
+    let edges = std.ffi.Ptr.from_raw<Edge>(result.edges)
+    for i in 0..result.edges_num.to_u64() {
+        d.update_cost(edges.read_at(i))
+    }
+    true
+}
+
+@inline
+priv fn Decimator.is_done(d: Decimator) -> bool {
+    d.faces_num <= d.settings.faces_target || d.heap.is_empty() || d.heap.top_value() == COST_INVALID
+}
+
+/// Simple non-mirror case.
+priv fn Decimator.run(mut d: Decimator) needs { DecimateCallbacks, std.Unsafe } {
+    while !d.is_done() {
+        let edge = d.heap.pop()
+        // Disallow collapsing which results in degenerate cases.
+        let fan = DecimateCallbacks.fan(d.callbacks.fan, d.callbacks.userdata, edge.to_i32())
+        if fan.num == -1 {
+            d.invalidate(edge)
+            continue
+        }
+        let co = d.target_co(edge)
+        if d.would_flip(fan, co) {
+            d.invalidate(edge)
+            continue
+        }
+        let _ = d.collapse(edge, co)
+    }
+}
+
+@inline
+priv fn set_axis(mut v: blender.vec3.V3, axis: i32, value: f32) {
+    if axis == 0 {
+        v.x = value
+    } else if axis == 1 {
+        v.y = value
+    } else {
+        v.z = value
+    }
+}
+
+@inline
+priv fn mirrored(v: blender.vec3.V3, axis: i32) -> blender.vec3.V3 {
+    let result = v
+    set_axis(mut result, axis, if axis == 0 { -v.x } else if axis == 1 { -v.y } else { -v.z })
+    result
+}
+
+/// Collapses an edge together with its mirrored edge.
+///
+/// - The mirrored edge is only removed from the heap at the last moment
+///   since its possible (in theory) for collapsing the edge to remove it.
+/// - Edges sharing a vertex are ignored, so the pivot vertex isn't moved to one side.
+priv fn Decimator.run_symmetric(mut d: Decimator) needs { DecimateCallbacks, std.Unsafe } {
+    let axis = d.settings.symmetry_axis
+    while !d.is_done() {
+        let edge = d.heap.pop()
+        let other = std.ffi.Ptr.from_raw<i32>(d.settings.mirror).read_at(edge)
+        let on_axis = other == edge.to_i32()
+        let use_other = other != -1 && !on_axis
+        let mirror = if use_other { other.to_u64() } else { 0 }
+        if use_other {
+            if !d.heap.has(mirror) {
+                // Mirror edge can't be operated on (happens with asymmetrical meshes).
+                d.invalidate(edge)
+                continue
+            }
+            let a = d.edges[edge]
+            let b = d.edges[mirror]
+            if a[0] == b[0] || a[0] == b[1] || a[1] == b[0] || a[1] == b[1] {
+                // For now ignore edges with a shared vertex. Ignore permanently!
+                // Otherwise we would keep re-evaluating and attempting to collapse.
+                continue
+            }
+        }
+
+        // Disallow collapsing which results in degenerate cases.
+        let is_mirror_ok = !use_other || DecimateCallbacks.fan(d.callbacks.fan, d.callbacks.userdata, other).num != -1
+        let fan = DecimateCallbacks.fan(d.callbacks.fan, d.callbacks.userdata, edge.to_i32())
+        let co = blender.vec3.ZERO
+        let ok = is_mirror_ok && fan.num != -1
+        if ok {
+            co = d.target_co(edge)
+            if on_axis {
+                set_axis(mut co, axis, 0.0)
+            }
+            // Check if this would result in an overlapping face.
+            ok = !d.would_flip(fan, co)
+        }
+        if !ok {
+            d.invalidate(edge)
+            if use_other {
+                d.heap.remove(mirror)
+                d.invalidate(mirror)
+            }
+            continue
+        }
+
+        let done = d.collapse(edge, co)
+        if use_other && d.heap.has(mirror) {
+            d.heap.remove(mirror)
+            if done {
+                let _ = d.collapse(mirror, mirrored(co, axis))
+            } else {
+                d.invalidate(mirror)
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Symmetry.
+
+@inline
+priv fn is_near(a: blender.vec3.V3, b: blender.vec3.V3, limit_sq: f32) -> bool {
+    let dir = a.sub(b)
+    !(dir.dot(dir) > limit_sq)
+}
+
+/// Finds the mirrored edge of each edge, or -1.
+priv fn find_mirrored(coords: [blender.vec3.V3], edges: [Edge], axis: i32, limit: f32, callbacks: Callbacks, mut r_mirror: [i32]) needs { DecimateCallbacks, std.Unsafe } {
+    let limit_sq = limit * limit
+    for i in 0..edges.len() {
+        r_mirror[i] = -1
+    }
+    for i in 0..edges.len() {
+        if r_mirror[i] != -1 {
+            continue
+        }
+        let v1 = coords[edges[i].v1.to_u64()]
+        let v2 = coords[edges[i].v2.to_u64()]
+        let co1 = mirrored(v1, axis)
+        let co2 = mirrored(v2, axis)
+        let dir = co2.sub(co1)
+        let near = DecimateCallbacks.find_near(callbacks.find_near, callbacks.userdata, mirrored(v1.mid(v2), axis), limit)
+        // Any match is OK since the search range is very small, but use the lowest index so the result
+        // doesn't depend on the order the tree finds the matches in.
+        let found: i32 = -1
+        let indices = std.ffi.Ptr.from_raw<i32>(near.items)
+        for k in 0..near.num.to_u64() {
+            let index = indices.read_at(k)
+            if found != -1 && index >= found {
+                continue
+            }
+            let other1 = coords[edges[index.to_u64()].v1.to_u64()]
+            let other2 = coords[edges[index.to_u64()].v2.to_u64()]
+            // Compare the correct endpoints in case they are swapped.
+            let is_same = other2.sub(other1).dot(dir) > 0.0
+            if is_near(co1, if is_same { other1 } else { other2 }, limit_sq) && is_near(co2, if is_same { other2 } else { other1 }, limit_sq) {
+                found = index
+            }
+        }
+        if found != -1 {
+            r_mirror[i] = found
+            r_mirror[found.to_u64()] = i.to_i32()
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// C++ interface.
+
+@export("bld_bmesh_decimate_collapse_symmetry")
+pub fn c_symmetry(coords: [blender.vec3.V3], edges: [Edge], axis: i32, limit: f32, callbacks: Callbacks, mut r_mirror: [i32]) {
+    provide { std.Unsafe } {
+        provide { DecimateCallbacks } {
+            find_mirrored(coords, edges, axis, limit, callbacks, mut r_mirror)
+        }
+    }
+}
+
+/// Collapses edges until there are few enough faces, or no more edges that can collapse.
+///
+/// Face `i` has the corners `offsets[i]..offsets[i + 1]`. `edges` are in order of their index.
+/// `weights` can be empty.
+@export("bld_bmesh_decimate_collapse_run")
+pub fn c_run(
+    settings: Settings,
+    callbacks: Callbacks,
+    coords: [blender.vec3.V3],
+    normals: [blender.vec3.V3],
+    offsets: [i32],
+    corner_verts: [i32],
+    face_normals: [blender.vec3.V3],
+    borders: [Border],
+    edges: [Edge],
+    weights: [f32]
+) {
+    let d = Decimator {
+        settings,
+        callbacks,
+        coords: Vec.with_capacity(coords.len()),
+        normals: Vec.with_capacity(coords.len()),
+        quadrics: build_quadrics(coords, offsets, corner_verts, face_normals, borders),
+        edges: Vec.filled(edges.len(), [0, 0]),
+        weights: Vec.with_capacity(weights.len()),
+        heap: blender.heap.new(edges.len()),
+        faces_num: settings.faces_num,
+    }
+    for i in 0..coords.len() {
+        d.coords.push(coords[i])
+        d.normals.push(normals[i])
+    }
+    for w in weights {
+        d.weights.push(w)
+    }
+    for e in edges {
+        d.update_cost(e)
+    }
+    provide { std.Unsafe } {
+        provide { DecimateCallbacks } {
+            if settings.mirror != 0 {
+                d.run_symmetric()
+            } else {
+                d.run()
+            }
+        }
+    }
+}
