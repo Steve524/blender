@@ -33,7 +33,7 @@ void BLI_bitmap_draw_2d_line_v2v2i(const int p1[2],
                                    bool (*callback)(int, int, void *),
                                    void *user_data)
 {
-  blender_bitmap_draw_2d_DrawLine line;
+  blender_bitmap_draw_2d_DrawLine line = {};
   Point points[BUFFER_SIZE];
   size_t num;
   bool first = true;
@@ -55,7 +55,7 @@ void BLI_bitmap_draw_2d_tri_v2i(const int p1[2],
                                 void (*callback)(int x, int x_end, int y, void *),
                                 void *user_data)
 {
-  blender_bitmap_draw_2d_DrawTri tri;
+  blender_bitmap_draw_2d_DrawTri tri = {};
   DrawSpan spans[BUFFER_SIZE];
   size_t num;
   bool first = true;

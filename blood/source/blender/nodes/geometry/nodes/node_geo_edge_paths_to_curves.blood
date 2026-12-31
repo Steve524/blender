@@ -1,0 +1,78 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/nodes/geometry/nodes/node_geo_edge_paths_to_curves.cc@1b39067ffd29139761468a0228b0289e7e9c0a8b
+
+namespace blender.nodes.geo.edge_paths_to_curves
+
+@repr(C)
+@derive(Copy)
+pub struct Progress {
+    /// How many start vertices are done.
+    pub starts: u64
+    pub points: u64
+    pub curves: u64
+}
+
+@inline
+priv fn is_vert(i: i32, count: u64) -> bool { i >= 0 && i.to_u64() < count }
+
+/// Makes a curve from each start vertex, that goes from each vertex to its next one until it ends or gets to
+/// a vertex that it already has. Stops when `points` may be too small for another curve, so that must have
+/// room for all vertices. Call it again with more room, and with the progress of the last call.
+///
+/// `visited` must be zero, and is again in the end.
+pub fn make_curves(
+    starts: [i32],
+    next: [i32],
+    mut progress: Progress,
+    mut visited: [u8],
+    mut points: [i32],
+    mut curve_offsets: [i32]
+) {
+    let vert_count = next.len()
+    let done = progress.starts
+    let count = progress.points
+    let curves = progress.curves
+    while done < starts.len() && points.len() - count >= vert_count {
+        let first = starts[done]
+        done += 1
+        let second = next[first.to_u64()]
+        if first == second || !is_vert(second, vert_count) {
+            continue
+        }
+        let start = count
+        curve_offsets[curves] = start.to_i32()
+        curves += 1
+        let vert = first
+        while visited[vert.to_u64()] == 0 {
+            visited[vert.to_u64()] = 1
+            points[count] = vert
+            count += 1
+            let following = next[vert.to_u64()]
+            if !is_vert(following, vert_count) {
+                break
+            }
+            vert = following
+        }
+        for i in start..count {
+            visited[points[i].to_u64()] = 0
+        }
+    }
+    progress.starts = done
+    progress.points = count
+    progress.curves = curves
+}
+
+@export("bld_node_edge_paths_to_curves")
+pub fn export_make_curves(
+    starts: [i32],
+    next: [i32],
+    mut progress: Progress,
+    mut visited: [u8],
+    mut points: [i32],
+    mut curve_offsets: [i32]
+) {
+    make_curves(starts, next, mut progress, mut visited, mut points, mut curve_offsets)
+}

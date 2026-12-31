@@ -1,0 +1,848 @@
+// SPDX-FileCopyrightText: 2026 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-uses: source/blender/geometry/xpbd/GEO_xpbd_constraint_math.hh@c650ff56ab45ba85792dd5183e696c1fbc384007
+// port-uses: source/blender/geometry/xpbd/GEO_xpbd_constraint_distance.hh@c9a39d3694e64ac1e51b23d61cd4417ac06b4738
+// port-uses: source/blender/geometry/xpbd/GEO_xpbd_constraint_align_rotations.hh@ad40c5f17a028b07063ab1dc5b6cd7b0ab32cafe
+// port-uses: source/blender/geometry/xpbd/GEO_xpbd_constraint_rod_bend_twist.hh@e52e2958ae231a566be3624c8ffcfb05835a1f5c
+// port-uses: source/blender/geometry/xpbd/GEO_xpbd_constraint_rod_stretch_shear.hh@f06fef46d3113a9d02a77adf2d7128ba0e523283
+// port-uses: source/blender/geometry/xpbd/GEO_xpbd_constraint_pin_position.hh@09e6781ee8d07b9b7a89dcdfcd0869b98b55fac7
+// port-uses: source/blender/geometry/xpbd/GEO_xpbd_constraint_pin_rotation.hh@4f0bf1a0499a7cf74586f000236ad73e5749c9a9
+// port-uses: source/blender/geometry/xpbd/GEO_xpbd_constraint_collision_face.hh@278e5a3aadf071782b5a6e884877ba1648eec4fc
+// port-uses: source/blender/geometry/xpbd/GEO_xpbd_constraint_collision_edge.hh@25a7f5c7e9258c01421a21f64b944a73e471f60c
+// port-uses: source/blender/geometry/xpbd/GEO_xpbd_constraint_friction_face.hh@7f733b456927fc221c5d8748f399ae1ca2243578
+// port-uses: source/blender/geometry/xpbd/GEO_xpbd_constraint_friction_edge.hh@8ad9d3a9cdf6e5a0e63fc6be8a2cbf1b0014f84d
+// port-uses: source/blender/geometry/xpbd/GEO_xpbd_constraint_damping_linear.hh@6f69857f3e334744b010d15077145fb312e53543
+// port-uses: source/blender/geometry/xpbd/GEO_xpbd_constraint_damping_angular.hh@0992c235042edc23f11643d241a64e4951190263
+// port-uses: source/blender/geometry/xpbd/GEO_xpbd_updater_gauss_seidel.hh@d2fd5aec861a079607ee7ea86da709b0f574b045
+
+/// Constraints for the XPBD solver. Each function solves some constraints of one geometry, in order, and
+/// each one sees what the ones before it changed.
+///
+/// `offset` and `indices` are a segment of an index mask: constraint `offset + indices[i]`.
+namespace blender.xpbd
+
+@repr(C)
+@derive(Copy)
+pub struct Pair {
+    pub a: i32
+    pub b: i32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Radii {
+    pub a: f32
+    pub b: f32
+}
+
+/// How far the constraints were off.
+@repr(C)
+@derive(Copy)
+pub struct Error {
+    pub squared: f32
+    pub count: i32
+}
+
+@inline
+priv fn Error.add(mut e: Error, squared: f32) {
+    e.squared = e.squared + squared
+    e.count = e.count.wrapping_add(1)
+}
+
+@inline
+priv fn constraint(offset: i64, indices: [i16], i: u64) -> u64 { (offset + indices[i].to_i64()).to_u64() }
+
+@inline
+priv fn move_point(mut points: [blender.vec3.V3], i: u64, offset: blender.vec3.V3) { points[i] = points[i].add(offset) }
+
+/// `apply_rotation_offset`
+@inline
+priv fn turn(mut rotations: [blender.rotation.Quat], i: u64, offset: blender.rotation.Quat) {
+    rotations[i] = blender.math3.quat_normalize(blender.math3.quat_add(rotations[i], offset))
+}
+
+/// `evaluate_distance_constraint`
+@derive(Copy)
+priv struct Distance {
+    lambda: f32
+    offset0: blender.vec3.V3
+    offset1: blender.vec3.V3
+    error: f32
+}
+
+@inline
+priv fn evaluate_distance(
+    p0: blender.vec3.V3,
+    p1: blender.vec3.V3,
+    m0: f32,
+    m1: f32,
+    rest: f32,
+    compliance: f32,
+    lambda: f32
+) -> Distance {
+    if m0 == 0.0 && m1 == 0.0 {
+        return Distance { lambda: 0.0, offset0: blender.vec3.ZERO, offset1: blender.vec3.ZERO, error: 0.0 }
+    }
+    let direction = blender.math3.normalize(p1.sub(p0))
+    let difference = direction.length - rest
+    let delta = (-difference - compliance * lambda) / (m0 + m1 + compliance)
+    Distance {
+        lambda: delta,
+        offset0: direction.v.scale(-delta * m0),
+        offset1: direction.v.scale(delta * m1),
+        error: blender.math3.square(difference + compliance * lambda),
+    }
+}
+
+/// Keeps pairs of points at a distance.
+pub fn solve_distance(
+    pairs: [Pair],
+    distances: [f32],
+    compliances: [f32],
+    compliance_factor: f32,
+    error_scale: f32,
+    inv_masses: [f32],
+    offset: i64,
+    indices: [i16],
+    mut lambdas: [f32],
+    mut positions: [blender.vec3.V3],
+    mut error: Error
+) {
+    for i in 0..indices.len() {
+        let c = constraint(offset, indices, i)
+        let a = pairs[c].a.to_u64()
+        let b = pairs[c].b.to_u64()
+        let r = evaluate_distance(
+            positions[a],
+            positions[b],
+            inv_masses[a],
+            inv_masses[b],
+            distances[c],
+            compliances[c] * compliance_factor,
+            lambdas[c]
+        )
+        lambdas[c] = lambdas[c] + r.lambda
+        move_point(mut positions, a, r.offset0)
+        move_point(mut positions, b, r.offset1)
+        error.add(r.error * error_scale)
+    }
+}
+
+/// Keeps points in place.
+pub fn solve_pin_position(
+    points: [i32],
+    pins: [blender.vec3.V3],
+    compliances: [f32],
+    compliance_factor: f32,
+    error_scale: f32,
+    inv_masses: [f32],
+    offset: i64,
+    indices: [i16],
+    mut lambdas: [f32],
+    mut positions: [blender.vec3.V3],
+    mut error: Error
+) {
+    for i in 0..indices.len() {
+        let c = constraint(offset, indices, i)
+        let p = points[c].to_u64()
+        let r = evaluate_distance(
+            positions[p],
+            pins[c],
+            inv_masses[p],
+            0.0,
+            0.0,
+            compliances[c] * compliance_factor,
+            lambdas[c]
+        )
+        lambdas[c] = lambdas[c] + r.lambda
+        move_point(mut positions, p, r.offset0)
+        error.add(r.error * error_scale)
+    }
+}
+
+/// `evaluate_align_rotations_constraint`
+@derive(Copy)
+priv struct Align {
+    lambda: blender.rotation.Quat
+    offset0: blender.rotation.Quat
+    offset1: blender.rotation.Quat
+    error: f32
+}
+
+const NO_ROTATION: blender.rotation.Quat = blender.rotation.Quat { w: 0.0, x: 0.0, y: 0.0, z: 0.0 }
+
+/// The inverse of the average inertia.
+@inline
+priv fn inv_inertia(i: blender.vec3.V3) -> f32 { blender.math3.safe_rcp(0.5 * (i.x + i.y + i.z)) }
+
+@inline
+priv fn evaluate_align(
+    r0: blender.rotation.Quat,
+    r1: blender.rotation.Quat,
+    i0: f32,
+    i1: f32,
+    rest: blender.rotation.Quat,
+    compliance: f32,
+    lambda: blender.rotation.Quat
+) -> Align {
+    if i0 == 0.0 && i1 == 0.0 {
+        return Align { lambda: NO_ROTATION, offset0: NO_ROTATION, offset1: NO_ROTATION, error: 0.0 }
+    }
+    // "Position and Orientation Based Cosserat Rods" (Kugelstadt, Schoemer) ignores the W component of
+    // the Darboux vector. "Sag-Free Initialization for Strand-Based Hybrid Hair Simulation" (Hsu et al.)
+    // includes it, which is more stable when the hair is bent at nearly 180 degrees.
+    let difference = blender.math3.conjugate(r0).mul(r1)
+    let negative = blender.math3.quat_sub(difference, rest)
+    let positive = blender.math3.quat_add(difference, rest)
+    let is_negative = blender.math3.quat_dot(negative, negative) < blender.math3.quat_dot(positive, positive)
+    let residual = if is_negative { negative } else { positive }
+    let previous = blender.math3.quat_scale(lambda, compliance)
+    let sum = blender.math3.quat_add(residual, previous)
+    let total = i0 + i1 + compliance
+    let delta = blender.rotation.Quat {
+        w: (-residual.w - previous.w) / total,
+        x: (-residual.x - previous.x) / total,
+        y: (-residual.y - previous.y) / total,
+        z: (-residual.z - previous.z) / total,
+    }
+    Align {
+        lambda: delta,
+        offset0: r1.mul(blender.math3.conjugate(blender.math3.quat_scale(delta, i0))),
+        offset1: r0.mul(blender.math3.quat_scale(delta, i1)),
+        error: blender.math3.quat_dot(sum, sum),
+    }
+}
+
+/// Keeps rotations as they are.
+pub fn solve_pin_rotation(
+    points: [i32],
+    pins: [blender.rotation.Quat],
+    compliances: [f32],
+    compliance_factor: f32,
+    error_scale: f32,
+    inertias: [blender.vec3.V3],
+    offset: i64,
+    indices: [i16],
+    mut lambdas: [blender.rotation.Quat],
+    mut rotations: [blender.rotation.Quat],
+    mut error: Error
+) {
+    for i in 0..indices.len() {
+        let c = constraint(offset, indices, i)
+        let p = points[c].to_u64()
+        // The pin has an infinite inertia.
+        let r = evaluate_align(
+            rotations[p],
+            pins[c],
+            inv_inertia(inertias[p]),
+            0.0,
+            blender.rotation.IDENTITY,
+            compliances[c] * compliance_factor,
+            lambdas[c]
+        )
+        lambdas[c] = blender.math3.quat_add(lambdas[c], r.lambda)
+        turn(mut rotations, p, r.offset0)
+        error.add(r.error * error_scale)
+    }
+}
+
+/// Curves of a rod constraint. A constraint is one curve.
+@repr(C)
+@derive(Copy)
+pub struct Rods {
+    pub first_curve: i32
+    pub compliance_factor: f32
+    pub error_scale: f32
+}
+
+/// Aligns the rotations of neighbors in a curve, based on a rest rotation. The rotation of the last point
+/// has no meaning, so the last segment has none.
+pub fn solve_rod_bend(
+    o: Rods,
+    curve_offsets: [i32],
+    rest_rotations: [blender.rotation.Quat],
+    compliances: [f32],
+    inertias: [blender.vec3.V3],
+    offset: i64,
+    indices: [i16],
+    mut lambdas: [blender.rotation.Quat],
+    mut rotations: [blender.rotation.Quat],
+    mut error: Error
+) {
+    let first_point = curve_offsets[o.first_curve.to_u64()].to_u64()
+    for i in 0..indices.len() {
+        let curve = o.first_curve.to_u64() + constraint(offset, indices, i)
+        let start = curve_offsets[curve].to_u64()
+        let end = curve_offsets[curve + 1].to_u64()
+        for p in start..(if end >= start + 2 { end - 2 } else { start }) {
+            let r = evaluate_align(
+                rotations[p],
+                rotations[p + 1],
+                inv_inertia(inertias[p]),
+                inv_inertia(inertias[p + 1]),
+                rest_rotations[p],
+                compliances[p - first_point] * o.compliance_factor,
+                lambdas[p]
+            )
+            lambdas[p] = blender.math3.quat_add(lambdas[p], r.lambda)
+            turn(mut rotations, p, r.offset0)
+            turn(mut rotations, p + 1, r.offset1)
+            error.add(r.error * o.error_scale)
+        }
+    }
+}
+
+/// `-a - b`, divided by a number.
+@inline
+priv fn negative_sum(a: blender.vec3.V3, b: blender.vec3.V3, f: f32) -> blender.vec3.V3 {
+    blender.vec3.V3 { x: (-a.x - b.x) / f, y: (-a.y - b.y) / f, z: (-a.z - b.z) / f }
+}
+
+/// Aligns the rotation of each rod with its direction, and keeps its length. Based on "Position and
+/// Orientation Based Cosserat Rods" (Kugelstadt, Schoemer, 2016).
+///
+/// The lambdas and rest lengths of a segment are at its last point.
+pub fn solve_rod_stretch(
+    o: Rods,
+    curve_offsets: [i32],
+    rest_lengths: [f32],
+    compliances: [f32],
+    inv_masses: [f32],
+    inertias: [blender.vec3.V3],
+    offset: i64,
+    indices: [i16],
+    mut lambdas_position: [blender.vec3.V3],
+    mut lambdas_rotation: [blender.vec3.V3],
+    mut positions: [blender.vec3.V3],
+    mut rotations: [blender.rotation.Quat],
+    mut error: Error
+) {
+    let first_point = curve_offsets[o.first_curve.to_u64()].to_u64()
+    for i in 0..indices.len() {
+        let curve = o.first_curve.to_u64() + constraint(offset, indices, i)
+        let start = curve_offsets[curve].to_u64()
+        let end = curve_offsets[curve + 1].to_u64()
+        for p in start..(if end >= start + 1 { end - 1 } else { start }) {
+            let q = p + 1
+            let m0 = inv_masses[p]
+            let m1 = inv_masses[q]
+            // The higher the inertia, the less the rotation changes compared to the positions.
+            let inertia = inv_inertia(inertias[p])
+            if m0 == 0.0 && m1 == 0.0 && inertia == 0.0 {
+                // Everything is pinned.
+                turn(mut rotations, p, NO_ROTATION)
+                error.add(0.0 * o.error_scale)
+                continue
+            }
+            let compliance = compliances[p - first_point] * o.compliance_factor
+            let rest = rest_lengths[q]
+            let rotation = rotations[p]
+
+            // The rotation uses the residual as an angle, which gets larger with stretching. To keep that
+            // stable, its residual is relative to the current length.
+            let difference = positions[q].sub(positions[p])
+            let length = difference.length()
+            let rest_forward = rotation.rotate(blender.vec3.V3 { x: 0.0, y: 0.0, z: rest })
+            let forward = rotation.rotate(blender.vec3.V3 { x: 0.0, y: 0.0, z: length })
+            let residual = difference.sub(rest_forward)
+            let residual_rotation = difference.sub(forward)
+            let previous = lambdas_position[q].scale(compliance)
+            let previous_rotation = lambdas_rotation[q].scale(compliance)
+            let sum = residual.add(previous)
+
+            let weight = m0 + m1 + 4.0 * inertia * blender.math3.square(rest)
+            let weight_rotation = m0 + m1 + 4.0 * inertia * blender.math3.square(length)
+            let delta = negative_sum(residual, previous, weight + compliance)
+            let delta_rotation = negative_sum(residual_rotation, previous_rotation, weight_rotation + compliance)
+            let axis = delta_rotation.neg().scale(inertia).scale(length)
+            let backward = blender.rotation.Quat { w: 0.0, x: 0.0, y: 0.0, z: -1.0 }
+            let turned = blender.rotation.Quat { w: 0.0, x: axis.x, y: axis.y, z: axis.z }.mul(rotation).mul(backward)
+
+            lambdas_position[q] = lambdas_position[q].add(delta)
+            lambdas_rotation[q] = lambdas_rotation[q].add(delta_rotation)
+            move_point(mut positions, p, delta.neg().scale(m0))
+            move_point(mut positions, q, delta.scale(m1))
+            turn(mut rotations, p, turned)
+            error.add(sum.dot(sum) * o.error_scale)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Collisions. Static and dynamic friction are based on "Detailed Rigid Body Simulation with Extended
+// Position Based Dynamics", Mueller, Macklin, et al., 2020.
+
+/// `v - dot(v, axis) * axis`
+@inline
+priv fn tangent(v: blender.vec3.V3, axis: blender.vec3.V3) -> blender.vec3.V3 { v.sub(axis.scale(v.dot(axis))) }
+
+/// Moves points out of faces.
+pub fn solve_collision_face(
+    points: [i32],
+    radii: [f32],
+    contacts: [blender.vec3.V3],
+    motions: [blender.vec3.V3],
+    normals: [blender.vec3.V3],
+    margins: [f32],
+    compliances: [f32],
+    frictions: [f32],
+    error_scales: [f32],
+    inv_masses: [f32],
+    previous_positions: [blender.vec3.V3],
+    mut active: [u8],
+    mut lambdas: [f32],
+    mut positions: [blender.vec3.V3],
+    mut error: Error
+) {
+    for c in 0..points.len() {
+        let p = points[c].to_u64()
+        let position = positions[p]
+        let normal = normals[c]
+        let compliance = compliances[c]
+        let m = inv_masses[p]
+        active[c] = 0
+        // Pinned points don't collide.
+        if m <= 0.0 {
+            continue
+        }
+        let distance = position.sub(contacts[c]).dot(normal) - margins[c] - radii[c]
+        if !(distance < 0.0) {
+            continue
+        }
+        active[c] = 1
+        let total = m + compliance
+        let error_squared = blender.math3.square(distance + compliance * lambdas[c])
+        let delta = -distance / total
+        let offset = blender.vec3.ZERO.add(normal.scale(delta * m))
+        let lambda = lambdas[c] + delta
+        lambdas[c] = lambda
+
+        // Static friction is a change of the position.
+        let velocity = position.sub(previous_positions[p]).sub(motions[c])
+        let slide = tangent(velocity, normal)
+        let force = blender.math3.divide(slide, total)
+        if force.dot(force) < blender.math3.square(frictions[c] * lambda) {
+            offset = offset.sub(blender.math3.divide(slide.scale(m), total))
+        }
+        move_point(mut positions, p, offset)
+        error.add(error_squared * error_scales[c])
+    }
+}
+
+/// `intersect_plane`: where a segment goes through the half-plane of an edge.
+@inline
+priv fn plane_intersection(
+    p0: blender.vec3.V3,
+    p1: blender.vec3.V3,
+    origin: blender.vec3.V3,
+    edge: blender.vec3.V3,
+    normal: blender.vec3.V3
+) -> Option<blender.vec3.V3> {
+    let side = edge.cross(normal)
+    let length = side.dot(p0.sub(p1))
+    if length.abs().to_f64() < 1e-9 {
+        return .None
+    }
+    let factor = side.dot(p0.sub(origin)) / length
+    if factor < 0.0 || factor > 1.0 {
+        return .None
+    }
+    .Some(p0.interp(p1, factor))
+}
+
+/// `closest_on_segment_to_ray`: the factor along the segment, and the distance along the ray.
+@inline
+priv fn closest_to_ray(
+    p0: blender.vec3.V3,
+    p1: blender.vec3.V3,
+    origin: blender.vec3.V3,
+    direction: blender.vec3.V3
+) -> [f32; 2] {
+    let segment = p1.sub(p0)
+    let start = p0.sub(origin)
+    let a = segment.dot(start)
+    let b = direction.dot(start)
+    let c = segment.dot(direction)
+    let squared = segment.dot(segment)
+    if squared.to_f64() <= 1e-9 {
+        return [0.0, b]
+    }
+    let factor = blender.math3.safe_divide(c * b - a, squared - c * c)
+    factor = if factor < 0.0 { 0.0 } else if factor > 1.0 { 1.0 } else { factor }
+    [factor, c * factor + b]
+}
+
+/// Moves segments out of edges. Writes where on the segment that is to `factors`.
+pub fn solve_collision_edge(
+    pairs: [Pair],
+    radii: [Radii],
+    contacts: [blender.vec3.V3],
+    motions: [blender.vec3.V3],
+    directions: [blender.vec3.V3],
+    normals: [blender.vec3.V3],
+    margins: [f32],
+    compliances: [f32],
+    frictions: [f32],
+    error_scales: [f32],
+    inv_masses: [f32],
+    previous_positions: [blender.vec3.V3],
+    mut active: [u8],
+    mut factors: [f32],
+    mut lambdas: [f32],
+    mut positions: [blender.vec3.V3],
+    mut error: Error
+) {
+    for c in 0..pairs.len() {
+        let a = pairs[c].a.to_u64()
+        let b = pairs[c].b.to_u64()
+        let p0 = positions[a]
+        let p1 = positions[b]
+        let origin = contacts[c]
+        let direction = directions[c]
+        let normal = normals[c]
+        let compliance = compliances[c]
+        let m0 = inv_masses[a]
+        let m1 = inv_masses[b]
+        active[c] = 0
+        // Pinned points don't collide.
+        if m0 <= 0.0 && m1 <= 0.0 {
+            continue
+        }
+        let closest = closest_to_ray(p0, p1, origin, direction)
+        let factor = closest[0]
+        factors[c] = factor
+        let w0 = (1.0 - factor) * m0
+        let w1 = factor * m1
+        // When the factor is exactly 0 or 1.
+        if w0 <= 0.0 && w1 <= 0.0 {
+            continue
+        }
+        let on_segment = p0.interp(p1, factor)
+        let on_ray = origin.add(direction.scale(closest[1]))
+
+        // The contact is on the line between the two closest points. When the curve goes through the
+        // half-plane under the edge, it is on the other side of the curve. Mirroring gives the right normal
+        // then, also when the closest point is at an end of the segment.
+        let away = on_ray.sub(on_segment)
+        match plane_intersection(p0, p1, origin, direction, normal) {
+            .Some(hit) => {
+                if hit.sub(origin).dot(normal) < 0.0 {
+                    away = direction.scale(2.0).scale(direction.dot(away)).sub(away)
+                }
+            }
+            .None => {}
+        }
+        away = blender.math3.normalize(away).v
+
+        let radius = radii[c].a * (1.0 - factor) + radii[c].b * factor
+        let gap = on_segment.add(away.scale(radius)).sub(on_ray.add(normal.scale(margins[c])))
+        let residual = -gap.dot(away)
+        if residual >= 0.0 {
+            continue
+        }
+        let gradient = away.neg()
+        let total = w0 + w1 + compliance
+        let error_squared = blender.math3.square(residual + compliance * lambdas[c])
+        let delta = -residual / total
+        let offset0 = blender.vec3.ZERO.add(gradient.scale(delta * w0))
+        let offset1 = blender.vec3.ZERO.add(gradient.scale(delta * w1))
+        let lambda = lambdas[c] + delta
+        lambdas[c] = lambda
+
+        // Static friction is a change of the position.
+        let moved0 = p0.sub(previous_positions[a])
+        let moved1 = p1.sub(previous_positions[b])
+        let slide = tangent(moved0.interp(moved1, factor).sub(motions[c]), gradient)
+        let force = blender.math3.divide(slide, total)
+        if force.dot(force) < blender.math3.square(frictions[c] * lambda) {
+            offset0 = offset0.sub(blender.math3.divide(slide.scale(w0), total))
+            offset1 = offset1.sub(blender.math3.divide(slide.scale(w1), total))
+        }
+        active[c] = 1
+        move_point(mut positions, a, offset0)
+        move_point(mut positions, b, offset1)
+        error.add(error_squared * error_scales[c])
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Velocities
+
+/// Slows points down where they slide over faces. `lambdas_normal` already includes the mass.
+pub fn solve_friction_face(
+    points: [i32],
+    axes: [blender.vec3.V3],
+    contact_velocities: [blender.vec3.V3],
+    frictions: [f32],
+    friction_factor: f32,
+    lambdas_normal: [f32],
+    inv_masses: [f32],
+    mut lambdas: [f32],
+    mut velocities: [blender.vec3.V3]
+) {
+    for c in 0..points.len() {
+        let p = points[c].to_u64()
+        let m = inv_masses[p]
+        let velocity = velocities[p].sub(contact_velocities[c])
+        let slide = blender.math3.normalize(tangent(velocity, axes[c]))
+        let most = frictions[c] * friction_factor * lambdas_normal[c]
+        let stop = slide.length / m
+        let delta = if stop < most { stop } else { most }
+        lambdas[c] = lambdas[c] + delta
+        move_point(mut velocities, p, slide.v.neg().scale(m).scale(delta))
+    }
+}
+
+/// Slows segments down where they slide over edges.
+pub fn solve_friction_edge(
+    pairs: [Pair],
+    axes: [blender.vec3.V3],
+    contact_velocities: [blender.vec3.V3],
+    frictions: [f32],
+    friction_factor: f32,
+    lambdas_normal: [f32],
+    factors: [f32],
+    inv_masses: [f32],
+    mut lambdas: [f32],
+    mut velocities: [blender.vec3.V3]
+) {
+    for c in 0..pairs.len() {
+        let a = pairs[c].a.to_u64()
+        let b = pairs[c].b.to_u64()
+        let factor = factors[c]
+        let w0 = (1.0 - factor) * inv_masses[a]
+        let w1 = factor * inv_masses[b]
+        let velocity = velocities[a].interp(velocities[b], factor).sub(contact_velocities[c])
+        let slide = blender.math3.normalize(tangent(velocity, axes[c]))
+        let most = frictions[c] * friction_factor * lambdas_normal[c]
+        let stop = slide.length / (w0 + w1)
+        let delta = if stop < most { stop } else { most }
+        lambdas[c] = lambdas[c] + delta
+        move_point(mut velocities, a, slide.v.scale(-w0).scale(delta))
+        move_point(mut velocities, b, slide.v.scale(-w1).scale(delta))
+    }
+}
+
+/// Slows down all velocities. For linear velocities, the factor is at most 1.
+pub fn solve_damping(
+    dampings: [f32],
+    delta_time: f32,
+    is_linear: bool,
+    mut lambdas: [f32],
+    mut velocities: [blender.vec3.V3]
+) {
+    for i in 0..velocities.len() {
+        let factor = dampings[i] * delta_time
+        if is_linear {
+            factor = if factor < 0.0 { 0.0 } else if factor > 1.0 { 1.0 } else { factor }
+        }
+        let direction = blender.math3.normalize(velocities[i])
+        let delta = -direction.length * factor - lambdas[i]
+        lambdas[i] = lambdas[i] + delta
+        move_point(mut velocities, i, direction.v.scale(delta))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Exports
+
+@export("bld_xpbd_solve_distance")
+pub fn export_distance(
+    pairs: [Pair],
+    distances: [f32],
+    compliances: [f32],
+    compliance_factor: f32,
+    error_scale: f32,
+    inv_masses: [f32],
+    offset: i64,
+    indices: [i16],
+    mut lambdas: [f32],
+    mut positions: [blender.vec3.V3],
+    mut error: Error
+) {
+    solve_distance(
+        pairs, distances, compliances, compliance_factor, error_scale, inv_masses, offset, indices,
+        mut lambdas, mut positions, mut error
+    )
+}
+
+@export("bld_xpbd_solve_pin_position")
+pub fn export_pin_position(
+    points: [i32],
+    pins: [blender.vec3.V3],
+    compliances: [f32],
+    compliance_factor: f32,
+    error_scale: f32,
+    inv_masses: [f32],
+    offset: i64,
+    indices: [i16],
+    mut lambdas: [f32],
+    mut positions: [blender.vec3.V3],
+    mut error: Error
+) {
+    solve_pin_position(
+        points, pins, compliances, compliance_factor, error_scale, inv_masses, offset, indices,
+        mut lambdas, mut positions, mut error
+    )
+}
+
+@export("bld_xpbd_solve_pin_rotation")
+pub fn export_pin_rotation(
+    points: [i32],
+    pins: [blender.rotation.Quat],
+    compliances: [f32],
+    compliance_factor: f32,
+    error_scale: f32,
+    inertias: [blender.vec3.V3],
+    offset: i64,
+    indices: [i16],
+    mut lambdas: [blender.rotation.Quat],
+    mut rotations: [blender.rotation.Quat],
+    mut error: Error
+) {
+    solve_pin_rotation(
+        points, pins, compliances, compliance_factor, error_scale, inertias, offset, indices,
+        mut lambdas, mut rotations, mut error
+    )
+}
+
+@export("bld_xpbd_solve_rod_bend")
+pub fn export_rod_bend(
+    o: Rods,
+    curve_offsets: [i32],
+    rest_rotations: [blender.rotation.Quat],
+    compliances: [f32],
+    inertias: [blender.vec3.V3],
+    offset: i64,
+    indices: [i16],
+    mut lambdas: [blender.rotation.Quat],
+    mut rotations: [blender.rotation.Quat],
+    mut error: Error
+) {
+    solve_rod_bend(
+        o, curve_offsets, rest_rotations, compliances, inertias, offset, indices,
+        mut lambdas, mut rotations, mut error
+    )
+}
+
+@export("bld_xpbd_solve_rod_stretch")
+pub fn export_rod_stretch(
+    o: Rods,
+    curve_offsets: [i32],
+    rest_lengths: [f32],
+    compliances: [f32],
+    inv_masses: [f32],
+    inertias: [blender.vec3.V3],
+    offset: i64,
+    indices: [i16],
+    mut lambdas_position: [blender.vec3.V3],
+    mut lambdas_rotation: [blender.vec3.V3],
+    mut positions: [blender.vec3.V3],
+    mut rotations: [blender.rotation.Quat],
+    mut error: Error
+) {
+    solve_rod_stretch(
+        o, curve_offsets, rest_lengths, compliances, inv_masses, inertias, offset, indices,
+        mut lambdas_position, mut lambdas_rotation, mut positions, mut rotations, mut error
+    )
+}
+
+@export("bld_xpbd_solve_collision_face")
+pub fn export_collision_face(
+    points: [i32],
+    radii: [f32],
+    contacts: [blender.vec3.V3],
+    motions: [blender.vec3.V3],
+    normals: [blender.vec3.V3],
+    margins: [f32],
+    compliances: [f32],
+    frictions: [f32],
+    error_scales: [f32],
+    inv_masses: [f32],
+    previous_positions: [blender.vec3.V3],
+    mut active: [u8],
+    mut lambdas: [f32],
+    mut positions: [blender.vec3.V3],
+    mut error: Error
+) {
+    solve_collision_face(
+        points, radii, contacts, motions, normals, margins, compliances, frictions, error_scales,
+        inv_masses, previous_positions, mut active, mut lambdas, mut positions, mut error
+    )
+}
+
+@export("bld_xpbd_solve_collision_edge")
+pub fn export_collision_edge(
+    pairs: [Pair],
+    radii: [Radii],
+    contacts: [blender.vec3.V3],
+    motions: [blender.vec3.V3],
+    directions: [blender.vec3.V3],
+    normals: [blender.vec3.V3],
+    margins: [f32],
+    compliances: [f32],
+    frictions: [f32],
+    error_scales: [f32],
+    inv_masses: [f32],
+    previous_positions: [blender.vec3.V3],
+    mut active: [u8],
+    mut factors: [f32],
+    mut lambdas: [f32],
+    mut positions: [blender.vec3.V3],
+    mut error: Error
+) {
+    solve_collision_edge(
+        pairs, radii, contacts, motions, directions, normals, margins, compliances, frictions, error_scales,
+        inv_masses, previous_positions, mut active, mut factors, mut lambdas, mut positions, mut error
+    )
+}
+
+@export("bld_xpbd_solve_friction_face")
+pub fn export_friction_face(
+    points: [i32],
+    axes: [blender.vec3.V3],
+    contact_velocities: [blender.vec3.V3],
+    frictions: [f32],
+    friction_factor: f32,
+    lambdas_normal: [f32],
+    inv_masses: [f32],
+    mut lambdas: [f32],
+    mut velocities: [blender.vec3.V3]
+) {
+    solve_friction_face(
+        points, axes, contact_velocities, frictions, friction_factor, lambdas_normal, inv_masses,
+        mut lambdas, mut velocities
+    )
+}
+
+@export("bld_xpbd_solve_friction_edge")
+pub fn export_friction_edge(
+    pairs: [Pair],
+    axes: [blender.vec3.V3],
+    contact_velocities: [blender.vec3.V3],
+    frictions: [f32],
+    friction_factor: f32,
+    lambdas_normal: [f32],
+    factors: [f32],
+    inv_masses: [f32],
+    mut lambdas: [f32],
+    mut velocities: [blender.vec3.V3]
+) {
+    solve_friction_edge(
+        pairs, axes, contact_velocities, frictions, friction_factor, lambdas_normal, factors, inv_masses,
+        mut lambdas, mut velocities
+    )
+}
+
+@export("bld_xpbd_solve_damping")
+pub fn export_damping(
+    dampings: [f32],
+    delta_time: f32,
+    is_linear: bool,
+    mut lambdas: [f32],
+    mut velocities: [blender.vec3.V3]
+) {
+    solve_damping(dampings, delta_time, is_linear, mut lambdas, mut velocities)
+}
