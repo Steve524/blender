@@ -163,8 +163,10 @@ static bke::CurvesGeometry build_concurrent(bke::greasepencil::Drawing &drawing,
     const OffsetIndices<int> evaluated_points_by_curve = curves.evaluated_points_by_curve();
     const Span<float> evaluated_lengths = curves.evaluated_lengths();
     for (const int i : curves.curves_range()) {
-      lengths[i] = bke::curves::evaluated_length_total_for_curve(
-          evaluated_lengths, evaluated_points_by_curve, i, cyclic[i]);
+      lengths[i] = evaluated_points_by_curve[i].is_empty() ?
+                       0.0f :
+                       bke::curves::evaluated_length_total_for_curve(
+                           evaluated_lengths, evaluated_points_by_curve, i, cyclic[i]);
     }
   }
 

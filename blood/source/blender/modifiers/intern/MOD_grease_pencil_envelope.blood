@@ -168,6 +168,9 @@ pub fn deform(
     for stroke in strokes {
         let first = offsets[stroke.to_u64()]
         let num = offsets[stroke.to_u64() + 1] - first
+        if num == 0 {
+            continue
+        }
         let is_cyclic = cyclic[stroke.to_u64()]
         let used = if is_cyclic {
             ((spread + num / 2) % num - num / 2).abs()
@@ -227,8 +230,14 @@ priv fn curve_spread(info: Info, num: i32, cyclic: bool) -> i32 {
     if cyclic { std.num.min(info.spread, num / 2) } else { info.spread }
 }
 
-/// Only every n-th point has a stroke.
-priv fn strokes_num(info: Info, num: i32, cyclic: bool) -> i32 {
+/// Only every n-th point has a stroke. Like in C++, a stroke without points can use the points
+/// beside it, but only if there are any.
+priv fn strokes_num(info: Info, offsets: [i32], stroke: i32, cyclic: bool) -> i32 {
+    let first = offsets[stroke.to_u64()]
+    let num = offsets[stroke.to_u64() + 1] - first
+    if num == 0 && (cyclic || first == 0 || first == offsets[offsets.len() - 1]) {
+        return 0
+    }
     (num + curve_spread(info, num, cyclic) - 1 + info.skip) / (1 + info.skip)
 }
 
@@ -236,7 +245,7 @@ priv fn strokes_num(info: Info, num: i32, cyclic: bool) -> i32 {
 pub fn count(info: Info, offsets: [i32], strokes: [i32], cyclic: [bool]) -> Size {
     let curves = 0i32
     for stroke in strokes {
-        curves += strokes_num(info, offsets[stroke.to_u64() + 1] - offsets[stroke.to_u64()], cyclic[stroke.to_u64()])
+        curves += strokes_num(info, offsets, stroke, cyclic[stroke.to_u64()])
     }
     Size { curves, points: curves * info.points_per_curve }
 }
@@ -263,7 +272,7 @@ pub fn build(
         let first = offsets[stroke.to_u64()]
         let num = offsets[stroke.to_u64() + 1] - first
         let spread = curve_spread(info, num, cyclic[stroke.to_u64()])
-        for i in 0..strokes_num(info, num, cyclic[stroke.to_u64()]) {
+        for i in 0..strokes_num(info, offsets, stroke, cyclic[stroke.to_u64()]) {
             dst_offsets[curve.to_u64()] = first_point + at
             dst_materials[curve.to_u64()] = if info.material >= 0 { info.material } else { materials[stroke.to_u64()] }
             src_curves[curve.to_u64()] = stroke

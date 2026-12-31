@@ -6,8 +6,10 @@
 // port-uses: source/blender/blenlib/intern/math_base_safe_inline.cc@c2957887e7145226a8205bcfdcd6887bfbddcb22
 // port-uses: source/blender/blenlib/intern/math_geom.cc@18e763eadcaa9fb8e9cdccab7c145f61647707d0
 // port-uses: source/blender/blenlib/intern/math_geom_inline.cc@25f4363c4923c080ed957f174b2d03ccc9528733
+// port-uses: source/blender/blenlib/intern/math_matrix_c.cc@3fc9daf0844fdfb52e5f853a1768f5558259bb02
 // port-uses: source/blender/blenlib/intern/math_vector.cc@e9e556092168708ac542509aa097be61785fc2a5
 // port-uses: source/blender/blenlib/intern/math_vector_inline.cc@324f696b11cd5a226207164705c9d19b48dc0814
+// port-uses: source/blender/makesdna/DNA_modifier_types.h@d97b2a2b7bd5a0ab84f6529bd580ce2687602295
 
 /// The parts of the BLI math library that the modifier ports share.
 /// Every result is the same as in C++, down to the last bit.

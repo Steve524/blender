@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-of: source/blender/modifiers/intern/MOD_grease_pencil_build.cc@c36701e6f8cf470e8450795e84fdff318f887745
+// port-uses: source/blender/makesdna/DNA_modifier_types.h@d97b2a2b7bd5a0ab84f6529bd580ce2687602295
 
 namespace blender.mod_grease_pencil_build
 
@@ -264,11 +265,14 @@ pub fn build_sequential(
     curve == src_curves.len().to_i32() && at == points_num
 }
 
-/// The distance of a stroke from the object that it is built from.
+/// The distance of a stroke from the object that it is built from. Like in C++, a stroke without
+/// points uses the points beside it, if there are any.
 pub fn distances(center: blender.mod_math.V3, offsets: [i32], positions: [blender.mod_math.V3], mut r: [f32]) {
     for i in 0..r.len() {
-        let a = positions[(offsets[i]).to_u64()].sub(center).length()
-        let b = positions[(offsets[i + 1] - 1).to_u64()].sub(center).length()
+        let first = offsets[i].to_u64()
+        let end = offsets[i + 1].to_u64()
+        let a: f32 = if first < positions.len() { positions[first].sub(center).length() } else { 0.0 }
+        let b: f32 = if end > 0 { positions[end - 1].sub(center).length() } else { 0.0 }
         r[i] = if a < b { b } else { a }
     }
 }
@@ -276,11 +280,14 @@ pub fn distances(center: blender.mod_math.V3, offsets: [i32], positions: [blende
 /// The part to build after some seconds of drawing. Changes `delta_times`, which are per point.
 pub fn draw_speed_factor(time: f32, speed: f32, max_gap: f32, frame_duration: f32, offsets: [i32], init_times: [f32], mut delta_times: [f32]) -> f32 {
     let num = init_times.len()
+    if delta_times.len() == 0 {
+        return 1.0
+    }
     // Strokes that complete in zero seconds take the default time.
     for i in 0..num {
         let first = offsets[i]
         let size = offsets[i + 1] - first
-        if delta_times[(first + size - 1).to_u64()] == 0.0 && size != 1 {
+        if size > 1 && delta_times[(first + size - 1).to_u64()] == 0.0 {
             for j in 0..size {
                 delta_times[(first + j).to_u64()] = DEFAULT_TIME * j.to_f32() / (size - 1).to_f32()
             }
@@ -290,7 +297,8 @@ pub fn draw_speed_factor(time: f32, speed: f32, max_gap: f32, frame_duration: f3
     let start_times: Vec<f32> = Vec.filled(num, 0.0)
     let shift = init_times[0]
     for i in 1..num {
-        let previous_end = start_times[i - 1] + delta_times[(offsets[i] - 1).to_u64()]
+        let previous: f32 = if offsets[i] > 0 { delta_times[offsets[i].to_u64() - 1] } else { 0.0 }
+        let previous_end = start_times[i - 1] + previous
         // There is no gap when the time is not known.
         let start = if init_times[i] == 0.0 { previous_end } else { init_times[i] - shift }
         let gap = (start - previous_end).abs()

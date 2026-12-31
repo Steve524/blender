@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-of: source/blender/modifiers/intern/MOD_grease_pencil_texture.cc@4e83b7172acb9b5425943535971679045c9d6b89
+// port-uses: source/blender/blenkernel/BKE_curves.hh@861591824c955d4afe98d53ad6e471fa00e33c6b
 
 namespace blender.mod_grease_pencil_texture
 

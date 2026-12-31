@@ -153,6 +153,10 @@ static void modify_stroke_by_material(const Object &ob,
 {
   const short *totcolp = BKE_object_material_len_p(const_cast<Object *>(&ob));
   const short totcol = totcolp ? *totcolp : 0;
+  if (totcol == 0) {
+    /* The offset is relative to the number of materials. */
+    return;
+  }
 
   bke::MutableAttributeAccessor attributes = curves.attributes_for_write();
   bke::SpanAttributeWriter<float> radii = attributes.ensure_for_write_span<float>(

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-of: source/blender/modifiers/intern/MOD_grease_pencil_hook.cc@643b97124725b846f79b029e88512a431af6fadb
+// port-uses: source/blender/makesdna/DNA_modifier_types.h@d97b2a2b7bd5a0ab84f6529bd580ce2687602295
 
 namespace blender.mod_grease_pencil_hook
 
