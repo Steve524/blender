@@ -1,0 +1,174 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/geometry/intern/curve_constraints.cc@bd883328dd94596494294302d841c59facb0aa72
+// port-uses: source/blender/blenlib/BLI_math_matrix.hh@fd1323318a926538dc9c5910d78ca85fa08827cb
+
+// The threading, and finding where a ray hits the surface, are in the C++ shim.
+
+/// Names end with the coordinate space:
+/// `_cu`: Local space of the curves object that is being edited.
+/// `_su`: Local space of the surface object.
+namespace blender.curve_constraints
+
+// ---------------------------------------------------------------------------------------------
+// Lengths
+
+/// The length of the segment after each point. `lengths` is only for the points from the first to
+/// the last curve, and the last value of each curve is not changed.
+@export("bld_curve_constraints_segment_lengths")
+pub fn export_segment_lengths(
+    curves: [i16],
+    part: blender.curve_math.Part,
+    offsets: [i32],
+    positions: [[f32; 3]],
+    mut lengths: [f32]
+) {
+    for index in curves {
+        let points = blender.curve_math.range_of(offsets, part.base + index.to_u64())
+        for i in points.start + 1..points.end {
+            lengths[i - 1 - part.dst_start] = blender.curve_math.distance(positions[i - 1], positions[i])
+        }
+    }
+}
+
+/// Moves each point along its segment so that the segment has the right length. `positions` is
+/// only for the points from the first to the last curve.
+@export("bld_curve_constraints_solve_lengths")
+pub fn export_solve_lengths(
+    curves: [i16],
+    part: blender.curve_math.Part,
+    offsets: [i32],
+    lengths: [f32],
+    mut positions: [[f32; 3]]
+) {
+    for index in curves {
+        let points = part.range_of(offsets, part.base + index.to_u64())
+        for i in points.start + 1..points.end {
+            let previous = positions[i - 1]
+            let direction = blender.curve_math.normalize(blender.curve_math.sub(positions[i], previous))
+            let length = lengths[i - 1 + part.dst_start]
+            positions[i] = blender.curve_math.add(previous, blender.curve_math.scale(direction, length))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Collision
+
+/// The movement of a point in surface space.
+@repr(C)
+@derive(Copy)
+pub struct Ray {
+    pub origin: [f32; 3]
+    pub direction: [f32; 3]
+    pub length: f32
+    /// Not zero if the point did not move, so there is nothing to check.
+    pub skip: u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Hit {
+    /// Distance along the ray.
+    pub distance: f32
+    /// Of the surface, with any length.
+    pub normal: [f32; 3]
+}
+
+/// The columns of the matrices.
+@repr(C)
+@derive(Copy)
+pub struct Transforms {
+    pub curves_to_surface: [[f32; 4]; 4]
+    pub surface_to_curves: [[f32; 4]; 4]
+    pub surface_to_curves_normal: [[f32; 4]; 4]
+    /// Keep this far from the surface.
+    pub surface_distance: f32
+}
+
+@inline
+priv fn transform_direction(m: [[f32; 4]; 4], v: [f32; 3]) -> [f32; 3] {
+    [
+        m[0][0] * v[0] + m[1][0] * v[1] + m[2][0] * v[2],
+        m[0][1] * v[0] + m[1][1] * v[1] + m[2][1] * v[2],
+        m[0][2] * v[0] + m[1][2] * v[1] + m[2][2] * v[2]
+    ]
+}
+
+@inline
+priv fn transform_point(m: [[f32; 4]; 4], v: [f32; 3]) -> [f32; 3] {
+    blender.curve_math.add(transform_direction(m, v), [m[3][0], m[3][1], m[3][2]])
+}
+
+@inline
+priv fn make_ray(t: Transforms, start_cu: [f32; 3], position_cu: [f32; 3]) -> Ray {
+    if start_cu[0] == position_cu[0] && start_cu[1] == position_cu[1] && start_cu[2] == position_cu[2] {
+        return Ray { origin: [0.0, 0.0, 0.0], direction: [0.0, 0.0, 0.0], length: 0.0, skip: 1 }
+    }
+    let start_su = transform_point(t.curves_to_surface, start_cu)
+    let position_su = transform_point(t.curves_to_surface, position_cu)
+    let movement = blender.curve_math.direction(blender.curve_math.sub(position_su, start_su))
+    Ray {
+        origin: start_su,
+        direction: movement.unit,
+        length: movement.length + t.surface_distance,
+        skip: 0
+    }
+}
+
+/// Rays for the movement of all points, from `starts_cu` to `positions_cu`.
+@export("bld_curve_constraints_make_rays")
+pub fn export_make_rays(t: Transforms, starts_cu: [[f32; 3]], positions_cu: [[f32; 3]], mut rays: [Ray]) {
+    for i in 0..rays.len() {
+        rays[i] = make_ray(t, starts_cu[i], positions_cu[i])
+    }
+}
+
+/// Moves the point at `at` out of the surface that its ray hit.
+///
+/// Returns false if the point is where it should be. Otherwise it has a new ray, since it can be
+/// in the surface somewhere else.
+@export("bld_curve_constraints_resolve_hit")
+pub fn export_resolve_hit(
+    t: Transforms,
+    hit: Hit,
+    goal_length_cu: f32,
+    starts_cu: [[f32; 3]],
+    at: u64,
+    mut positions_cu: [[f32; 3]],
+    mut ray: Ray
+) -> bool {
+    let normal_su = blender.curve_math.normalize(hit.normal)
+    if blender.curve_math.dot(normal_su, ray.direction) > 0.0 {
+        // Moving from the inside to the outside is fine.
+        return false
+    }
+    let previous_cu = positions_cu[at - 1]
+    let hit_su = blender.curve_math.add(ray.origin, blender.curve_math.scale(ray.direction, hit.distance))
+    let hit_cu = transform_point(t.surface_to_curves, hit_su)
+    let normal_cu = blender.curve_math.normalize(transform_direction(t.surface_to_curves_normal, normal_su))
+
+    // Put the point back on the right side, and slide it along a plane that is slightly above the
+    // surface to keep the length of the segment.
+    let plane_cu = blender.curve_math.add(hit_cu, blender.curve_math.scale(normal_cu, t.surface_distance))
+    let segment_cu = blender.curve_math.sub(plane_cu, previous_cu)
+    let across_cu = blender.curve_math.scale(normal_cu, blender.curve_math.dot(segment_cu, normal_cu))
+    let along_cu = blender.curve_math.direction(blender.curve_math.sub(segment_cu, across_cu))
+    let across_squared = blender.curve_math.dot(across_cu, across_cu)
+    let goal_squared = goal_length_cu * goal_length_cu
+    if goal_squared > across_squared {
+        // Pythagoras.
+        let slide = (goal_squared - across_squared).sqrt() - along_cu.length
+        positions_cu[at] = blender.curve_math.add(plane_cu, blender.curve_math.scale(along_cu.unit, slide))
+    } else {
+        // The surface is further away than the segment is long, so only limit the length. As
+        // upstream, this mixes the two spaces.
+        let old_su = transform_point(t.curves_to_surface, positions_cu[at])
+        let direction = blender.curve_math.normalize(blender.curve_math.sub(old_su, previous_cu))
+        positions_cu[at] = blender.curve_math.add(previous_cu, blender.curve_math.scale(direction, goal_length_cu))
+    }
+    ray = make_ray(t, starts_cu[at], positions_cu[at])
+    true
+}
