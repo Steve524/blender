@@ -1,0 +1,383 @@
+// SPDX-FileCopyrightText: 2011 Tobias Pfaff, Nils Thuerey
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// port-uses: extern/mantaflow/helper/util/interpol.h@24d5d2ada06880a12580d51f1df4da9b3854c3de
+// port-uses: extern/mantaflow/helper/util/interpolHigh.h@c2a77442b9cf5cf5e2c8d1c56817d93def223c12
+// port-uses: extern/mantaflow/helper/util/vectorbase.h@fbdfd8a4851d1ee674520a5c2cdbe88839136423
+// port-uses: extern/mantaflow/preprocessed/grid.h@2c4296e78dd49e7ca80c076c30431161abe3b27d
+// port-uses: extern/mantaflow/preprocessed/kernel.h@dbcc2342a119abfc8b9604ae5ec6002dd08824c4
+
+// Access to the grids of the Mantaflow solver, shared by the ports of its kernels.
+//
+// The value of a cell is in its center, at `i + 0.5`. MAC grids have velocities on the faces of the cells instead:
+// the x component at `i`, the y component at `j`, and the z component at `k`.
+//
+// C++ mixes float and double. Where the result of each step is the same, this only uses float.
+
+namespace blender.manta
+
+@repr(C)
+@derive(Copy)
+pub struct Vec3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+/// The size of a grid. In 2D, `z` is 1 and `stride_z` is 0.
+@repr(C)
+@derive(Copy)
+pub struct Size {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub stride_z: i32
+}
+
+/// The cells that one call works on: the ones from `begin` to `end` along the last axis that is used, and up to
+/// `max_x` and `max_y` along the others, without the cells at the border.
+@repr(C)
+@derive(Copy)
+pub struct Range {
+    pub size: Size
+    pub border: i32
+    pub max_x: i32
+    pub max_y: i32
+    pub along_z: bool
+    pub begin: i32
+    pub end: i32
+}
+
+@inline(always)
+pub fn Range.first_z(r: Range) -> i32 { if r.along_z { r.begin } else { 0 } }
+
+@inline(always)
+pub fn Range.end_z(r: Range) -> i32 { if r.along_z { r.end } else { 1 } }
+
+@inline(always)
+pub fn Range.first_y(r: Range) -> i32 { if r.along_z { r.border } else { r.begin } }
+
+@inline(always)
+pub fn Range.end_y(r: Range) -> i32 { if r.along_z { r.max_y } else { r.end } }
+
+@inline(always)
+pub fn Size.is_3d(s: Size) -> bool { s.stride_z != 0 }
+
+@inline(always)
+pub fn Size.index(s: Size, i: i32, j: i32, k: i32) -> u64 {
+    (i.to_i64() + s.x.to_i64() * j.to_i64() + s.stride_z.to_i64() * k.to_i64()).to_u64()
+}
+
+@inline(always)
+pub fn Size.contains(s: Size, i: i32, j: i32, k: i32) -> bool {
+    i >= 0 && j >= 0 && i < s.x && j < s.y && (if s.is_3d() { k >= 0 && k < s.z } else { k == 0 })
+}
+
+// `FlagGrid::CellType`.
+pub const FLUID: i32 = 1
+pub const OBSTACLE: i32 = 2
+pub const EMPTY: i32 = 4
+pub const INFLOW: i32 = 8
+pub const OUTFLOW: i32 = 16
+
+@inline(always)
+pub fn vec3(x: f32, y: f32, z: f32) -> Vec3 { Vec3 { x, y, z } }
+
+/// A value that a grid can have.
+pub trait Value {
+    fn all(x: f32) -> Self
+    fn plus(a: Self, b: Self) -> Self
+    fn times(a: Self, f: f32) -> Self
+    fn lower(a: Self, b: Self) -> Self
+    fn higher(a: Self, b: Self) -> Self
+    fn clamped(a: Self, low: Self, high: Self) -> Self
+    /// Whether any part of the value is not between the others.
+    fn outside(a: Self, low: Self, high: Self) -> bool
+    /// A cubic curve through 4 values, at `t` between the middle ones.
+    fn cubic(t: f32, a: Self, b: Self, c: Self, d: Self) -> Self
+}
+
+impl Value for f32 {
+    @inline(always)
+    fn plus(a: f32, b: f32) -> f32 { a + b }
+    @inline(always)
+    fn times(a: f32, f: f32) -> f32 { a * f }
+    @inline(always)
+    fn all(x: f32) -> f32 { x }
+    @inline(always)
+    fn lower(a: f32, b: f32) -> f32 { if b < a { b } else { a } }
+    @inline(always)
+    fn higher(a: f32, b: f32) -> f32 { if b > a { b } else { a } }
+    @inline(always)
+    fn clamped(a: f32, low: f32, high: f32) -> f32 {
+        if a < low { low } else if a > high { high } else { a }
+    }
+    @inline(always)
+    fn outside(a: f32, low: f32, high: f32) -> bool { a < low || a > high }
+
+    /// C++ computes the factors with double.
+    @inline(always)
+    fn cubic(t: f32, a: f32, b: f32, c: f32, d: f32) -> f32 {
+        let d0 = (c - a) * 0.5
+        let d1 = (d - b) * 0.5
+        let delta = (c - b).to_f64()
+        let a2 = (3.0 * delta - 2.0 * d0.to_f64() - d1.to_f64()).to_f32()
+        let a3 = (-2.0 * delta + d0.to_f64() + d1.to_f64()).to_f32()
+        a3 * (t * t * t) + a2 * (t * t) + d0 * t + b
+    }
+}
+
+@inline(always)
+fn cubic_part(t: f32, a: f32, b: f32, c: f32, d: f32) -> f32 {
+    let d0 = (c - a) * 0.5
+    let d1 = (d - b) * 0.5
+    let delta = c - b
+    let a2 = 3.0 * delta - 2.0 * d0 - d1
+    let a3 = -2.0 * delta + d0 + d1
+    a3 * (t * t * t) + a2 * (t * t) + d0 * t + b
+}
+
+impl Value for Vec3 {
+    @inline(always)
+    fn plus(a: Vec3, b: Vec3) -> Vec3 { vec3(a.x + b.x, a.y + b.y, a.z + b.z) }
+    @inline(always)
+    fn times(a: Vec3, f: f32) -> Vec3 { vec3(a.x * f, a.y * f, a.z * f) }
+    @inline(always)
+    fn all(x: f32) -> Vec3 { vec3(x, x, x) }
+    @inline(always)
+    fn lower(a: Vec3, b: Vec3) -> Vec3 { vec3(a.x.lower(b.x), a.y.lower(b.y), a.z.lower(b.z)) }
+    @inline(always)
+    fn higher(a: Vec3, b: Vec3) -> Vec3 { vec3(a.x.higher(b.x), a.y.higher(b.y), a.z.higher(b.z)) }
+    @inline(always)
+    fn clamped(a: Vec3, low: Vec3, high: Vec3) -> Vec3 {
+        vec3(a.x.clamped(low.x, high.x), a.y.clamped(low.y, high.y), a.z.clamped(low.z, high.z))
+    }
+    @inline(always)
+    fn outside(a: Vec3, low: Vec3, high: Vec3) -> bool {
+        a.x.outside(low.x, high.x) || a.y.outside(low.y, high.y) || a.z.outside(low.z, high.z)
+    }
+    /// C++ rounds every step to float here.
+    @inline(always)
+    fn cubic(t: f32, a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> Vec3 {
+        vec3(cubic_part(t, a.x, b.x, c.x, d.x), cubic_part(t, a.y, b.y, c.y, d.y), cubic_part(t, a.z, b.z, c.z, d.z))
+    }
+}
+
+/// One component of a vector.
+pub trait Axis {
+    fn of(v: Vec3) -> f32
+    /// The distance to the cell before it on this axis.
+    fn step(s: Size) -> u64
+    fn unit() -> Vec3
+}
+
+pub struct X {}
+pub struct Y {}
+pub struct Z {}
+
+impl Axis for X {
+    @inline(always)
+    fn of(v: Vec3) -> f32 { v.x }
+    @inline(always)
+    fn step(s: Size) -> u64 { 1 }
+    @inline(always)
+    fn unit() -> Vec3 { vec3(1.0, 0.0, 0.0) }
+}
+
+impl Axis for Y {
+    @inline(always)
+    fn of(v: Vec3) -> f32 { v.y }
+    @inline(always)
+    fn step(s: Size) -> u64 { s.x.to_u64() }
+    @inline(always)
+    fn unit() -> Vec3 { vec3(0.0, 1.0, 0.0) }
+}
+
+impl Axis for Z {
+    @inline(always)
+    fn of(v: Vec3) -> f32 { v.z }
+    @inline(always)
+    fn step(s: Size) -> u64 { s.stride_z.to_u64() }
+    @inline(always)
+    fn unit() -> Vec3 { vec3(0.0, 0.0, 1.0) }
+}
+
+/// Converts to an integer like C++ on x86: all numbers that don't fit give the lowest one.
+@inline(always)
+pub fn truncate(x: f32) -> i32 { if x.abs() < 2147483648.0 { x.to_i32() } else { i32.MIN } }
+
+/// The velocity in the center of a cell.
+@inline(always)
+pub fn centered(vel: [Vec3], s: Size, at: u64) -> Vec3 {
+    let c = vel[at]
+    let z: f32 = if s.is_3d() { 0.5 * (c.z + vel[at + s.stride_z.to_u64()].z) } else { 0.0 }
+    vec3(0.5 * (c.x + vel[at + 1].x), 0.5 * (c.y + vel[at + s.x.to_u64()].y), z)
+}
+
+/// The velocity on the face of a cell where the x component is.
+@inline(always)
+pub fn at_mac_x(vel: [Vec3], s: Size, at: u64) -> Vec3 {
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    let c = vel[at]
+    let z: f32 = if s.is_3d() {
+        0.25 * (c.z + vel[at - 1].z + vel[at + slab].z + vel[at + slab - 1].z)
+    } else {
+        0.0
+    }
+    vec3(c.x, 0.25 * (c.y + vel[at - 1].y + vel[at + row].y + vel[at + row - 1].y), z)
+}
+
+@inline(always)
+pub fn at_mac_y(vel: [Vec3], s: Size, at: u64) -> Vec3 {
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    let c = vel[at]
+    let z: f32 = if s.is_3d() {
+        0.25 * (c.z + vel[at - row].z + vel[at + slab].z + vel[at + slab - row].z)
+    } else {
+        0.0
+    }
+    vec3(0.25 * (c.x + vel[at - row].x + vel[at + 1].x + vel[at + 1 - row].x), c.y, z)
+}
+
+@inline(always)
+pub fn at_mac_z(vel: [Vec3], s: Size, at: u64) -> Vec3 {
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    let c = vel[at]
+    vec3(
+        0.25 * (c.x + vel[at - slab].x + vel[at + 1].x + vel[at + 1 - slab].x)
+        0.25 * (c.y + vel[at - slab].y + vel[at + row].y + vel[at + row - slab].y)
+        c.z
+    )
+}
+
+// -----------------------------------------------------------------------------
+// Interpolation.
+
+/// The two cells around a position on one axis: the first one, and the weights of both.
+@derive(Copy)
+pub struct Lerp {
+    i: i32
+    a: f32
+    b: f32
+}
+
+@inline(always)
+pub fn Lerp.new(p: f32, size: i32) -> Lerp {
+    if p < 0.0 {
+        Lerp { i: 0, a: 1.0, b: 0.0 }
+    } else if p >= (size - 1).to_f32() && size > 1 {
+        Lerp { i: size - 2, a: 0.0, b: 1.0 }
+    } else {
+        let i = p.to_i32()
+        let b = p - i.to_f32()
+        Lerp { i, a: 1.0 - b, b }
+    }
+}
+
+/// The 8 cells around a position. In 2D, both layers are the same.
+@derive(Copy)
+pub struct Around {
+    at: u64
+    row: u64
+    slab: u64
+    x: Lerp
+    y: Lerp
+    z: Lerp
+}
+
+@inline(always)
+pub fn Around.new(s: Size, x: Lerp, y: Lerp, z: Lerp) -> Around {
+    Around { at: s.index(x.i, y.i, z.i), row: s.x.to_u64(), slab: s.stride_z.to_u64(), x, y, z }
+}
+
+@inline(always)
+pub fn around(s: Size, p: Vec3) -> Around {
+    Around.new(s, Lerp.new(p.x - 0.5, s.x), Lerp.new(p.y - 0.5, s.y), Lerp.new(p.z - 0.5, s.z))
+}
+
+@inline(always)
+pub fn Around.of<T: Value + std.Copy>(w: Around, data: [T]) -> T {
+    let a = w.at
+    let b = w.at + w.slab
+    let y = w.row
+    let near = data[a].times(w.y.a).plus(data[a + y].times(w.y.b)).times(w.x.a)
+        .plus(data[a + 1].times(w.y.a).plus(data[a + 1 + y].times(w.y.b)).times(w.x.b))
+    let far = data[b].times(w.y.a).plus(data[b + y].times(w.y.b)).times(w.x.a)
+        .plus(data[b + 1].times(w.y.a).plus(data[b + 1 + y].times(w.y.b)).times(w.x.b))
+    near.times(w.z.a).plus(far.times(w.z.b))
+}
+
+/// Reads one component of the vectors.
+@inline(always)
+pub fn Around.component<A: Axis>(w: Around, d: [Vec3]) -> f32 {
+    let a = w.at
+    let b = w.at + w.slab
+    let y = w.row
+    let near = (A.of(d[a]) * w.y.a + A.of(d[a + y]) * w.y.b) * w.x.a
+        + (A.of(d[a + 1]) * w.y.a + A.of(d[a + 1 + y]) * w.y.b) * w.x.b
+    let far = (A.of(d[b]) * w.y.a + A.of(d[b + y]) * w.y.b) * w.x.a
+        + (A.of(d[b + 1]) * w.y.a + A.of(d[b + 1 + y]) * w.y.b) * w.x.b
+    near * w.z.a + far * w.z.b
+}
+
+/// The velocity at a position in a MAC grid.
+@inline(always)
+pub fn interpolate_mac(vel: [Vec3], s: Size, p: Vec3) -> Vec3 {
+    let x = Lerp.new(p.x - 0.5, s.x)
+    let y = Lerp.new(p.y - 0.5, s.y)
+    let z = Lerp.new(p.z - 0.5, s.z)
+    vec3(
+        Around.new(s, Lerp.new(p.x, s.x), y, z).component<X>(vel)
+        Around.new(s, x, Lerp.new(p.y, s.y), z).component<Y>(vel)
+        Around.new(s, x, y, Lerp.new(p.z, s.z)).component<Z>(vel)
+    )
+}
+
+@inline(always)
+fn cubic_row<T: Value + std.Copy>(data: [T], at: u64, t: f32) -> T {
+    Value.cubic<T>(t, data[at - 1], data[at], data[at + 1], data[at + 2])
+}
+
+@inline(always)
+fn cubic_layer<T: Value + std.Copy>(data: [T], at: u64, row: u64, tx: f32, ty: f32) -> T {
+    Value.cubic<T>(
+        ty
+        cubic_row(data, at - row, tx)
+        cubic_row(data, at, tx)
+        cubic_row(data, at + row, tx)
+        cubic_row(data, at + 2 * row, tx)
+    )
+}
+
+/// The value at a position from the 4 nearest cells on each axis, or from 2 next to the border.
+@inline(never)
+pub fn interpolate_cubic<T: Value + std.Copy>(data: [T], s: Size, p: Vec3) -> T {
+    let px = p.x - 0.5
+    let py = p.y - 0.5
+    let pz = p.z - 0.5
+    let i = truncate(px)
+    let j = truncate(py)
+    let k: i32 = if s.is_3d() { truncate(pz) } else { 0 }
+    if i < 1 || j < 1 || i >= s.x - 2 || j >= s.y - 2 || (s.is_3d() && (k < 1 || k >= s.z - 2)) {
+        return around(s, p).of(data)
+    }
+    let tx = px - i.to_f32()
+    let ty = py - j.to_f32()
+    let at = s.index(i, j, k)
+    let row = s.x.to_u64()
+    if !s.is_3d() {
+        return cubic_layer(data, at, row, tx, ty)
+    }
+    let slab = s.stride_z.to_u64()
+    Value.cubic<T>(
+        pz - k.to_f32()
+        cubic_layer(data, at - slab, row, tx, ty)
+        cubic_layer(data, at, row, tx, ty)
+        cubic_layer(data, at + slab, row, tx, ty)
+        cubic_layer(data, at + 2 * slab, row, tx, ty)
+    )
+}

@@ -1,0 +1,90 @@
+/* SPDX-FileCopyrightText: 2011 Tobias Pfaff, Nils Thuerey
+ *
+ * SPDX-License-Identifier: Apache-2.0 */
+
+/** \file
+ * Runs kernels of the Mantaflow solver that are written in Blood.
+ *
+ * It splits the cells like the kernels that Mantaflow generates, and calls a function with each range of them.
+ */
+
+#pragma once
+
+#include "grid.h"
+#include "kernel.h"
+
+#include "blender_blood.h"
+
+namespace Manta {
+
+/* Every slice is a pointer and a size. */
+
+inline size_t cells_num(const GridBase &grid)
+{
+  return size_t(grid.getSizeX()) * size_t(grid.getSizeY()) * size_t(grid.getSizeZ());
+}
+
+template<typename T> struct BloodType {
+  using type = T;
+};
+template<> struct BloodType<Vec3> {
+  using type = blender_manta_Vec3;
+};
+
+template<typename T> typename BloodType<T>::type *blood_data(Grid<T> &grid)
+{
+  return reinterpret_cast<typename BloodType<T>::type *>(&grid[0]);
+}
+
+/* Grids only give copies of their values if they are constant. */
+template<typename T> const typename BloodType<T>::type *blood_data(const Grid<T> &grid)
+{
+  return blood_data(const_cast<Grid<T> &>(grid));
+}
+
+#define GRID(grid) blood_data(grid), cells_num(grid)
+
+inline blender_manta_Size blood_size(const GridBase &grid)
+{
+  return {grid.getSizeX(), grid.getSizeY(), grid.getSizeZ(), int(grid.getStrideZ())};
+}
+
+/** Loops over the cells that are at least `border` away from the end of the grid. */
+struct CellKernel : public KernelBase {
+  template<typename Fn>
+  CellKernel(const char *name, const GridBase &grid, const int border, const Fn &fn)
+      : KernelBase(&grid, border)
+  {
+    debMsg("Executing kernel " << name << " ", 3);
+    debMsg("Kernel range"
+               << " x " << maxX << " y " << maxY << " z " << minZ << " - " << maxZ << " ",
+           4);
+    const bool along_z = maxZ > 1;
+    const blender_manta_Size size = blood_size(grid);
+    tbb::parallel_for(along_z ? tbb::blocked_range<IndexInt>(minZ, maxZ) :
+                                tbb::blocked_range<IndexInt>(border, maxY),
+                      [&](const tbb::blocked_range<IndexInt> &r) {
+                        const blender_manta_Range range = {
+                            size, border, maxX, maxY, along_z, int(r.begin()), int(r.end())};
+                        fn(range);
+                      });
+  }
+};
+
+/** Loops over all cells, with the first index and the number of cells of each part. */
+struct IndexKernel : public KernelBase {
+  template<typename Fn>
+  IndexKernel(const char *name, const GridBase &grid, const Fn &fn) : KernelBase(&grid, 0)
+  {
+    debMsg("Executing kernel " << name << " ", 3);
+    debMsg("Kernel range"
+               << " x " << maxX << " y " << maxY << " z " << minZ << " - " << maxZ << " ",
+           4);
+    tbb::parallel_for(tbb::blocked_range<IndexInt>(0, size),
+                      [&](const tbb::blocked_range<IndexInt> &r) {
+                        fn(size_t(r.begin()), size_t(r.end() - r.begin()));
+                      });
+  }
+};
+
+}  // namespace Manta
