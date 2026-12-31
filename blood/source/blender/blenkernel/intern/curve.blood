@@ -1215,7 +1215,7 @@ pub struct CurveHandleSettings {
 @inline(always)
 priv fn is_extreme(before: f32, after: f32) -> bool { before <= 0.0 && after <= 0.0 || before >= 0.0 && after >= 0.0 }
 
-@inline
+@inline(always)
 priv fn calc_handles(mut b: CurveBezt, s: CurveHandleSettings) {
     // Assume this until something else is known.
     b.auto_handle_type = AUTO_NORMAL
@@ -1347,12 +1347,17 @@ pub fn export_handles(mut b: CurveBezt, settings: CurveHandleSettings) { calc_ha
 
 /// Calculates the handles of a whole curve.
 @export("bld_curve_all_handles")
+@overflow(wrap)
 pub fn all_handles(mut points: [CurveBezt], is_cyclic: bool, select_flag: u8, skip_align: bool) {
     let n = points.len()
+    let prev = points[n - 1].co
+    let current = points[0].co
+    let first = current
     for i in 0..n {
+        let next = if i + 1 < n { points[i + 1].co } else { first }
         let settings = CurveHandleSettings {
-            prev: points[if i > 0 { i - 1 } else { n - 1 }].co,
-            next: points[if i + 1 < n { i + 1 } else { 0 }].co,
+            prev,
+            next,
             has_prev: is_cyclic || i > 0,
             has_next: is_cyclic || i + 1 < n,
             select_flag,
@@ -1361,6 +1366,8 @@ pub fn all_handles(mut points: [CurveBezt], is_cyclic: bool, select_flag: u8, sk
             use_smoothing: false,
         }
         calc_handles(mut points[i], settings)
+        prev = current
+        current = next
     }
 }
 

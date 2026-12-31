@@ -1295,7 +1295,7 @@ void BKE_nurb_makeCurve(const Nurb *nu,
     return;
   }
 
-  Array<blender_curve_CurveSample> samples(len, blender_curve_CurveSample{});
+  Array<blender_curve_CurveSample> samples(len, NoInitialization());
   const blender_curve_CurveNurbsAxis axis = nurbs_axis(nu->pntsu, nu->orderu, nu->flagu, len);
   bld_curve_nurbs(to_blood(nu->bp),
                   size_t(nu->pntsu),
