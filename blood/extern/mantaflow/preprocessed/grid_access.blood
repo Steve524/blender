@@ -171,6 +171,8 @@ pub trait Axis {
     /// The distance to the cell before it on this axis.
     fn step(s: Size) -> u64
     fn unit() -> Vec3
+    /// The vector with another number here.
+    fn with(v: Vec3, x: f32) -> Vec3
 }
 
 pub struct X {}
@@ -184,6 +186,8 @@ impl Axis for X {
     fn step(s: Size) -> u64 { 1 }
     @inline(always)
     fn unit() -> Vec3 { vec3(1.0, 0.0, 0.0) }
+    @inline(always)
+    fn with(v: Vec3, x: f32) -> Vec3 { vec3(x, v.y, v.z) }
 }
 
 impl Axis for Y {
@@ -193,6 +197,8 @@ impl Axis for Y {
     fn step(s: Size) -> u64 { s.x.to_u64() }
     @inline(always)
     fn unit() -> Vec3 { vec3(0.0, 1.0, 0.0) }
+    @inline(always)
+    fn with(v: Vec3, x: f32) -> Vec3 { vec3(v.x, x, v.z) }
 }
 
 impl Axis for Z {
@@ -202,6 +208,8 @@ impl Axis for Z {
     fn step(s: Size) -> u64 { s.stride_z.to_u64() }
     @inline(always)
     fn unit() -> Vec3 { vec3(0.0, 0.0, 1.0) }
+    @inline(always)
+    fn with(v: Vec3, x: f32) -> Vec3 { vec3(v.x, v.y, x) }
 }
 
 /// Converts to an integer like C++ on x86: all numbers that don't fit give the lowest one.
