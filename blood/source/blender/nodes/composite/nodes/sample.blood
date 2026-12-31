@@ -1,0 +1,361 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-uses: source/blender/compositor/COM_result.hh@48fa41f4bd6b984deffdc38241d1cd3e5a009bb7
+// port-uses: source/blender/blenlib/BLI_math_interp.hh@50e9c54befcffa9b847fc62e281d8222c41567b9
+// port-uses: source/blender/blenlib/intern/math_interp.cc@e1843c9b27da6946a3ea5b1604604c5a76de9a48
+
+// `Result::sample` for colors: takes a pixel of an image at any position.
+
+namespace blender.nodes.composite.sample
+
+/// `Interpolation`.
+pub const NEAREST: i32 = 0
+pub const BILINEAR: i32 = 1
+pub const BICUBIC: i32 = 2
+pub const ANISOTROPIC: i32 = 3
+
+/// `Extension`. What is outside the image: its edges, the image again, or nothing.
+pub const EXTEND: i32 = 0
+pub const REPEAT: i32 = 1
+pub const CLIP: i32 = 2
+
+@repr(C)
+@derive(Copy)
+pub struct Mode {
+    pub interpolation: i32
+    pub extension_x: i32
+    pub extension_y: i32
+}
+
+/// Two floats, as a position or direction.
+@repr(C)
+@derive(Copy)
+pub struct Vec2 {
+    pub x: f32
+    pub y: f32
+}
+
+@inline(always)
+pub fn Vec2.sub(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x - b.x, y: a.y - b.y } }
+
+/// Index of the pixel for a coordinate, or -1 for none.
+@inline(always)
+priv fn wrap(u: f32, size: i32, extension: i32) -> i32 {
+    if u >= 0.0 && u < size.to_f32() {
+        return u.to_i32()
+    }
+    if extension == CLIP {
+        -1
+    } else if extension == REPEAT {
+        blender.imbuf.interp.repeat_coord(u, size)
+    } else if u >= 0.0 {
+        size - 1
+    } else {
+        0
+    }
+}
+
+priv fn bilinear_outside(
+    src: [f32],
+    size: blender.nodes.composite.Size,
+    u: f32,
+    v: f32,
+    m: Mode
+) -> simd<f32, 4> {
+    let x1 = wrap(u, size.width, m.extension_x)
+    let x2 = wrap(u + 1.0, size.width, m.extension_x)
+    let y1 = wrap(v, size.height, m.extension_y)
+    let y2 = wrap(v + 1.0, size.height, m.extension_y)
+    let a = u - std.f32.floor(u)
+    let b = v - std.f32.floor(v)
+    let c1 = blender.nodes.composite.scale(
+        blender.nodes.composite.color_or_zero(src, size, x1, y1),
+        (1.0 - a) * (1.0 - b)
+    )
+    let c2 = blender.nodes.composite.scale(blender.nodes.composite.color_or_zero(src, size, x1, y2), (1.0 - a) * b)
+    let c3 = blender.nodes.composite.scale(blender.nodes.composite.color_or_zero(src, size, x2, y1), a * (1.0 - b))
+    let c4 = blender.nodes.composite.scale(blender.nodes.composite.color_or_zero(src, size, x2, y2), a * b)
+    blender.nodes.composite.add(blender.nodes.composite.add(c1, c3), blender.nodes.composite.add(c2, c4))
+}
+
+@inline
+priv fn bicubic(src: [f32], size: blender.nodes.composite.Size, u: f32, v: f32, m: Mode) -> simd<f32, 4> {
+    let wx = blender.imbuf.interp.cubic_weights(u - std.f32.floor(u), false)
+    let wy = blender.imbuf.interp.cubic_weights(v - std.f32.floor(v), false)
+    let columns: [i32; 4] = [0, 0, 0, 0]
+    for i in 0u64..4 {
+        columns[i] = wrap(u - 1.0 + i.to_f32(), size.width, m.extension_x)
+    }
+    let sum = blender.nodes.composite.zero()
+    for j in 0u64..4 {
+        let y = wrap(v - 1.0 + j.to_f32(), size.height, m.extension_y)
+        if y < 0 {
+            continue
+        }
+        for i in 0u64..4 {
+            if columns[i] < 0 {
+                continue
+            }
+            let c = blender.nodes.composite.color_at(src, size.index(columns[i], y))
+            sum = blender.nodes.composite.add(sum, blender.nodes.composite.scale(c, wx[i] * wy[j]))
+        }
+    }
+    sum
+}
+
+/// Samples a color. The position goes from 0 to 1 over the image. Not for `ANISOTROPIC`.
+@inline
+pub fn sample(src: [f32], size: blender.nodes.composite.Size, at: Vec2, m: Mode) -> simd<f32, 4> {
+    let u = at.x * size.width.to_f32()
+    let v = at.y * size.height.to_f32()
+    if m.interpolation == NEAREST {
+        return blender.nodes.composite.color_or_zero(
+            src,
+            size,
+            wrap(u, size.width, m.extension_x),
+            wrap(v, size.height, m.extension_y)
+        )
+    }
+    u -= 0.5
+    v -= 0.5
+    if m.interpolation == BICUBIC {
+        return bicubic(src, size, u, v, m)
+    }
+    if blender.imbuf.interp.is_inside(size.width, size.height, u, v) {
+        blender.imbuf.interp.bilinear_float_inside(src, size.width, u, v)
+    } else {
+        bilinear_outside(src, size, u, v, m)
+    }
+}
+
+/// Weights of a projection from the unit square, in columns.
+@repr(C)
+@derive(Copy)
+pub struct Homography {
+    pub values: [f32; 9]
+}
+
+/// A projected position. There is none if `z` is zero.
+@derive(Copy)
+pub struct Projected {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+@inline(always)
+pub fn Homography.project(h: Homography, u: f32, v: f32) -> Projected {
+    let m = h.values
+    Projected { x: m[0] * u + m[3] * v + m[6], y: m[1] * u + m[4] * v + m[7], z: m[2] * u + m[5] * v + m[8] }
+}
+
+@inline(always)
+pub fn Projected.position(p: Projected) -> Vec2 { Vec2 { x: p.x / p.z, y: p.y / p.z } }
+
+/// How much the position changes from one pixel to the next, along the axis of a column.
+@inline(always)
+priv fn Homography.gradient(h: Homography, p: Projected, column: u64, size: i32) -> Vec2 {
+    let m = h.values
+    let i = column * 3
+    let scale = p.z * p.z * size.to_f32()
+    Vec2 { x: (m[i] * p.z - p.x * m[i + 2]) / scale, y: (m[i + 1] * p.z - p.y * m[i + 2]) / scale }
+}
+
+/// Samples an image at a projected position, for a result with the given size.
+@inline
+pub fn sample_projected(
+    src: [f32],
+    size: blender.nodes.composite.Size,
+    h: Homography,
+    p: Projected,
+    result_size: blender.nodes.composite.Size
+) -> simd<f32, 4> needs { blender.libm.F32 } {
+    let dx = h.gradient(p, 0, result_size.width)
+    let dy = h.gradient(p, 1, result_size.height)
+    anisotropic(src, size, p.position(), dx, dy, true)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Anisotropic, based on "Creating raster omnimax images from multiple perspective views using the
+// elliptical weighted average filter" by Ned Greene and Paul S. Heckbert (1986).
+
+const LAST: i32 = 255
+
+/// `(exp(a * r) - exp(a)) / (1 - exp(a))` for `r` from 0 to 1 and `a = -2`. With a real gaussian, circles
+/// show up when the image is magnified a lot.
+const WEIGHTS: [f32; 256] = [
+    1.0, 0.990965, 0.982, 0.973105, 0.96428, 0.955524, 0.946836, 0.938216, 0.929664, 0.921178, 0.912759,
+    0.904405, 0.896117, 0.887893, 0.879734, 0.871638, 0.863605, 0.855636, 0.847728, 0.839883, 0.832098,
+    0.824375, 0.816712, 0.809108, 0.801564, 0.794079, 0.786653, 0.779284, 0.771974, 0.76472, 0.757523,
+    0.750382, 0.743297, 0.736267, 0.729292, 0.722372, 0.715505, 0.708693, 0.701933, 0.695227, 0.688572,
+    0.68197, 0.67542, 0.66892, 0.662471, 0.656073, 0.649725, 0.643426, 0.637176, 0.630976, 0.624824,
+    0.618719, 0.612663, 0.606654, 0.600691, 0.594776, 0.588906, 0.583083, 0.577305, 0.571572, 0.565883,
+    0.56024, 0.55464, 0.549084, 0.543572, 0.538102, 0.532676, 0.527291, 0.521949, 0.516649, 0.511389,
+    0.506171, 0.500994, 0.495857, 0.490761, 0.485704, 0.480687, 0.475709, 0.470769, 0.465869, 0.461006,
+    0.456182, 0.451395, 0.446646, 0.441934, 0.437258, 0.432619, 0.428017, 0.42345, 0.418919, 0.414424,
+    0.409963, 0.405538, 0.401147, 0.39679, 0.392467, 0.388178, 0.383923, 0.379701, 0.375511, 0.371355,
+    0.367231, 0.363139, 0.359079, 0.355051, 0.351055, 0.347089, 0.343155, 0.339251, 0.335378, 0.331535,
+    0.327722, 0.323939, 0.320186, 0.316461, 0.312766, 0.3091, 0.305462, 0.301853, 0.298272, 0.294719,
+    0.291194, 0.287696, 0.284226, 0.280782, 0.277366, 0.273976, 0.270613, 0.267276, 0.263965, 0.26068,
+    0.257421, 0.254187, 0.250979, 0.247795, 0.244636, 0.241502, 0.238393, 0.235308, 0.232246, 0.229209,
+    0.226196, 0.223206, 0.220239, 0.217296, 0.214375, 0.211478, 0.208603, 0.20575, 0.20292, 0.200112,
+    0.197326, 0.194562, 0.191819, 0.189097, 0.186397, 0.183718, 0.18106, 0.178423, 0.175806, 0.17321,
+    0.170634, 0.168078, 0.165542, 0.163026, 0.16053, 0.158053, 0.155595, 0.153157, 0.150738, 0.148337,
+    0.145955, 0.143592, 0.141248, 0.138921, 0.136613, 0.134323, 0.132051, 0.129797, 0.12756, 0.125341,
+    0.123139, 0.120954, 0.118786, 0.116635, 0.114501, 0.112384, 0.110283, 0.108199, 0.106131, 0.104079,
+    0.102043, 0.100023, 0.0980186, 0.09603, 0.094057, 0.0920994, 0.0901571, 0.08823, 0.0863179, 0.0844208,
+    0.0825384, 0.0806708, 0.0788178, 0.0769792, 0.0751551, 0.0733451, 0.0715493, 0.0697676, 0.0679997,
+    0.0662457, 0.0645054, 0.0627786, 0.0610654, 0.0593655, 0.0576789, 0.0560055, 0.0543452, 0.0526979,
+    0.0510634, 0.0494416, 0.0478326, 0.0462361, 0.0446521, 0.0430805, 0.0415211, 0.039974, 0.0384389,
+    0.0369158, 0.0354046, 0.0339052, 0.0324175, 0.0309415, 0.029477, 0.0280239, 0.0265822, 0.0251517,
+    0.0237324, 0.0223242, 0.020927, 0.0195408, 0.0181653, 0.0168006, 0.0154466, 0.0141031, 0.0127701,
+    0.0114476, 0.0101354, 0.00883339, 0.00754159, 0.00625989, 0.00498819, 0.00372644, 0.00247454,
+    0.00123242, 0.0
+]
+
+/// The ellipse `a * x * x + b * x * y + c * y * y = f`.
+@derive(Copy)
+priv struct Ellipse {
+    a: f32
+    b: f32
+    c: f32
+    f: f32
+}
+
+/// `BLI_ewa_imp2radangle`: the two radii of an ellipse.
+@inline
+priv fn Ellipse.radii(e: Ellipse) -> [f32; 2] {
+    let longest = (if e.a > e.c { e.a } else { e.c }).sqrt()
+    let difference = e.a - e.c
+    if e.f <= 1e-5 {
+        return [longest, 0.0]
+    }
+    let sum = e.a + e.c
+    let f2 = e.f * 2.0
+    let r = (difference * difference + e.b * e.b).sqrt()
+    let d = sum - r
+    let major = if d <= 0.0 { longest } else { (f2 / d).sqrt() }
+    d = sum + r
+    let minor = if d <= 0.0 { 0.0 } else { (f2 / d).sqrt() }
+    [major, minor]
+}
+
+/// The angle of the longest radius.
+@inline
+priv fn Ellipse.angle(e: Ellipse) -> f32 needs { blender.libm.F32 } {
+    0.5 * (blender.libm.F32.atan2(e.b, e.a - e.c) + 3.1415927)
+}
+
+/// `radangle2imp`.
+@inline
+priv fn ellipse_from_radii(a2: f32, b2: f32, angle: f32) -> Ellipse needs { blender.libm.F32 } {
+    let cosine = blender.libm.F32.cos(angle)
+    let st2 = 1.0 - cosine * cosine
+    let ct2 = cosine * cosine
+    Ellipse {
+        a: a2 * st2 + b2 * ct2,
+        b: (b2 - a2) * blender.libm.F32.sin(2.0 * angle),
+        c: a2 * ct2 + b2 * st2,
+        f: a2 * b2
+    }
+}
+
+/// `BLI_ewa_filter`: averages the pixels in an ellipse. The gradients tell how much the position changes
+/// from one pixel of the result to the next.
+@overflow(wrap)
+pub fn anisotropic(
+    src: [f32],
+    size: blender.nodes.composite.Size,
+    at: Vec2,
+    dx: Vec2,
+    dy: Vec2,
+    extend: bool
+) -> simd<f32, 4> needs { blender.libm.F32 } {
+    // Scaling by the full resolution can overflow, and only by the aspect ratio does the opposite. So this
+    // scales by something in between.
+    let width = size.width.to_f32()
+    let height = size.height.to_f32()
+    let ff = width.sqrt()
+    let q = height / ff
+    let ux = dx.x * ff
+    let vx = dx.y * q
+    let uy = dy.x * ff
+    let vy = dy.y * q
+    let e = Ellipse { a: vx * vx + vy * vy, b: -2.0 * (ux * vx + uy * vy), c: ux * ux + uy * uy, f: 0.0 }
+    e.f = e.a * e.c - e.b * e.b * 0.25
+
+    // A radius that is too small is made larger, just enough for anti-aliasing.
+    let least = 0.765625 / width
+    let radii = e.radii()
+    let b2 = radii[1] * radii[1]
+    if b2 < least {
+        let a2 = radii[0] * radii[0]
+        if a2 < least {
+            e = Ellipse { a: least, b: 0.0, c: least, f: least * least }
+        } else {
+            e = ellipse_from_radii(a2, least, e.angle())
+        }
+    }
+
+    let ue = ff * e.c.sqrt()
+    let ve = ff * e.a.sqrt()
+    let d = 256.0 / (e.f * width)
+    let a = e.a * d
+    let b = e.b * d
+    let c = e.c * d
+
+    let u0 = at.x * width
+    let v0 = at.y * height
+    let u1 = blender.nodes.composite.to_int(std.f32.floor(u0 - ue))
+    let u2 = blender.nodes.composite.to_int(std.f32.ceil(u0 + ue))
+    let v1 = blender.nodes.composite.to_int(std.f32.floor(v0 - ve))
+    let v2 = blender.nodes.composite.to_int(std.f32.ceil(v0 + ve))
+    // Avoid huge loops.
+    if u0 - u1.to_f32() > 255.0 {
+        u1 = blender.nodes.composite.to_int(u0) - LAST
+    }
+    if u2.to_f32() - u0 > 255.0 {
+        u2 = blender.nodes.composite.to_int(u0) + LAST
+    }
+    if v0 - v1.to_f32() > 255.0 {
+        v1 = blender.nodes.composite.to_int(v0) - LAST
+    }
+    if v2.to_f32() - v0 > 255.0 {
+        v2 = blender.nodes.composite.to_int(v0) + LAST
+    }
+    if !extend && (u2 < 0 || u1 >= size.width || v2 < 0 || v1 >= size.height) {
+        return blender.nodes.composite.zero()
+    }
+
+    u0 -= 0.5
+    v0 -= 0.5
+    let step2 = 2.0 * a
+    let start = u1.to_f32() - u0
+    let ac1 = a * (2.0 * start + 1.0)
+    let ac2 = a * start * start
+    let bu = b * start
+    let total: f32 = 0.0
+    let sum = blender.nodes.composite.zero()
+    for y in v1.to_i64()..v2.to_i64() + 1 {
+        let v = y.to_i32().to_f32() - v0
+        let step = ac1 + b * v
+        let r = (c * v + bu) * v + ac2
+        for x in u1.to_i64()..u2.to_i64() + 1 {
+            if r < 256.0 {
+                let weight = WEIGHTS[if r < 0.0 { 0 } else { r.to_u64() }]
+                let color = if extend {
+                    blender.nodes.composite.color_at(src, size.closest(x.to_i32(), y.to_i32()))
+                } else {
+                    blender.nodes.composite.color_or_zero(src, size, x.to_i32(), y.to_i32())
+                }
+                sum = blender.nodes.composite.add(sum, blender.nodes.composite.scale(color, weight))
+                total += weight
+            }
+            r += step
+            step += step2
+        }
+    }
+    blender.nodes.composite.scale(sum, 1.0 / total)
+}

@@ -81,6 +81,36 @@ pub fn Size.closest(s: Size, x: i32, y: i32) -> u64 {
     s.index(clamp_int(x, 0, s.width - 1), clamp_int(y, 0, s.height - 1))
 }
 
+/// How many rows of an image with this width there are.
+@inline(always)
+pub fn Size.row_count(s: Size, rows: [f32], channels: u64) -> i32 {
+    (rows.len() / channels / s.width.to_u64()).to_i32()
+}
+
+/// Mixes two colors. A factor of 0 gives the first one.
+@inline(always)
+pub fn mix(a: simd<f32, 4>, b: simd<f32, 4>, factor: f32) -> simd<f32, 4> {
+    add(scale(a, 1.0 - factor), scale(b, factor))
+}
+
+/// Replaces the alpha of a color.
+@inline(always)
+pub fn with_alpha(c: simd<f32, 4>, alpha: f32) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([
+        std.simd.f32x4.lane(c, 0),
+        std.simd.f32x4.lane(c, 1),
+        std.simd.f32x4.lane(c, 2),
+        alpha
+    ])
+}
+
+@inline(always)
+pub fn alpha_of(c: simd<f32, 4>) -> f32 { std.simd.f32x4.lane(c, 3) }
+
+/// Loads a color from an image that can be a single value.
+@inline(always)
+pub fn color_or_single(src: [f32], pixel: u64) -> simd<f32, 4> { color_at(src, if src.len() == 4 { 0 } else { pixel }) }
+
 /// Loads a color. The pixel must be inside the image.
 @inline(always)
 pub fn color_at(src: [f32], pixel: u64) -> simd<f32, 4> { std.simd.f32x4.load_slice(src, pixel * 4) }
