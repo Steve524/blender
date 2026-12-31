@@ -1,0 +1,28 @@
+// SPDX-FileCopyrightText: 2009-2016 Jörg Müller
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// port-of: extern/audaspace/src/respec/LinearResampleReader.cpp@53d506115ce5380d27fd26aa1ccd3910ff60e247
+// port-uses: extern/audaspace/include/respec/LinearResampleReader.h@aaf95672e552756f2e08ab98ce78252863f88bf8
+
+/// Changes the rate of a sound, with straight lines between the samples.
+namespace blender.aud_linear
+
+/// Makes the frames of `out`, at `factor` times the rate of `frames`. The first one is right after `start`,
+/// a position in `frames`.
+@export("bld_aud_linear_resample")
+pub fn resample(frames: [f32], channels: u64, factor: f32, start: f32, mut out: [f32]) {
+    let length = out.len() / channels
+    for i in 0..length {
+        let position = (i.to_i32() + 1).to_f32() / factor + start
+        let whole = position.floor()
+        let rest = position - whole
+        let a = whole.to_i32().to_u64() * channels
+        let b = position.ceil().to_i32().to_u64() * channels
+        let low = frames[a..a + channels]
+        let high = frames[b..b + channels]
+        for c in 0..channels {
+            out[i * channels + c] = low[c] + rest * (high[c] - low[c])
+        }
+    }
+}
