@@ -1,0 +1,488 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/geometry/intern/subdivide_curves.cc@9d6456fb1198fd2268559a390027e69fe2027aa7
+
+// Finding, copying and creating attributes, the interpolation of attributes that aren't made of
+// floats, and the threading are in the C++ shim.
+
+namespace blender.subdivide_curves
+
+// ---------------------------------------------------------------------------------------------
+// Offsets
+
+/// Turns the number of cuts after each point into offsets of the points in the result curve.
+///
+/// `offsets` has one more value than there are points.
+priv fn offsets_from_cuts(cuts: [i32], cyclic: bool, mut offsets: [i32]) {
+    let n = cuts.len()
+    let offset: i32 = 0
+    for i in 0..n {
+        offsets[i] = offset
+        // Without a segment after it, there is only the point itself.
+        let has_segment = n > 1 && (cyclic || i + 1 < n)
+        let cut = cuts[i]
+        offset = offset.wrapping_add(if has_segment && cut > 0 { cut.wrapping_add(1) } else { 1 })
+    }
+    offsets[n] = offset
+}
+
+/// Finds the offsets of the points of each curve, and the size of each result curve.
+///
+/// `point_offsets` has a value more than points for every curve. It and `sizes` are only for the
+/// curves from the first to the last index. `cuts` is for all points.
+@export("bld_subdivide_curves_offsets")
+pub fn export_offsets(
+    curves: [i16],
+    base: u64,
+    src_offsets: [i32],
+    cuts: [i32],
+    cyclic: [u8],
+    mut point_offsets: [i32],
+    mut sizes: [i32]
+) {
+    let first = curves[0].to_u64()
+    let first_offset = src_offsets[base + first].to_u64() + base + first
+    for index in curves {
+        let curve = base + index.to_u64()
+        let points = blender.curve_math.range_of(src_offsets, curve)
+        let from = points.start + curve - first_offset
+        let to = from + points.len()
+        offsets_from_cuts(cuts[points.start..points.end], cyclic[curve] != 0, mut point_offsets[from..to + 1])
+        sizes[index.to_u64() - first] = point_offsets[to]
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Attributes
+
+/// Writes `from`, and values between it and `to`.
+@inline(always)
+@overflow(wrap)
+priv fn interpolate_segment(from: [f32; 4], to: [f32; 4], size: u64, start: u64, n: u64, mut dst: [f32]) {
+    for k in 0..size {
+        dst[start + k] = from[k]
+    }
+    let step = 1.0 / n.to_f32()
+    let at = start + size
+    for i in 1..n {
+        let t = i.to_i32().to_f32() * step
+        let rest = 1.0 - t
+        for k in 0..size {
+            dst[at + k] = from[k] * rest + to[k] * t
+        }
+        at += size
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn value_at(src: [f32], size: u64, i: u64) -> [f32; 4] {
+    let value: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for k in 0..size {
+        value[k] = src[i * size + k]
+    }
+    value
+}
+
+/// Subdivides the segments from `start` to `end`. `dst` only has the results of those.
+@inline(always)
+priv fn interpolate_segments(src: [f32], size: u64, offsets: [i32], start: u64, end: u64, mut dst: [f32]) {
+    let points = src.len() / size
+    let base = offsets[start].to_u64()
+    let from = value_at(src, size, start)
+    for i in start..end {
+        let to = value_at(src, size, if i + 1 < points { i + 1 } else { 0 })
+        let at = offsets[i].to_u64()
+        interpolate_segment(from, to, size, (at - base) * size, offsets[i + 1].to_u64() - at, mut dst)
+        from = to
+    }
+}
+
+/// Subdivides values that are 1 to 4 floats each, for some segments of one curve.
+@export("bld_subdivide_curves_linear_one")
+pub fn export_linear_one(src: [f32], size: u64, offsets: [i32], start: u64, end: u64, mut dst: [f32]) {
+    // Constant sizes, so that the loops over them get unrolled.
+    if size == 1 {
+        interpolate_segments(src, 1, offsets, start, end, mut dst)
+    } else if size == 2 {
+        interpolate_segments(src, 2, offsets, start, end, mut dst)
+    } else if size == 3 {
+        interpolate_segments(src, 3, offsets, start, end, mut dst)
+    } else {
+        interpolate_segments(src, 4, offsets, start, end, mut dst)
+    }
+}
+
+@inline(always)
+priv fn interpolate_curves(
+    curves: [i16],
+    part: blender.curve_math.Part,
+    src_offsets: [i32],
+    dst_offsets: [i32],
+    point_offsets: [i32],
+    src: [f32],
+    size: u64,
+    mut dst: [f32]
+) {
+    for index in curves {
+        let curve = part.base + index.to_u64()
+        let from = blender.curve_math.range_of(src_offsets, curve)
+        let to = part.range_of(dst_offsets, curve)
+        interpolate_segments(
+            src[from.start * size..from.end * size],
+            size,
+            point_offsets[from.start + curve..from.end + curve + 1],
+            0,
+            from.len(),
+            mut dst[to.start * size..to.end * size]
+        )
+    }
+}
+
+/// Subdivides values that are 1 to 4 floats each, for whole curves.
+@export("bld_subdivide_curves_linear")
+pub fn export_linear(
+    curves: [i16],
+    part: blender.curve_math.Part,
+    src_offsets: [i32],
+    dst_offsets: [i32],
+    point_offsets: [i32],
+    src: [f32],
+    size: u64,
+    mut dst: [f32]
+) {
+    if size == 1 {
+        interpolate_curves(curves, part, src_offsets, dst_offsets, point_offsets, src, 1, mut dst)
+    } else if size == 2 {
+        interpolate_curves(curves, part, src_offsets, dst_offsets, point_offsets, src, 2, mut dst)
+    } else if size == 3 {
+        interpolate_curves(curves, part, src_offsets, dst_offsets, point_offsets, src, 3, mut dst)
+    } else {
+        interpolate_curves(curves, part, src_offsets, dst_offsets, point_offsets, src, 4, mut dst)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bezier
+
+/// Vector handles become free, because the new ones don't point to the next point.
+priv fn aligned_or_free(kind: i8) -> i8 {
+    if kind == blender.curve_math.AUTO || kind == blender.curve_math.ALIGN {
+        blender.curve_math.ALIGN
+    } else {
+        blender.curve_math.FREE
+    }
+}
+
+/// A Bezier segment, with the types of the handles inside of it.
+@derive(Copy)
+priv struct Segment {
+    start: [f32; 3]
+    handle_start: [f32; 3]
+    handle_end: [f32; 3]
+    end: [f32; 3]
+    type_start: i8
+    type_end: i8
+}
+
+@derive(Copy)
+priv struct Handle {
+    position: [f32; 3]
+    kind: i8
+}
+
+/// Writes the points from the start of the segment, and the right handles of those. The left
+/// handles are of the points after them, but the last one is returned, since that point can be
+/// the first of the curve.
+///
+/// Handles of straight segments are not written. They only depend on their type.
+@inline(always)
+priv fn Segment.subdivide(
+    s: Segment,
+    mut positions: [[f32; 3]],
+    mut types_left: [i8],
+    mut types_right: [i8],
+    mut handles_left: [[f32; 3]],
+    mut handles_right: [[f32; 3]]
+) -> Option<Handle> {
+    let n = positions.len()
+    positions[0] = s.start
+    if s.type_start == blender.curve_math.VECTOR && s.type_end == blender.curve_math.VECTOR {
+        let step = 1.0 / n.to_f32()
+        for i in 1..n {
+            positions[i] = blender.curve_math.interpolate(s.start, s.end, i.to_i32().to_f32() * step)
+        }
+        for i in 0..n - 1 {
+            types_left[i] = blender.curve_math.VECTOR
+        }
+        for i in 0..n {
+            types_right[i] = blender.curve_math.VECTOR
+        }
+        return .None
+    }
+
+    // To keep the shape, apply the De Casteljau algorithm once for each cut. Every time, the rest
+    // of the segment is what gets cut next.
+    let start = s.start
+    let handle_start = s.handle_start
+    let handle_end = s.handle_end
+    for i in 0..n - 1 {
+        let t = 1.0 / (n - i).to_f32()
+        let center = blender.curve_math.interpolate(handle_start, handle_end, t)
+        let outer_left = blender.curve_math.interpolate(start, handle_start, t)
+        let outer_right = blender.curve_math.interpolate(handle_end, s.end, t)
+        let left = blender.curve_math.interpolate(outer_left, center, t)
+        let right = blender.curve_math.interpolate(center, outer_right, t)
+        handles_right[i] = outer_left
+        handles_left[i] = left
+        start = blender.curve_math.interpolate(left, right, t)
+        positions[i + 1] = start
+        handle_start = right
+        handle_end = outer_right
+    }
+    handles_right[n - 1] = handle_start
+
+    // The handles inside of the segment are aligned, and the ones at its ends if possible.
+    types_right[0] = aligned_or_free(s.type_start)
+    for i in 0..n - 1 {
+        types_left[i] = blender.curve_math.ALIGN
+        types_right[i + 1] = blender.curve_math.ALIGN
+    }
+    .Some(Handle { position: handle_end, kind: aligned_or_free(s.type_end) })
+}
+
+/// Subdivides the segments from `start` to `end`, not the one that closes a cyclic curve.
+///
+/// The results are only for those segments. The left handles are of the points after the other
+/// results, since that is where the handles of a segment are.
+priv fn subdivide_segments(
+    positions: [[f32; 3]],
+    types_left: [i8],
+    types_right: [i8],
+    handles_left: [[f32; 3]],
+    handles_right: [[f32; 3]],
+    offsets: [i32],
+    start: u64,
+    end: u64,
+    mut dst_positions: [[f32; 3]],
+    mut dst_types_left: [i8],
+    mut dst_types_right: [i8],
+    mut dst_handles_left: [[f32; 3]],
+    mut dst_handles_right: [[f32; 3]]
+) {
+    let base = offsets[start].to_u64()
+    for i in start..end {
+        let from = offsets[i].to_u64() - base
+        let to = offsets[i + 1].to_u64() - base
+        let segment = Segment {
+            start: positions[i],
+            handle_start: handles_right[i],
+            handle_end: handles_left[i + 1],
+            end: positions[i + 1],
+            type_start: types_right[i],
+            type_end: types_left[i + 1]
+        }
+        let last = segment.subdivide(
+            mut dst_positions[from..to],
+            mut dst_types_left[from..to],
+            mut dst_types_right[from..to],
+            mut dst_handles_left[from..to],
+            mut dst_handles_right[from..to]
+        )
+        if last is .Some(handle) {
+            dst_types_left[to - 1] = handle.kind
+            dst_handles_left[to - 1] = handle.position
+        } else {
+            dst_types_left[to - 1] = blender.curve_math.VECTOR
+        }
+    }
+}
+
+/// Writes what the other segments leave out: the last segment of cyclic curves, or the ends.
+priv fn finish_curve(
+    positions: [[f32; 3]],
+    types_left: [i8],
+    types_right: [i8],
+    handles_left: [[f32; 3]],
+    handles_right: [[f32; 3]],
+    offsets: [i32],
+    cyclic: bool,
+    mut dst_positions: [[f32; 3]],
+    mut dst_types_left: [i8],
+    mut dst_types_right: [i8],
+    mut dst_handles_left: [[f32; 3]],
+    mut dst_handles_right: [[f32; 3]]
+) {
+    let last = positions.len() - 1
+    if !cyclic {
+        let dst_last = dst_positions.len() - 1
+        dst_positions[dst_last] = positions[last]
+        dst_types_left[0] = types_left[0]
+        dst_types_right[dst_last] = types_right[last]
+        dst_handles_left[0] = handles_left[0]
+        dst_handles_right[dst_last] = handles_right[last]
+        return
+    }
+    let from = offsets[last].to_u64()
+    let to = offsets[last + 1].to_u64()
+    let segment = Segment {
+        start: positions[last],
+        handle_start: handles_right[last],
+        handle_end: handles_left[0],
+        end: positions[0],
+        type_start: types_right[last],
+        type_end: types_left[0]
+    }
+    let end = segment.subdivide(
+        mut dst_positions[from..to],
+        mut dst_types_left[from + 1..to],
+        mut dst_types_right[from..to],
+        mut dst_handles_left[from + 1..to],
+        mut dst_handles_right[from..to]
+    )
+    if end is .Some(handle) {
+        dst_types_left[0] = handle.kind
+        dst_handles_left[0] = handle.position
+    } else {
+        dst_types_left[0] = blender.curve_math.VECTOR
+    }
+}
+
+/// Subdivides whole Bezier curves, and updates their handles. The results are only for the points
+/// from the first to the last of these curves.
+@export("bld_subdivide_curves_bezier")
+pub fn export_bezier(
+    curves: [i16],
+    part: blender.curve_math.Part,
+    src_offsets: [i32],
+    dst_offsets: [i32],
+    point_offsets: [i32],
+    cyclic: [u8],
+    positions: [[f32; 3]],
+    types_left: [i8],
+    types_right: [i8],
+    handles_left: [[f32; 3]],
+    handles_right: [[f32; 3]],
+    mut dst_positions: [[f32; 3]],
+    mut dst_types_left: [i8],
+    mut dst_types_right: [i8],
+    mut dst_handles_left: [[f32; 3]],
+    mut dst_handles_right: [[f32; 3]]
+) {
+    for index in curves {
+        let curve = part.base + index.to_u64()
+        let src = blender.curve_math.range_of(src_offsets, curve)
+        let dst = part.range_of(dst_offsets, curve)
+        let from = dst.start
+        let to = dst.end
+        let offsets = point_offsets[src.start + curve..src.end + curve + 1]
+        let last = src.len() - 1
+        // Where the segment that isn't always there starts.
+        let inner = from + offsets[last].to_u64()
+        subdivide_segments(
+            positions[src.start..src.end],
+            types_left[src.start..src.end],
+            types_right[src.start..src.end],
+            handles_left[src.start..src.end],
+            handles_right[src.start..src.end],
+            offsets,
+            0,
+            last,
+            mut dst_positions[from..inner],
+            mut dst_types_left[from + 1..inner + 1],
+            mut dst_types_right[from..inner],
+            mut dst_handles_left[from + 1..inner + 1],
+            mut dst_handles_right[from..inner]
+        )
+        finish_curve(
+            positions[src.start..src.end],
+            types_left[src.start..src.end],
+            types_right[src.start..src.end],
+            handles_left[src.start..src.end],
+            handles_right[src.start..src.end],
+            offsets,
+            cyclic[curve] != 0,
+            mut dst_positions[from..to],
+            mut dst_types_left[from..to],
+            mut dst_types_right[from..to],
+            mut dst_handles_left[from..to],
+            mut dst_handles_right[from..to]
+        )
+        blender.curve_bezier.auto_handles(
+            cyclic[curve] != 0,
+            dst_types_left[from..to],
+            dst_types_right[from..to],
+            dst_positions[from..to],
+            0,
+            mut dst_handles_left[from..to],
+            mut dst_handles_right[from..to]
+        )
+    }
+}
+
+/// Subdivides some segments of one curve, so that long curves can use threads.
+@export("bld_subdivide_curves_bezier_segments")
+pub fn export_bezier_segments(
+    positions: [[f32; 3]],
+    types_left: [i8],
+    types_right: [i8],
+    handles_left: [[f32; 3]],
+    handles_right: [[f32; 3]],
+    offsets: [i32],
+    start: u64,
+    end: u64,
+    mut dst_positions: [[f32; 3]],
+    mut dst_types_left: [i8],
+    mut dst_types_right: [i8],
+    mut dst_handles_left: [[f32; 3]],
+    mut dst_handles_right: [[f32; 3]]
+) {
+    subdivide_segments(
+        positions,
+        types_left,
+        types_right,
+        handles_left,
+        handles_right,
+        offsets,
+        start,
+        end,
+        mut dst_positions,
+        mut dst_types_left,
+        mut dst_types_right,
+        mut dst_handles_left,
+        mut dst_handles_right
+    )
+}
+
+@export("bld_subdivide_curves_bezier_finish")
+pub fn export_bezier_finish(
+    positions: [[f32; 3]],
+    types_left: [i8],
+    types_right: [i8],
+    handles_left: [[f32; 3]],
+    handles_right: [[f32; 3]],
+    offsets: [i32],
+    cyclic: bool,
+    mut dst_positions: [[f32; 3]],
+    mut dst_types_left: [i8],
+    mut dst_types_right: [i8],
+    mut dst_handles_left: [[f32; 3]],
+    mut dst_handles_right: [[f32; 3]]
+) {
+    finish_curve(
+        positions,
+        types_left,
+        types_right,
+        handles_left,
+        handles_right,
+        offsets,
+        cyclic,
+        mut dst_positions,
+        mut dst_types_left,
+        mut dst_types_right,
+        mut dst_handles_left,
+        mut dst_handles_right
+    )
+}
