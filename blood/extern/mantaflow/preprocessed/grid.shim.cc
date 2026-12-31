@@ -7,7 +7,7 @@
  * the functions that Blender doesn't use.
  */
 
-#include "../kernel_shim.hh"
+#include "kernel_shim.hh"
 
 #include "grid.h"
 #include "kernel.h"

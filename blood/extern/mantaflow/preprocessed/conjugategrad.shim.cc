@@ -7,7 +7,7 @@
  * interface.
  */
 
-#include "../kernel_shim.hh"
+#include "kernel_shim.hh"
 
 #include "commonkernels.h"
 #include "conjugategrad.h"

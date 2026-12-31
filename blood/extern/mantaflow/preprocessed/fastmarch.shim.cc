@@ -7,7 +7,7 @@
  * interface, and the fast marching with a heap, which Blender doesn't use.
  */
 
-#include "../kernel_shim.hh"
+#include "kernel_shim.hh"
 
 #include "fastmarch.h"
 #include "kernel.h"

@@ -7,7 +7,7 @@
  * and the functions that Blender doesn't use.
  */
 
-#include "../kernel_shim.hh"
+#include "kernel_shim.hh"
 
 #include "fastmarch.h"
 #include "kernel.h"
