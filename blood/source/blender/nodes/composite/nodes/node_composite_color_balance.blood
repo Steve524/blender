@@ -4,6 +4,7 @@
 
 // port-of: source/blender/nodes/composite/nodes/node_composite_color_balance.cc@a5e2a6ee2c7d732a349a3a675c1e452f7ef863fc
 // port-uses: source/blender/blenlib/BLI_math_matrix_types.hh@4cb0c24d0df31331e7e6c9c2d368d6fdc40ffaa4
+// port-uses: source/blender/makesdna/DNA_node_types.h@7e7f394c7fa473094cd732730a5781b7629c9379
 
 /// Color balance with lift, gamma and gain, with offset, power and slope, or with white points.
 namespace blender.node_color_balance

@@ -6,6 +6,8 @@
 
 #include "respec/LinearResampleReader.h"
 
+#include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstring>
 
@@ -51,7 +53,7 @@ Specs LinearResampleReader::getSpecs() const
 
 void LinearResampleReader::read(int& length, bool& eos, sample_t* buffer)
 {
-	if(length == 0)
+	if(length <= 0)
 		return;
 
 	Specs specs = m_reader->getSpecs();
@@ -87,6 +89,14 @@ void LinearResampleReader::read(int& length, bool& eos, sample_t* buffer)
 		return;
 	}
 
+	// With such a pitch, C++ makes integers that are too big. There is nothing to hear, so give silence, and go
+	// on from here when the pitch is fine again.
+	if(!std::isfinite(factor) || !(factor > 0) || !((length / double(factor) + 3) * samplesize < INT_MAX))
+	{
+		std::memset(buffer, 0, size_t(length) * samplesize);
+		return;
+	}
+
 	int len;
 	sample_t* buf;
 
@@ -103,7 +113,7 @@ void LinearResampleReader::read(int& length, bool& eos, sample_t* buffer)
 		m_reader->read(len, eos, buf + 2 * m_channels);
 
 		if(len < need)
-			length = std::floor((len + 1 - m_cache_pos) * factor);
+			length = std::min(float(length), std::floor((len + 1 - m_cache_pos) * factor));
 	}
 	else
 	{
@@ -127,17 +137,17 @@ void LinearResampleReader::read(int& length, bool& eos, sample_t* buffer)
 
 		if(len < need)
 		{
-			length = std::floor((len - m_cache_pos) * factor);
+			length = std::min(float(length), std::floor((len - m_cache_pos) * factor));
 		}
 
 		m_cache_ok = true;
 	}
 
-	if(length == 0)
+	if(length <= 0)
 		return;
 
 	spos = length / factor + m_cache_pos;
-	bld_aud_linear_resample(buf, size_t(std::ceil(spos) + 1) * m_channels, size_t(m_channels), factor, m_cache_pos, buffer, size_t(length) * m_channels);
+	bld_aud_linear_resample(buf, size_t(m_buffer.getSize()) / sizeof(sample_t), size_t(m_channels), factor, m_cache_pos, buffer, size_t(length) * m_channels);
 
 	if(std::floor(spos) == spos)
 	{

@@ -414,7 +414,7 @@ priv fn next_rows(x: Sound, factor: f64, mut s: State) -> (Row, Row) {
 @overflow(wrap)
 priv fn next_sides(x: Sound, factor: f64, mut s: State) -> (Side, Side) {
     let increment = factor * x.per_frame.to_f64()
-    let step = to_fixed(increment)
+    let step = std.num.max(to_fixed(increment), 1)
     let p = to_fixed(s.rest * increment)
     let left = ((x.len.to_u32() * ONE - p) / step - 1).to_i32()
     if s.n < left.to_u32() {
@@ -442,10 +442,10 @@ priv fn make_row(length: u64, p: u32, last: i32, frame: u64, is_right: bool) -> 
 /// each frame. `rows` has them sorted by `sort_table`. The rate goes from `from` to `to` times the one of `frames`.
 ///
 /// Only the first `valid` frames are from the sound. Like in C++, the last ones of a sound can also use what
-/// is after them, which is left from before.
+/// is after them, which is left from before. `sums` has space for one number per channel.
 @export("bld_aud_jos_resample")
 @overflow(wrap)
-pub fn resample(table: [f32], rows: [f32], per_frame: i32, frames: [f32], channels: u64, valid: i32, from: f64, to: f64, mut state: State, mut out: [f32]) {
+pub fn resample(table: [f32], rows: [f32], per_frame: i32, frames: [f32], channels: u64, valid: i32, from: f64, to: f64, mut sums: [f64], mut state: State, mut out: [f32]) {
     let len = table.len().to_i32() - 1
     let l = per_frame.to_f64()
     let x = Sound {
@@ -459,12 +459,6 @@ pub fn resample(table: [f32], rows: [f32], per_frame: i32, frames: [f32], channe
     }
     let length = out.len() / channels
     let total = length.to_f64()
-    let sums: Vec<f64> = Vec.with_capacity(if channels > 2 { channels } else { 0 })
-    if channels > 2 {
-        for _ in 0..channels {
-            sums.push(0.0)
-        }
-    }
     let s = state
     let t: u64 = 0
     while t < length {
@@ -483,12 +477,12 @@ pub fn resample(table: [f32], rows: [f32], per_frame: i32, frames: [f32], channe
             }
             if is_up {
                 let (left, right) = next_rows(x, f, mut s)
-                add_row(rows, frames, left, mut sums[..])
-                add_row(rows, frames, right, mut sums[..])
+                add_row(rows, frames, left, mut sums)
+                add_row(rows, frames, right, mut sums)
             } else {
                 let (left, right) = next_sides(x, f, mut s)
-                add_all(table, frames, channels, left, false, mut sums[..])
-                add_all(table, frames, channels, right, true, mut sums[..])
+                add_all(table, frames, channels, left, false, mut sums)
+                add_all(table, frames, channels, right, true, mut sums)
             }
             let gain = if is_up { 1.0 } else { f }
             for c in 0..channels {

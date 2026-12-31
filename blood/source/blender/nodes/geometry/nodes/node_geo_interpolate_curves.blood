@@ -5,6 +5,8 @@
 // port-of: source/blender/nodes/geometry/nodes/node_geo_interpolate_curves.cc@0e1a2b1339dfcd9a9ce487a5ffba8f208becbf3d
 // port-uses: source/blender/blenlib/BLI_length_parameterize.hh@b675911f8235af37a955aaaa20ed6badc9e4a5a5
 // port-uses: source/blender/blenlib/intern/math_rotation_c.cc@a1d3a91ed0b77bc40fbcc32f6e95ecd7eec4f7d7
+// port-uses: source/blender/blenlib/intern/math_vector.cc@e9e556092168708ac542509aa097be61785fc2a5
+// port-uses: source/blender/blenlib/intern/math_vector_inline.cc@324f696b11cd5a226207164705c9d19b48dc0814
 
 // Shapes new curves by mixing the guide curves closest to their roots.
 
