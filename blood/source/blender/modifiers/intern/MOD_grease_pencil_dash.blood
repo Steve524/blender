@@ -78,6 +78,10 @@ struct Stroke {
 priv fn stroke_dashes(p: Pattern, segments: [Segment], offsets: [i32], cyclic: [bool], stroke: i32) -> Stroke {
     let first = offsets[stroke.to_u64()]
     let end = offsets[stroke.to_u64() + 1]
+    // Like in C++, a stroke without points uses the point after it, but only if there is one.
+    if first == end && first == offsets[offsets.len() - 1] {
+        return Stroke { first, end, segment: 0, last_segment: -1 }
+    }
     Stroke {
         first,
         end: if cyclic[stroke.to_u64()] { end + 1 } else { end },
@@ -161,7 +165,7 @@ pub fn build(
             dst_offsets[curve.to_u64()] = at
             for i in 0..dash.num {
                 let point = dash.start + i
-                if point >= end {
+                if point >= end || point < offsets[stroke.to_u64()] {
                     point = offsets[stroke.to_u64()]
                 }
                 src_points[(at + i).to_u64()] = point

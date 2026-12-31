@@ -48,7 +48,10 @@ pub fn weigh(s: Settings, offsets: [i32], strokes: [i32], influence: [f32], posi
             }
             weights[i.to_u64()] = blender.mod_math.clamp_f(w * influence[i.to_u64()], s.min_weight, 1.0)
         }
-        weights[first.to_u64()] = weights[first.to_u64() + 1]
+        // A stroke without points changes the next one, like in C++.
+        if first.to_u64() + 1 < weights.len() {
+            weights[first.to_u64()] = weights[first.to_u64() + 1]
+        }
     }
 }
 

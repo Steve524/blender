@@ -54,9 +54,12 @@ priv fn gradient(
 @inline(always)
 priv fn point_factor(s: Settings, weight: f32) -> f32 { if s.weight_as_factor { weight } else { s.factor * weight } }
 
-/// The factor of a fill is from the first point of the stroke.
+/// The factor of a fill is from the first point of the stroke, or 0 without points.
 @inline(always)
-priv fn fill_factor(s: Settings, weight: f32) -> f32 { if weight <= 0.0 { 0.0 } else { point_factor(s, weight) } }
+priv fn fill_factor(s: Settings, offsets: [i32], stroke: i32, weights: [f32]) -> f32 {
+    let first = offsets[stroke.to_u64()]
+    if first >= offsets[stroke.to_u64() + 1] || weights[first.to_u64()] <= 0.0 { 0.0 } else { point_factor(s, weights[first.to_u64()]) }
+}
 
 /// `materials` has the color for each entry of `strokes`.
 pub fn tint_points(
@@ -87,8 +90,7 @@ pub fn tint_fills(
 ) {
     for n in 0..strokes.len() {
         let i = strokes[n]
-        let first = offsets[i.to_u64()]
-        colors[i.to_u64()] = uniform(s, colors[i.to_u64()], materials[n], fill_factor(s, weights[first.to_u64()]))
+        colors[i.to_u64()] = uniform(s, colors[i.to_u64()], materials[n], fill_factor(s, offsets, i, weights))
     }
 }
 
@@ -125,8 +127,7 @@ pub fn gradient_fills(
 ) {
     for n in 0..strokes.len() {
         let i = strokes[n]
-        let first = offsets[i.to_u64()]
-        colors[i.to_u64()] = gradient(s, colors[i.to_u64()], materials[n], ramp[n], fill_factor(s, weights[first.to_u64()]))
+        colors[i.to_u64()] = gradient(s, colors[i.to_u64()], materials[n], ramp[n], fill_factor(s, offsets, i, weights))
     }
 }
 

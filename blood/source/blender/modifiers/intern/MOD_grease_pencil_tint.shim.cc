@@ -265,7 +265,8 @@ static void modify_fill_color(Object &ob,
         /* Use the first stroke point for gradient position. */
         Array<float3> first_positions(strokes.size());
         for (const int i : strokes.index_range()) {
-          first_positions[i] = positions[points_by_curve[strokes[i]].first()];
+          const IndexRange points = points_by_curve[strokes[i]];
+          first_positions[i] = points.is_empty() ? float3(0.0f) : positions[points.first()];
         }
         Array<ColorGeometry4f> ramp = gradient_colors(tmd, matrix, first_positions);
         bld_gp_tint_gradient_fills(&settings,

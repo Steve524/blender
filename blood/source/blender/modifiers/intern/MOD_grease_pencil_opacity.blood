@@ -40,10 +40,11 @@ pub fn change_points(s: Settings, offsets: [i32], strokes: [i32], weights: [f32]
     }
 }
 
-/// The opacity of the fills. A stroke has the weight of its first point.
+/// The opacity of the fills. A stroke has the weight of its first point, or none without points.
 pub fn change_fills(s: Settings, offsets: [i32], strokes: [i32], weights: [f32], mut opacities: [f32]) {
     for stroke in strokes {
-        let w = weights[offsets[stroke.to_u64()].to_u64()]
+        let first = offsets[stroke.to_u64()]
+        let w: f32 = if first < offsets[stroke.to_u64() + 1] { weights[first.to_u64()] } else { 0.0 }
         if s.weight_as_factor {
             opacities[stroke.to_u64()] = if w <= 0.0 { 1.0 } else { clamp(w) }
         } else if w > 0.0 {
