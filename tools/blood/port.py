@@ -15,7 +15,7 @@ names that file with `port-uses:` instead. It is checked for changes, but not co
 
 Commands:
     status [PATH]   How much is ported, by folder.
-    stale           Ports whose upstream file changed. Exits with 1 if there are any.
+    stale           Ports whose upstream file changed, and the checks for them. Exits with 1 if there are any.
     diff PORT       What upstream changed since PORT was written.
     stamp PORT...   Record that PORT now matches the current upstream file.
 """
@@ -34,6 +34,56 @@ CODE = {
     ".metal", ".mm", ".msl", ".bsl", ".osl", ".py",
 }
 SKIP = ("blood/", "tools/blood/")
+
+# The checks in `tools/blood/checks/` that use the ports whose path starts like this. The first match counts.
+# `tests` are the C++ tests. Ports that match nothing are used everywhere, so they need all checks.
+CHECKS = (
+    ("extern/audaspace", "sound"),
+    ("extern/bullet2", "simulation mesh"),
+    ("extern/curve_fit_nd", "deform"),
+    ("extern/quadriflow", "mesh"),
+    ("intern/cycles", "cycles tests"),
+    ("intern/dualcon", "mesh"),
+    ("intern/iksolver", "deform"),
+    ("intern/itasc", "deform"),
+    ("intern/sky", "cycles"),
+    ("source/blender/blenkernel/intern/collision", "simulation"),
+    ("source/blender/blenkernel/intern/curve", "deform tests"),
+    ("source/blender/blenkernel/intern/dynamicpaint", "simulation"),
+    ("source/blender/blenkernel/intern/image_gen", "misc"),
+    ("source/blender/blenkernel/intern/mask", "compositor"),
+    ("source/blender/blenkernel/intern/mball", "misc"),
+    ("source/blender/blenkernel/intern/mesh", "mesh geometry_nodes files tests"),
+    ("source/blender/blenkernel/intern/multires", "mesh"),
+    ("source/blender/blenkernel/intern/ocean", "mesh"),
+    ("source/blender/blenkernel/intern/particle", "simulation"),
+    ("source/blender/blenkernel/intern/path_templates", "text tests"),
+    ("source/blender/blenkernel/intern/softbody", "simulation"),
+    ("source/blender/blenkernel/intern/subdiv", "mesh sculpt"),
+    ("source/blender/blenkernel/intern/unit", "text tests"),
+    ("source/blender/blenkernel/intern/vfont", "text tests"),
+    ("source/blender/blenkernel", "deform simulation mesh tests"),
+    ("source/blender/blentranslation", "text"),
+    ("source/blender/bmesh", "mesh"),
+    ("source/blender/compositor", "compositor"),
+    ("source/blender/draw", "grease_pencil"),
+    ("source/blender/editors/grease_pencil", "grease_pencil"),
+    ("source/blender/editors/sculpt_paint/grease_pencil", "grease_pencil"),
+    ("source/blender/editors/sculpt_paint", "sculpt"),
+    ("source/blender/editors/space_text", "text"),
+    ("source/blender/editors/uvedit", "mesh"),
+    ("source/blender/freestyle", "mesh"),
+    ("source/blender/geometry", "geometry_nodes mesh tests"),
+    ("source/blender/gpu", "grease_pencil tests"),
+    ("source/blender/imbuf", "misc sequencer files tests"),
+    ("source/blender/io", "files tests"),
+    ("source/blender/modifiers", "mesh"),
+    ("source/blender/nodes/composite", "compositor"),
+    ("source/blender/nodes/geometry", "geometry_nodes"),
+    ("source/blender/render", "mesh"),
+    ("source/blender/sequencer", "sequencer"),
+    ("source/blender/simulation", "simulation"),
+)
 
 
 def git(*args: str) -> str:
@@ -60,6 +110,14 @@ def stamps() -> list[tuple[Path, str, str, str]]:
         for port in sorted((ROOT / "blood").rglob("*.blood"))
         for kind, path, blob in STAMP.findall(port.read_text(encoding="utf-8"))
     ]
+
+
+def checks_for(path: str) -> list[str]:
+    """The checks to run after a change to a file: a port, its shim, its upstream file or a check."""
+    path = path.removeprefix("blood/")
+    if path.startswith("tools/blood/checks/") and not path.endswith("/common.py"):
+        return [Path(path).stem]
+    return next((checks for prefix, checks in CHECKS if path.startswith(prefix)), "all").split()
 
 
 def line_count(path: str) -> int:
@@ -110,7 +168,7 @@ def cmd_stale(_args: argparse.Namespace) -> int:
     stale = [(port, path) for port, _, path, blob in stamps() if blobs.get(path) != blob]
     for port, path in stale:
         what = "changed" if path in blobs else "deleted or renamed"
-        print(f"{port.relative_to(ROOT).as_posix()}: {path} {what}")
+        print(f"{port.relative_to(ROOT).as_posix()}: {path} {what}\n    checks: {' '.join(checks_for(path))}")
     bad = unstamped()
     for port in bad:
         print(f"{port.relative_to(ROOT).as_posix()}: missing or misspelled port-of line")
