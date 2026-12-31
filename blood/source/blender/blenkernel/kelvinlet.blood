@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// port-uses: source/blender/blenkernel/intern/kelvinlet.cc@0000000000000000000000000000000000000000
-// port-uses: source/blender/blenkernel/BKE_kelvinlet.hh@0000000000000000000000000000000000000000
+// port-uses: source/blender/blenkernel/intern/kelvinlet.cc@89f321f47642219b9b283ac6ee68b467b3ad1566
+// port-uses: source/blender/blenkernel/BKE_kelvinlet.h@95fd5cd6a3d9d291cbd21cefe99bd9fe2bdbc7f2
 
 /// Regularized Kelvinlets: Sculpting Brushes based on Fundamental Solutions of Elasticity.
 /// Pixar Technical Memo #17-03.
