@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+// port-uses: source/blender/blenlib/intern/math_color.cc@116e869f64a4ea73f64d4f9585b7040ad3ff2da4
 // port-uses: source/blender/blenlib/BLI_math_base_c.hh@5d6297aaf04364773109743ff7b49e1d4cb7c2c6
 // port-uses: source/blender/blenlib/BLI_math_color_c.hh@20a70572dd36d003cf5936c688b0cb669b0c5b9a
 
@@ -99,4 +100,40 @@ pub fn store_floats(mut dst: [f32], pixel: u64, channels: u64, color: simd<f32, 
             dst[pixel * channels + c] = std.simd.f32x4.lane(color, c)
         }
     }
+}
+
+/// `rgb_to_hsv`.
+@inline
+pub fn rgb_to_hsv(red: f32, green: f32, blue: f32) -> [f32; 3] {
+    let r = red
+    let g = green
+    let b = blue
+    let k: f32 = 0.0
+    if g < b {
+        g = blue
+        b = green
+        k = -1.0
+    }
+    let least = b
+    if r < g {
+        let t = r
+        r = g
+        g = t
+        k = -2.0 / 6.0 - k
+        least = if g < b { g } else { b }
+    }
+    let chroma = r - least
+    [(k + (g - b) / (6.0 * chroma + 1e-20)).abs(), chroma / (r + 1e-20), r]
+}
+
+@inline
+priv fn clamp_unit(x: f32) -> f32 { if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x } }
+
+/// `hsv_to_rgb`.
+@inline
+pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
+    let r = clamp_unit((h * 6.0 - 3.0).abs() - 1.0)
+    let g = clamp_unit(2.0 - (h * 6.0 - 2.0).abs())
+    let b = clamp_unit(2.0 - (h * 6.0 - 4.0).abs())
+    [((r - 1.0) * s + 1.0) * v, ((g - 1.0) * s + 1.0) * v, ((b - 1.0) * s + 1.0) * v]
 }

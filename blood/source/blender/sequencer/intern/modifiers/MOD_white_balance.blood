@@ -1,0 +1,57 @@
+// SPDX-FileCopyrightText: 2024-2025 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/sequencer/intern/modifiers/MOD_white_balance.cc@745d4c290b86b9bbb56d29a5a1c753b984ba3cfb
+
+namespace blender.seq.white_balance
+
+@inline(always)
+priv fn channel(x: f32, power: f32) -> f32 needs { blender.libm.F32 } {
+    // Prevents a negative argument. HDR colors don't really work with this.
+    let rest = 1.0 - x
+    1.0 - blender.libm.F32.pow(if rest > 0.0 { rest } else { 0.0 }, power)
+}
+
+pub fn apply(
+    white: [f32],
+    v: blender.seq.modifier.View,
+    mask_bytes: [blender.seq.B4],
+    mask_floats: [blender.seq.F4],
+    mut bytes: [blender.seq.B4],
+    mut floats: [blender.seq.F4]
+) needs { blender.libm.F32 } {
+    let powers: [f32; 3] = [0.0, 0.0, 0.0]
+    for k in 0u64..3 {
+        powers[k] = if white[k] != 0.0 { 1.0 / white[k] } else { 3.40282347e+38 }
+    }
+    for y in 0..blender.seq.modifier.rows(v, bytes, floats) {
+        for x in 0..v.width {
+            let i = y * v.width + x
+            let old = blender.seq.modifier.load(bytes, floats, i)
+            // Similar to a division, without the clipping.
+            let new = blender.seq.F4 {
+                r: channel(old.r, powers[0]),
+                g: channel(old.g, powers[1]),
+                b: channel(old.b, powers[2]),
+                a: old.a
+            }
+            let result = v.blend(mask_bytes, mask_floats, x, y, old, new)
+            blender.seq.modifier.store(mut bytes, mut floats, i, result)
+        }
+    }
+}
+
+@export("bld_seq_white_balance_apply")
+pub fn export_apply(
+    white: [f32],
+    v: blender.seq.modifier.View,
+    mask_bytes: [blender.seq.B4],
+    mask_floats: [blender.seq.F4],
+    mut bytes: [blender.seq.B4],
+    mut floats: [blender.seq.F4]
+) {
+    provide { std.Unsafe } {
+        provide { blender.libm.F32 } { apply(white, v, mask_bytes, mask_floats, mut bytes, mut floats) }
+    }
+}

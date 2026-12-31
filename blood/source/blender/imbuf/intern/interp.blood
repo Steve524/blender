@@ -212,3 +212,53 @@ pub fn cubic_float(
     }
     std.simd.f32x4.from_array(a)
 }
+
+@inline(always)
+priv fn border_coord(u: f32, size: i32) -> i32 { if u >= 0.0 && u < size.to_f32() { u.to_i32() } else { -1 } }
+
+@inline(always)
+priv fn load_inside(src: [f32], x: i32, y: i32, width: i32) -> simd<f32, 4> {
+    if x < 0 || y < 0 {
+        return std.simd.f32x4.splat(0.0)
+    }
+    std.simd.f32x4.load_slice(src, (y.to_u64() * width.to_u64() + x.to_u64()) * 4)
+}
+
+/// The same as `bilinear_float_border`, for positions near or outside the border.
+priv fn bilinear_float_at_border(src: [f32], width: i32, height: i32, u: f32, v: f32) -> simd<f32, 4> {
+    let x1 = border_coord(u, width)
+    let x2 = border_coord(u + 1.0, width)
+    let y1 = border_coord(v, height)
+    let y2 = border_coord(v + 1.0, height)
+    let a = u - std.f32.floor(u)
+    let b = v - std.f32.floor(v)
+    let c1 = mul(load_inside(src, x1, y1, width), (1.0 - a) * (1.0 - b))
+    let c2 = mul(load_inside(src, x1, y2, width), (1.0 - a) * b)
+    let c3 = mul(load_inside(src, x2, y1, width), a * (1.0 - b))
+    let c4 = mul(load_inside(src, x2, y2, width), a * b)
+    add(add(c1, c3), add(c2, c4))
+}
+
+/// Bilinear sample of an image with 4 float channels, where everything outside the image is zero.
+@inline(always)
+pub fn bilinear_float_border(src: [f32], width: i32, height: i32, u: f32, v: f32) -> simd<f32, 4> {
+    let next_u = u + 1.0
+    let next_v = v + 1.0
+    if !(u >= 0.0 && v >= 0.0 && next_u < width.to_f32() && next_v < height.to_f32()) {
+        return bilinear_float_at_border(src, width, height, u, v)
+    }
+    let at = std.simd.i32x4.to_array(
+        std.simd.f32x4.to_i32(std.simd.f32x4.from_array([u, v, next_u, next_v]))
+    )
+    let a = u - at[0].to_f32()
+    let b = v - at[1].to_f32()
+    let left = at[0].to_u64()
+    let right = at[2].to_u64()
+    let row1 = at[1].to_u64() * width.to_u64()
+    let row2 = at[3].to_u64() * width.to_u64()
+    let c1 = mul(std.simd.f32x4.load_slice(src, (row1 + left) * 4), (1.0 - a) * (1.0 - b))
+    let c2 = mul(std.simd.f32x4.load_slice(src, (row2 + left) * 4), (1.0 - a) * b)
+    let c3 = mul(std.simd.f32x4.load_slice(src, (row1 + right) * 4), a * (1.0 - b))
+    let c4 = mul(std.simd.f32x4.load_slice(src, (row2 + right) * 4), a * b)
+    add(add(c1, c3), add(c2, c4))
+}

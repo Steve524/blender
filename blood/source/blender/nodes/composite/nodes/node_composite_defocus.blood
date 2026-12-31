@@ -1,0 +1,43 @@
+// SPDX-FileCopyrightText: 2006 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/nodes/composite/nodes/node_composite_defocus.cc@4fb2f0c2724fd5499ef812e0a277b0146c69900f
+
+// The blur itself is `blur_variable` in `node_composite_bokeh_blur.blood`.
+
+namespace blender.nodes.composite.defocus
+
+/// The lens, for the radius of the circle of confusion. Based on equation (8) of the paper:
+///
+///   Potmesil, Michael, and Indranil Chakravarty. "A lens and aperture camera model for synthetic
+///   image generation." ACM SIGGRAPH Computer Graphics 15.3 (1981): 297-305.
+@repr(C)
+@derive(Copy)
+pub struct Lens {
+    pub f_stop: f32
+    pub focal_length: f32
+    pub max_radius: f32
+    pub pixels_per_meter: f32
+    pub distance_to_image_of_focus: f32
+}
+
+pub fn radius_from_depth(l: Lens, depth: [f32], mut radius: [f32]) {
+    for i in 0..radius.len() {
+        // `Vu` in equation (7).
+        let distance = (l.focal_length * depth[i]) / (depth[i] - l.focal_length)
+        // C in equation (8). The last factor is negative for objects closer than the focal length.
+        let diameter = ((distance - l.distance_to_image_of_focus) * (l.focal_length / (l.f_stop * distance))).abs()
+        radius[i] = blender.nodes.composite.min(l.max_radius, diameter / 2.0 * l.pixels_per_meter)
+    }
+}
+
+@export("bld_node_defocus_radius_from_depth")
+pub fn export_radius_from_depth(l: Lens, depth: [f32], mut radius: [f32]) { radius_from_depth(l, depth, mut radius) }
+
+@export("bld_node_defocus_radius_from_scale")
+pub fn export_radius_from_scale(scale: f32, max_radius: f32, depth: [f32], mut radius: [f32]) {
+    for i in 0..radius.len() {
+        radius[i] = blender.nodes.composite.clamp(depth[i] * scale, 0.0, max_radius)
+    }
+}

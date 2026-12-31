@@ -1,0 +1,128 @@
+// SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-uses: source/blender/blenlib/intern/math_geom.cc@18e763eadcaa9fb8e9cdccab7c145f61647707d0
+// port-uses: source/blender/blenlib/intern/math_vector_inline.cc@324f696b11cd5a226207164705c9d19b48dc0814
+// port-uses: source/blender/blenlib/intern/math_vector.cc@e9e556092168708ac542509aa097be61785fc2a5
+
+/// Vector and triangle math shared by ports, like `BLI_math_vector_c.hh` and
+/// `BLI_math_geom_c.hh`. Terms are added in the same order, so that the rounding is the same.
+namespace blender.geom
+
+/// `float2`
+@repr(C)
+@derive(Copy)
+pub struct V2 {
+    x: f32
+    y: f32
+}
+
+/// `float3`
+@repr(C)
+@derive(Copy)
+pub struct V3 {
+    x: f32
+    y: f32
+    z: f32
+}
+
+pub const ZERO: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+
+@inline(always)
+pub fn v2(x: f32, y: f32) -> V2 { V2 { x, y } }
+
+@inline(always)
+pub fn V2.add(a: V2, b: V2) -> V2 { v2(a.x + b.x, a.y + b.y) }
+
+@inline(always)
+pub fn V2.sub(a: V2, b: V2) -> V2 { v2(a.x - b.x, a.y - b.y) }
+
+@inline(always)
+pub fn V2.scale(a: V2, f: f32) -> V2 { v2(a.x * f, a.y * f) }
+
+@inline(always)
+pub fn V2.dot(a: V2, b: V2) -> f32 { a.x * b.x + a.y * b.y }
+
+@inline(always)
+pub fn V2.cross(a: V2, b: V2) -> f32 { a.x * b.y - a.y * b.x }
+
+@inline(always)
+pub fn V2.length(a: V2) -> f32 { a.dot(a).sqrt() }
+
+@inline(always)
+pub fn V2.equals(a: V2, b: V2) -> bool { a.x == b.x && a.y == b.y }
+
+/// Zero for tiny vectors, and when there is a `nan`.
+@inline(always)
+pub fn V2.normalized(a: V2) -> V2 {
+    let d = a.dot(a)
+    if d > 1.0e-35 { a.scale(1.0 / d.sqrt()) } else { v2(0.0, 0.0) }
+}
+
+/// From `a` to `b`.
+@inline(always)
+pub fn V2.lerp(a: V2, b: V2, t: f32) -> V2 {
+    let s = 1.0 - t
+    v2(s * a.x + t * b.x, s * a.y + t * b.y)
+}
+
+@inline(always)
+pub fn v3(x: f32, y: f32, z: f32) -> V3 { V3 { x, y, z } }
+
+@inline(always)
+pub fn V3.add(a: V3, b: V3) -> V3 { v3(a.x + b.x, a.y + b.y, a.z + b.z) }
+
+@inline(always)
+pub fn V3.sub(a: V3, b: V3) -> V3 { v3(a.x - b.x, a.y - b.y, a.z - b.z) }
+
+@inline(always)
+pub fn V3.scale(a: V3, f: f32) -> V3 { v3(a.x * f, a.y * f, a.z * f) }
+
+@inline(always)
+pub fn V3.dot(a: V3, b: V3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+@inline(always)
+pub fn V3.length(a: V3) -> f32 { a.dot(a).sqrt() }
+
+@inline(always)
+pub fn V3.cross(a: V3, b: V3) -> V3 {
+    v3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+}
+
+/// Zero for tiny vectors, and when there is a `nan`.
+@inline(always)
+pub fn V3.normalized(a: V3) -> V3 {
+    let d = a.dot(a)
+    if d > 1.0e-35 { a.scale(1.0 / d.sqrt()) } else { ZERO }
+}
+
+pub fn V3.is_finite(a: V3) -> bool {
+    std.f32.is_finite(a.x) && std.f32.is_finite(a.y) && std.f32.is_finite(a.z)
+}
+
+/// The normal of a triangle, as long as twice its area.
+@inline(always)
+pub fn cross_tri(a: V3, b: V3, c: V3) -> V3 { a.sub(b).cross(b.sub(c)) }
+
+@inline(always)
+pub fn area_tri(a: V3, b: V3, c: V3) -> f32 { cross_tri(a, b, c).length() * 0.5 }
+
+/// One step of Newell's method for the normal of a polygon.
+@inline(always)
+pub fn V3.add_newell_cross(n: V3, prev: V3, curr: V3) -> V3 {
+    v3(
+        n.x + (prev.y - curr.y) * (prev.z + curr.z),
+        n.y + (prev.z - curr.z) * (prev.x + curr.x),
+        n.z + (prev.x - curr.x) * (prev.y + curr.y)
+    )
+}
+
+/// Which side of a line `p` is on.
+@inline(always)
+pub fn line_side(a: V2, b: V2, p: V2) -> f32 { a.sub(p).cross(b.sub(p)) }
+
+@inline(always)
+pub fn cross_tri_2d(a: V2, b: V2, c: V2) -> f32 {
+    (a.x - b.x) * (b.y - c.y) + (a.y - b.y) * (c.x - b.x)
+}

@@ -1,0 +1,300 @@
+// SPDX-FileCopyrightText: 2025 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/io/fbx/importer/fbx_import_mesh.cc@149ddab6290f75e38c601439a5410b9172280551
+// port-uses: source/blender/blenkernel/intern/subdiv_inline.hh@7eccfc2b9fbb69cdb597031a9ae4775f50ea588e
+// port-uses: source/blender/blenlib/BLI_math_matrix.hh@fd1323318a926538dc9c5910d78ca85fa08827cb
+// port-uses: source/blender/blenlib/intern/math_base_inline.cc@ccc897c0bd5d3b4497a7b39fe5fea3f17304ac8e
+// port-uses: extern/ufbx/ufbx.h@1a3cb3564da12c5021b1226f7e6a60b7dbd431a9
+
+/// Converts the meshes of FBX files. C++ gets the data from `ufbx`, and makes the meshes.
+///
+/// Vectors are slices of their numbers. Indices that are out of range give zero.
+namespace blender.io.fbx_mesh
+
+/// `ufbx_face`: where its corners are.
+@repr(C)
+@derive(Copy)
+pub struct Face {
+    start: u32
+    count: u32
+}
+
+/// `ufbx_edge`: two corners.
+@repr(C)
+@derive(Copy)
+pub struct Edge {
+    a: u32
+    b: u32
+}
+
+/// `ufbx_skin_vertex`: where its weights are.
+@repr(C)
+@derive(Copy)
+pub struct SkinVertex {
+    start: u32
+    count: u32
+    dual_quaternion: f64
+}
+
+/// `ufbx_skin_weight`.
+@repr(C)
+@derive(Copy)
+pub struct SkinWeight {
+    cluster: u32
+    weight: f64
+}
+
+/// The columns of a `float4x4`.
+@repr(C)
+@derive(Copy)
+pub struct Matrix {
+    m: [f32; 16]
+}
+
+const IDENTITY: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+
+/// Index of the values that have none.
+const NO_INDEX: u32 = 0xffffffff
+
+@export("bld_fbx_import_mesh_floats")
+pub fn to_floats(values: [f64], mut out: [f32]) {
+    let n = out.len()
+    let src = values[..n]
+    for i in 0..n {
+        out[i] = src[i].to_f32()
+    }
+}
+
+/// `offsets` has one more element, which is set already.
+@export("bld_fbx_import_mesh_faces")
+pub fn read_faces(faces: [Face], indices: [u32], mut offsets: [i32], mut corner_verts: [i32]) {
+    for f in 0..faces.len() {
+        let start = faces[f].start.to_u64()
+        let count = faces[f].count.to_u64()
+        offsets[f] = faces[f].start.to_i32()
+        for i in start..start + count {
+            corner_verts[i] = indices[i].to_i32()
+        }
+    }
+}
+
+@export("bld_fbx_import_mesh_edges")
+pub fn read_edges(edges: [Edge], indices: [u32], mut out: [i32]) {
+    for i in 0..edges.len() {
+        out[i * 2] = indices[edges[i].a.to_u64()].to_i32()
+        out[i * 2 + 1] = indices[edges[i].b.to_u64()].to_i32()
+    }
+}
+
+/// Faces without any smoothing group are sharp.
+@export("bld_fbx_import_mesh_sharp_faces")
+pub fn read_sharp_faces(groups: [u32], mut sharp: [u8]) {
+    let n = sharp.len()
+    let src = groups[..n]
+    for i in 0..n {
+        sharp[i] = if src[i] == 0 { 1 } else { 0 }
+    }
+}
+
+/// Smooth edges as sharp ones.
+@export("bld_fbx_import_mesh_invert")
+pub fn invert(smooth: [u8], mut sharp: [u8]) {
+    let n = sharp.len()
+    let src = smooth[..n]
+    for i in 0..n {
+        sharp[i] = if src[i] == 0 { 1 } else { 0 }
+    }
+}
+
+/// FBX creases are OpenSubdiv sharpness divided by 10, linearly (as written by e.g. Maya), while
+/// Blender's crease to sharpness mapping is not linear.
+@inline(always)
+priv fn crease_from_fbx(value: f64) -> f32 { ((value * 10.0).to_f32() * 0.1).sqrt() }
+
+@export("bld_fbx_import_mesh_edge_creases")
+pub fn read_edge_creases(values: [f64], mut creases: [f32]) {
+    let n = creases.len()
+    let src = values[..n]
+    for i in 0..n {
+        creases[i] = crease_from_fbx(src[i])
+    }
+}
+
+/// Every corner has a crease, and the last one of a vertex is used.
+@export("bld_fbx_import_mesh_vertex_creases")
+pub fn read_vertex_creases(values: [f64], value_indices: [u32], vertex_indices: [u32], mut creases: [f32]) {
+    for i in 0..creases.len() {
+        creases[i] = 0.0
+    }
+    let n = vertex_indices.len()
+    let indices = value_indices[..n]
+    for i in 0..n {
+        let k = indices[i].to_u64()
+        let value: f64 = if k < values.len() { values[k] } else { 0.0 }
+        creases[vertex_indices[i].to_u64()] = crease_from_fbx(value)
+    }
+}
+
+/// Where the value of an index is. `ufbx` does not limit the indices, so do it here. `last` is
+/// the last value.
+@inline(always)
+priv fn value_index(index: u32, last: u64) -> u64 { std.num.min(index.to_u64(), last) }
+
+@export("bld_fbx_import_mesh_uvs")
+pub fn read_uvs(values: [f64], indices: [u32], mut uvs: [f32]) {
+    let count = values.len() / 2
+    if count == 0 {
+        std.slice.fill(mut uvs, 0.0)
+        return
+    }
+    for i in 0..indices.len() {
+        let k = value_index(indices[i], count - 1) * 2
+        uvs[i * 2] = values[k].to_f32()
+        uvs[i * 2 + 1] = values[k + 1].to_f32()
+    }
+}
+
+@export("bld_fbx_import_mesh_colors_linear")
+pub fn read_colors_linear(values: [f64], indices: [u32], mut colors: [f32]) {
+    let count = values.len() / 4
+    if count == 0 {
+        std.slice.fill(mut colors, 0.0)
+        return
+    }
+    for i in 0..indices.len() {
+        let k = value_index(indices[i], count - 1) * 4
+        colors[i * 4] = values[k].to_f32()
+        colors[i * 4 + 1] = values[k + 1].to_f32()
+        colors[i * 4 + 2] = values[k + 2].to_f32()
+        colors[i * 4 + 3] = values[k + 3].to_f32()
+    }
+}
+
+/// Same as `unit_float_to_uchar_clamp`.
+@inline(always)
+priv fn to_byte(x: f32) -> u8 {
+    if x <= 0.0 {
+        0
+    } else if x > 1.0 - 0.5 / 255.0 {
+        255
+    } else {
+        (255.0 * x + 0.5).to_u8()
+    }
+}
+
+/// The values are expected to be sRGB already.
+@export("bld_fbx_import_mesh_colors_srgb")
+pub fn read_colors_srgb(values: [f64], indices: [u32], mut colors: [u8]) {
+    let count = values.len() / 4
+    if count == 0 {
+        std.slice.fill(mut colors, 0)
+        return
+    }
+    for i in 0..indices.len() {
+        let k = value_index(indices[i], count - 1) * 4
+        colors[i * 4] = to_byte(values[k].to_f32())
+        colors[i * 4 + 1] = to_byte(values[k + 1].to_f32())
+        colors[i * 4 + 2] = to_byte(values[k + 2].to_f32())
+        colors[i * 4 + 3] = to_byte(values[k + 3].to_f32())
+    }
+}
+
+/// False when a corner has no normal.
+@export("bld_fbx_import_mesh_normals")
+pub fn read_normals(values: [f64], indices: [u32], mut normals: [f32]) -> bool {
+    for i in 0..indices.len() {
+        if indices[i] == NO_INDEX {
+            return false
+        }
+        let k = indices[i].to_u64() * 3
+        normals[i * 3] = values[k].to_f32()
+        normals[i * 3 + 1] = values[k + 1].to_f32()
+        normals[i * 3 + 2] = values[k + 2].to_f32()
+    }
+    true
+}
+
+/// Blends the corrections of the clusters by the weights of each vertex.
+@export("bld_fbx_import_mesh_blend_corrections")
+pub fn blend_corrections(clusters: [Matrix], vertices: [SkinVertex], weights: [SkinWeight], mut out: [Matrix]) {
+    for v in 0..out.len() {
+        let sum: [f32; 16] = [0.0; 16]
+        let total: f32 = 0.0
+        let start = vertices[v].start.to_u64()
+        for w in start..start + vertices[v].count.to_u64() {
+            let weight = weights[w].weight.to_f32()
+            let cluster = clusters[weights[w].cluster.to_u64()].m
+            for k in 0..16 {
+                sum[k] += cluster[k] * weight
+            }
+            total += weight
+        }
+        if total > 0.0 && total.is_finite() {
+            let scale = 1.0 / total
+            for k in 0..16 {
+                sum[k] = sum[k] * scale
+            }
+            out[v].m = sum
+        } else {
+            out[v].m = IDENTITY
+        }
+    }
+}
+
+@export("bld_fbx_import_mesh_apply_corrections")
+pub fn apply_corrections(corrections: [Matrix], mut positions: [f32]) {
+    for v in 0..corrections.len() {
+        let m = corrections[v].m
+        let p = v * 3
+        let x = positions[p]
+        let y = positions[p + 1]
+        let z = positions[p + 2]
+        positions[p] = x * m[0] + y * m[4] + z * m[8] + m[12]
+        positions[p + 1] = x * m[1] + y * m[5] + z * m[9] + m[13]
+        positions[p + 2] = x * m[2] + y * m[6] + z * m[10] + m[14]
+    }
+}
+
+/// Moves the vertices of a shape key. `corrections` is empty when there are none.
+@export("bld_fbx_import_mesh_add_offsets")
+pub fn add_offsets(vertices: [u32], offsets: [f64], corrections: [Matrix], mut positions: [f32]) {
+    let verts_num = positions.len() / 3
+    for i in 0..vertices.len() {
+        let v = vertices[i].to_u64()
+        if v >= verts_num {
+            continue
+        }
+        let x = offsets[i * 3].to_f32()
+        let y = offsets[i * 3 + 1].to_f32()
+        let z = offsets[i * 3 + 2].to_f32()
+        let p = v * 3
+        if corrections.len() == 0 {
+            positions[p] += x
+            positions[p + 1] += y
+            positions[p + 2] += z
+        } else {
+            let m = corrections[v].m
+            positions[p] += x * m[0] + y * m[4] + z * m[8]
+            positions[p + 1] += x * m[1] + y * m[5] + z * m[9]
+            positions[p + 2] += x * m[2] + y * m[6] + z * m[10]
+        }
+    }
+}
+
+/// Whether the weights of a shape key are worth a vertex group: not when all are one, as that has
+/// no effect, or when any is outside of 0..1 (apparently some files have invalid negative ones).
+@export("bld_fbx_import_mesh_use_weights")
+pub fn use_weights(weights: [f64]) -> bool {
+    let all_one = true
+    for w in weights {
+        if w < 0.0 || w > 1.0 {
+            return false
+        }
+        if w != 1.0 {
+            all_one = false
+        }
+    }
+    !all_one
+}

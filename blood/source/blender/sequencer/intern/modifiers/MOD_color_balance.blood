@@ -1,0 +1,181 @@
+// SPDX-FileCopyrightText: 2024-2025 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/sequencer/intern/modifiers/MOD_color_balance.cc@bea483706c5204e79c6b2d974e9a8ecc04c50f4f
+
+namespace blender.seq.color_balance
+
+/// Size of the table for a channel. More than the 256 values of a byte, since dark colors with low
+/// alpha can need more precision once they are premultiplied.
+const TABLE_SIZE: u64 = 1024
+
+// Flags in `StripColorBalance`.
+const INVERSE_GAIN: i32 = 1
+const INVERSE_GAMMA: i32 = 2
+const INVERSE_LIFT: i32 = 4
+const INVERSE_SLOPE: i32 = 8
+const INVERSE_OFFSET: i32 = 16
+const INVERSE_POWER: i32 = 32
+
+/// The prepared settings. With lift, gamma and gain, `scale` is the lift and `other` is the gain.
+/// With slope, offset and power, those are the slope and the offset.
+@repr(C)
+@derive(Copy)
+pub struct Balance {
+    pub is_lift_gamma_gain: bool
+    pub multiplier: f32
+    pub scale: [f32; 3]
+    pub other: [f32; 3]
+    pub power: [f32; 3]
+}
+
+@inline
+priv fn inverse(x: f32) -> f32 { 1.0 / (if x < 1.0e-6 { 1.0e-6 } else { x }) }
+
+/// Prepares the settings of the user. `a` is lift or slope, `b` is gain or offset, and `c` is gamma or
+/// power.
+pub fn prepare(is_lift_gamma_gain: bool, flag: i32, a: [f32], b: [f32], c: [f32], multiplier: f32) -> Balance needs { blender.libm.F32 } {
+    let r = Balance {
+        is_lift_gamma_gain: is_lift_gamma_gain,
+        multiplier: multiplier,
+        scale: [0.0, 0.0, 0.0],
+        other: [0.0, 0.0, 0.0],
+        power: [0.0, 0.0, 0.0]
+    }
+    for k in 0u64..3 {
+        if is_lift_gamma_gain {
+            let lift = 2.0 - a[k]
+            if flag & INVERSE_LIFT != 0 {
+                // Values above 1 are scaled, for more subtle results.
+                if lift > 1.0 {
+                    lift = blender.libm.F32.pow(lift - 1.0, 2.0) + 1.0
+                }
+                lift = 2.0 - lift
+            }
+            r.scale[k] = lift
+            r.other[k] = if flag & INVERSE_GAIN != 0 { inverse(b[k]) } else { b[k] }
+            r.power[k] = if flag & INVERSE_GAMMA != 0 { c[k] } else { inverse(c[k]) }
+        } else {
+            r.scale[k] = if flag & INVERSE_SLOPE != 0 { inverse(a[k]) } else { a[k] }
+            let offset = b[k] - 1.0
+            r.other[k] = if flag & INVERSE_OFFSET != 0 { -offset } else { offset }
+            r.power[k] = if flag & INVERSE_POWER != 0 { c[k] } else { inverse(c[k]) }
+        }
+    }
+    r
+}
+
+/// The first part for a channel, before the power.
+@inline(always)
+priv fn Balance.linear(b: Balance, value: f32, k: u64) -> f32 {
+    let x = if b.is_lift_gamma_gain {
+        ((value - 1.0) * b.scale[k] + 1.0) * b.other[k]
+    } else {
+        value * b.scale[k] + b.other[k]
+    }
+    if x < 0.0 { 0.0 } else { x }
+}
+
+@inline(always)
+priv fn Balance.finish(b: Balance, value: f32, k: u64) -> f32 needs { blender.libm.F32 } {
+    let x = blender.libm.F32.pow(value, b.power[k]) * b.multiplier
+    if x < 1.17549435e-38 {
+        1.17549435e-38
+    } else if x > 3.40282347e+38 {
+        3.40282347e+38
+    } else {
+        x
+    }
+}
+
+/// Changes a color. Slope, offset and power is the ASC CDL math, see
+/// https://en.wikipedia.org/wiki/ASC_CDL.
+@inline(always)
+priv fn Balance.color(b: Balance, c: blender.seq.F4) -> blender.seq.F4 needs { blender.libm.F32 } {
+    let x = b.linear(c.r, 0)
+    let y = b.linear(c.g, 1)
+    let z = b.linear(c.b, 2)
+    blender.seq.F4 { r: b.finish(x, 0), g: b.finish(y, 1), b: b.finish(z, 2), a: c.a }
+}
+
+/// Fills the tables of the three channels, which are for byte images.
+pub fn fill_tables(b: Balance, mut tables: [f32]) needs { blender.libm.F32 } {
+    for k in 0u64..3 {
+        for i in 0..TABLE_SIZE {
+            tables[k * TABLE_SIZE + i] = b.finish(b.linear(i.to_f32() * (1.0 / 1023.0), k), k)
+        }
+    }
+}
+
+@inline(always)
+priv fn table_at(tables: [f32], k: u64, value: f32) -> f32 {
+    tables[k * TABLE_SIZE + (value * 1023.0 + 0.5).to_u64()]
+}
+
+pub fn apply(
+    b: Balance,
+    tables: [f32],
+    v: blender.seq.modifier.View,
+    mask_bytes: [blender.seq.B4],
+    mask_floats: [blender.seq.F4],
+    mut bytes: [blender.seq.B4],
+    mut floats: [blender.seq.F4]
+) needs { blender.libm.F32 } {
+    let has_bytes = bytes.len() != 0
+    for y in 0..blender.seq.modifier.rows(v, bytes, floats) {
+        for x in 0..v.width {
+            let i = y * v.width + x
+            let old = blender.seq.modifier.load(bytes, floats, i)
+            let new = if has_bytes {
+                blender.seq.F4 {
+                    r: table_at(tables, 0, old.r),
+                    g: table_at(tables, 1, old.g),
+                    b: table_at(tables, 2, old.b),
+                    a: old.a
+                }
+            } else {
+                b.color(old)
+            }
+            let result = v.blend(mask_bytes, mask_floats, x, y, old, new)
+            blender.seq.modifier.store(mut bytes, mut floats, i, result)
+        }
+    }
+}
+
+/// `tables` is empty for float images.
+@export("bld_seq_color_balance_prepare")
+pub fn export_prepare(
+    is_lift_gamma_gain: bool,
+    flag: i32,
+    a: [f32],
+    b: [f32],
+    c: [f32],
+    multiplier: f32,
+    mut balance: Balance,
+    mut tables: [f32]
+) {
+    provide { std.Unsafe } {
+        provide { blender.libm.F32 } {
+            balance = prepare(is_lift_gamma_gain, flag, a, b, c, multiplier)
+            if tables.len() != 0 {
+                fill_tables(balance, mut tables)
+            }
+        }
+    }
+}
+
+@export("bld_seq_color_balance_apply")
+pub fn export_apply(
+    b: Balance,
+    tables: [f32],
+    v: blender.seq.modifier.View,
+    mask_bytes: [blender.seq.B4],
+    mask_floats: [blender.seq.F4],
+    mut bytes: [blender.seq.B4],
+    mut floats: [blender.seq.F4]
+) {
+    provide { std.Unsafe } {
+        provide { blender.libm.F32 } { apply(b, tables, v, mask_bytes, mask_floats, mut bytes, mut floats) }
+    }
+}

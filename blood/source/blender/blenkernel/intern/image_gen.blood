@@ -1,0 +1,267 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/blenkernel/intern/image_gen.cc@814e8e2937dfeb0cd132ec125d587d630f71cefa
+// port-uses: source/blender/blenlib/intern/math_base_inline.cc@ccc897c0bd5d3b4497a7b39fe5fea3f17304ac8e
+
+// The patterns of generated images. The shim splits the rows over threads, draws the text, and
+// creates the images. An image without bytes or floats passes an empty slice for it.
+
+namespace blender.image_gen
+
+const CHECKER_SIZE: u64 = 32
+
+extern service Host {
+    /// Converts colors in place, to the scene linear color space.
+    @indirect fn to_scene_linear(fp: u64, mut colors: [[f32; 3]])
+}
+
+@inline
+priv fn set_floats(mut pixels: [f32], pixel: u64, color: [f32; 3]) {
+    let at = pixel * 4
+    pixels[at] = color[0]
+    pixels[at + 1] = color[1]
+    pixels[at + 2] = color[2]
+    pixels[at + 3] = 1.0
+}
+
+/// Packs a color into an opaque pixel. The colors here are never negative.
+@inline
+priv fn pack(color: [f32; 3]) -> u32 {
+    let r = (color[0] * 255.0).to_u8().to_u32()
+    let g = (color[1] * 255.0).to_u8().to_u32()
+    let b = (color[2] * 255.0).to_u8().to_u32()
+    r | (g << 8) | (b << 16) | 0xff000000
+}
+
+pub fn fill_bytes(color: u32, mut pixels: [u8]) {
+    for i in 0..pixels.len() / 4 {
+        std.bytes.store_u32_le_slice(mut pixels, i * 4, color)
+    }
+}
+
+pub fn fill_floats(color: [f32; 4], mut pixels: [f32]) {
+    let v = std.simd.f32x4.from_array(color)
+    for i in 0..pixels.len() / 4 {
+        std.simd.f32x4.store_slice(v, mut pixels, i * 4)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Gray checkers
+
+/// Whether a pixel is part of the `+` in the middle of a square.
+@inline
+priv fn in_cross(x: u64, y: u64) -> bool {
+    let dx = ((x % CHECKER_SIZE).to_i32() - 16).abs()
+    let dy = ((y % CHECKER_SIZE).to_i32() - 16).abs()
+    dx < 4 && dy < 4 && (dx < 1 || dy < 1)
+}
+
+/// Fills rows from `start` with gray squares that have a colored `+`.
+/// With both bytes and floats, the bytes only get the `+`, as upstream.
+/// `dark` and `bright` are the linear grays for floats.
+pub fn checker(
+    width: u64,
+    start: u64,
+    dark: f32,
+    bright: f32,
+    to_linear: u64,
+    mut bytes: [u8],
+    mut floats: [f32]
+) needs { Host } {
+    let has_floats = floats.len() != 0
+    let has_bytes = bytes.len() != 0
+    let rows = (if has_floats { floats.len() } else { bytes.len() }) / 4 / width
+
+    // The `+` has one of 8 hues.
+    let colors: [[f32; 3]; 8] = [[0.0, 0.0, 0.0]; 8]
+    let packed: [u32; 8] = [0; 8]
+    for i in 0u64..8 {
+        colors[i] = blender.imbuf.pixel.hsv_to_rgb(0.125 * i.to_f32(), 0.9, 0.9)
+        packed[i] = pack(colors[i])
+    }
+    if has_floats {
+        Host.to_scene_linear(to_linear, mut colors)
+    }
+
+    for row in 0..rows {
+        let y = start + row
+        let square_y = y / CHECKER_SIZE
+        for x in 0..width {
+            let square_x = x / CHECKER_SIZE
+            let pixel = row * width + x
+            let is_dark = (square_x + square_y) & 1 != 0
+            if has_floats {
+                let gray = if is_dark { dark } else { bright }
+                set_floats(mut floats, pixel, [gray, gray, gray])
+            } else {
+                std.bytes.store_u32_le_slice(mut bytes, pixel * 4, if is_dark { 0xff404040 } else { 0xff969696 })
+            }
+            if in_cross(x, y) {
+                let away = if square_x > square_y { square_x - square_y } else { square_y - square_x }
+                if has_bytes {
+                    std.bytes.store_u32_le_slice(mut bytes, pixel * 4, packed[away & 7])
+                }
+                if has_floats {
+                    set_floats(mut floats, pixel, colors[away & 7])
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Color grid
+
+/// Brightness that is added to squares of several sizes. The other squares get half of it.
+priv struct Tint {
+    size: u64
+    blend: f32
+}
+
+const GRID_BLEND: f32 = 0.25
+
+/// `power_of_2_max_i`.
+priv fn power_of_2_above(n: i32) -> i32 {
+    let p: i32 = 1
+    while p < n {
+        p *= 2
+    }
+    p
+}
+
+/// Fills rows from `start` with hues from left to right, that get brighter to the top.
+pub fn color_grid(
+    width: u64,
+    start: u64,
+    total_height: i32,
+    to_linear: u64,
+    mut bytes: [u8],
+    mut floats: [f32]
+) needs { Host } {
+    let has_floats = floats.len() != 0
+    let has_bytes = bytes.len() != 0
+    let rows = (if has_floats { floats.len() } else { bytes.len() }) / 4 / width
+    let tints = [
+        Tint { size: 1, blend: 0.03 },
+        Tint { size: 4, blend: 0.05 },
+        Tint { size: 32, blend: 0.07 },
+        Tint { size: 128, blend: 0.15 }
+    ]
+
+    let hue_step = power_of_2_above((width / 8).to_i32()).to_u64()
+    if hue_step < 8 {
+        hue_step = 8
+    }
+    let hues: Vec<[f32; 3]> = Vec.filled((width + hue_step - 1) / hue_step, [0.0, 0.0, 0.0])
+    let packed: Vec<u32> = Vec.filled(hues.len(), 0)
+
+    for row in 0..rows {
+        let y = start + row
+        // Less than 1.0, else it's too bright.
+        let value = (0.1 + y.to_f64() * (0.4 / total_height.to_f64())).to_f32()
+        for i in 0..hues.len() {
+            let hue = (i.to_f64() / width.to_f64() * hue_step.to_f64()).to_f32()
+            hues[i] = blender.imbuf.pixel.hsv_to_rgb(hue, 1.0, value)
+            packed[i] = pack(hues[i])
+        }
+        if has_floats {
+            Host.to_scene_linear(to_linear, mut hues)
+        }
+
+        for x in 0..width {
+            let pixel = row * width + x
+            let color: [f32; 3] = hues[x / hue_step]
+            let added: u32 = 0
+            for tint in tints {
+                let even = (y / tint.size + x / tint.size) & 1 == 0
+                let blend = if even { tint.blend } else { tint.blend * 0.5 }
+                if has_floats {
+                    color = brighter(color, blend)
+                }
+                added += (blend * 255.0).to_u32()
+            }
+            if x % 32 == 0 || y % 32 == 0 {
+                if has_floats {
+                    color = brighter(color, GRID_BLEND)
+                }
+                added += (GRID_BLEND * 255.0).to_u32()
+            }
+            if has_floats {
+                set_floats(mut floats, pixel, color)
+            }
+            if has_bytes {
+                let word = packed[x / hue_step]
+                let r = saturated((word & 0xff) + added)
+                let g = saturated(((word >> 8) & 0xff) + added)
+                let b = saturated(((word >> 16) & 0xff) + added)
+                std.bytes.store_u32_le_slice(mut bytes, pixel * 4, r | (g << 8) | (b << 16) | 0xff000000)
+            }
+        }
+    }
+}
+
+@inline
+priv fn saturated(x: u32) -> u32 { if x > 255 { 255 } else { x } }
+
+@inline
+priv fn brighter(color: [f32; 3], add: f32) -> [f32; 3] {
+    let result = color
+    for k in 0u64..3 {
+        let sum = color[k] + add
+        result[k] = if sum <= 1.0 { sum } else { 1.0 }
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------------------------
+// Exports
+
+@export("bld_image_gen_fill_bytes")
+pub fn export_fill_bytes(r: f32, g: f32, b: f32, a: f32, mut pixels: [u8]) {
+    let word = blender.imbuf.pixel.unit_float_to_byte(r).to_u32()
+    word = word | (blender.imbuf.pixel.unit_float_to_byte(g).to_u32() << 8)
+    word = word | (blender.imbuf.pixel.unit_float_to_byte(b).to_u32() << 16)
+    word = word | (blender.imbuf.pixel.unit_float_to_byte(a).to_u32() << 24)
+    fill_bytes(word, mut pixels)
+}
+
+@export("bld_image_gen_fill_floats")
+pub fn export_fill_floats(r: f32, g: f32, b: f32, a: f32, mut pixels: [f32]) {
+    fill_floats([r, g, b, a], mut pixels)
+}
+
+@export("bld_image_gen_checker")
+pub fn export_checker(
+    width: u64,
+    start: u64,
+    dark: f32,
+    bright: f32,
+    to_linear: u64,
+    mut bytes: [u8],
+    mut floats: [f32]
+) {
+    provide { std.Unsafe } {
+        provide { Host } {
+            checker(width, start, dark, bright, to_linear, mut bytes, mut floats)
+        }
+    }
+}
+
+@export("bld_image_gen_color_grid")
+pub fn export_color_grid(
+    width: u64,
+    start: u64,
+    total_height: i32,
+    to_linear: u64,
+    mut bytes: [u8],
+    mut floats: [f32]
+) {
+    provide { std.Unsafe } {
+        provide { Host } {
+            color_grid(width, start, total_height, to_linear, mut bytes, mut floats)
+        }
+    }
+}
