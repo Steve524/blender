@@ -1,0 +1,113 @@
+// SPDX-FileCopyrightText: 2005 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/modifiers/intern/MOD_wave.cc@728b816c5c488d25aaa68309ffb53297f027b59e
+// port-uses: source/blender/makesdna/DNA_modifier_types.h@d97b2a2b7bd5a0ab84f6529bd580ce2687602295
+
+// The C++ side samples the texture between the two steps here.
+
+namespace blender.mod_wave
+
+@repr(C)
+@derive(Copy)
+pub struct Settings {
+    pub start_x: f32
+    pub start_y: f32
+    /// How far the wave is.
+    pub time: f32
+    pub speed: f32
+    pub width: f32
+    pub narrow: f32
+    pub falloff: f32
+    /// The height, less at the end of the lifetime.
+    pub height: f32
+    /// The value of the curve at its end.
+    pub min: f32
+    pub use_x: bool
+    pub use_y: bool
+    pub cyclic: bool
+    pub defgrp_invert: bool
+    pub normal_x: bool
+    pub normal_y: bool
+    pub normal_z: bool
+}
+
+/// The height of the wave at a vertex, and how much of it to use. A `fac` of 0 is for none.
+@repr(C)
+@derive(Copy)
+pub struct Amplitude {
+    pub value: f32
+    pub fac: f32
+}
+
+/// The distance along the axes that are used.
+@inline(always)
+priv fn distance(s: Settings, x: f32, y: f32) -> f32 {
+    if s.use_x && s.use_y { (x * x + y * y).sqrt() } else if s.use_x { x } else if s.use_y { y } else { 0.0 }
+}
+
+/// `weights` can be empty.
+pub fn amplitudes(s: Settings, weights: [f32], positions: [blender.mod_math.V3], mut r: [Amplitude]) needs { blender.libm.F32 } {
+    let falloff_inv: f32 = if s.falloff != 0.0 { 1.0 / s.falloff } else { 1.0 }
+    for i in 0..positions.len() {
+        r[i] = Amplitude { value: 0.0, fac: 0.0 }
+        let weight: f32 = 1.0
+        if weights.len() > 0 {
+            weight = if s.defgrp_invert { 1.0 - weights[i] } else { weights[i] }
+            if weight == 0.0 {
+                continue
+            }
+        }
+        let dist = distance(s, positions[i].x - s.start_x, positions[i].y - s.start_y)
+        // This way it makes nice circles.
+        let a = dist - s.time * s.speed
+        if s.cyclic {
+            a = (a - s.width) % (2.0 * s.width) + s.width
+        }
+        let fac: f32 = 1.0
+        if s.falloff != 0.0 {
+            fac = 1.0 - dist.abs() * falloff_inv
+            fac = if fac < 0.0 { 0.0 } else if fac > 1.0 { 1.0 } else { fac }
+        }
+        if fac != 0.0 && a > -s.width && a < s.width {
+            // A gaussian.
+            a *= s.narrow
+            r[i] = Amplitude { value: 1.0 / blender.libm.F32.exp(a * a) - s.min, fac: weight * fac }
+        }
+    }
+}
+
+/// `normals` can be empty, to move along Z.
+pub fn displace(s: Settings, amplitudes: [Amplitude], normals: [blender.mod_math.V3], mut positions: [blender.mod_math.V3]) {
+    for i in 0..positions.len() {
+        let a = amplitudes[i]
+        if a.fac == 0.0 {
+            continue
+        }
+        let d = s.height * (a.value * a.fac)
+        if normals.len() == 0 {
+            positions[i].z += d
+            continue
+        }
+        if s.normal_x {
+            positions[i].x += d * normals[i].x
+        }
+        if s.normal_y {
+            positions[i].y += d * normals[i].y
+        }
+        if s.normal_z {
+            positions[i].z += d * normals[i].z
+        }
+    }
+}
+
+@export("bld_mod_wave_amplitudes")
+pub fn export_amplitudes(s: Settings, weights: [f32], positions: [blender.mod_math.V3], mut r: [Amplitude]) {
+    provide { blender.libm.F32 } { amplitudes(s, weights, positions, mut r) }
+}
+
+@export("bld_mod_wave_displace")
+pub fn export_displace(s: Settings, amplitudes: [Amplitude], normals: [blender.mod_math.V3], mut positions: [blender.mod_math.V3]) {
+    displace(s, amplitudes, normals, mut positions)
+}
