@@ -88,7 +88,7 @@ static void deform_drawing_as_envelope(const GreasePencilEnvelopeModifierData &e
                            emd.thickness,
                            BLOOD_SPAN(offsets),
                            BLOOD_SPAN(strokes),
-                           BLOOD_SPAN(cyclic),
+                           BLOOD_FLAGS(cyclic),
                            BLOOD_SPAN(weights),
                            BLOOD_V3(old_positions),
                            BLOOD_V3(positions),

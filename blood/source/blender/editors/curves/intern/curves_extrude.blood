@@ -1,0 +1,208 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/editors/curves/intern/curves_extrude.cc@9180059c439160ec846e2b76bdd5946627d520a4
+// port-uses: source/blender/blenkernel/intern/curves_utils.cc@9e7a2e206fadc6f2b14e1d70dd4fa1da9b00f62d
+
+// Which points to copy when selected points are extruded. The C++ side copies the attributes.
+//
+// Every curve is split into intervals, given by their end points. Two intervals next to each other share
+// a point, so that point is there twice in the new curve. For example `[0, 3]` copies a curve with four
+// points, and `[4, 4, 4]` turns the single point 4 into two.
+//
+// Selected and other intervals alternate.
+
+namespace blender.curves_extrude
+
+/// Finds the intervals. Those of curve `c` go from `first[c]` to `first[c + 1]`. `selected` has
+/// the selected points in order. `starts_selected` tells which curves begin with a selected interval.
+pub fn find_intervals(
+    offsets: [i32],
+    selected: [i32],
+    mut intervals: [i32],
+    mut first: [i32],
+    mut starts_selected: [bool]
+) {
+    let next: u64 = 0
+    let r: u64 = 0
+    let start = offsets[0]
+    first[0] = 0
+    for c in 0..starts_selected.len() {
+        let last = offsets[c + 1] - 1
+        let begin = next
+        starts_selected[c] = false
+        while r < selected.len() && selected[r] <= last {
+            let from = selected[r]
+            let until = from
+            r += 1
+            while r < selected.len() && selected[r] == until + 1 && until < last {
+                until += 1
+                r += 1
+            }
+            if next == begin {
+                // When a curve has a single point, the new one should be selected.
+                starts_selected[c] = from == start && until == start && start != last
+                if !starts_selected[c] {
+                    intervals[next] = start
+                    next += 1
+                }
+            }
+            intervals[next] = from
+            intervals[next + 1] = until
+            next += 2
+        }
+        if next == begin {
+            // Nothing is selected, so copy the curve as it is.
+            intervals[next] = start
+            intervals[next + 1] = last
+            next += 2
+        } else if intervals[next - 1] != last || intervals[next - 2] != last {
+            // The last point, unless it was extruded alone.
+            intervals[next] = last
+            next += 1
+        }
+        first[c + 1] = next.to_i32()
+        start = last + 1
+    }
+}
+
+/// Every interval after the first one adds a point to its curve.
+pub fn new_offsets(old: [i32], first: [i32], mut out: [i32]) {
+    out[0] = 0
+    for i in 1..out.len() {
+        out[i] = old[i] + first[i] - 2 * i.to_i32()
+    }
+}
+
+/// Joins intervals of different curves, because their points are next to each other. That saves copies.
+/// Returns how many values are left.
+pub fn join_curves(first: [i32], mut intervals: [i32]) -> u64 {
+    let next = first[1].to_u64() - 1
+    for c in 1..first.len() - 1 {
+        // Not the first and the last point of the curve.
+        for i in first[c].to_u64() + 1..first[c + 1].to_u64() - 1 {
+            intervals[next] = intervals[i]
+            next += 1
+        }
+    }
+    intervals[next] = intervals[first[first.len() - 1].to_u64() - 1]
+    next + 1
+}
+
+/// Knots closer than this are the same.
+const SAME_KNOT: f64 = 0.00001
+
+/// Repeats knots for the new points of a NURBS curve, so that its shape stays the same. `points` are the
+/// intervals of the curve. The last three are memory, with a value per knot. `counts` and `added` start as zero.
+@inline(always)
+priv fn extrude_knots(
+    knots: [f32],
+    order: i32,
+    starts_selected: bool,
+    points: [i32],
+    mut out: [f32],
+    mut spans: [f32],
+    mut counts: [i32],
+    mut added: [i32]
+) {
+    // The distances between knots. Equal ones after each other are a single span.
+    let last: u64 = 0
+    for i in 1..knots.len() {
+        let distance = knots[i] - knots[i - 1]
+        if distance.abs().to_f64() < SAME_KNOT {
+            distance = 0.0
+        }
+        if i > 1 && (spans[last] - distance).abs().to_f64() >= SAME_KNOT {
+            last += 1
+        }
+        spans[last] = distance
+        counts[last] += 1
+    }
+
+    let span: u64 = 0
+    let span_start: i32 = 0
+    for i in 1..points.len() - 1 {
+        let is_selected = (i % 2 == 0) != starts_selected
+        let point = points[i] - points[0]
+        while span_start + counts[span] <= point {
+            span_start += counts[span]
+            span += 1
+        }
+        // Look for the first and the last span with a length that the point changes.
+        let at = span
+        let count = point - span_start
+        let before = span
+        let after = span
+        let found = false
+        for _ in 0..order {
+            count += 1
+            if count > counts[at] {
+                at += 1
+                count = 1
+            }
+            if spans[at] == 0.0 {
+                continue
+            }
+            if !found {
+                before = at
+                found = true
+            }
+            after = at
+        }
+        added[if is_selected { after } else { before }] += 1
+    }
+
+    let value = knots[0]
+    out[0] = value
+    let next: u64 = 1
+    for s in 0..last + 1 {
+        for _ in 0..counts[s] + added[s] {
+            value += spans[s]
+            out[next] = value
+            next += 1
+        }
+    }
+}
+
+@export("bld_curves_extrude_find_intervals")
+pub fn export_find_intervals(
+    offsets: [i32],
+    selected: [i32],
+    mut intervals: [i32],
+    mut first: [i32],
+    mut starts_selected: [bool]
+) {
+    find_intervals(offsets, selected, mut intervals, mut first, mut starts_selected)
+}
+
+@export("bld_curves_extrude_new_offsets")
+pub fn export_new_offsets(old: [i32], first: [i32], mut out: [i32]) { new_offsets(old, first, mut out) }
+
+@export("bld_curves_extrude_join_curves")
+pub fn export_join_curves(first: [i32], mut intervals: [i32]) -> u64 { join_curves(first, mut intervals) }
+
+@export("bld_curves_extrude_knots")
+pub fn export_knots(knots: [f32], order: i32, starts_selected: bool, points: [i32], mut out: [f32]) {
+    // Most curves are short.
+    if knots.len() <= 32 {
+        let spans: [f32; 32] = [0.0; 32]
+        let counts: [i32; 32] = [0; 32]
+        let added: [i32; 32] = [0; 32]
+        extrude_knots(knots, order, starts_selected, points, mut out, mut spans, mut counts, mut added)
+        return
+    }
+    let spans = Vec.filled<f32>(knots.len(), 0.0)
+    let counts = Vec.filled<i32>(knots.len(), 0)
+    let added = Vec.filled<i32>(knots.len(), 0)
+    extrude_knots(
+        knots,
+        order,
+        starts_selected,
+        points,
+        mut out,
+        mut spans.view_of_mut(),
+        mut counts.view_of_mut(),
+        mut added.view_of_mut()
+    )
+}

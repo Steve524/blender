@@ -1,0 +1,64 @@
+// SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-uses: source/blender/editors/transform/transform.hh@d6d52291da2d21ebfdcacc79722ca74e34ea3069
+
+/// The elements that get transformed, shared by ports of transform modes.
+namespace blender.trans_data
+
+/// `float[3][3]`: three rows.
+@repr(C)
+@derive(Copy)
+pub struct M3 {
+    x: blender.geom.V3
+    y: blender.geom.V3
+    z: blender.geom.V3
+}
+
+/// `TransData`. The pointers are addresses.
+@repr(C)
+@derive(Copy)
+pub struct Elem {
+    extra: u64
+    /// The location to change, and the one it had before.
+    loc: u64
+    iloc: blender.geom.V3
+    center: blender.geom.V3
+    val: u64
+    ival: f32
+    flag: i32
+    dist: f32
+    rdist: f32
+    /// Less than 1 for proportional editing.
+    factor: f32
+    /// From data to global space, and back.
+    mtx: M3
+    smtx: M3
+    axismtx: M3
+    con: u64
+    hdata: u64
+    protectflag: i16
+}
+
+/// `TD_SKIP`
+pub const SKIP: i32 = 1 << 7
+
+/// `mul_m3_v3`
+@inline(always)
+pub fn M3.apply(m: M3, v: blender.geom.V3) -> blender.geom.V3 {
+    blender.geom.v3(
+        v.x * m.x.x + v.y * m.y.x + v.z * m.z.x,
+        v.x * m.x.y + v.y * m.y.y + v.z * m.z.y,
+        v.x * m.x.z + v.y * m.y.z + v.z * m.z.z
+    )
+}
+
+/// `mul_m3_m3m3`
+@inline(always)
+pub fn M3.times(a: M3, b: M3) -> M3 { M3 { x: a.apply(b.x), y: a.apply(b.y), z: a.apply(b.z) } }
+
+@inline(always)
+pub fn Elem.set_loc(e: Elem, v: blender.geom.V3) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<blender.geom.V3>(e.loc).write(v)
+}

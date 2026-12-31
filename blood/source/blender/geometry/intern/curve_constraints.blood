@@ -89,26 +89,12 @@ pub struct Transforms {
 }
 
 @inline
-priv fn transform_direction(m: [[f32; 4]; 4], v: [f32; 3]) -> [f32; 3] {
-    [
-        m[0][0] * v[0] + m[1][0] * v[1] + m[2][0] * v[2],
-        m[0][1] * v[0] + m[1][1] * v[1] + m[2][1] * v[2],
-        m[0][2] * v[0] + m[1][2] * v[1] + m[2][2] * v[2]
-    ]
-}
-
-@inline
-priv fn transform_point(m: [[f32; 4]; 4], v: [f32; 3]) -> [f32; 3] {
-    blender.curve_math.add(transform_direction(m, v), [m[3][0], m[3][1], m[3][2]])
-}
-
-@inline
 priv fn make_ray(t: Transforms, start_cu: [f32; 3], position_cu: [f32; 3]) -> Ray {
     if start_cu[0] == position_cu[0] && start_cu[1] == position_cu[1] && start_cu[2] == position_cu[2] {
         return Ray { origin: [0.0, 0.0, 0.0], direction: [0.0, 0.0, 0.0], length: 0.0, skip: 1 }
     }
-    let start_su = transform_point(t.curves_to_surface, start_cu)
-    let position_su = transform_point(t.curves_to_surface, position_cu)
+    let start_su = blender.curve_math.transform_point(t.curves_to_surface, start_cu)
+    let position_su = blender.curve_math.transform_point(t.curves_to_surface, position_cu)
     let movement = blender.curve_math.direction(blender.curve_math.sub(position_su, start_su))
     Ray {
         origin: start_su,
@@ -147,8 +133,8 @@ pub fn export_resolve_hit(
     }
     let previous_cu = positions_cu[at - 1]
     let hit_su = blender.curve_math.add(ray.origin, blender.curve_math.scale(ray.direction, hit.distance))
-    let hit_cu = transform_point(t.surface_to_curves, hit_su)
-    let normal_cu = blender.curve_math.normalize(transform_direction(t.surface_to_curves_normal, normal_su))
+    let hit_cu = blender.curve_math.transform_point(t.surface_to_curves, hit_su)
+    let normal_cu = blender.curve_math.normalize(blender.curve_math.transform_direction(t.surface_to_curves_normal, normal_su))
 
     // Put the point back on the right side, and slide it along a plane that is slightly above the
     // surface to keep the length of the segment.
@@ -165,7 +151,7 @@ pub fn export_resolve_hit(
     } else {
         // The surface is further away than the segment is long, so only limit the length. As
         // upstream, this mixes the two spaces.
-        let old_su = transform_point(t.curves_to_surface, positions_cu[at])
+        let old_su = blender.curve_math.transform_point(t.curves_to_surface, positions_cu[at])
         let direction = blender.curve_math.normalize(blender.curve_math.sub(old_su, previous_cu))
         positions_cu[at] = blender.curve_math.add(previous_cu, blender.curve_math.scale(direction, goal_length_cu))
     }

@@ -31,6 +31,8 @@ pub struct V3 {
 const ZERO: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
 
 const PI: f32 = 3.14159265358979323846
+/// Used with `black_box`, or LLVM turns `pow(0.5, x)` into `exp2(-x)`, which rounds differently.
+const HALF: f64 = 0.5
 
 @inline(always)
 pub fn v3(x: f32, y: f32, z: f32) -> V3 { V3 { x, y, z } }
@@ -520,7 +522,7 @@ pub fn even_chords_general(r_f32: f32, mut xs: [f64], mut ys: [f64]) needs { ble
     let last = (seg + 1) / 2 - 1
     let odd = seg % 2 == 1
     let is_big = r > 1.0
-    let middle = blender.libm.F64.pow(0.5, 1.0 / r)
+    let middle = blender.libm.F64.pow(HALF.black_box(), 1.0 / r)
     if !is_big {
         middle = 1.0 - middle
     }

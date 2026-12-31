@@ -47,11 +47,14 @@ python tools/blood/port.py stale
 
 This lists the ports whose upstream file changed, and the checks to run for each. For every port on the list:
 
-1. See what changed upstream since the port was written. This can be several commits together:
-   `python tools/blood/port.py diff blood/.../file.blood`
+1. See what changed upstream since the port was written: `python tools/blood/port.py diff blood/.../file.blood`
+   This can be several commits together, where a cleanup may hide a fix. `git log -p -5 -- source/.../file.cc`
+   shows them one by one, with the reasons.
 2. Make the same change in the port. Calculations are in `file.blood`, the rest is in `file.shim.cc` beside it.
    If only comments, the C++ style or names inside the file changed, there is nothing to do. Names in quotes do
    count, such as those of GPU shaders and their inputs. A wrong one still compiles.
+   A call to another function counts too, even with the same arguments: `interpf` and `math::interpolate` take
+   theirs in opposite order.
 3. Record that the port is up to date: `python tools/blood/port.py stamp blood/.../file.blood`
 
 Go on when it says `0 stale`. If a file was deleted or renamed, change the path in the `port-of` line and move the
@@ -107,10 +110,12 @@ add `--log-traps` to list the refused calls. It rebuilds all shims.
 - Each check is a Blender script in `tools/blood/checks/`. A port only counts as checked if one of them uses it.
 - `CHECKS` in `port.py` says which checks belong to a port. It goes by folder and file name. Nobody has measured
   yet that each check really reaches its ports, so don't skip the full run.
-- No check uses these ports: drawing meshes in the viewport (`mesh_extractors`, `gpu_vertex_format_normals`),
-  painting on textures (`pbvh_pixels_copy`, `pbvh_uv_islands`), drawing annotations (`annotations_geom`), the scopes
-  of the video editor (`sequencer_scopes`), automatic bone weights (half of `meshlaplacian`) and `md4c`.
-  Sculpting with dynamic topology isn't checked either, because C++ itself is random there. Try those by hand.
+- No check uses these ports. Try them by hand:
+  - Drawing meshes in the viewport (`mesh_extractors`, `gpu_vertex_format_normals`) and annotations (`annotations_geom`).
+  - Painting on textures (`pbvh_pixels_copy`, `pbvh_uv_islands`), and sculpting with dynamic topology, where C++ itself
+    is random.
+  - Adding hair curves with a brush (`add_curves_on_mesh`), and automatic bone weights (half of `meshlaplacian`).
+  - The scopes of the video editor (`sequencer_scopes`), and `md4c`.
 - Compositor shims also start GPU shaders. The `compositor` check runs each node on the GPU too, but says `SKIPPED`
   on a computer without one. Then someone has to try the changed node with the GPU compositor.
 - `tools/blood/compare_test.py` tests that a crashed or empty program can't pass. Run it after changing `compare.py`.
@@ -142,7 +147,8 @@ Rules that bite:
 - Set `BLOOD_CPU=x86-64-v2` when you time a port by hand. The build uses it, because Blender
   still supports CPUs without AVX2.
 - For `sin`, `pow`, `exp` and similar, use `blender.libm`. It calls the C library, like C++ does. The
-  versions in `std` are slower and round differently.
+  versions in `std` are slower and round differently. If the base of `pow` is a constant power of two, hide it
+  with `black_box()`: LLVM calls `exp2` instead, which rounds differently. The library must not import `exp2`.
 - Blood has no mutable globals. State stays with the C++ caller, or in `std.hot`.
 
 ## Needs

@@ -1,0 +1,708 @@
+// SPDX-FileCopyrightText: 2008 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/editors/animation/keyframes_general.cc@93a86a367c833dd1947f6b881126935cabc794dc
+// port-uses: source/blender/blenlib/BLI_math_base.hh@22f34fc0206fdc5fb10d9179627d6fd98613fe0e
+// port-uses: source/blender/blenlib/intern/math_base_inline.cc@ccc897c0bd5d3b4497a7b39fe5fea3f17304ac8e
+// port-uses: source/blender/blenlib/BLI_utildefines.hh@f1f7ee15dbe7d07a438277c6004d6faed72689ed
+
+// Tools that change many keys of an F-Curve at once. Most work on a segment: selected keys that follow
+// each other. The keys next to it stay where they are, and give the values to move to.
+//
+// The C++ side has copy and paste, properties, and what inserts keys or evaluates the F-Curve.
+
+namespace blender.keyframes
+
+const EPSILON: f32 = 1.1920929e-7
+
+/// `math::interpolate`
+@inline(always)
+priv fn mix(a: f32, b: f32, t: f32) -> f32 { a * (1.0 - t) + b * t }
+
+@inline(always)
+priv fn clamp01(a: f32) -> f32 {
+    if a < 0.0 {
+        0.0
+    } else if a > 1.0 {
+        1.0
+    } else {
+        a
+    }
+}
+
+/// The key before a segment. At the start of the curve that is the first key of the segment itself, so
+/// its value can change while the segment is edited.
+@inline(always)
+priv fn left_of(start: u64) -> u64 {
+    if start > 0 { start - 1 } else { start }
+}
+
+/// The key after a segment, or the last key of the segment at the end of the curve.
+@inline(always)
+priv fn right_of(keys: [blender.bezt.Bezt], stop: u64) -> u64 {
+    if stop < keys.len() { stop } else { stop - 1 }
+}
+
+/// Is there no time between two keys? Then there is nothing to interpolate.
+@inline(always)
+priv fn is_flat(range: f32) -> bool { !(range.abs() >= EPSILON) }
+
+/// Copies all keys, with a selected copy after each selected key.
+pub fn duplicate(keys: [blender.bezt.Bezt], mut out: [blender.bezt.Bezt]) {
+    let next: u64 = 0
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if k.f2 & blender.bezt.SELECT == 0 {
+            out[next] = k
+            next += 1
+            continue
+        }
+        out[next] = k
+        out[next].f1 &= ~blender.bezt.SELECT
+        out[next].f2 &= ~blender.bezt.SELECT
+        out[next].f3 &= ~blender.bezt.SELECT
+        out[next + 1] = k
+        out[next + 1].f1 |= blender.bezt.SELECT
+        out[next + 1].f2 |= blender.bezt.SELECT
+        out[next + 1].f3 |= blender.bezt.SELECT
+        next += 2
+    }
+}
+
+pub fn blend_to_neighbor(mut keys: [blender.bezt.Bezt], start: u64, stop: u64, factor: f32) {
+    let target = if factor < 0.0 { left_of(start) } else { right_of(keys, stop) }
+    let f = factor.abs()
+    for i in start..stop {
+        let y = mix(keys[i].center.y, keys[target].center.y, f)
+        keys[i].move_value(y)
+    }
+}
+
+/// Moves selected keys to a value.
+pub fn blend_to_value(mut keys: [blender.bezt.Bezt], value: f32, factor: f32) {
+    for k in mut keys {
+        if k.f2 & blender.bezt.SELECT != 0 {
+            k.move_value(mix(k.center.y, value, factor))
+        }
+    }
+}
+
+pub fn scale_average(mut keys: [blender.bezt.Bezt], factor: f32) {
+    let sum: f32 = 0.0
+    for k in keys {
+        sum += k.center.y
+    }
+    let average = sum / keys.len().to_f32()
+    for k in mut keys {
+        k.move_value(mix(k.center.y, average, 1.0 - factor))
+    }
+}
+
+// Butterworth filter.
+
+/// One step of the filter.
+@repr(C)
+@derive(Copy)
+pub struct Section {
+    a: f64
+    d1: f64
+    d2: f64
+}
+
+priv fn design_filter(cutoff: f32, sampling: f32, mut sections: [Section]) needs { blender.libm.F64 } {
+    let a = blender.libm.F64.tan(std.f64.PI * cutoff.to_f64() / sampling.to_f64())
+    let a2 = a * a
+    for i in 0..sections.len() {
+        let r = blender.libm.F64.sin(std.f64.PI * (2.0 * i.to_f64() + 1.0) / (4.0 * sections.len().to_f64()))
+        let s = a2 + 2.0 * a * r + 1.0
+        sections[i].a = a2 / s
+        sections[i].d1 = 2.0 * (1.0 - a2) / s
+        sections[i].d2 = -(a2 - 2.0 * a * r + 1.0) / s
+    }
+}
+
+/// Filters `values` in place, in both directions one after another. One section at a time gives the same
+/// result as one value at a time, and keeps the last two values in registers.
+@inline(always)
+priv fn filter_values(sections: [Section], mut values: [f64], backward: bool) {
+    let n = values.len()
+    for s in sections {
+        let w1: f64 = 0.0
+        let w2: f64 = 0.0
+        for k in 0..n {
+            let i = if backward { n - 1 - k } else { k }
+            let w0 = s.d1 * w1 + s.d2 * w2 + values[i]
+            values[i] = s.a * (w0 + 2.0 * w1 + w2)
+            w2 = w1
+            w1 = w0
+        }
+    }
+}
+
+/// Filters forward and then backward, so that nothing moves in time. The first value of each pass is
+/// subtracted, to avoid oscillations at the ends.
+priv fn filter_samples(samples: [f32], sections: [Section], mut out: [f32]) {
+    let values = Vec.with_capacity<f64>(samples.len())
+    let offset = samples[0]
+    for s in samples {
+        values.push((s - offset).to_f64())
+    }
+    filter_values(sections, mut values.view_of_mut(), false)
+    let end = values[values.len() - 1].to_f32() + offset
+    for i in 0..values.len() {
+        values[i] = (values[i].to_f32() + offset - end).to_f64()
+    }
+    filter_values(sections, mut values.view_of_mut(), true)
+    for i in 0..out.len() {
+        out[i] = values[i].to_f32() + end
+    }
+}
+
+/// A line at an end of the segment, from the samples to the filtered values.
+@derive(Copy)
+priv struct Blend {
+    sample: f32
+    sample_slope: f32
+    filtered: f32
+    filtered_slope: f32
+    width: i32
+}
+
+/// `at` is the sample at the end of the segment, `inward` is 1 or -1.
+@inline(always)
+priv fn blend_at(samples: [f32], filtered: [f32], at: i32, inward: i32, width: i32) -> Blend {
+    let inner = at + width * inward
+    Blend {
+        sample: samples[at.to_u64()],
+        sample_slope: samples[at.to_u64()] - samples[(at - inward).to_u64()],
+        filtered: filtered[inner.to_u64()],
+        filtered_slope: if inward > 0 {
+            filtered[(inner - 1).to_u64()] - filtered[inner.to_u64()]
+        } else {
+            filtered[inner.to_u64()] - filtered[(inner - 1).to_u64()]
+        },
+        width: width,
+    }
+}
+
+@inline(always)
+priv fn Blend.value(b: Blend, distance: i32) -> f32 {
+    mix(
+        b.sample + b.sample_slope * distance.to_f32(),
+        b.filtered + b.filtered_slope * (b.width - distance).to_f32(),
+        clamp01(distance.to_f32() / b.width.to_f32())
+    )
+}
+
+/// The samples start `sections.len()` frames before the first key. `blend_width` is how many samples it
+/// takes to reach the filtered values, so that the ends stay connected.
+pub fn butterworth_smooth(
+    mut keys: [blender.bezt.Bezt],
+    samples: [f32],
+    factor: f32,
+    blend_width: i32,
+    sample_rate: i32,
+    sections: [Section]
+) {
+    let filtered = Vec.filled<f32>(samples.len(), 0.0)
+    filter_samples(samples, sections, mut filtered.view_of_mut())
+    let order = sections.len().to_i32()
+    let count = keys.len().to_i32()
+    let left_x = keys[0].center.x
+    let right_x = keys[keys.len() - 1].center.x
+    let first = order * sample_rate
+    let last = (right_x - left_x + order.to_f32()).to_i32() * sample_rate
+    let half = (last - first) / 2
+    let width = if blend_width < half { blend_width } else { half }
+    let has_blend = first != last && width != 0
+    let zero = Blend { sample: 0.0, sample_slope: 0.0, filtered: 0.0, filtered_slope: 0.0, width: 1 }
+    let blend_in = if has_blend { blend_at(samples, filtered.view_of(), first, 1, width) } else { zero }
+    let blend_out = if has_blend { blend_at(samples, filtered.view_of(), last, -1, width) } else { zero }
+    for i in 0..count {
+        let k = i.to_u64()
+        let fade: f32 = 1.0
+        if width != 0 {
+            let distance = if i < count / 2 { i } else { count - i - 1 }
+            let f = distance.to_f32() / width.to_f32()
+            fade = if f < 1.0 { f } else { 1.0 }
+        }
+        // Rounded, because a key can be just below a full frame.
+        let at = ((keys[k].center.x - left_x + order.to_f32()) * sample_rate.to_f32()).round().to_i32()
+        let blend = if !has_blend {
+            samples[first.to_u64()]
+        } else if at - first <= width {
+            blend_in.value(at - first)
+        } else if last - at <= width {
+            blend_out.value(last - at)
+        } else {
+            0.0
+        }
+        let smooth = mix(blend, filtered[at.to_u64()], fade)
+        keys[k].move_value(mix(samples[at.to_u64()], smooth, factor))
+    }
+}
+
+// Gaussian filter.
+
+/// The right half of the kernel, with the center.
+priv fn gauss_kernel(sigma: f32, mut kernel: [f64]) needs { blender.libm.F64 } {
+    let sigma_sq = 2.0 * sigma.to_f64() * sigma.to_f64()
+    let sum: f64 = 0.0
+    for i in 0..kernel.len() {
+        let x = i.to_f64() / (kernel.len().to_i64() - 1).to_f64()
+        let value = blender.libm.F64.exp(-x * x / sigma_sq)
+        kernel[i] = value
+        sum += if i == 0 { value } else { value * 2.0 }
+    }
+    for value in mut kernel {
+        value /= sum
+    }
+}
+
+/// The samples start `size` frames before the first key, one per frame. `kernel` has `size + 1` values.
+pub fn gauss_smooth(
+    mut keys: [blender.bezt.Bezt],
+    original: [f32],
+    samples: [f32],
+    factor: f32,
+    size: u64,
+    kernel: [f64]
+) {
+    let filtered = samples.to_vec()
+    if samples.len() > size * 2 {
+        let side = kernel[1..size + 1]
+        for i in size..samples.len() - size {
+            let before = samples[i - size..i]
+            let after = samples[i + 1..i + 1 + size]
+            let sum = samples[i].to_f64() * kernel[0]
+            for j in 0..side.len() {
+                sum += after[j].to_f64() * side[j]
+                sum += before[size - 1 - j].to_f64() * side[j]
+            }
+            filtered[i] = sum.to_f32()
+        }
+    }
+    let start_x = keys[0].center.x
+    let last = samples.len().to_i32() - 1
+    for i in 0..keys.len() {
+        let at = keys[i].center.x - start_x + size.to_f32()
+        // Rounded, because a key can be just below a full frame.
+        let nearest = at.round().to_i32()
+        // Between two frames, use both.
+        let rest = at - nearest.to_f32()
+        let other = nearest + (if rest > 0.0 { 1 } else if rest < 0.0 { -1 } else { 0 })
+        other = if other < 0 { 0 } else if other > last { last } else { other }
+        let value = mix(filtered[nearest.to_u64()], filtered[other.to_u64()], rest.abs())
+        keys[i].move_value(mix(original[i], value, factor))
+    }
+}
+
+// Shapes.
+
+/// An S shape from 0 to 1.
+@inline(always)
+priv fn sigmoid(x: f32, width: f32, shift: f32) -> f32 {
+    let v = (x - shift) * width
+    (v / (1.0 + v * v).sqrt() + 1.0) * 0.5
+}
+
+pub fn ease(mut keys: [blender.bezt.Bezt], start: u64, stop: u64, factor: f32, width: f32) {
+    let left = left_of(start)
+    let right = right_of(keys, stop)
+    let left_x = keys[left].center.x
+    let x_range = keys[right].center.x - left_x
+    let y_range = keys[right].center.y - keys[left].center.y
+    if is_flat(x_range) {
+        return
+    }
+    let y_min = sigmoid(-1.0, width, -factor)
+    let y_max = sigmoid(1.0, width, -factor)
+    let scale = 1.0 / (y_max - y_min)
+    for i in start..stop {
+        let x = (keys[i].center.x - left_x) / x_range * 2.0 - 1.0
+        // Scaled, so that the ends stay connected.
+        let blend = (sigmoid(x, width, -factor) - y_min) * scale
+        let y = keys[left].center.y + y_range * blend
+        keys[i].move_value(y)
+    }
+}
+
+/// Moves the segment to the value of a neighbor.
+pub fn blend_offset(mut keys: [blender.bezt.Bezt], start: u64, stop: u64, factor: f32) {
+    let delta = if factor > 0.0 {
+        keys[right_of(keys, stop)].center.y - keys[stop - 1].center.y
+    } else {
+        keys[left_of(start)].center.y - keys[start].center.y
+    }
+    let offset = delta * factor.abs()
+    for i in start..stop {
+        keys[i].move_value(keys[i].center.y + offset)
+    }
+}
+
+/// Half of an S curve with a size of two, which starts at `shift`.
+@inline(always)
+priv fn half_s_curve(x: f32, shift: f32) -> f32 needs { blender.libm.F32 } {
+    let v = x - shift
+    if x > shift + 2.0 {
+        2.0 + shift
+    } else if x < shift {
+        shift
+    } else {
+        let up = blender.libm.F32.pow(v, 3.0)
+        2.0 * up / (up + blender.libm.F32.pow(2.0 - v, 3.0)) + shift
+    }
+}
+
+priv fn blend_to_ease(
+    mut keys: [blender.bezt.Bezt],
+    start: u64,
+    stop: u64,
+    factor: f32
+) needs { blender.libm.F32 } {
+    let left = left_of(start)
+    let right = right_of(keys, stop)
+    let left_x = keys[left].center.x
+    let x_range = keys[right].center.x - left_x
+    let y_range = keys[right].center.y - keys[left].center.y
+    if is_flat(x_range) {
+        return
+    }
+    let shift: f32 = if factor > 0.0 { -1.0 } else { 0.0 }
+    for i in start..stop {
+        let x = (keys[i].center.x - left_x) / x_range
+        let base = keys[left].center.y + y_range * half_s_curve(x, shift)
+        let y = keys[i].center.y
+        let delta = if factor > 0.0 { base - y } else { y - base }
+        keys[i].move_value(y + delta * factor)
+    }
+}
+
+/// Continues the line through the two keys on one side. False when there are no two keys.
+pub fn match_slope(mut keys: [blender.bezt.Bezt], start: u64, stop: u64, factor: f32) -> bool {
+    let near: u64 = 0
+    let far: u64 = 0
+    if factor >= 0.0 {
+        if stop + 1 >= keys.len() {
+            return false
+        }
+        near = stop
+        far = stop + 1
+    } else {
+        if start <= 1 {
+            return false
+        }
+        near = start - 1
+        far = start - 2
+    }
+    let from = keys[near].center
+    let y_delta = keys[far].center.y - from.y
+    let x_delta = keys[far].center.x - from.x
+    if x_delta == 0.0 {
+        return false
+    }
+    let f = factor.abs()
+    for i in start..stop {
+        let k = keys[i].center
+        let line = (k.x - from.x) * y_delta / x_delta
+        let delta = from.y + line - k.y
+        keys[i].move_value(k.y + delta * f)
+    }
+    true
+}
+
+pub fn shear(mut keys: [blender.bezt.Bezt], start: u64, stop: u64, factor: f32, from_left: bool) {
+    let left = keys[left_of(start)].center
+    let right = keys[right_of(keys, stop)].center
+    let x_range = right.x - left.x
+    let y_range = right.y - left.y
+    if is_flat(x_range) {
+        return
+    }
+    for i in start..stop {
+        let k = keys[i].center
+        let x = (if from_left { k.x - left.x } else { right.x - k.x }) / x_range
+        keys[i].move_value(k.y + y_range * x * factor)
+    }
+}
+
+/// Changes the distance to the line between the neighbors.
+pub fn push_pull(mut keys: [blender.bezt.Bezt], start: u64, stop: u64, factor: f32) {
+    let left = left_of(start)
+    let right = right_of(keys, stop)
+    let left_x = keys[left].center.x
+    let x_range = keys[right].center.x - left_x
+    let y_range = keys[right].center.y - keys[left].center.y
+    if is_flat(x_range) {
+        return
+    }
+    for i in start..stop {
+        let line = keys[left].center.y + y_range * ((keys[i].center.x - left_x) / x_range)
+        let delta = keys[i].center.y - line
+        keys[i].move_value(line + delta * factor)
+    }
+}
+
+/// Where to evaluate the F-Curve to move it in time, repeating at its ends. `deltas` gets what to add to
+/// the values.
+pub fn offset_times(
+    keys: [blender.bezt.Bezt],
+    start: u64,
+    frame_offset: f32,
+    mut times: [f32],
+    mut deltas: [f32]
+) {
+    let first = keys[0].center
+    let last = keys[keys.len() - 1].center
+    let x_range = last.x - first.x
+    let y_range = last.y - first.y
+    for i in 0..times.len() {
+        let time = keys[start + i].center.x + frame_offset - first.x
+        let cycle = (time / x_range).floor()
+        times[i] = time - x_range * cycle + first.x
+        deltas[i] = y_range * cycle
+    }
+}
+
+pub fn set_values(mut keys: [blender.bezt.Bezt], values: [f32], deltas: [f32]) {
+    for i in 0..keys.len() {
+        keys[i].move_value(values[i] + deltas[i])
+    }
+}
+
+pub fn scale_from_neighbor(mut keys: [blender.bezt.Bezt], start: u64, stop: u64, factor: f32, to_left: bool) {
+    let anchor = if to_left { left_of(start) } else { right_of(keys, stop) }
+    for i in start..stop {
+        let y = mix(keys[anchor].center.y, keys[i].center.y, factor)
+        keys[i].move_value(y)
+    }
+}
+
+pub fn breakdown(mut keys: [blender.bezt.Bezt], start: u64, stop: u64, factor: f32) {
+    let left = left_of(start)
+    let right = right_of(keys, stop)
+    let f = (factor + 1.0) / 2.0
+    for i in start..stop {
+        let y = mix(keys[left].center.y, keys[right].center.y, f)
+        keys[i].move_value(y)
+    }
+}
+
+// Decimate.
+
+/// A handle at a third of the way to another key.
+@inline(always)
+priv fn linear_handle(from: blender.geom.V3, to: blender.geom.V3) -> blender.geom.V3 {
+    to.sub(from).scale(1.0 / 3.0).add(from)
+}
+
+/// Turns linear keys into Bezier ones with the same shape. False for other interpolation types, which
+/// can't be decimated.
+pub fn prepare_for_decimate(mut keys: [blender.bezt.Bezt], i: u64) -> bool {
+    if keys[i].ipo == blender.bezt.IPO_BEZ {
+        return true
+    }
+    if keys[i].ipo != blender.bezt.IPO_LIN {
+        return false
+    }
+    keys[i].ipo = blender.bezt.IPO_BEZ
+    keys[i].h1 = blender.bezt.FREE
+    keys[i].h2 = blender.bezt.FREE
+    if i > 0 {
+        keys[i].left = linear_handle(keys[i].center, keys[i - 1].center)
+    }
+    if i + 1 < keys.len() {
+        keys[i].right = linear_handle(keys[i].center, keys[i + 1].center)
+    }
+    true
+}
+
+/// Returns whether all keys can be decimated. The other ones get a tag.
+pub fn prepare_all(mut keys: [blender.bezt.Bezt]) -> bool {
+    let all = true
+    for i in 0..keys.len() {
+        if !prepare_for_decimate(mut keys, i) {
+            all = false
+            keys[i].f2 |= blender.bezt.IGNORE_TAG
+        }
+        keys[i].f2 &= ~blender.bezt.TEMP_TAG
+    }
+    all
+}
+
+// Smooth.
+
+/// Averages the values of selected keys with the two keys on both sides, also selected ones.
+pub fn smooth(mut keys: [blender.bezt.Bezt]) {
+    let values: Vec<f32> = []
+    for k in keys {
+        if k.any_selected() {
+            values.push(k.center.y)
+        }
+    }
+    let n = values.len()
+    if n < 3 {
+        return
+    }
+    let i: u64 = 0
+    for k in mut keys {
+        if !k.any_selected() {
+            continue
+        }
+        // Not the first and the last one, otherwise curves slowly explode.
+        if i > 0 && i < n - 1 {
+            let c = values[i]
+            let p1 = values[i - 1]
+            let n1 = values[i + 1]
+            let p2 = if i > 2 { values[i - 2] } else { p1 }
+            let n2 = if i + 2 < n { values[i + 2] } else { n1 }
+            let before = (3.0 * p2 + 5.0 * p1 + 2.0 * c + n1 + n2) / 12.0
+            let after = (p2 + p1 + 2.0 * c + 5.0 * n1 + 3.0 * n2) / 12.0
+            k.center.y = (before + after) / 2.0
+            k.left.y = k.left.y * 0.7 + before * 0.3
+            k.right.y = k.right.y * 0.7 + after * 0.3
+        }
+        i += 1
+    }
+}
+
+// Exports. A segment goes from `start` to `stop`.
+
+@export("bld_keyframes_selected_num")
+pub fn export_selected_num(keys: [blender.bezt.Bezt]) -> u64 {
+    let n: u64 = 0
+    for k in keys {
+        if k.f2 & blender.bezt.SELECT != 0 {
+            n += 1
+        }
+    }
+    n
+}
+
+@export("bld_keyframes_duplicate")
+pub fn export_duplicate(keys: [blender.bezt.Bezt], mut out: [blender.bezt.Bezt]) { duplicate(keys, mut out) }
+
+@export("bld_keyframes_blend_to_neighbor")
+pub fn export_blend_to_neighbor(mut keys: [blender.bezt.Bezt], start: u64, stop: u64, factor: f32) {
+    blend_to_neighbor(mut keys, start, stop, factor)
+}
+
+@export("bld_keyframes_blend_to_value")
+pub fn export_blend_to_value(mut keys: [blender.bezt.Bezt], value: f32, factor: f32) {
+    blend_to_value(mut keys, value, factor)
+}
+
+/// `keys` are the ones of the segment.
+@export("bld_keyframes_scale_average")
+pub fn export_scale_average(mut keys: [blender.bezt.Bezt], factor: f32) { scale_average(mut keys, factor) }
+
+@export("bld_keyframes_design_filter")
+pub fn export_design_filter(cutoff: f32, sampling: f32, mut sections: [Section]) {
+    provide { blender.libm.F64 } { design_filter(cutoff, sampling, mut sections) }
+}
+
+/// `keys` are the ones of the segment.
+@export("bld_keyframes_butterworth_smooth")
+pub fn export_butterworth_smooth(
+    mut keys: [blender.bezt.Bezt],
+    samples: [f32],
+    factor: f32,
+    blend_width: i32,
+    sample_rate: i32,
+    sections: [Section]
+) {
+    butterworth_smooth(mut keys, samples, factor, blend_width, sample_rate, sections)
+}
+
+@export("bld_keyframes_gauss_kernel")
+pub fn export_gauss_kernel(sigma: f32, mut kernel: [f64]) {
+    provide { blender.libm.F64 } { gauss_kernel(sigma, mut kernel) }
+}
+
+/// `keys` are the ones of the segment.
+@export("bld_keyframes_gauss_smooth")
+pub fn export_gauss_smooth(
+    mut keys: [blender.bezt.Bezt],
+    original: [f32],
+    samples: [f32],
+    factor: f32,
+    size: u64,
+    kernel: [f64]
+) {
+    gauss_smooth(mut keys, original, samples, factor, size, kernel)
+}
+
+@export("bld_keyframes_ease")
+pub fn export_ease(mut keys: [blender.bezt.Bezt], start: u64, stop: u64, factor: f32, width: f32) {
+    ease(mut keys, start, stop, factor, width)
+}
+
+@export("bld_keyframes_blend_offset")
+pub fn export_blend_offset(mut keys: [blender.bezt.Bezt], start: u64, stop: u64, factor: f32) {
+    blend_offset(mut keys, start, stop, factor)
+}
+
+@export("bld_keyframes_blend_to_ease")
+pub fn export_blend_to_ease(mut keys: [blender.bezt.Bezt], start: u64, stop: u64, factor: f32) {
+    provide { blender.libm.F32 } { blend_to_ease(mut keys, start, stop, factor) }
+}
+
+@export("bld_keyframes_match_slope")
+pub fn export_match_slope(mut keys: [blender.bezt.Bezt], start: u64, stop: u64, factor: f32) -> bool {
+    match_slope(mut keys, start, stop, factor)
+}
+
+@export("bld_keyframes_shear")
+pub fn export_shear(mut keys: [blender.bezt.Bezt], start: u64, stop: u64, factor: f32, from_left: bool) {
+    shear(mut keys, start, stop, factor, from_left)
+}
+
+@export("bld_keyframes_push_pull")
+pub fn export_push_pull(mut keys: [blender.bezt.Bezt], start: u64, stop: u64, factor: f32) {
+    push_pull(mut keys, start, stop, factor)
+}
+
+@export("bld_keyframes_offset_times")
+pub fn export_offset_times(
+    keys: [blender.bezt.Bezt],
+    start: u64,
+    frame_offset: f32,
+    mut times: [f32],
+    mut deltas: [f32]
+) {
+    offset_times(keys, start, frame_offset, mut times, mut deltas)
+}
+
+/// `keys` are the ones of the segment.
+@export("bld_keyframes_set_values")
+pub fn export_set_values(mut keys: [blender.bezt.Bezt], values: [f32], deltas: [f32]) {
+    set_values(mut keys, values, deltas)
+}
+
+@export("bld_keyframes_scale_from_neighbor")
+pub fn export_scale_from_neighbor(
+    mut keys: [blender.bezt.Bezt],
+    start: u64,
+    stop: u64,
+    factor: f32,
+    to_left: bool
+) {
+    scale_from_neighbor(mut keys, start, stop, factor, to_left)
+}
+
+@export("bld_keyframes_breakdown")
+pub fn export_breakdown(mut keys: [blender.bezt.Bezt], start: u64, stop: u64, factor: f32) {
+    breakdown(mut keys, start, stop, factor)
+}
+
+@export("bld_keyframes_prepare_for_decimate")
+pub fn export_prepare_for_decimate(mut keys: [blender.bezt.Bezt], i: u64) -> bool {
+    prepare_for_decimate(mut keys, i)
+}
+
+@export("bld_keyframes_prepare_all")
+pub fn export_prepare_all(mut keys: [blender.bezt.Bezt]) -> bool { prepare_all(mut keys) }
+
+@export("bld_keyframes_smooth")
+pub fn export_smooth(mut keys: [blender.bezt.Bezt]) { smooth(mut keys) }

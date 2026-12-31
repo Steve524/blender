@@ -1,0 +1,171 @@
+// SPDX-FileCopyrightText: 2024 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/modifiers/intern/MOD_grease_pencil_texture.cc@4e83b7172acb9b5425943535971679045c9d6b89
+// port-uses: source/blender/blenkernel/BKE_curves.hh@861591824c955d4afe98d53ad6e471fa00e33c6b
+
+namespace blender.mod_grease_pencil_texture
+
+/// `offsets` and `lengths` are of the evaluated strokes, with one length for each segment. Those and
+/// `cyclic` are only used to `normalize`. `cyclic` has bytes, because all of a `[bool]` is checked in
+/// each call.
+@export("bld_gp_texture_strokes")
+pub fn change_strokes(
+    offset: f32,
+    scale: f32,
+    normalize: bool,
+    strokes: [i32],
+    cyclic: [u8],
+    offsets: [i32],
+    lengths: [f32],
+    mut translations: [f32],
+    mut scales: [f32],
+) {
+    for stroke in strokes {
+        let norm: f32 = 1.0
+        if normalize {
+            let first = offsets[stroke.to_u64()]
+            let num = offsets[stroke.to_u64() + 1] - first
+            let segments = if cyclic[stroke.to_u64()] != 0 && num > 1 { num } else { num - 1 }
+            // Each stroke has room for one more length. A single point has no length.
+            let length: f32 = if segments > 0 { lengths[(first + stroke + segments - 1).to_u64()] } else { 0.0 }
+            norm = if length != 0.0 { 1.0 / length } else { 0.0 }
+        }
+        translations[stroke.to_u64()] += offset
+        scales[stroke.to_u64()] *= scale * norm
+    }
+}
+
+@inline(always)
+priv fn add_to_all(angle: f32, mut values: [f32]) {
+    for i in 0..values.len() {
+        values[i] += angle
+    }
+}
+
+/// The points of strokes after each other are also after each other, so do those in one go.
+@export("bld_gp_texture_rotate")
+pub fn rotate_strokes(angle: f32, offsets: [i32], strokes: [i32], mut rotations: [f32]) {
+    let n: u64 = 0
+    while n < strokes.len() {
+        let first = strokes[n]
+        let last = first
+        n += 1
+        while n < strokes.len() && strokes[n] == last + 1 {
+            last += 1
+            n += 1
+        }
+        add_to_all(angle, mut rotations[offsets[first.to_u64()].to_u64()..offsets[last.to_u64() + 1].to_u64()])
+    }
+}
+
+/// `float4x2`, from the space of the layer to UV space.
+@repr(C)
+@derive(Copy)
+pub struct Matrix {
+    pub x: blender.mod_math.V2
+    pub y: blender.mod_math.V2
+    pub z: blender.mod_math.V2
+    pub loc: blender.mod_math.V2
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Settings {
+    pub offset: blender.mod_math.V2
+    pub rotation: f32
+    pub scale: f32
+}
+
+@inline(always)
+priv fn vec2(x: f32, y: f32) -> blender.mod_math.V2 { blender.mod_math.V2 { x, y } }
+
+@inline(always)
+priv fn mul(a: blender.mod_math.V2, b: blender.mod_math.V2) -> blender.mod_math.V2 { vec2(a.x * b.x, a.y * b.y) }
+
+@inline(always)
+priv fn rcp(v: f32) -> f32 { if v != 0.0 { 1.0 / v } else { 0.0 } }
+
+/// Without the location.
+@inline(always)
+priv fn Matrix.rotate(m: Matrix, v: blender.mod_math.V3) -> blender.mod_math.V2 { m.x.scale(v.x).add(m.y.scale(v.y)).add(m.z.scale(v.z)) }
+
+priv fn rotate(p: blender.mod_math.V2, angle: f32) -> blender.mod_math.V2 needs { blender.libm.F32 } {
+    let c = blender.libm.F32.cos(angle)
+    let s = blender.libm.F32.sin(angle)
+    vec2(p.x * c - p.y * s, p.x * s + p.y * c)
+}
+
+/// The axes of the plane of a stroke, like old versions had it.
+@derive(Copy)
+struct Plane {
+    x: blender.mod_math.V3
+    y: blender.mod_math.V3
+    origin: blender.mod_math.V3
+}
+
+priv fn stroke_plane(positions: [blender.mod_math.V3], first: i32, num: i32) -> Plane {
+    // A stroke of one point continues with the point after it, like in C++.
+    if first + 1 >= positions.len().to_i32() {
+        return Plane {
+            x: blender.mod_math.V3 { x: 1.0, y: 0.0, z: 0.0 },
+            y: blender.mod_math.V3 { x: 0.0, y: 1.0, z: 0.0 },
+            origin: blender.mod_math.ZERO,
+        }
+    }
+    let p0 = positions[first.to_u64()]
+    let p3 = positions[(first + (num.to_f32() * 0.75).to_i32()).to_u64()]
+    let x = blender.mod_grease_pencil.unit(positions[first.to_u64() + 1].sub(p0))
+    let to_p3 = if num == 2 { p3.scale(0.001).sub(p0) } else { p3.sub(p0) }
+    Plane { x, y: blender.mod_grease_pencil.unit(x.cross(to_p3).cross(x)), origin: p0 }
+}
+
+/// Changes the matrix like old versions did, with the location first. See the C++ side for the
+/// math.
+priv fn change_matrix(s: Settings, p: Plane, m: Matrix) -> Matrix needs { blender.libm.F32 } {
+    let u = m.rotate(p.x)
+    let v = m.rotate(p.y)
+    let loc = m.rotate(p.origin).add(m.loc)
+    let u_len = u.dot(u)
+    let u_dir = vec2(0.0, 0.0)
+    if u_len > 1.0e-35 {
+        u_len = u_len.sqrt()
+        u_dir = vec2(u.x / u_len, u.y / u_len)
+    } else {
+        u_len = 0.0
+    }
+    let v_len = v.dot(v)
+    v_len = if v_len > 1.0e-35 { v_len.sqrt() } else { 0.0 }
+    let angle = blender.libm.F32.atan2(u_dir.y, u_dir.x)
+    let scale = vec2(rcp(u_len), rcp(v_len)).scale(0.5)
+
+    let old_loc = rotate(mul(scale, loc).add(vec2(-0.5, -0.5)), -angle)
+    let new_angle = angle + s.rotation
+    let new_scale = scale.scale(s.scale)
+    let new_loc = mul(rotate(old_loc.add(s.offset), new_angle).add(vec2(0.5, 0.5)), vec2(rcp(new_scale.x), rcp(new_scale.y)))
+
+    let c = blender.libm.F32.cos(new_angle)
+    let d = blender.libm.F32.sin(new_angle)
+    let a = vec2(c, d).scale(rcp(2.0 * new_scale.x))
+    let b = vec2(-d, c).scale(rcp(2.0 * new_scale.y))
+    Matrix {
+        x: a.scale(p.x.x).add(b.scale(p.y.x)).add(new_loc.scale(0.0)),
+        y: a.scale(p.x.y).add(b.scale(p.y.y)).add(new_loc.scale(0.0)),
+        z: a.scale(p.x.z).add(b.scale(p.y.z)).add(new_loc.scale(0.0)),
+        loc: a.scale(-p.origin.dot(p.x)).add(b.scale(-p.origin.dot(p.y))).add(new_loc),
+    }
+}
+
+pub fn change_fills(s: Settings, offsets: [i32], strokes: [i32], positions: [blender.mod_math.V3], mut matrices: [Matrix]) needs { blender.libm.F32 } {
+    for stroke in strokes {
+        let first = offsets[stroke.to_u64()]
+        let plane = stroke_plane(positions, first, offsets[stroke.to_u64() + 1] - first)
+        matrices[stroke.to_u64()] = change_matrix(s, plane, matrices[stroke.to_u64()])
+    }
+}
+
+@export("bld_gp_texture_fills")
+pub fn export_fills(s: Settings, offsets: [i32], strokes: [i32], positions: [blender.mod_math.V3], mut matrices: [Matrix]) {
+    provide { blender.libm.F32 } { change_fills(s, offsets, strokes, positions, mut matrices) }
+}

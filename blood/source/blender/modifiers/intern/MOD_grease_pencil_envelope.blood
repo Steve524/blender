@@ -159,7 +159,7 @@ pub fn deform(
     thickness: f32,
     offsets: [i32],
     strokes: [i32],
-    cyclic: [bool],
+    cyclic: [u8],
     weights: [f32],
     old: [blender.mod_math.V3],
     mut positions: [blender.mod_math.V3],
@@ -171,7 +171,7 @@ pub fn deform(
         if num == 0 {
             continue
         }
-        let is_cyclic = cyclic[stroke.to_u64()]
+        let is_cyclic = cyclic[stroke.to_u64()] != 0
         let used = if is_cyclic {
             ((spread + num / 2) % num - num / 2).abs()
         } else {
@@ -195,7 +195,7 @@ pub fn export_deform(
     thickness: f32,
     offsets: [i32],
     strokes: [i32],
-    cyclic: [bool],
+    cyclic: [u8],
     weights: [f32],
     old: [blender.mod_math.V3],
     mut positions: [blender.mod_math.V3],

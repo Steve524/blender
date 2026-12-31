@@ -1,0 +1,349 @@
+// SPDX-FileCopyrightText: 2023 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/geometry/intern/add_curves_on_mesh.cc@dfe34ad8ba9401952cca0a4e87231cdc314a1dac
+// port-uses: source/blender/blenlib/intern/math_rotation_c.cc@a1d3a91ed0b77bc40fbcc32f6e95ecd7eec4f7d7
+// port-uses: source/blender/blenlib/intern/math_vector.cc@e9e556092168708ac542509aa097be61785fc2a5
+// port-uses: source/blender/blenlib/intern/math_vector_inline.cc@324f696b11cd5a226207164705c9d19b48dc0814
+// port-uses: source/blender/blenlib/intern/math_geom_inline.cc@25f4363c4923c080ed957f174b2d03ccc9528733
+// port-uses: source/blender/blenlib/intern/math_matrix_c.cc@3fc9daf0844fdfb52e5f853a1768f5558259bb02
+// port-uses: source/blender/blenkernel/BKE_attribute_math.hh@5f009162507d9972fd880bca0674c10095906c83
+
+// The roots, shape and radius of new curves, which can be a mix of the curves next to them. Finding
+// those curves and the surface below them, other attributes, and the threading are in the C++ shim.
+
+/// Names end with the coordinate space:
+/// `_cu`: Local space of the curves object that is being edited.
+/// `_su`: Local space of the surface object.
+namespace blender.add_curves
+
+/// The columns of a matrix.
+@repr(C)
+@derive(Copy)
+pub struct Matrix {
+    pub columns: [[f32; 4]; 4]
+}
+
+/// Which of the new curves to work on. Results are only for these.
+@repr(C)
+@derive(Copy)
+pub struct Part {
+    pub start: u64
+    pub end: u64
+    /// Number of curves that aren't new.
+    pub old_curves: u64
+    /// Where to start in the first curve. The last one stops where the results are full.
+    pub first_point: u64
+}
+
+/// The points of the surface where the curves start. `tris` has three corners each.
+@export("bld_add_curves_roots")
+pub fn export_roots(
+    tris: [[i32; 3]],
+    tri_indices: [i32],
+    weights: [[f32; 3]],
+    corner_verts: [i32],
+    positions_su: [[f32; 3]],
+    surface_to_curves: Matrix,
+    mut roots_cu: [[f32; 3]]
+) {
+    for i in 0..roots_cu.len() {
+        let tri = tris[tri_indices[i].to_u64()]
+        let w = weights[i]
+        let a = blender.curve_math.scale(positions_su[corner_verts[tri[0].to_u64()].to_u64()], w[0])
+        let b = blender.curve_math.scale(positions_su[corner_verts[tri[1].to_u64()].to_u64()], w[1])
+        let c = blender.curve_math.scale(positions_su[corner_verts[tri[2].to_u64()].to_u64()], w[2])
+        let root_su = blender.curve_math.add(blender.curve_math.add(a, b), c)
+        roots_cu[i] = blender.curve_math.transform_point(surface_to_curves.columns, root_su)
+    }
+}
+
+/// Writes how long some curves are, from index `start`.
+@export("bld_add_curves_lengths")
+pub fn export_lengths(offsets: [i32], positions: [[f32; 3]], start: u64, mut lengths: [f32]) {
+    for at in 0..lengths.len() {
+        let points = blender.curve_math.range_of(offsets, start + at)
+        let length: f32 = 0.0
+        for i in points.start + 1..points.end {
+            length += blender.curve_math.distance(positions[i - 1], positions[i])
+        }
+        lengths[at] = length
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rotation
+
+@derive(Copy)
+priv struct Rotation {
+    x: [f32; 3]
+    y: [f32; 3]
+    z: [f32; 3]
+}
+
+/// `normalize_v3`. The length is zero for tiny vectors.
+@inline
+priv fn normalize_by_factor(a: [f32; 3]) -> blender.curve_math.Direction {
+    let squared = blender.curve_math.dot(a, a)
+    if squared > 1.0e-35 {
+        let length = squared.sqrt()
+        blender.curve_math.Direction { unit: blender.curve_math.scale(a, 1.0 / length), length: length }
+    } else {
+        blender.curve_math.Direction { unit: [0.0, 0.0, 0.0], length: 0.0 }
+    }
+}
+
+/// `ortho_v3_v3`: a vector at a right angle, with any length.
+priv fn orthogonal(v: [f32; 3]) -> [f32; 3] {
+    let x = v[0].abs()
+    let y = v[1].abs()
+    let z = v[2].abs()
+    if x > y && x > z {
+        [-v[1] - v[2], v[0], v[0]]
+    } else if !(x > y) && y > z {
+        [v[1], -v[0] - v[2], v[1]]
+    } else {
+        [v[2], v[2], -v[0] - v[1]]
+    }
+}
+
+/// Rotates one unit vector to another.
+priv fn Rotation.between(a: [f32; 3], b: [f32; 3]) -> Rotation {
+    let turn = normalize_by_factor(blender.curve_math.cross(a, b))
+    let axis = turn.unit
+    let sin = turn.length
+    let cos = blender.curve_math.dot(a, b)
+    if !(sin > 1.1920929e-7) {
+        if cos > 0.0 {
+            return Rotation { x: [1.0, 0.0, 0.0], y: [0.0, 1.0, 0.0], z: [0.0, 0.0, 1.0] }
+        }
+        // Opposite directions, so any axis works.
+        axis = normalize_by_factor(orthogonal(a)).unit
+        sin = 0.0
+        cos = -1.0
+    }
+    let rest = 1.0 - cos
+    let s = blender.curve_math.scale(axis, sin)
+    let n00 = axis[0] * axis[0] * rest
+    let n01 = axis[0] * axis[1] * rest
+    let n11 = axis[1] * axis[1] * rest
+    let n02 = axis[0] * axis[2] * rest
+    let n12 = axis[1] * axis[2] * rest
+    let n22 = axis[2] * axis[2] * rest
+    Rotation {
+        x: [n00 + cos, n01 + s[2], n02 - s[1]],
+        y: [n01 - s[2], n11 + cos, n12 + s[0]],
+        z: [n02 + s[1], n12 - s[0], n22 + cos]
+    }
+}
+
+@inline(always)
+priv fn Rotation.apply(r: Rotation, v: [f32; 3]) -> [f32; 3] {
+    [
+        r.x[0] * v[0] + r.y[0] * v[1] + r.z[0] * v[2],
+        r.x[1] * v[0] + r.y[1] * v[1] + r.z[1] * v[2],
+        r.x[2] * v[0] + r.y[2] * v[1] + r.z[2] * v[2]
+    ]
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shape
+
+/// The accumulated length at the end of each segment.
+priv fn accumulate_lengths(positions: [[f32; 3]], mut lengths: Vec<f32>) {
+    lengths.clear()
+    let length: f32 = 0.0
+    for i in 1..positions.len() {
+        length += blender.curve_math.distance(positions[i - 1], positions[i])
+        lengths.push(length)
+    }
+}
+
+/// Distance between the samples on a neighbor, so that they cover the length of the new curve.
+///
+/// This is in two factors, because of rounding. A shorter neighbor is stretched.
+@derive(Copy)
+priv struct Spacing {
+    factor: f32
+    length: f32
+}
+
+@inline
+priv fn Spacing.new(points: u64, new_length: f32, neighbor_length: f32) -> Spacing {
+    let ratio = new_length / neighbor_length
+    let part: f32 = if ratio < 1.0 { ratio } else { 1.0 }
+    Spacing { factor: 1.0 / (points.to_i64().to_f32() - 1.0) * part, length: neighbor_length }
+}
+
+@inline
+priv fn Spacing.at(s: Spacing, i: u64) -> f32 { i.to_i32().to_f32() * s.factor * s.length }
+
+@inline
+priv fn limit(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+@inline
+priv fn fill_line(a: [f32; 3], b: [f32; 3], points: u64, first: u64, mut result: [[f32; 3]]) {
+    let step = 1.0 / (points.to_i64() - 1).to_f32()
+    for i in 0..result.len() {
+        result[i] = blender.curve_math.interpolate(a, b, (first + i).to_i32().to_f32() * step)
+    }
+}
+
+/// Adds the shape of a neighbor, rotated from its normal to the one of the new curve. The result is
+/// for the points from `first`, out of `points`.
+priv fn add_neighbor(
+    neighbor: [[f32; 3]],
+    rotation: Rotation,
+    weight: f32,
+    new_length: f32,
+    points: u64,
+    first: u64,
+    mut lengths: Vec<f32>,
+    mut result: [[f32; 3]]
+) {
+    accumulate_lengths(neighbor, mut lengths)
+    let spacing = Spacing.new(points, new_length, lengths[lengths.len() - 1])
+    let root = neighbor[0]
+    let cursor = blender.curve_math.Cursor.new()
+    for i in 0..result.len() {
+        let sample = cursor.sample(lengths, spacing.at(first + i))
+        if sample.index + 1 >= neighbor.len() {
+            // Only for new curves with one point, which stays at the root, and for NaN.
+            continue
+        }
+        let position = blender.curve_math.interpolate(
+            neighbor[sample.index],
+            neighbor[sample.index + 1],
+            sample.factor
+        )
+        let rotated = rotation.apply(blender.curve_math.sub(position, root))
+        result[i] = blender.curve_math.add(result[i], blender.curve_math.scale(rotated, weight))
+    }
+}
+
+/// `positions` has all points before those of the new curves, and `result` those of this part.
+///
+/// Without neighbors the curves are straight. `neighbor_offsets` is empty if there are none at all.
+/// `neighbor_normals_su` is NaN for neighbors to ignore, where the surface wasn't found.
+@export("bld_add_curves_positions")
+pub fn export_positions(
+    part: Part,
+    offsets: [i32],
+    roots_cu: [[f32; 3]],
+    lengths_cu: [f32],
+    normals_su: [[f32; 3]],
+    normals_to_curves: Matrix,
+    neighbor_offsets: [i32],
+    neighbor_indices: [i32],
+    neighbor_weights: [f32],
+    neighbor_normals_su: [[f32; 3]],
+    positions: [[f32; 3]],
+    mut result: [[f32; 3]]
+) {
+    let lengths = Vec.with_capacity<f32>(64)
+    let base = offsets[part.old_curves + part.start].to_u64() + part.first_point
+    for i in part.start..part.end {
+        let points = blender.curve_math.range_of(offsets, part.old_curves + i)
+        let first = if i == part.start { part.first_point } else { 0u64 }
+        let from = points.start + first - base
+        let to = limit(points.end - base, result.len())
+        let root = roots_cu[i]
+        let normal = blender.curve_math.normalize(
+            blender.curve_math.transform_direction(normals_to_curves.columns, normals_su[i])
+        )
+        let has_neighbors = neighbor_offsets.len() > 0 && neighbor_offsets[i] != neighbor_offsets[i + 1]
+        if !has_neighbors {
+            let tip = blender.curve_math.add(root, blender.curve_math.scale(normal, lengths_cu[i]))
+            fill_line(root, tip, points.len(), first, mut result[from..to])
+            continue
+        }
+        for k in from..to {
+            result[k] = root
+        }
+        let neighbors = blender.curve_math.range_of(neighbor_offsets, i)
+        for k in neighbors.start..neighbors.end {
+            let normal_su = neighbor_normals_su[k]
+            if normal_su[0].is_nan() {
+                continue
+            }
+            let source = blender.curve_math.range_of(offsets, neighbor_indices[k].to_u64())
+            if source.len() == 1 {
+                // There is no shape to use.
+                continue
+            }
+            let neighbor_normal = blender.curve_math.normalize(
+                blender.curve_math.transform_direction(normals_to_curves.columns, normal_su)
+            )
+            add_neighbor(
+                positions[source.start..source.end],
+                Rotation.between(neighbor_normal, normal),
+                neighbor_weights[k],
+                lengths_cu[i],
+                points.len(),
+                first,
+                mut lengths,
+                mut result[from..to]
+            )
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Radius
+
+/// Mixes the radii of neighbors, or uses `radius` without them. `positions` and `radii` have all
+/// points before those of the new curves, and `result` those of this part.
+@export("bld_add_curves_radii")
+pub fn export_radii(
+    part: Part,
+    offsets: [i32],
+    lengths_cu: [f32],
+    radius: f32,
+    neighbor_offsets: [i32],
+    neighbor_indices: [i32],
+    neighbor_weights: [f32],
+    positions: [[f32; 3]],
+    radii: [f32],
+    mut result: [f32]
+) {
+    let lengths = Vec.with_capacity<f32>(64)
+    let base = offsets[part.old_curves + part.start].to_u64() + part.first_point
+    for i in part.start..part.end {
+        let points = blender.curve_math.range_of(offsets, part.old_curves + i)
+        let first = if i == part.start { part.first_point } else { 0u64 }
+        let from = points.start + first - base
+        let to = limit(points.end - base, result.len())
+        let neighbors = blender.curve_math.range_of(neighbor_offsets, i)
+        let start: f32 = if neighbors.len() == 0 { radius } else { 0.0 }
+        for k in from..to {
+            result[k] = start
+        }
+        for k in neighbors.start..neighbors.end {
+            let source = blender.curve_math.range_of(offsets, neighbor_indices[k].to_u64())
+            let weight = neighbor_weights[k]
+            if source.len() == 1 {
+                // Upstream reads before the start of an array here.
+                for p in from..to {
+                    result[p] = result[p] + weight * radii[source.start]
+                }
+                continue
+            }
+            accumulate_lengths(positions[source.start..source.end], mut lengths)
+            let spacing = Spacing.new(points.len(), lengths_cu[i], lengths[lengths.len() - 1])
+            let cursor = blender.curve_math.Cursor.new()
+            for p in from..to {
+                let sample = cursor.sample(lengths, spacing.at(first + p - from))
+                let at = source.start + sample.index
+                let a = radii[at]
+                let value = if at + 1 < source.end {
+                    a * (1.0 - sample.factor) + radii[at + 1] * sample.factor
+                } else {
+                    // Only for new curves with one point, and for NaN.
+                    radii[source.start]
+                }
+                result[p] = result[p] + weight * value
+            }
+        }
+    }
+}

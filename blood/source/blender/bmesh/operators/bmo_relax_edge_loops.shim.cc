@@ -15,6 +15,7 @@
 #include "bmesh.hh"
 
 #include "blender_blood.h"
+#include "edge_loop_spline.hh"
 
 namespace blender {
 
@@ -72,6 +73,7 @@ void bmo_relax_edge_loops_exec(BMesh *bm, BMOperator *op)
                              chain.is_closed,
                              interpolation == RELAX_EDGE_LOOPS_INTERP_LINEAR,
                              even_spacing,
+                             uint64_t(blood::sample_at_lengths),
                              reinterpret_cast<blender_vec3_V3 *>(positions.data()),
                              size_t(positions.size()));
     for (const int i : positions.index_range()) {

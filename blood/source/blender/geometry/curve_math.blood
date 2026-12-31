@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // port-uses: source/blender/blenlib/BLI_math_vector.hh@efae354f17f64ace2a1e02b7425aec06a12cfc17
+// port-uses: source/blender/blenlib/BLI_math_matrix.hh@fd1323318a926538dc9c5910d78ca85fa08827cb
 // port-uses: source/blender/blenlib/BLI_math_base.hh@22f34fc0206fdc5fb10d9179627d6fd98613fe0e
 // port-uses: source/blender/blenlib/BLI_length_parameterize.hh@b675911f8235af37a955aaaa20ed6badc9e4a5a5
 // port-uses: source/blender/blenlib/intern/length_parameterize.cc@f110560704e9dd14ea73c44866372d05b1b1706f
@@ -128,12 +129,16 @@ pub fn Part.range_of(p: Part, offsets: [i32], curve: u64) -> Range {
 @inline(always)
 pub fn Range.len(r: Range) -> u64 { r.end - r.start }
 
-/// `evaluated_lengths_for_curve` of a curve that isn't cyclic. There is one more value than segments for every curve before.
+/// The number of segments of a curve. A single point has none, also when it is cyclic.
+@inline(always)
+pub fn segments_num(points: u64, cyclic: bool) -> u64 { if cyclic && points > 1 { points } else { points - 1 } }
+
+/// `evaluated_lengths_for_curve`. There is one more value than segments for every curve before.
 /// Empty for curves with only one evaluated point.
 @inline(always)
-pub fn lengths_range(points: Range, curve: u64) -> Range {
+pub fn lengths_range(points: Range, curve: u64, cyclic: bool) -> Range {
     let start = points.start + curve
-    Range { start: start, end: start + points.len() - 1 }
+    Range { start: start, end: start + segments_num(points.len(), cyclic) }
 }
 
 /// A position on a curve. At a factor of zero it is the point with the index, and at one the next.
@@ -141,6 +146,44 @@ pub fn lengths_range(points: Range, curve: u64) -> Range {
 pub struct Sample {
     pub index: u64
     pub factor: f32
+}
+
+/// The segment of the last sample. Most often the next one is close.
+@derive(Copy)
+pub struct Cursor {
+    priv known: bool
+    priv segment: u64
+    priv start: f32
+    priv inverse: f32
+}
+
+@inline
+pub fn Cursor.new() -> Cursor { Cursor { known: false, segment: 0, start: 0.0, inverse: 0.0 } }
+
+/// `sample_at_length`, for accumulated lengths. The index is after the last segment if these are
+/// NaN. Upstream reads past the end then, and gets NaN too.
+@inline(always)
+pub fn Cursor.sample(mut c: Cursor, lengths: [f32], along: f32) -> Sample {
+    if c.known {
+        let factor = (along - c.start) * c.inverse
+        if factor >= 0.0 && factor < 1.0 {
+            return Sample { index: c.segment, factor: factor }
+        }
+    }
+    let last = lengths.len() - 1
+    if along >= lengths[last] {
+        return Sample { index: last, factor: 1.0 }
+    }
+    let segment = upper_bound(lengths, along)
+    if segment > last {
+        c.known = false
+        return Sample { index: last + 1, factor: std.f32.NAN }
+    }
+    c.known = true
+    c.segment = segment
+    c.start = if segment == 0 { 0.0 } else { lengths[segment - 1] }
+    c.inverse = safe_divide(1.0, lengths[segment] - c.start)
+    Sample { index: segment, factor: (along - c.start) * c.inverse }
 }
 
 /// Segment and factor of samples that are evenly spaced along the accumulated lengths.
@@ -165,49 +208,23 @@ pub fn sample_uniform(
     }
     let total = lengths[last]
     let step = total / (count - if with_end { 1u64 } else { 0u64 }).to_i32().to_f32()
-
-    // The segment of the last sample. Most often the next one is close.
-    let known = false
-    let segment = 0u64
-    let segment_start: f32 = 0.0
-    let inverse: f32 = 0.0
+    let cursor = Cursor.new()
     for at in 0..indices.len() {
-        let along = (start + at).to_i32().to_f32() * step
+        let distance = (start + at).to_i32().to_f32() * step
         // The limits avoid issues with floating point accuracy.
-        let sample = if reverse {
-            let left = total - along
+        let along = if reverse {
+            let left = total - distance
             if 0.0 < left { left } else { 0.0 }
-        } else if along < total {
-            along
+        } else if distance < total {
+            distance
         } else {
             total
         }
-        if known {
-            let factor = (sample - segment_start) * inverse
-            if factor >= 0.0 && factor < 1.0 {
-                indices[at] = segment.to_i32()
-                factors[at] = factor
-                continue
-            }
-        }
-        if sample >= total {
-            indices[at] = last.to_i32()
-            factors[at] = 1.0
-            continue
-        }
-        segment = upper_bound(lengths, sample)
-        if segment > last {
-            // The lengths are NaN. Upstream reads past the end here, and gets NaN too.
-            known = false
-            indices[at] = (if with_end { last + 1 } else { last }).to_i32()
-            factors[at] = std.f32.NAN
-            continue
-        }
-        segment_start = if segment == 0 { 0.0 } else { lengths[segment - 1] }
-        inverse = safe_divide(1.0, lengths[segment] - segment_start)
-        known = true
-        indices[at] = segment.to_i32()
-        factors[at] = (sample - segment_start) * inverse
+        let sample = cursor.sample(lengths, along)
+        // The point after the last segment of a cyclic curve doesn't exist.
+        let index = if !with_end && sample.index > last { last } else { sample.index }
+        indices[at] = index.to_i32()
+        factors[at] = sample.factor
     }
 }
 
@@ -226,6 +243,21 @@ priv fn upper_bound(values: [f32], x: f32) -> u64 {
         }
     }
     first
+}
+
+/// The rotation and scale of a matrix. This is its columns.
+@inline(always)
+pub fn transform_direction(m: [[f32; 4]; 4], v: [f32; 3]) -> [f32; 3] {
+    [
+        m[0][0] * v[0] + m[1][0] * v[1] + m[2][0] * v[2],
+        m[0][1] * v[0] + m[1][1] * v[1] + m[2][1] * v[2],
+        m[0][2] * v[0] + m[1][2] * v[1] + m[2][2] * v[2]
+    ]
+}
+
+@inline(always)
+pub fn transform_point(m: [[f32; 4]; 4], v: [f32; 3]) -> [f32; 3] {
+    add(transform_direction(m, v), [m[3][0], m[3][1], m[3][2]])
 }
 
 /// `length_parameterize::interpolate` for values that are `size` floats each. The point after the

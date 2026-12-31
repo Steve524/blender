@@ -1,0 +1,73 @@
+// SPDX-FileCopyrightText: 2001-2002 NaN Holding BV. All rights reserved.
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/editors/transform/transform_mode_shear.cc@59a7f3de541ea13d0ca11ae4a370aa252da80036
+// port-uses: source/blender/blenlib/intern/math_matrix_c.cc@3fc9daf0844fdfb52e5f853a1768f5558259bb02
+
+// Shears all selected elements. Input, constraints and texts are in the C++ side.
+
+namespace blender.transform_shear
+
+/// What is the same for all elements.
+@repr(C)
+@derive(Copy)
+pub struct Shear {
+    /// In global space.
+    mat: blender.trans_data.M3
+    center: blender.geom.V3
+    /// Every element has its own center.
+    local_centers: bool
+    /// The elements are not in global space.
+    has_space: bool
+    /// `extra` is a strength, for frames of grease pencil strokes.
+    has_falloff: bool
+}
+
+pub fn apply(elems: [blender.trans_data.Elem], s: Shear) needs { std.Unsafe } {
+    for e in elems {
+        if e.flag & blender.trans_data.SKIP != 0 {
+            continue
+        }
+        let mat = if s.has_space { e.smtx.times(s.mat).times(e.mtx) } else { s.mat }
+        let center = if s.local_centers { e.center } else { s.center }
+        let f = e.factor
+        if s.has_falloff && e.extra != 0 {
+            f *= std.ffi.Ptr.from_raw<f32>(e.extra).read()
+        }
+        let delta = mat.apply(e.iloc.sub(center)).add(center).sub(e.iloc).scale(f)
+        e.set_loc(e.iloc.add(delta))
+    }
+}
+
+/// Do all UVs stay inside of the image?
+pub fn is_inside(elems: [blender.trans_data.Elem], center: blender.geom.V3, axis: i32, value: f32) -> bool {
+    for e in elems {
+        // Proportional editing gets clipped after this.
+        if e.flag & blender.trans_data.SKIP != 0 || e.factor < 1.0 {
+            continue
+        }
+        let x = e.iloc.x - center.x
+        let y = e.iloc.y - center.y
+        let v = if axis == 0 { x + value * y * -1.0 + center.x } else { y + value * x * 1.0 + center.y }
+        if v < 0.0 || 1.0 < v {
+            return false
+        }
+    }
+    true
+}
+
+@export("bld_transform_mode_shear_apply")
+pub fn export_apply(elems: [blender.trans_data.Elem], s: Shear) {
+    provide { std.Unsafe } { apply(elems, s) }
+}
+
+@export("bld_transform_mode_shear_is_inside")
+pub fn export_is_inside(
+    elems: [blender.trans_data.Elem],
+    center: blender.geom.V3,
+    axis: i32,
+    value: f32
+) -> bool {
+    is_inside(elems, center, axis, value)
+}

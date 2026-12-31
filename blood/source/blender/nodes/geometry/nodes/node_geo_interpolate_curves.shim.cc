@@ -259,10 +259,14 @@ static void interpolate_curve_shapes(bke::CurvesGeometry &child_curves,
   const VArraySpan<float3> guides_up_span(guides_up);
   const VArraySpan<float3> points_up_span(points_up);
 
-  threading::parallel_for(child_curves.curves_range(), 128, [&](const IndexRange range) {
+  /* Calls Blood for some curves, and the points that belong to them. */
+  const auto calc_shapes = [&](const IndexRange range,
+                               const IndexRange points,
+                               const int64_t first_point) {
     const IndexRange neighbors_range{range.start() * max_neighbors, range.size() * max_neighbors};
     bld_interpolate_curves_shapes(
         max_neighbors,
+        first_point,
         &child_offsets[range.start()],
         range.size() + 1,
         guide_offsets.data(),
@@ -287,8 +291,35 @@ static void interpolate_curve_shapes(bke::CurvesGeometry &child_curves,
         range.size(),
         reinterpret_cast<const uint8_t *>(&use_direct_interpolation_per_child[range.start()]),
         range.size(),
-        reinterpret_cast<BloodVec *>(children_positions.data()),
-        children_positions.size());
+        reinterpret_cast<BloodVec *>(children_positions.slice(points).data()),
+        points.size());
+  };
+
+  /* Samples can differ in the last bit depending on where sampling starts, so curves with many
+   * points are split exactly like in #length_parameterize::sample_at_lengths. */
+  constexpr int64_t sample_grain_size = 512;
+  const OffsetIndices<int> child_points_by_curve = child_curves.points_by_curve();
+  threading::parallel_for(child_curves.curves_range(), 128, [&](const IndexRange range) {
+    int64_t start = range.start();
+    const auto calc_until = [&](const int64_t end) {
+      if (start < end) {
+        const IndexRange curves = IndexRange::from_begin_end(start, end);
+        calc_shapes(curves, child_points_by_curve[curves], 0);
+      }
+    };
+    for (const int64_t i : range) {
+      const IndexRange points = child_points_by_curve[i];
+      if (points.size() <= sample_grain_size) {
+        continue;
+      }
+      calc_until(i);
+      threading::parallel_for(
+          points.index_range(), sample_grain_size, [&](const IndexRange sub_range) {
+            calc_shapes(IndexRange(i, 1), points.slice(sub_range), sub_range.start());
+          });
+      start = i + 1;
+    }
+    calc_until(range.one_after_last());
   });
 
   /* Can only create catmull rom curves for now. */

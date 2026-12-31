@@ -1,0 +1,137 @@
+// Copyright (c) 2011 libmv authors.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to
+// deal in the Software without restriction, including without limitation the
+// rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+// sell copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+// FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+// IN THE SOFTWARE.
+
+// port-of: intern/libmv/libmv/tracking/brute_region_tracker.cc@97627bf4875fe26307b63c8ceec52aa5e0afa8e5
+// port-uses: intern/libmv/libmv/image/correlation.h@25123efe8d0c940a4ccc5141088aa18595c101f9
+
+// Finds a pattern by trying all places in an image. The C++ side blurs the images.
+
+namespace blender.libmv_brute
+
+/// `(unsigned char)(x)`
+@inline(always)
+priv fn to_byte(x: f64) -> u8 { x.to_i32().to_u8() }
+
+/// The sum of absolute differences of two rows.
+@inline(always)
+@overflow(wrap)
+priv fn row_difference(a: [u8], b: [u8]) -> u32 {
+    let n = a.len()
+    let other: [u8] = b[0..n]
+    let sum: u32 = 0
+    for i in 0..n {
+        sum += (a[i].to_i32() - other[i].to_i32()).unsigned_abs()
+    }
+    sum
+}
+
+/// Finds where the window around `from` fits best in `image2`. Returns its top left corner in `best`, or false when
+/// `image2` is too small. Both images have the blurred value in their first channel.
+@export("bld_libmv_brute_search")
+pub fn search(
+    image1: blender.libmv_sample.MvImage,
+    pixels1: [f32],
+    image2: blender.libmv_sample.MvImage,
+    pixels2: [f32],
+    from: [f64],
+    half: i32,
+    mut best: [i32]
+) -> bool {
+    let size = (2 * half + 1).to_u64()
+    let pattern: Vec<u8> = Vec.with_capacity(size * size)
+    for r in -half..=half {
+        let y = (from[1] + r.to_f64()).to_f32()
+        for c in -half..=half {
+            let p = image1.place(y, (from[0] + c.to_f64()).to_f32())
+            pattern.push(to_byte(p.read(pixels1, 0).to_f64() * 255.0))
+        }
+    }
+
+    let w = image2.width.to_u64()
+    let h = image2.height.to_u64()
+    let channels = image2.channels.to_u64()
+    let area: Vec<u8> = Vec.with_capacity(w * h)
+    for i in 0..w * h {
+        area.push(to_byte(255.0 * pixels2[i * channels].to_f64()))
+    }
+
+    if h <= size || w <= size {
+        return false
+    }
+    let bytes: [u8] = area
+    let wanted: [u8] = pattern
+    let lowest: u32 = 0xffffffff
+    for i in 0..h - size {
+        for j in 0..w - size {
+            let sum: u32 = 0
+            for r in 0..size {
+                let at = (i + r) * w + j
+                sum += row_difference(wanted[r * size..(r + 1) * size], bytes[at..at + size])
+                // It can only get worse from here.
+                if sum >= lowest {
+                    break
+                }
+            }
+            if sum < lowest {
+                lowest = sum
+                best[0] = j.to_i32()
+                best[1] = i.to_i32()
+            }
+        }
+    }
+    true
+}
+
+/// How much the windows around two places look alike: the Pearson correlation of the first channel.
+@export("bld_libmv_brute_correlation")
+pub fn correlation(
+    image1: blender.libmv_sample.MvImage,
+    pixels1: [f32],
+    image2: blender.libmv_sample.MvImage,
+    pixels2: [f32],
+    from: [f64],
+    to: [f64],
+    half: i32
+) -> f64 {
+    let sx: f64 = 0.0
+    let sy: f64 = 0.0
+    let sxx: f64 = 0.0
+    let syy: f64 = 0.0
+    let sxy: f64 = 0.0
+    for r in -half..=half {
+        for c in -half..=half {
+            let p = image1.place((from[1] + r.to_f64()).to_f32(), (from[0] + c.to_f64()).to_f32())
+            let q = image2.place((to[1] + r.to_f64()).to_f32(), (to[0] + c.to_f64()).to_f32())
+            let x = p.read(pixels1, 0).to_f64()
+            let y = q.read(pixels2, 0).to_f64()
+            sx += x
+            sy += y
+            sxx += x * x
+            syy += y * y
+            sxy += x * y
+        }
+    }
+    let n = ((2 * half + 1) * (2 * half + 1)).to_f64()
+    sx = sx / n
+    sy = sy / n
+    let var_x = sxx / n - sx * sx
+    let var_y = syy / n - sy * sy
+    (sxy / n - sx * sy) / (var_x * var_y).sqrt()
+}

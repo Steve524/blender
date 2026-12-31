@@ -1,0 +1,94 @@
+// SPDX-FileCopyrightText: 2011 Tobias Pfaff, Nils Thuerey
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// port-of: extern/mantaflow/preprocessed/plugin/fluidguiding.cpp@de881840a2e5cf9f2997a5df7e8541736252f28b
+
+// Makes a flow follow another one, for the Mantaflow solver.
+//
+// fluidguiding.shim.cc calls each function here for a range of cells, from several threads.
+
+namespace blender.manta_fluidguiding
+
+@inline(always)
+fn add_scaled(mut out: [blender.manta.Vec3], from: [blender.manta.Vec3], f: f32) {
+    for i in 0..out.len() {
+        let a = out[i]
+        let b = from[i]
+        out[i] = blender.manta.vec3(a.x + b.x * f, a.y + b.y * f, a.z + b.z * f)
+    }
+}
+
+/// Adds the cells along an axis to each cell, with the weights in `kernel` from its end to its start. The middle
+/// weight is for the cell itself. This goes over whole rows, but adds to each cell in the same order as C++.
+@export("bld_fluidguiding_blur")
+pub fn blur(
+    r: blender.manta.Range, from: [blender.manta.Vec3], mut result: [blender.manta.Vec3], kernel: [f32], axis: i32
+) {
+    let s = r.size
+    let width = s.x.to_u64()
+    let size = kernel.len().to_i32()
+    let middle = size / 2
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            let row = s.index(0, j, k)
+            for m in 0..size {
+                let weight = kernel[(size - 1 - m).to_u64()]
+                let shift = m - middle
+                if axis == 0 {
+                    // The part of the row where the other cell is in the grid.
+                    let first = if shift < 0 { -shift } else { 0 }
+                    let last = if shift > 0 { s.x - shift } else { s.x }
+                    if first < last {
+                        let a = row + first.to_u64()
+                        let b = row + last.to_u64()
+                        let c = row + (first + shift).to_u64()
+                        add_scaled(mut result[a..b], from[c..c + b - a], weight)
+                    }
+                    continue
+                }
+                let y = if axis == 1 { j + shift } else { j }
+                let z = if axis == 2 { k + shift } else { k }
+                if y >= 0 && z >= 0 && y < s.y && z < s.z {
+                    let other = s.index(0, y, z)
+                    add_scaled(mut result[row..row + width], from[other..other + width], weight)
+                }
+            }
+        }
+    }
+}
+
+/// Puts back the old values in obstacles and in the cells after them.
+@export("bld_fluidguiding_restore")
+pub fn restore(r: blender.manta.Range, mut vel: [blender.manta.Vec3], old: [blender.manta.Vec3], flags: [i32]) {
+    let s = r.size
+    let row = s.x.to_u64()
+    let slab = s.stride_z.to_u64()
+    for k in r.first_z()..r.end_z() {
+        for j in r.first_y()..r.end_y() {
+            for i in r.border..r.max_x {
+                let at = s.index(i, j, k)
+                if flags[at] & blender.manta.OBSTACLE != 0 || (i > 0 && flags[at - 1] & blender.manta.OBSTACLE != 0)
+                    || (j > 0 && flags[at - row] & blender.manta.OBSTACLE != 0) || (
+                        k > 0 && flags[at - slab] & blender.manta.OBSTACLE != 0
+                    ) {
+                    vel[at] = old[at]
+                }
+            }
+        }
+    }
+}
+
+/// Writes 1 divided by the diagonal of the guiding equation.
+@export("bld_fluidguiding_invert")
+pub fn invert(mut result: [blender.manta.Vec3], weights: [f32], sigma: f32) {
+    for i in 0..result.len() {
+        let w = weights[i]
+        let x = 2.0 * w * w + sigma
+        if x.to_f64() < 0.01 {
+            x = 0.01
+        }
+        let y = 1.0 / x
+        result[i] = blender.manta.vec3(y, y, y)
+    }
+}

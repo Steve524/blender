@@ -126,18 +126,18 @@ priv fn fill(value: blender.vec3.V3, mut result: [blender.vec3.V3]) {
     }
 }
 
-/// Mixes in the control points of a guide with as many points.
-priv fn mix_points(points: [blender.vec3.V3], weight: f32, mut result: [blender.vec3.V3]) {
+/// Mixes in the control points of a guide with as many points, for those from `first`.
+priv fn mix_points(points: [blender.vec3.V3], first: u64, weight: f32, mut result: [blender.vec3.V3]) {
     let root = points[0]
-    let from = points[0..result.len()]
+    let from = points[first..first + result.len()]
     for i in 0..result.len() {
         result[i] = result[i].madd(from[i].sub(root), weight)
     }
 }
 
-priv fn mix_rotated_points(points: [blender.vec3.V3], rotation: blender.rotation.M3, weight: f32, mut result: [blender.vec3.V3]) {
+priv fn mix_rotated_points(points: [blender.vec3.V3], first: u64, rotation: blender.rotation.M3, weight: f32, mut result: [blender.vec3.V3]) {
     let root = points[0]
-    let from = points[0..result.len()]
+    let from = points[first..first + result.len()]
     for i in 0..result.len() {
         result[i] = result[i].madd(rotation.apply(from[i].sub(root)), weight)
     }
@@ -223,10 +223,12 @@ pub fn c_guide_lengths(guide_offsets: [i32], length_offsets: [i32], positions: [
     }
 }
 
-/// The points of the new curves. `positions` has those of all new curves.
+/// The points of the new curves, from point `first_point` of the first curve. `positions` has only those. When it ends
+/// before the last curve does, the rest of that is left out.
 @export("bld_interpolate_curves_shapes")
 pub fn c_shapes(
     max_neighbors: i32,
+    first_point: u64,
     child_offsets: [i32],
     guide_offsets: [i32],
     guide_positions: [blender.vec3.V3],
@@ -245,9 +247,12 @@ pub fn c_shapes(
     let sample_lengths: Vec<f32> = Vec.new()
     let segments: Vec<i32> = Vec.new()
     let factors: Vec<f32> = Vec.new()
+    let base = child_offsets[0].to_u64() + first_point
     for child in 0..counts.len() {
-        let start = child_offsets[child].to_u64()
-        let end = child_offsets[child + 1].to_u64()
+        let points_num = (child_offsets[child + 1] - child_offsets[child]).to_u64()
+        let first = if child == 0 { first_point } else { 0u64 }
+        let start = child_offsets[child].to_u64() + first - base
+        let end = std.num.min(child_offsets[child + 1].to_u64() - base, positions.len())
         let num = end - start
         fill(roots[child], mut positions[start..end])
         let up = roots_up[child]
@@ -259,9 +264,9 @@ pub fn c_shapes(
             if is_direct[child] != 0 {
                 // Mix the control points instead of looking at evaluated points. This is much faster.
                 if is_rotated {
-                    mix_rotated_points(points, rotation_between(guides_up[guide], up), weight, mut positions[start..end])
+                    mix_rotated_points(points, first, rotation_between(guides_up[guide], up), weight, mut positions[start..end])
                 } else {
-                    mix_points(points, weight, mut positions[start..end])
+                    mix_points(points, first, weight, mut positions[start..end])
                 }
                 continue
             }
@@ -278,10 +283,10 @@ pub fn c_shapes(
             }
 
             // The guides have different amounts of points, so sample them evenly.
-            let step = if num == 1 { 0.0 } else { lengths[lengths.len() - 1] / (num - 1).to_f32() }
+            let step = if points_num == 1 { 0.0 } else { lengths[lengths.len() - 1] / (points_num - 1).to_f32() }
             sample_lengths.clear()
             for i in 0..num {
-                sample_lengths.push(i.to_f32() * step)
+                sample_lengths.push((first + i).to_f32() * step)
             }
             while segments.len() < num {
                 segments.push(0)

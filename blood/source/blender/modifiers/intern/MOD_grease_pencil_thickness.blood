@@ -1,0 +1,55 @@
+// SPDX-FileCopyrightText: 2024 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/modifiers/intern/MOD_grease_pencil_thickness.cc@1edd3e559c130c0cccc34e9bfa979ee9b98124b0
+
+namespace blender.mod_grease_pencil_thickness
+
+@repr(C)
+@derive(Copy)
+pub struct Settings {
+    pub thickness: f32
+    pub factor: f32
+    /// Use the same thickness everywhere.
+    pub normalize: bool
+    pub weight_as_factor: bool
+}
+
+@inline(always)
+priv fn change_stroke(s: Settings, curve: blender.curve_mapping.Mapping, table: [blender.mod_grease_pencil.CurvePoint], weights: [f32], mut radii: [f32]) {
+    let num = radii.len()
+    for i in 0..num {
+        let w = weights[i]
+        let radius = radii[i]
+        if w <= 0.0 {
+            continue
+        }
+        if !s.normalize && s.weight_as_factor {
+            radii[i] = blender.mod_grease_pencil.not_negative(radius * w)
+            continue
+        }
+        let f = blender.mod_grease_pencil.curve_factor(curve, table, i, num)
+        let target = if s.normalize { s.thickness * f } else { radius * blender.mod_grease_pencil.mix(1.0, s.factor, f) }
+        radii[i] = blender.mod_grease_pencil.not_negative(blender.mod_grease_pencil.mix(radius, target, w))
+    }
+}
+
+/// `weights` starts at point `first`.
+@export("bld_gp_thickness")
+pub fn change(
+    s: Settings,
+    curve: blender.curve_mapping.Mapping,
+    table: [blender.mod_grease_pencil.CurvePoint],
+    offsets: [i32],
+    strokes: [i32],
+    first: i32,
+    weights: [f32],
+    mut radii: [f32],
+) {
+    for stroke in strokes {
+        let start = offsets[stroke.to_u64()]
+        let end = offsets[stroke.to_u64() + 1]
+        change_stroke(s, curve, table, weights[(start - first).to_u64()..(end - first).to_u64()], mut radii[start.to_u64()..end.to_u64()])
+    }
+}

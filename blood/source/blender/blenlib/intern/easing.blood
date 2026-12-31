@@ -6,6 +6,8 @@
 
 namespace blender.easing
 
+/// Used with `black_box`, or LLVM turns `pow(2, x)` into `exp2(x)`, which rounds differently.
+const TWO: f32 = 2.0
 const POW_MIN: f32 = 0.0009765625
 const POW_SCALE: f32 = 1.0 / (1.0 - 0.0009765625)
 
@@ -50,7 +52,7 @@ priv fn elastic_wave(
     } else {
         s = p / (2.0 * std.f32.PI) * blender.libm.F32.asin(change / amplitude)
     }
-    let swing = a * blender.libm.F32.pow(2.0, 10.0 * time) * blender.libm.F32.sin((time * duration - s) * (2.0 * std.f32.PI) / p)
+    let swing = a * blender.libm.F32.pow(TWO.black_box(), 10.0 * time) * blender.libm.F32.sin((time * duration - s) * (2.0 * std.f32.PI) / p)
     Wave { fade, swing }
 }
 
@@ -187,14 +189,14 @@ pub fn expo_ease_in(time: f32, begin: f32, change: f32, duration: f32) -> f32 ne
     if time == 0.0 {
         return begin
     }
-    change * (blender.libm.F32.pow(2.0, 10.0 * (time / duration - 1.0)) - POW_MIN) * POW_SCALE + begin
+    change * (blender.libm.F32.pow(TWO.black_box(), 10.0 * (time / duration - 1.0)) - POW_MIN) * POW_SCALE + begin
 }
 
 pub fn expo_ease_out(time: f32, begin: f32, change: f32, duration: f32) -> f32 needs { blender.libm.F32 } {
     if time == 0.0 {
         return begin
     }
-    change * (1.0 - (blender.libm.F32.pow(2.0, -10.0 * time / duration) - POW_MIN) * POW_SCALE) + begin
+    change * (1.0 - (blender.libm.F32.pow(TWO.black_box(), -10.0 * time / duration) - POW_MIN) * POW_SCALE) + begin
 }
 
 pub fn expo_ease_in_out(time: f32, begin: f32, change: f32, duration: f32) -> f32 needs { blender.libm.F32 } {

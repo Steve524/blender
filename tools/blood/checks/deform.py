@@ -14,7 +14,8 @@ import numpy as np
 
 sys.path.append(str(Path(__file__).parent))
 from common import (
-    add, case, coords, editor, evaluated, evaluated_mesh, modifier, moved, object_mode, positions, primitive,
+    add, attributes, case, coords, editor, evaluated, evaluated_mesh, modifier, moved, object_mode, positions,
+    primitive,
     require, require_distinct, set_all, uniform, weights)
 
 
@@ -269,6 +270,33 @@ def curve_draw(method, cyclic):
 for method in ('REFIT', 'SPLIT'):
     for cyclic in (False, True):
         case(f"curve_draw_{method}_{cyclic:d}", curve_draw, method, cyclic)
+
+
+def extrude_curves(kind, cyclic):
+    """Extrudes the selected points of hair curves, at the ends and in the middle."""
+    curves = bpy.data.hair_curves.new("curves")
+    obj = add(curves)
+    sizes = [random.choice((1, 2, 3, 8, 20)) for _ in range(30)]
+    curves.add_curves(sizes)
+    curves.attributes["position"].data.foreach_set("vector", uniform(-1, 1, sum(sizes) * 3))
+    if kind != 'POLY':
+        curves.set_types(type=kind)
+    if cyclic:
+        curves.attributes.new("cyclic", 'BOOLEAN', 'CURVE').data.foreach_set("value", [i % 2 == 0 for i in range(30)])
+    curves.attributes.new("weight", 'FLOAT', 'POINT').data.foreach_set("value", uniform(0, 1, sum(sizes)))
+    curves.selection_domain = 'POINT'
+    curves.attributes.new(".selection", 'BOOLEAN', 'POINT').data.foreach_set(
+        "value", [random.random() < 0.4 for _ in range(sum(sizes))])
+    bpy.ops.object.mode_set(mode='EDIT')
+    bpy.ops.curves.extrude()
+    object_mode()
+    require(len(curves.points) > sum(sizes))
+    return attributes(curves), [curve.points_length for curve in curves.curves]
+
+
+for kind in ('POLY', 'NURBS', 'BEZIER'):
+    for cyclic in (False, True):
+        case(f"extrude_curves_{kind}_{cyclic:d}", extrude_curves, kind, cyclic)
 
 
 # --- Bevel profiles ---
