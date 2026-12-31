@@ -90,6 +90,8 @@ for shape in ("lattice", 'NURBS', 'POLY'):
 # --- Cloth ---
 
 def cloth(collide=True, fold=False, ball={}, count=18, **settings):
+    # Several cloths in one scene give another result in each run on Linux, in C++ too.
+    bpy.ops.wm.read_factory_settings(use_empty=True)
     if collide:
         obstacle = collider(**ball)
         obstacle.keyframe_insert("location", frame=1)
