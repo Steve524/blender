@@ -431,6 +431,82 @@ static bool find_object_pairs(ClothModifierData *clmd, ClothCollider &collider)
       });
 }
 
+/** Calculates the impulses of all pairs with \a fn, and adds them to the vertices. The result doesn't
+ * depend on the number of threads. Returns true if there are any. */
+template<typename Fn>
+static bool add_responses(Cloth *cloth, const int64_t pairs_num, const Fn &fn)
+{
+  /* `MAX_PAIRS` and `MAX_PARTS` in Blood. */
+  constexpr int64_t chunk_size = 256;
+  constexpr int max_parts = 32;
+  constexpr int64_t pushes_per_chunk = chunk_size * 6;
+  /* Do this many chunks at a time, so that their impulses stay in the cache. */
+  constexpr int64_t chunks_per_block = 128;
+
+  const int64_t chunks_num = (pairs_num + chunk_size - 1) / chunk_size;
+  const int64_t buffer_size = std::min(chunks_num, chunks_per_block);
+  Array<blender_collision_Push, 0> pushes(buffer_size * pushes_per_chunk, NoInitialization());
+  Array<blender_collision_Pushes, 0> chunks(buffer_size, blender_collision_Pushes{});
+
+  /* Each range of vertices is for one thread. */
+  uint32_t part_shift = 0;
+  while ((int64_t(cloth->mvert_num - 1) >> part_shift) >= max_parts) {
+    part_shift++;
+  }
+  const IndexRange parts(((cloth->mvert_num - 1) >> part_shift) + 1);
+
+  bool found = false;
+  for (int64_t block = 0; block < chunks_num; block += chunks_per_block) {
+    const IndexRange block_chunks(std::min(chunks_per_block, chunks_num - block));
+    threading::parallel_for(block_chunks, 1, [&](const IndexRange range) {
+      for (const int64_t i : range) {
+        const int64_t start = (block + i) * chunk_size;
+        fn(IndexRange::from_begin_end(start, std::min(start + chunk_size, pairs_num)),
+           part_shift,
+           pushes.data() + i * pushes_per_chunk,
+           size_t(pushes_per_chunk),
+           &chunks[i]);
+      }
+    });
+
+    /* Skip empty impulses before the first real one. */
+    int64_t first_chunk = 0;
+    bool skip_in_first = false;
+    if (!found) {
+      while (first_chunk < block_chunks.size() && !chunks[first_chunk].found) {
+        first_chunk++;
+      }
+      if (first_chunk == block_chunks.size()) {
+        continue;
+      }
+      found = true;
+      skip_in_first = true;
+    }
+
+    threading::parallel_for(parts, block_chunks.size() < 8 ? parts.size() : 1, [&](const IndexRange range) {
+      for (const int64_t part : range) {
+        const int64_t first_vert = part << part_shift;
+        const int64_t verts_num = std::min(int64_t(1) << part_shift, cloth->mvert_num - first_vert);
+        for (const int64_t i : block_chunks.drop_front(first_chunk)) {
+          const blender_collision_Pushes &chunk = chunks[i];
+          uint32_t start = chunk.starts[part];
+          if (skip_in_first && i == first_chunk) {
+            start += chunk.skips[part];
+          }
+          if (start != chunk.starts[part + 1]) {
+            bld_collision_add_pushes(verts_ptr(cloth) + first_vert,
+                                     size_t(verts_num),
+                                     int(first_vert),
+                                     pushes.data() + i * pushes_per_chunk + start,
+                                     chunk.starts[part + 1] - start);
+          }
+        }
+      }
+    });
+  }
+  return found;
+}
+
 /* Moves the cloth away from the objects. Returns how many vertices moved. */
 static int resolve_object_pairs(ClothModifierData *clmd,
                                 const Span<ClothCollider> colliders,
@@ -451,14 +527,28 @@ static int resolve_object_pairs(ClothModifierData *clmd,
       p.min_distance = (clmd->coll_parms->epsilon + BLI_bvhtree_get_epsilon(collmd->bvhtree)) *
                        (8.0f / 9.0f);
       p.friction = collider.ob->pd->pdef_cfrict;
-      found |= bld_collision_response(&p,
-                                      verts_ptr(cloth),
-                                      cloth->mvert_num,
-                                      vec3_ptr(collmd->current_v),
-                                      collmd->mvert_num,
-                                      reinterpret_cast<const BloodPair *>(collider.pairs.data()),
-                                      collider.pairs.size(),
-                                      clmd->hairdata != nullptr);
+      found |= add_responses(
+          cloth,
+          collider.pairs.size(),
+          [&](const IndexRange pairs,
+              const uint32_t part_shift,
+              blender_collision_Push *r_pushes,
+              const size_t pushes_num,
+              blender_collision_Pushes *result) {
+            bld_collision_response(
+                &p,
+                verts_ptr(cloth),
+                cloth->mvert_num,
+                vec3_ptr(collmd->current_v),
+                collmd->mvert_num,
+                reinterpret_cast<const BloodPair *>(collider.pairs.data()) + pairs.start(),
+                pairs.size(),
+                clmd->hairdata != nullptr,
+                part_shift,
+                r_pushes,
+                pushes_num,
+                result);
+          });
     }
     if (!found) {
       break;
@@ -501,12 +591,26 @@ static std::optional<int> self_collisions(ClothModifierData *clmd,
   p.friction = clmd->coll_parms->self_friction;
   int ret = 0;
   for (int round = 0; round < 2; round++) {
-    if (!bld_collision_self_response(&p,
-                                     verts_ptr(cloth),
-                                     cloth->mvert_num,
-                                     reinterpret_cast<const BloodPair *>(pairs.data()),
-                                     pairs.size()))
-    {
+    const bool found = add_responses(
+        cloth,
+        pairs.size(),
+        [&](const IndexRange range,
+            const uint32_t part_shift,
+            blender_collision_Push *r_pushes,
+            const size_t pushes_num,
+            blender_collision_Pushes *result) {
+          bld_collision_self_response(
+              &p,
+              verts_ptr(cloth),
+              cloth->mvert_num,
+              reinterpret_cast<const BloodPair *>(pairs.data()) + range.start(),
+              range.size(),
+              part_shift,
+              r_pushes,
+              pushes_num,
+              result);
+        });
+    if (!found) {
       break;
     }
     ret += bld_collision_apply_impulses(verts_ptr(cloth), cloth->mvert_num);
