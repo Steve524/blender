@@ -1,0 +1,136 @@
+// SPDX-FileCopyrightText: 2024 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/modifiers/intern/MOD_grease_pencil_noise.cc@853f889173fa7527040ecdc49c161135c8803b9c
+
+namespace blender.mod_grease_pencil_noise
+
+@repr(C)
+@derive(Copy)
+pub struct Settings {
+    pub influence: blender.mod_grease_pencil.Influence
+    pub seed: i32
+    /// The whole part of the noise offset.
+    pub offset: i32
+    /// The other part of the noise offset.
+    pub shift: f32
+    pub scale: f32
+    /// How much of the noise to use.
+    pub factor: f32
+}
+
+/// Noise along a stroke, with linear interpolation. Remembers the last two values, because the
+/// points are in order.
+struct Noise {
+    seed: i32
+    offset: i32
+    at: i32
+    a: f32
+    b: f32
+}
+
+@overflow(wrap)
+priv fn Noise.value(n: Noise, i: i32) -> f32 {
+    blender.mod_grease_pencil.hash_unit(blender.mod_grease_pencil.hash_2d(n.seed.to_u32(), (i + n.offset + 1).to_u32()))
+}
+
+@inline(always)
+priv fn Noise.sample(mut n: Noise, at: f32) -> f32 {
+    let low = at.floor()
+    let i = low.to_i32()
+    if i != n.at {
+        n.a = if i == n.at + 1 { n.b } else { n.value(i) }
+        n.b = n.value(i + 1)
+        n.at = i
+    }
+    let t = at - low
+    if t == 0.0 { n.a * 1.0 + n.a * 0.0 } else { blender.mod_grease_pencil.mix(n.a, n.b, t) }
+}
+
+/// The noise of a stroke. `extra` is so that each attribute has its own.
+@overflow(wrap)
+priv fn stroke_noise(s: Settings, extra: i32, stroke: i32) -> Noise {
+    Noise { seed: s.seed + extra + stroke, offset: s.offset, at: -2, a: 0.0, b: 0.0 }
+}
+
+/// Unlike other modifiers, the curve does not get a number for a stroke of one point.
+@inline(always)
+priv fn weight(s: Settings, weight: f32, i: i32, num: i32) -> f32 needs { blender.mod_math.Curve } {
+    if s.influence.curve == 0 {
+        return weight
+    }
+    weight * blender.mod_math.Curve.evaluate(s.influence.curve_fn, s.influence.curve, i.to_f32() / (num - 1).to_f32())
+}
+
+/// Moves the points sideways.
+pub fn move_points(
+    s: Settings,
+    offsets: [i32],
+    strokes: [i32],
+    weights: [f32],
+    normals: [blender.mod_math.V3],
+    tangents: [blender.mod_math.V3],
+    mut positions: [blender.mod_math.V3],
+) needs { blender.mod_math.Curve } {
+    for stroke in strokes {
+        let first = offsets[stroke.to_u64()]
+        let num = offsets[stroke.to_u64() + 1] - first
+        let noise = stroke_noise(s, 2, stroke)
+        for i in 0..num {
+            let p = first + i
+            let w = weight(s, weights[p.to_u64()], i, num)
+            let side = blender.mod_grease_pencil.unit(tangents[p.to_u64()].cross(normals[stroke.to_u64()]))
+            let value = noise.sample(i.to_f32() * s.scale + s.shift)
+            positions[p.to_u64()] = positions[p.to_u64()].add(side.scale(value * 2.0 - 1.0).scale(w).scale(s.factor).scale(0.1))
+        }
+    }
+}
+
+pub const RADIUS: i32 = 0
+pub const OPACITY: i32 = 3
+pub const ROTATION: i32 = 4
+
+/// Changes one of the attributes above.
+pub fn change(s: Settings, kind: i32, offsets: [i32], strokes: [i32], weights: [f32], mut values: [f32]) needs { blender.mod_math.Curve } {
+    for stroke in strokes {
+        let first = offsets[stroke.to_u64()]
+        let num = offsets[stroke.to_u64() + 1] - first
+        let noise = stroke_noise(s, kind, stroke)
+        for i in 0..num {
+            let p = first + i
+            let w = weight(s, weights[p.to_u64()], i, num)
+            let value = noise.sample(i.to_f32() * s.scale + s.shift)
+            if kind == RADIUS {
+                values[p.to_u64()] *= blender.mod_grease_pencil.not_negative(1.0 + (value * 2.0 - 1.0) * w * s.factor)
+            } else if kind == OPACITY {
+                values[p.to_u64()] *= blender.mod_grease_pencil.not_negative(1.0 - value * w * s.factor)
+            } else {
+                let turn = (((value * 2.0 - 1.0) * w * s.factor).to_f64() * (blender.mod_math.PI_F64 / 2.0)).to_f32()
+                values[p.to_u64()] = blender.mod_math.clamp_f(values[p.to_u64()] + turn, -blender.mod_math.PI / 2.0, blender.mod_math.PI / 2.0)
+            }
+        }
+    }
+}
+
+@export("bld_gp_noise_move")
+pub fn export_move(
+    s: Settings,
+    offsets: [i32],
+    strokes: [i32],
+    weights: [f32],
+    normals: [blender.mod_math.V3],
+    tangents: [blender.mod_math.V3],
+    mut positions: [blender.mod_math.V3],
+) {
+    provide { std.Unsafe } {
+        provide { blender.mod_math.Curve } { move_points(s, offsets, strokes, weights, normals, tangents, mut positions) }
+    }
+}
+
+@export("bld_gp_noise_change")
+pub fn export_change(s: Settings, kind: i32, offsets: [i32], strokes: [i32], weights: [f32], mut values: [f32]) {
+    provide { std.Unsafe } {
+        provide { blender.mod_math.Curve } { change(s, kind, offsets, strokes, weights, mut values) }
+    }
+}
