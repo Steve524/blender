@@ -1,0 +1,175 @@
+// SPDX-FileCopyrightText: 2005 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/modifiers/intern/MOD_simpledeform.cc@216e95f9b64d774c7bc00f9e6e4eb47118372f3b
+// port-uses: source/blender/blenlib/intern/math_matrix_c.cc@3fc9daf0844fdfb52e5f853a1768f5558259bb02
+// port-uses: source/blender/makesdna/DNA_modifier_types.h@d97b2a2b7bd5a0ab84f6529bd580ce2687602295
+
+// The C++ side splits the vertices over threads.
+
+namespace blender.simple_deform
+
+const TWIST: i32 = 1
+const BEND: i32 = 2
+const TAPER: i32 = 3
+const STRETCH: i32 = 4
+
+@repr(C)
+@derive(Copy)
+pub struct Settings {
+    /// To the space of the origin object and back, `SpaceTransform`.
+    pub to_origin: blender.mod_math.M4
+    pub from_origin: blender.mod_math.M4
+    pub limit_min: f32
+    pub limit_max: f32
+    pub factor: f32
+    pub mode: i32
+    pub deform_axis: i32
+    pub limit_axis: i32
+    pub lock_axis: i32
+    pub has_origin: bool
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Extent {
+    pub lower: f32
+    pub upper: f32
+}
+
+/// The size of the mesh along one axis.
+pub fn extent(s: Settings, positions: [blender.mod_math.V3]) -> Extent {
+    let r = Extent { lower: blender.mod_math.FLT_MAX, upper: -blender.mod_math.FLT_MAX }
+    for p in positions {
+        let co = if s.has_origin { s.to_origin.apply(p) } else { p }
+        let v = if s.limit_axis == 0 { co.x } else if s.limit_axis == 1 { co.y } else { co.z }
+        r.lower = blender.mod_math.min_ff(r.lower, v)
+        r.upper = blender.mod_math.max_ff(r.upper, v)
+    }
+    r
+}
+
+/// Limits a coordinate, and keeps what was cut off.
+@inline(always)
+priv fn limit(mut v: f32, mut cut: f32, lo: f32, hi: f32) {
+    let r = if lo < v { v } else { lo }
+    r = if r < hi { r } else { hi }
+    cut = v - r
+    v = r
+}
+
+/// The deformations use the Z axis, except for bend. These rotate the axes so that it fits.
+@inline(always)
+priv fn to_axis(v: blender.mod_math.V3, axis: i32) -> blender.mod_math.V3 {
+    if axis == 0 {
+        blender.mod_math.V3 { x: v.y, y: v.z, z: v.x }
+    } else if axis == 1 {
+        blender.mod_math.V3 { x: v.z, y: v.x, z: v.y }
+    } else {
+        v
+    }
+}
+
+@inline(always)
+priv fn from_axis(v: blender.mod_math.V3, axis: i32) -> blender.mod_math.V3 {
+    if axis == 0 {
+        blender.mod_math.V3 { x: v.z, y: v.x, z: v.y }
+    } else if axis == 1 {
+        blender.mod_math.V3 { x: v.y, y: v.z, z: v.x }
+    } else {
+        v
+    }
+}
+
+priv fn twist(f: f32, v: blender.mod_math.V3, cut: blender.mod_math.V3) -> blender.mod_math.V3 needs { blender.libm.F32 } {
+    let theta = v.z * f
+    let sin = blender.libm.F32.sin(theta)
+    let cos = blender.libm.F32.cos(theta)
+    blender.mod_math.V3 { x: v.x * cos - v.y * sin, y: v.x * sin + v.y * cos, z: v.z }.add(cut)
+}
+
+/// The order of operations matters for precision here. See #85470.
+priv fn bend(f: f32, axis: i32, v: blender.mod_math.V3, cut: blender.mod_math.V3) -> blender.mod_math.V3 needs { blender.libm.F32 } {
+    let theta = (if axis == 0 || axis == 1 { v.z } else { v.x }) * f
+    let sin = blender.libm.F32.sin(theta)
+    let cos = blender.libm.F32.cos(theta)
+    if axis == 0 {
+        blender.mod_math.V3 {
+            x: v.x + cut.x,
+            y: v.y * cos + (1.0 - cos) / f + sin * cut.z,
+            z: -(v.y - 1.0 / f) * sin + cos * cut.z,
+        }
+    } else if axis == 1 {
+        blender.mod_math.V3 {
+            x: v.x * cos + (1.0 - cos) / f + sin * cut.z,
+            y: v.y + cut.y,
+            z: -(v.x - 1.0 / f) * sin + cos * cut.z,
+        }
+    } else {
+        blender.mod_math.V3 {
+            x: -(v.y - 1.0 / f) * sin + cos * cut.x,
+            y: v.y * cos + (1.0 - cos) / f + sin * cut.x,
+            z: v.z + cut.z,
+        }
+    }
+}
+
+/// `weights` can be empty.
+pub fn deform(s: Settings, weights: [f32], mut positions: [blender.mod_math.V3]) needs { blender.libm.F32 } {
+    let f = s.factor
+    let axis = if s.mode == BEND { 2 } else { s.deform_axis }
+    for i in 0..positions.len() {
+        let weight: f32 = if weights.len() > 0 { weights[i] } else { 1.0 }
+        if weight == 0.0 {
+            continue
+        }
+        let start = if s.has_origin { s.to_origin.apply(positions[i]) } else { positions[i] }
+        let co = start
+        let cut = blender.mod_math.ZERO
+        if s.lock_axis & 1 != 0 {
+            limit(mut co.x, mut cut.x, 0.0, 0.0)
+        }
+        if s.lock_axis & 2 != 0 {
+            limit(mut co.y, mut cut.y, 0.0, 0.0)
+        }
+        if s.lock_axis & 4 != 0 {
+            limit(mut co.z, mut cut.z, 0.0, 0.0)
+        }
+        if s.limit_axis == 0 {
+            limit(mut co.x, mut cut.x, s.limit_min, s.limit_max)
+        } else if s.limit_axis == 1 {
+            limit(mut co.y, mut cut.y, s.limit_min, s.limit_max)
+        } else {
+            limit(mut co.z, mut cut.z, s.limit_min, s.limit_max)
+        }
+
+        let v = to_axis(co, axis)
+        let c = to_axis(cut, axis)
+        let r = if s.mode == TWIST {
+            twist(f, v, c)
+        } else if s.mode == BEND {
+            bend(f, s.deform_axis, v, c)
+        } else if s.mode == TAPER {
+            let scale = v.z * f
+            blender.mod_math.V3 { x: v.x + v.x * scale, y: v.y + v.y * scale, z: v.z }.add(c)
+        } else if s.mode == STRETCH {
+            let scale = v.z * v.z * f - f + 1.0
+            blender.mod_math.V3 { x: v.x * scale, y: v.y * scale, z: v.z * (1.0 + f) }.add(c)
+        } else {
+            // C++ leaves the vertex in the other space here.
+            positions[i] = start
+            continue
+        }
+        let end = start.lerp(from_axis(r, axis), weight)
+        positions[i] = if s.has_origin { s.from_origin.apply(end) } else { end }
+    }
+}
+
+@export("bld_simple_deform_extent")
+pub fn export_extent(s: Settings, positions: [blender.mod_math.V3]) -> Extent { extent(s, positions) }
+
+@export("bld_simple_deform_deform")
+pub fn export_deform(s: Settings, weights: [f32], mut positions: [blender.mod_math.V3]) {
+    provide { blender.libm.F32 } { deform(s, weights, mut positions) }
+}
