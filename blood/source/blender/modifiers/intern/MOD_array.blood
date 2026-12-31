@@ -1,0 +1,269 @@
+// SPDX-FileCopyrightText: 2005 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// port-of: source/blender/modifiers/intern/MOD_array.cc@f5a334f8991d93d89de70133f4c6c71a36f4758f
+
+// The C++ side works out the offsets, owns the meshes and copies custom data.
+//
+// The result has all copies one after the other, and then the start and end cap.
+
+namespace blender.mod_array
+
+/// Moves one copy to its place, after its data is copied. All slices are only that copy.
+/// `normals` can be empty.
+@overflow(wrap)
+pub fn place_copy(
+    mat: blender.mod_math.M4,
+    first_vert: i32,
+    first_edge: i32,
+    first_corner: i32,
+    source_offsets: [i32],
+    mut positions: [blender.mod_math.V3],
+    mut normals: [blender.mod_math.V3],
+    mut edges: [blender.mod_math.Edge],
+    mut face_offsets: [i32],
+    mut corner_verts: [i32],
+    mut corner_edges: [i32]
+) {
+    for i in 0..positions.len() {
+        positions[i] = mat.apply(positions[i])
+    }
+    for i in 0..normals.len() {
+        normals[i] = mat.rotate(normals[i]).normalized()
+    }
+    for i in 0..edges.len() {
+        edges[i] = blender.mod_math.Edge { a: edges[i].a + first_vert, b: edges[i].b + first_vert }
+    }
+    for i in 0..face_offsets.len() {
+        face_offsets[i] = source_offsets[i] + first_corner
+    }
+    for i in 0..corner_verts.len() {
+        corner_verts[i] += first_vert
+        corner_edges[i] += first_edge
+    }
+}
+
+/// Moves the UVs of every copy a bit further. `uvs` starts at the second copy.
+pub fn offset_uvs(corners_num: u64, offset: blender.mod_math.V2, mut uvs: [blender.mod_math.V2]) {
+    let i: u64 = 0
+    let copy: i32 = 1
+    while i < uvs.len() {
+        let d = blender.mod_math.V2 { x: offset.x * copy.to_f32(), y: offset.y * copy.to_f32() }
+        for _ in 0..corners_num {
+            uvs[i] = uvs[i].add(d)
+            i += 1
+        }
+        copy += 1
+    }
+}
+
+// Merging.
+
+/// Used for sorting vertices by the sum of their coordinates.
+@repr(C)
+@derive(Copy)
+pub struct SortVert {
+    pub vert: i32
+    pub co: blender.mod_math.V3
+    pub sum: f32
+}
+
+pub extern service Sort {
+    /// `qsort` by `sum`. How it orders equal sums depends on the C library.
+    @indirect
+    fn sort(fp: u64, mut verts: [SortVert])
+}
+
+@derive(Copy)
+priv struct Range {
+    start: i32
+    num: i32
+}
+
+priv fn sorted_verts(positions: [blender.mod_math.V3], range: Range, sort: u64) -> Vec<SortVert> needs { Sort } {
+    let r: Vec<SortVert> = Vec.with_capacity(range.num.to_u64())
+    for i in range.start..range.start + range.num {
+        let co = positions[i.to_u64()]
+        r.push(SortVert { vert: i, co, sum: co.x + co.y + co.z })
+    }
+    if r.len() > 0 {
+        Sort.sort(sort, mut r.view_of_mut())
+    }
+    r
+}
+
+@inline(always)
+priv fn is_close(a: blender.mod_math.V3, b: blender.mod_math.V3, dist: f32) -> bool { a.sub(b).len_squared() <= dist * dist }
+
+/// Follows a vertex that is mapped to another one, as long as that is close enough.
+@inline(always)
+priv fn follow(map: [i32], positions: [blender.mod_math.V3], source: i32, first_target: i32, dist: f32) -> i32 {
+    let target = first_target
+    while target != -1 {
+        let next = map[target.to_u64()]
+        if next == -1 || next == target {
+            break
+        }
+        target = if is_close(positions[source.to_u64()], positions[next.to_u64()], dist) { next } else { -1 }
+    }
+    target
+}
+
+/// Maps each source vertex to the closest target within the distance.
+priv fn map_doubles(positions: [blender.mod_math.V3], target: Range, source: Range, dist: f32, sort: u64, mut map: [i32]) needs { Sort } {
+    // Just above `sqrt(3)`, the most that the sums can differ.
+    let sum_dist = (1.7320508075688772 + 0.00005) * dist
+    let targets = sorted_verts(positions, target, sort)
+    let sources = sorted_verts(positions, source, sort)
+    let low: u64 = 0
+    for s in sources {
+        // It can have a target from another call.
+        if map[s.vert.to_u64()] != -1 {
+            continue
+        }
+        while low < targets.len() && targets[low].sum < s.sum - sum_dist {
+            low += 1
+        }
+        if low >= targets.len() {
+            break
+        }
+        let best: i32 = -1
+        let best_dist_sq = dist * dist
+        let i = low
+        while i < targets.len() && targets[i].sum <= s.sum + sum_dist {
+            let dist_sq = s.co.sub(targets[i].co).len_squared()
+            if dist_sq <= best_dist_sq {
+                best_dist_sq = dist_sq
+                best = follow(map, positions, s.vert, targets[i].vert, dist)
+            }
+            i += 1
+        }
+        map[s.vert.to_u64()] = best
+    }
+}
+
+@repr(C)
+@derive(Copy)
+pub struct MergeSettings {
+    /// The number of vertices of a copy and the caps.
+    pub verts_num: i32
+    pub start_cap_num: i32
+    pub end_cap_num: i32
+    pub count: i32
+    pub dist: f32
+    /// Every copy has another size.
+    pub has_scale: bool
+    /// Also merge the last copy with the first.
+    pub merge_final: bool
+    pub sort: u64
+}
+
+/// Maps doubles in neighboring copies to one vertex. Returns the number of them. `map` gets the
+/// index of the vertex to keep.
+pub fn merge(s: MergeSettings, positions: [blender.mod_math.V3], mut map: [i32]) -> i32 needs { Sort } {
+    for i in 0..map.len() {
+        map[i] = -1
+    }
+    let first = Range { start: 0, num: s.verts_num }
+    let last = Range { start: (s.count - 1) * s.verts_num, num: s.verts_num }
+    for c in 1..s.count {
+        let start = c * s.verts_num
+        if s.has_scale || c == 1 {
+            map_doubles(
+                positions,
+                Range { start: start - s.verts_num, num: s.verts_num },
+                Range { start, num: s.verts_num },
+                s.dist,
+                s.sort,
+                mut map
+            )
+            continue
+        }
+        // The same as for the last copy, one further.
+        for i in start..start + s.verts_num {
+            let target = map[(i - s.verts_num).to_u64()]
+            map[i.to_u64()] = if target == -1 { -1 } else { follow(map, positions, i, target + s.verts_num, s.dist) }
+        }
+    }
+    if s.merge_final && s.count > 1 {
+        map_doubles(positions, last, first, s.dist, s.sort, mut map)
+    }
+    let caps = s.count * s.verts_num
+    if s.start_cap_num > 0 {
+        map_doubles(positions, first, Range { start: caps, num: s.start_cap_num }, s.dist, s.sort, mut map)
+    }
+    if s.end_cap_num > 0 {
+        map_doubles(positions, last, Range { start: caps + s.start_cap_num, num: s.end_cap_num }, s.dist, s.sort, mut map)
+    }
+
+    // Follow chains of doubles, which merging doesn't support.
+    let doubles: i32 = 0
+    for i in 0..map.len() {
+        let target = map[i]
+        if target == -1 {
+            continue
+        }
+        loop {
+            let next = map[target.to_u64()]
+            if next == -1 || next == target {
+                break
+            }
+            target = next
+        }
+        if target == i.to_i32() {
+            map[i] = -1
+        } else {
+            map[i] = target
+            doubles += 1
+        }
+    }
+    // Vertices that stay point at themselves.
+    for i in 0..map.len() {
+        if map[i] == -1 {
+            map[i] = i.to_i32()
+        }
+    }
+    doubles
+}
+
+@export("bld_mod_array_place_copy")
+pub fn export_place_copy(
+    mat: blender.mod_math.M4,
+    first_vert: i32,
+    first_edge: i32,
+    first_corner: i32,
+    source_offsets: [i32],
+    mut positions: [blender.mod_math.V3],
+    mut normals: [blender.mod_math.V3],
+    mut edges: [blender.mod_math.Edge],
+    mut face_offsets: [i32],
+    mut corner_verts: [i32],
+    mut corner_edges: [i32]
+) {
+    place_copy(
+        mat,
+        first_vert,
+        first_edge,
+        first_corner,
+        source_offsets,
+        mut positions,
+        mut normals,
+        mut edges,
+        mut face_offsets,
+        mut corner_verts,
+        mut corner_edges
+    )
+}
+
+@export("bld_mod_array_offset_uvs")
+pub fn export_offset_uvs(corners_num: u64, offset_x: f32, offset_y: f32, mut uvs: [blender.mod_math.V2]) {
+    offset_uvs(corners_num, blender.mod_math.V2 { x: offset_x, y: offset_y }, mut uvs)
+}
+
+@export("bld_mod_array_merge")
+pub fn export_merge(s: MergeSettings, positions: [blender.mod_math.V3], mut map: [i32]) -> i32 {
+    provide { std.Unsafe } {
+        provide { Sort } { merge(s, positions, mut map) }
+    }
+}
