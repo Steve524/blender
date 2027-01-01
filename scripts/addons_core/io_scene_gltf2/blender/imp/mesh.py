@@ -50,7 +50,7 @@ def create_mesh(gltf, mesh_idx, skin_idx):
     # Bloodclay: only then, because removing an object looks at everything in the file.
     tmp_ob = None
     try:
-        if skin_idx is not None or pymesh.shapekey_names:
+        if skin_idx is not None or pymesh.shapekey_names or gltf.import_user_extensions:
             tmp_ob = bpy.data.objects.new('##gltf-import:tmp-object##', mesh)
         do_primitives(gltf, mesh_idx, skin_idx, mesh, tmp_ob)
         set_extras(mesh, gltf.data.meshes[mesh_idx].extras, exclude=['targetNames'])

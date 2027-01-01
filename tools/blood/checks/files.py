@@ -10,6 +10,7 @@ from pathlib import Path
 
 import bpy
 import numpy as np
+from mathutils import Matrix
 
 sys.path.append(str(Path(__file__).parent))
 from common import (
@@ -308,6 +309,38 @@ def usd_export(copies=True, **settings):
 
 for index in range(6):
     case(f"usd_export_{index}", usd_export)
+
+
+def usd_export_late():
+    """An object with the first material appears in a later frame. And an object has the name of an empty volume."""
+    from pxr import Sdf
+
+    bpy.ops.mesh.primitive_plane_add()
+    parent = bpy.context.object
+    parent.instance_type = 'VERTS'
+    child = bpy.data.objects.new("child", parent.data.copy())
+    child.data.materials.append(bpy.data.materials.new("late"))
+    child.parent = parent
+    bpy.context.collection.objects.link(child)
+    for frame, value in ((1, True), (2, False)):
+        child.hide_render = child.hide_viewport = value
+        child.keyframe_insert("hide_render", frame=frame)
+        child.keyframe_insert("hide_viewport", frame=frame)
+    volume = bpy.data.objects.new("a", bpy.data.volumes.new("same"))
+    for name, above in (("y", None), ("z", None), ("zz", None), ("a", None), ("same", volume), ("b", volume),
+                        ("c", volume)):
+        obj = volume if name == "a" else bpy.data.objects.new(name, None)
+        obj.parent = above
+        bpy.context.collection.objects.link(obj)
+    bpy.context.scene.frame_end = 3
+    path = TMP / "export.usdc"
+    bpy.ops.wm.usd_export(filepath=str(path), export_animation=True)
+    text = Sdf.Layer.OpenAsAnonymous(str(path)).ExportToString()
+    require(text.count('def Scope "_materials"') == 1)
+    return text
+
+
+case("usd_export_late", usd_export_late)
 case("usd_export_root", usd_export, root_prim_path="")
 case("usd_export_deep_root", usd_export, root_prim_path="/one/two")
 case("usd_export_animation", usd_export, export_animation=True)
@@ -351,7 +384,7 @@ def custom_normals():
         broken = good.copy()
         broken[3] = np.nan, np.inf, -np.inf
         for normals in (good, good.astype(np.float64), good.astype(np.int32), good.astype(">f4"), good[::-1],
-                        np.asfortranarray(good), good.tolist(), good.ravel(), good[:, :2], good[:-1], good[:0],
+                        np.asfortranarray(good), good.tolist(), good.ravel(), good[:, :2], good[:-1], good[:0], np.asmatrix(good), Matrix.Identity(3),
                         good.reshape(1, -1, 3), good.astype(np.complex64), memoryview(good), b"no", None, broken):
             mesh.normals_split_custom_set([(0, 0, 0)] * len(mesh.loops))
             result.append((attempt(getattr(mesh, name), normals), read(mesh.corner_normals, "vector", 3)))

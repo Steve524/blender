@@ -57,14 +57,15 @@ and `bmesh_interp.cc` skips work when there is nothing to interpolate, which bev
 three speedups are off, so that build is still like upstream. `BLOOD_SPEEDUPS` in `blood/CMakeLists.txt` lists them.
 
 Opening and exporting files with thousands of objects has speedups too, also marked with `Bloodclay:` and with the same
-results. If upstream changes that code, treat them like the two above:
+results. If upstream changes that code, treat them the same way:
 
 - **USD export:** `usd_hierarchy_iterator.cc` defines all children of an object at once, and `usd_writer_abstract.cc` keeps
   the materials at their place in the file. `begin_children` in `abstract_hierarchy_iterator.cc` calls it.
 - **OBJ import:** `obj_importer.cc` and `obj_import_mesh.cc` say which object came before. `IDSortHint` in `lib_id.cc` then
   finds the place of the next name without walking over the whole list.
 - **Normals from NumPy:** `bpy_rna_array.cc` reads them directly from memory. GLB import waits for this most.
-- **GLB import:** `imp/mesh.py` makes its temporary object only for skins and shape keys.
+- **GLB import:** `imp/mesh.py` makes its temporary object only for skins, shape keys and add-ons that hook into it. This
+  also runs with `WITH_BLOOD=OFF`, so `compare.py` can't see a difference here. Compare with upstream's file instead.
 
 The glTF exporter in `scripts/addons_core/io_scene_gltf2` is edited too, and writes the same files in less than half the
 time. Most of it is in our `blender/exp/fast_arrays.py`, and the `glb_export` checks compare the bytes with upstream's.

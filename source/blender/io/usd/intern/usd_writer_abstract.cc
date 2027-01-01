@@ -333,7 +333,9 @@ pxr::UsdShadeMaterial USDAbstractWriter::ensure_usd_material_created(
       make_safe_name(material->id.name + 2, usd_export_context_.export_params.allow_unicode));
 #ifdef WITH_BLOOD
   const pxr::SdfPath library_path = get_material_library_path();
-  if (!stage->GetPrimAtPath(library_path)) {
+  if (usd_export_context_.hierarchy_iterator &&
+      usd_export_context_.hierarchy_iterator->is_first_frame() && !stage->GetPrimAtPath(library_path))
+  {
     pxr::UsdGeomScope::Define(stage, library_path);
     move_behind_object(stage, library_path, this->usd_path());
   }

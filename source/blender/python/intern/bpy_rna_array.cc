@@ -514,8 +514,8 @@ static bool py_buffer_to_dyn_float_array(PyObject *seq,
                                          ParameterDynAlloc *param_alloc,
                                          const ItemConvertArgData &arg)
 {
-  /* A `memoryview` with several dimensions isn't a sequence, so it is an error below. */
-  if (!PyObject_CheckBuffer(seq) || PyMemoryView_Check(seq)) {
+  /* Not for anything similar, such as `numpy.matrix`, since that can be an error below. */
+  if (!STREQ(Py_TYPE(seq)->tp_name, "numpy.ndarray")) {
     return false;
   }
   Py_buffer buffer;
