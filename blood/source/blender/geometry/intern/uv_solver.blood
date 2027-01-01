@@ -713,3 +713,159 @@ pub fn export_node(
 ) -> bool {
     factor_node(nodes, index, rows, row_starts, columns, values, below, mut factors, mut changes)
 }
+
+// Tests.
+
+/// An entry of the matrix, with unknowns as row and column.
+priv struct Entry {
+    row: i32
+    column: i32
+    value: f64
+}
+
+priv struct Problem {
+    verts: Vec<blender.vec3.V3>
+    tris: Vec<[i32; 3]>
+    entries: Vec<Entry>
+}
+
+/// Random positions and triangles. Each triangle adds the product of a random matrix with itself, like in an unwrap.
+/// `firm` makes sure that there is a solution. Without it, unknowns may be missing.
+priv fn random_problem(mut t: std.Tape, size: u64, firm: bool) -> Problem {
+    let p = Problem { verts: [], tris: [], entries: [] }
+    for i in 0..size {
+        // Few different places, so that many are equal.
+        p.verts.push(blender.vec3.V3 { x: t.pick(20).to_f32(), y: t.pick(6).to_f32() * 0.1, z: t.pick(3).to_f32() })
+        if firm {
+            for k in 0..2 {
+                let unknown = (2 * i + k).to_i32()
+                p.entries.push(Entry { row: unknown, column: unknown, value: 0.1 + t.pick(10).to_f64() })
+            }
+        }
+    }
+    // The matrix needs each vertex in a triangle, also the ones alone.
+    for i in 0..size * 2 {
+        let a = i % size
+        let tri = [a.to_i32(), t.pick(size).to_i32(), t.pick(size).to_i32()]
+        for k in 1..3 {
+            if tri[k] == tri[0] || (k == 2 && tri[2] == tri[1]) || t.pick(8) == 0 {
+                tri[k] = -1
+            }
+        }
+        p.tris.push(tri)
+        for _ in 0..2 {
+            let row: [f64; 6] = [0.0; 6]
+            for k in 0..6 {
+                row[k] = t.pick(21).to_f64() * 0.1 - 1.0
+            }
+            for k in 0..6 {
+                for l in 0..6 {
+                    if tri[k / 2] >= 0 && tri[l / 2] >= 0 {
+                        p.entries.push(Entry {
+                            row: 2 * tri[k / 2] + (k % 2).to_i32(), column: 2 * tri[l / 2] + (l % 2).to_i32()
+                            value: row[k] * row[l]
+                        })
+                    }
+                }
+            }
+        }
+    }
+    p
+}
+
+/// Like `Solver.factor`, one node after another.
+priv fn Solver.factor_alone(mut s: Solver) -> bool {
+    for level in 0..s.levels.len() - 1 {
+        for i in s.levels[level]..s.levels[level + 1] {
+            let n = s.nodes[i]
+            let end = n.factors + n.own() * n.size()
+            let changes_end = n.changes + n.later() * n.later()
+            if !factor_node(
+                s.nodes, i, s.rows, s.row_starts, s.columns, s.values, s.changes_below
+                mut s.factors.items.slice_mut(n.factors, end), mut s.changes.items.slice_mut(n.changes, changes_end)
+            ) {
+                return false
+            }
+        }
+        let done = std.mem.take(mut s.changes)
+        s.changes = std.mem.replace(mut s.changes_below, move done)
+    }
+    true
+}
+
+/// Returns an empty one if the solver gave up.
+priv fn solved(p: Problem, right: [f64], max_correction: f64) -> Vec<f64> {
+    let s = Solver.new(p.verts, p.tris)
+    for e in p.entries {
+        s.add(e.row, e.column, e.value)
+    }
+    let x: Vec<f64> = Vec.filled(right.len(), 0.0)
+    if !s.factor_alone() || !s.solve(right, max_correction, mut x) {
+        return []
+    }
+    x
+}
+
+/// Fails if an equation is off, calculated here directly from the entries.
+priv fn check_solution(p: Problem, right: [f64], x: [f64]) {
+    assert x.len() == right.len()
+    let rest = right.to_vec()
+    let total: Vec<f64> = Vec.filled(right.len(), 1.0e-300)
+    for e in p.entries {
+        let part = e.value * x[e.column.to_u64()]
+        rest[e.row.to_u64()] -= part
+        total[e.row.to_u64()] += part.abs()
+    }
+    for i in 0..right.len() {
+        assert rest[i].abs() <= 1.0e-11 * (total[i] + right[i].abs())
+    }
+}
+
+priv fn random_right(mut t: std.Tape, size: u64) -> Vec<f64> {
+    let right: Vec<f64> = []
+    for _ in 0..2 * size {
+        right.push(t.pick(9).to_f64() * 0.25 - 1.0)
+    }
+    right
+}
+
+test "solutions solve the equations" (seed: u64, mut t: std.Tape) {
+    let size = 1 + t.pick(150)
+    let p = random_problem(mut t, size, true)
+    let right = random_right(mut t, size)
+    check_solution(p, right, solved(p, right, 1.0e-7))
+}
+
+/// Halves that differ a little are solved as they are, not as their average.
+test "both halves of the matrix count" (seed: u64, mut t: std.Tape) {
+    let size = 1 + t.pick(100)
+    let p = random_problem(mut t, size, true)
+    for i in 0..p.entries.len() {
+        p.entries[i].value = p.entries[i].value * (1.0 + t.pick(100).to_f64() * 1.0e-9)
+    }
+    let right = random_right(mut t, size)
+    check_solution(p, right, solved(p, right, 1.0e-3))
+}
+
+/// It may give up, but must not trap or give a wrong solution.
+test "a matrix without a clear solution" (seed: u64, mut t: std.Tape) {
+    let size = 1 + t.pick(60)
+    let p = random_problem(mut t, size, false)
+    let right = random_right(mut t, size)
+    let x = solved(p, right, 1.0e-7)
+    if !x.is_empty() {
+        check_solution(p, right, x)
+    }
+}
+
+test "gives up on broken numbers and empty rows" {
+    let verts: Vec<blender.vec3.V3> = Vec.filled(3, blender.vec3.V3 { x: 0.0, y: 0.0, z: 0.0 })
+    let zero: f64 = 0.0
+    for bad in [zero, zero / zero, 1.0 / zero] {
+        let p = Problem { verts: verts.clone(), tris: [[0, 1, 2]], entries: [] }
+        for i in 0..6 {
+            p.entries.push(Entry { row: i.to_i32(), column: i.to_i32(), value: if i == 3 { bad } else { 1.0 } })
+        }
+        assert solved(p, [1.0, 1.0, 1.0, 1.0, 1.0, 1.0], 1.0e-7).is_empty()
+    }
+}

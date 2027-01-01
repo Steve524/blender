@@ -13,6 +13,9 @@
 // `NIL` for null. UV pointers stay in C++, which passes the UVs as one array and copies it back.
 // `Host` has what still comes from C++: the Eigen solver, and the 2D polygon fill and hull.
 //
+// Dense islands use `uv_solver.blood` instead of the Eigen solver, see `Chart.can_solve_fast`. Their UVs can differ from
+// C++ in the last digits.
+//
 // Left out, since nothing calls it upstream: edge collapsing (`p_chart_collapse_doubles`).
 
 namespace blender.uv_parametrizer

@@ -18,7 +18,7 @@ from mathutils import Euler, Matrix, Vector
 
 sys.path.append(str(Path(__file__).parent))
 from common import (
-    activate, add, add_camera, attempt, attributes, case, changed, coords, edit_mode, editor, evaluated,
+    activate, add, add_camera, attempt, attributes, case, case_near, changed, coords, edit_mode, editor, evaluated,
     evaluated_mesh, jitter, mesh_data, modifier, moved, noise_image, object_mode, pixels, play, positions,
     primitive, read, render, require, require_distinct, set_all, TMP, uniform, use_cycles, weights,
     with_and_without)
@@ -808,12 +808,19 @@ for index, (name, settings) in enumerate((
     case(f"uv_{name}_{index}", uv_operator, name, **settings)
 
 
+def set_pins(mesh, is_pinned):
+    layer = mesh.uv_layers[0]
+    layer.pin_ensure()
+    # `layer.pin` gives items of the wrong type.
+    pins = mesh.attributes[f".pn.{mesh.uv_layers[0].name}"].data
+    for loop in mesh.loops:
+        pins[loop.index].value = is_pinned(loop)
+
+
 def uv_pinned(method):
     """Unwraps around some pinned corners."""
     obj = primitive("monkey")
-    uvs = obj.data.uv_layers[0]
-    for index in range(0, len(uvs.pin), 5):
-        uvs.pin[index].value = True
+    set_pins(obj.data, lambda loop: loop.index % 5 == 0)
     return uv_unwrapped(obj, "unwrap", method=method, margin=0)
 
 
@@ -832,6 +839,75 @@ def uv_unwrapped(obj, name, **settings):
 for method in ('ANGLE_BASED', 'CONFORMAL', 'MINIMUM_STRETCH'):
     case(f"uv_pinned_{method}", uv_pinned, method)
 case("uv_minimize_stretch", lambda: uv_unwrapped(primitive("monkey"), "minimize_stretch", iterations=20))
+
+
+def uv_dense(method, kind):
+    """Unwraps islands with at least 500 vertices, which have their own solver."""
+    obj = primitive("monkey")
+    mesh = obj.data
+    edit_mode(obj)
+    bm = bmesh.from_edit_mesh(mesh)
+    for edge in bm.edges:
+        edge.seam = all(abs(vert.co.x) < 1e-4 for vert in edge.verts)
+    object_mode()
+    bpy.ops.object.modifier_apply(modifier=modifier(obj, 'SUBSURF', levels=2).name)
+    for vert in mesh.vertices:
+        vert.co += Vector(uniform(-0.002, 0.002))
+    if kind == "odd":
+        # Holes, flipped faces, faces without area and loose ones.
+        edit_mode(obj)
+        bm = bmesh.from_edit_mesh(mesh)
+        faces = list(bm.faces)
+        for face in random.sample(faces, 60):
+            face.normal_flip()
+        for face in random.sample(faces, 40):
+            face.verts[0].co = face.verts[1].co
+        bmesh.ops.delete(bm, geom=random.sample(faces, 60), context='FACES')
+        bm.faces.new([bm.verts.new(co) for co in ((3, 0, 0), (3, 1, 0), (3, 0, 1))])
+        bmesh.update_edit_mesh(mesh)
+        object_mode()
+    elif kind == "pinned":
+        set_pins(mesh, lambda loop: loop.vertex_index % 97 == 0)
+    elif kind == "far":
+        # Too far from the origin for that solver.
+        for vert in mesh.vertices:
+            vert.co.x += 1000
+    require(len(mesh.vertices) > 5000)
+    return uv_unwrapped(obj, "unwrap", method=method, margin=0.01)
+
+
+def uv_dense_live():
+    """Moves one pin with live unwrap on, which solves for the other UVs again."""
+    uv_dense('CONFORMAL', "pinned")
+    obj = bpy.context.object
+    before = read(obj.data.uv_layers[0].uv, "vector", 2)
+    edit_mode(obj)
+    settings = bpy.context.scene.tool_settings
+    settings.use_uv_select_sync = False
+    with editor('IMAGE_EDITOR', 'UV'):
+        bpy.context.space_data.uv_editor.use_live_unwrap = True
+        bm = bmesh.from_edit_mesh(obj.data)
+        # A pin in the large island, away from its border.
+        pin = next(vert for vert in bm.verts if vert.index % 97 == 0 and vert.co.y > 0.3 and abs(vert.co.x) > 0.1
+                   and not any(edge.seam or edge.is_boundary for edge in vert.link_edges))
+        for face in bm.faces:
+            for loop in face.loops:
+                loop.uv_select_vert = loop.vert == pin
+                loop.uv_select_edge = False
+        bmesh.update_edit_mesh(obj.data)
+        bpy.ops.transform.translate(value=(0.03, 0.02, 0))
+    object_mode()
+    after = read(obj.data.uv_layers[0].uv, "vector", 2)
+    require((before != after).sum() > 1000, "only the pin moved")
+    return after
+
+
+for method in ('ANGLE_BASED', 'CONFORMAL'):
+    for kind in ("plain", "odd", "pinned"):
+        # The solver of these isn't the one of C++.
+        case_near(f"uv_dense_{kind}_{method}", 1e-6, uv_dense, method, kind)
+    case(f"uv_dense_far_{method}", uv_dense, method, "far")
+case_near("uv_dense_live", 1e-6, uv_dense_live)
 
 
 def uv_paste():
