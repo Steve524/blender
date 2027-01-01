@@ -434,14 +434,27 @@ class PrimitiveCreator:
         else:
             # Bucket by material index.
 
-            tri_material_idxs = np.empty(len(self.blender_mesh.loop_triangles), dtype=np.uint32)
-            self.blender_mesh.loop_triangles.foreach_get('material_index', tri_material_idxs)
+            tri_material_idxs = self.__get_triangle_materials()
             loop_material_idxs = np.repeat(tri_material_idxs, 3)  # material index for every loop
             unique_material_idxs = np.unique(tri_material_idxs)
             del tri_material_idxs
 
             for material_idx in unique_material_idxs:
                 self.prim_indices[material_idx] = loop_indices[loop_material_idxs == material_idx]
+
+    def __get_triangle_materials(self):
+        """Material index of each triangle. Reading it from the triangles is slow: Blender looks up the attribute again
+        for each of them. A face with N corners has N - 2 triangles."""
+        materials = np.zeros(len(self.blender_mesh.polygons), dtype=np.int32)
+        attribute = self.blender_mesh.attributes.get('material_index')
+        if attribute is not None:
+            if attribute.data_type == 'INT' and attribute.domain == 'FACE':
+                attribute.data.foreach_get('value', materials)
+            else:  # Let Blender convert it
+                self.blender_mesh.polygons.foreach_get('material_index', materials)
+        loop_totals = np.empty(len(self.blender_mesh.polygons), dtype=np.int32)
+        self.blender_mesh.polygons.foreach_get('loop_total', loop_totals)
+        return np.repeat(materials, loop_totals - 2).astype(np.uint32)
 
     def manage_VC(
             base_material,
@@ -958,11 +971,7 @@ class PrimitiveCreator:
             uvmap_attributes_index[attr] = next_texcoor_idx
             next_texcoor_idx += 1
 
-        for attr in self.blender_attributes:
-            if 'set' in attr:
-                attr['set'](attr)
-            else:
-                self.__set_regular_attribute(self.dots, attr)
+        self.__set_attributes(self.dots)
 
         if self.skin:
             self.__set_skin_attributes(self.attributes)
@@ -1011,11 +1020,7 @@ class PrimitiveCreator:
 
             self.blender_idxs = self.prim_dots['vertex_index']
 
-            for attr in self.blender_attributes:
-                if 'set' in attr:
-                    attr['set'](attr)
-                else:  # Regular case
-                    self.__set_regular_attribute(self.prim_dots, attr)
+            self.__set_attributes(self.prim_dots)
 
             next_texcoor_idx = self.tex_coord_max
             uvmap_attributes_index = {}
@@ -1626,6 +1631,21 @@ class PrimitiveCreator:
                 self.__set_morph_tangent_attribute(attr, edges_points=edges_points)
 
         return setting_function
+
+    def __set_attributes(self, dots):
+        def set_attribute(attr):
+            if 'set' in attr:
+                attr['set'](attr)
+            else:  # Regular case
+                self.__set_regular_attribute(dots, attr)
+
+        # These are many, and only numpy work. Nothing depends on their order, as they are always found by name.
+        morphs = [attr for attr in self.blender_attributes
+                  if attr['gltf_attribute_name'].startswith(('MORPH_POSITION_', 'MORPH_NORMAL_'))]
+        fast_arrays.run_all(set_attribute, morphs, len(dots))
+        for attr in self.blender_attributes:
+            if attr not in morphs:
+                set_attribute(attr)
 
     def __set_skin_attributes(self, attributes):
         for i in range(self.num_joint_sets):
