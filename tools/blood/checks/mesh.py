@@ -269,6 +269,38 @@ def copied_weights(mapping, max_distance=0):
     return result
 
 
+def copied_weights_edges():
+    """
+    Copies weights to points around the ridges of roofs, so two faces are always equally near. For many points in a row
+    the nearest place is the same. Blender then keeps the face it found first, also from one chunk of points to the next.
+    """
+    verts, faces, points = [], [], []
+    for i in range(12):
+        x, y, length = 10 * i, random.random(), 1 + random.random()
+        first = len(verts)
+        for side in (-1, 0, 1):
+            verts += [(x + side * random.uniform(0.5, 1), y, -abs(side)), (x + side, y + length, -abs(side))]
+        faces += [[first + k for k in face] for face in ((0, 2, 3, 1), (2, 4, 5, 3))]
+        for _ in range(4):
+            place = y + random.random() * length
+            points += [(x + random.uniform(-0.2, 0.2), place, random.uniform(0.5, 2)) for _ in range(700)]
+    meshes = [bpy.data.meshes.new(name) for name in ("roofs", "points")]
+    meshes[0].from_pydata(verts, [], faces)
+    meshes[1].from_pydata(points, [], [])
+    roofs, clothes = map(add, meshes)
+    for i in range(3):
+        group = roofs.vertex_groups.new(name=f"bone{i}")
+        for k in range(len(verts)):
+            group.add([k], random.random(), 'REPLACE')
+    modifier(clothes, 'DATA_TRANSFER', object=roofs, use_vert_data=True, data_types_verts={'VGROUP_WEIGHTS'},
+             vert_mapping='POLYINTERP_NEAREST')
+    bpy.ops.object.datalayout_transfer(modifier=clothes.modifiers[0].name)
+    result = [[(group.group, group.weight) for group in vertex.groups] for vertex in evaluated(clothes).data.vertices]
+    require(all(result))
+    return result
+
+
+case("copied_weights_edges", copied_weights_edges)
 for mapping in ('POLYINTERP_NEAREST', 'POLY_NEAREST'):
     case(f"copied_weights_{mapping}", copied_weights, mapping)
     case(f"copied_weights_{mapping}_limit", copied_weights, mapping, 0.03)
