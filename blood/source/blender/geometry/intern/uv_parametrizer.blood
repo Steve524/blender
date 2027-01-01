@@ -1592,8 +1592,37 @@ priv struct Abf {
     d_star: Vec<f32>
 }
 
-/// Islands with fewer vertices to solve for use the C++ solver, which is fast enough for them.
-priv const MIN_FAST_VERTS: u64 = 1
+/// Islands with fewer vertices use the C++ solver, which is fast enough for them. So they stay exactly like in C++.
+priv const MIN_FAST_VERTS: i32 = 500
+/// Islands that are further from the origin, compared to their size, use the C++ solver. Their UVs are so coarse as
+/// `f32` that the last digits can turn the island visibly.
+priv const MAX_FAST_DISTANCE: f32 = 32.0
+/// If finding the angles takes more steps, it's so unstable that the last digits can change the result visibly.
+priv const MAX_FAST_STEPS: i32 = 10
+
+/// Whether `uv_solver.blood` may solve the equations of this chart.
+priv fn Chart.can_solve_fast(c: Chart, m: Mesh) -> bool {
+    if c.vert_count < MIN_FAST_VERTS {
+        return false
+    }
+    let min = m.verts[c.verts].co
+    let max = min
+    let v = c.verts
+    while v != NIL {
+        for i in 0..3 {
+            min[i] = smaller(min[i], m.verts[v].co[i])
+            max[i] = larger(max[i], m.verts[v].co[i])
+        }
+        v = m.verts[v].next_in_list
+    }
+    let size: f32 = 0.0
+    let distance: f32 = 0.0
+    for i in 0..3 {
+        size = larger(size, max[i] - min[i])
+        distance = larger(distance, larger(min[i].abs(), max[i].abs()))
+    }
+    distance <= size * MAX_FAST_DISTANCE
+}
 
 /// Plans the fast solver for the vertices where `index_of` isn't negative. They are in the order of the list.
 priv fn Chart.plan_solver(c: Chart, m: Mesh, index_of: |u64| -> i32) -> blender.uv_solver.Solver {
@@ -1855,9 +1884,6 @@ priv fn vert_unknown(i: i32, interior: i32) -> i32 { if i < interior { 2 * i } e
 priv fn Abf.solve_fast(
     mut s: Abf, m: Mesh, c: Chart, mut solver: blender.uv_solver.Solver, mut x: Vec<f64>, h: Hooks
 ) -> bool needs { blender.uv_solver.Threads } {
-    if solver.is_empty() {
-        return false
-    }
     let interior = s.interior_count
     let inside = interior.to_u64()
     let right: Vec<f64> = Vec.filled(2 * inside, 0.0)
@@ -1924,13 +1950,14 @@ priv fn Abf.solve_cpp(mut s: Abf, m: Mesh, c: Chart, mut x: Vec<f64>, h: Hooks) 
     ok
 }
 
-/// Solves for a step, and takes it. Returns false if the matrix can't be inverted.
+/// Solves for a step, and takes it. Returns false if the matrix can't be inverted, or if there is a fast solver and it
+/// can't do it.
 priv fn Abf.step(
     mut s: Abf, m: Mesh, c: Chart, mut fast: blender.uv_solver.Solver, h: Hooks
 ) -> bool needs { Host, blender.uv_solver.Threads } {
     let interior = s.interior_count.to_u64()
     let x: Vec<f64> = Vec.filled(2 * interior, 0.0)
-    let ok = s.solve_fast(m, c, mut fast, mut x, h) || s.solve_cpp(m, c, mut x, h)
+    let ok = if fast.is_empty() { s.solve_cpp(m, c, mut x, h) } else { s.solve_fast(m, c, mut fast, mut x, h) }
     if ok {
         let f = c.faces
         while f != NIL {
@@ -1972,6 +1999,18 @@ priv fn Abf.apply_step(mut s: Abf, m: Mesh, f: u64, x: Vec<f64>) {
 
 /// Finds angles that can be laid out flat, for `abf_alpha`. Leaves that empty if it can't.
 priv fn Chart.solve_abf(mut c: Chart, mut m: Mesh, h: Hooks) needs { Host, blender.uv_solver.Threads, blender.libm.F32 } {
+    if c.can_solve_fast(m) {
+        c.try_abf(mut m, true, h)
+    }
+    if c.abf_alpha.is_empty() {
+        // From the start, so that it's exactly like in C++.
+        c.try_abf(mut m, false, h)
+    }
+}
+
+priv fn Chart.try_abf(
+    mut c: Chart, mut m: Mesh, use_fast: bool, h: Hooks
+) needs { Host, blender.uv_solver.Threads, blender.libm.F32 } {
     let interior: i32 = 0
     let v = c.verts
     while v != NIL {
@@ -2057,13 +2096,15 @@ priv fn Chart.solve_abf(mut c: Chart, mut m: Mesh, h: Hooks) needs { Host, blend
 
     if interior > 0 {
         let fast = blender.uv_solver.Solver.none()
-        if inside >= MIN_FAST_VERTS {
+        let max_steps = ABF_MAX_ITERATIONS
+        if use_fast {
+            max_steps = MAX_FAST_STEPS
             fast = c.plan_solver(m) { v => if m.has_vert_flag(v, VERT_INTERIOR) { m.verts[v].id } else { -1 } }
         }
         let limit: f32 = if c.face_count > 100 { 1.0 } else { 0.001 }
         Host.sin_cos_all(h.sin_cos_all, s.alpha, mut s.sine, mut s.cosine)
         let i: i32 = 0
-        while i < ABF_MAX_ITERATIONS {
+        while i < max_steps {
             if s.gradient(m, c) < limit {
                 break
             }
@@ -2073,7 +2114,7 @@ priv fn Chart.solve_abf(mut c: Chart, mut m: Mesh, h: Hooks) needs { Host, blend
             Host.sin_cos_all(h.sin_cos_all, s.alpha, mut s.sine, mut s.cosine)
             i += 1
         }
-        if i == ABF_MAX_ITERATIONS {
+        if i == max_steps {
             return
         }
     }
@@ -2439,7 +2480,7 @@ priv fn Chart.new_lscm(c: Chart, m: Mesh, h: Hooks) -> Lscm needs { blender.uv_s
         }
         v = m.verts[v].next_in_list
     }
-    if free.to_u64() < MIN_FAST_VERTS {
+    if free == 0 || !c.can_solve_fast(m) {
         return l
     }
     let solver = c.plan_solver(m) { v => l.indices[m.verts[v].id.to_u64()] }
