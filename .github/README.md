@@ -8,6 +8,18 @@ See 'release/text/readme.html' for the end user read-me.
 > Cloning from this [GitHub mirror](https://github.com/blender/blender) may cause Git LFS errors. To avoid this, use `GIT_LFS_SKIP_SMUDGE=1` when doing your initial clone.  
 > See [the documentation](https://developer.blender.org/docs/handbook/contributing/using_git/clone_update/#github-mirror) for full instructions.
 
+Blender for AI agents
+=====================
+
+This is an unofficial fork of Blender for AI agents. They use it without a window, through the official
+[Blender MCP server](https://projects.blender.org/lab/blender_mcp). Parts of its math run in
+[Blood](../blood/README.md) instead of C++, which makes some work faster, above all cloth.
+
+- **Windows:** unzip the package and run `setup.cmd`. The [notes inside](../tools/blood/agents/README.txt) say what to know first.
+- **macOS and Linux:** not packaged yet. That comes later.
+
+Everything below is from the original Blender.
+
 Blender
 =======
 
