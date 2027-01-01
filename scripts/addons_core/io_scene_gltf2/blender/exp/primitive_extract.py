@@ -338,9 +338,11 @@ class PrimitiveCreator:
             dot_fields_edges = [('vertex_index', np.uint32)]
         if self.export_settings['gltf_loose_points']:
             dot_fields_points = [('vertex_index', np.uint32)]
+        # An add-on can change the types, and how and in which order attributes are set. Then do it all the plain way.
+        self.is_plain = any(
+            hasattr(extension, 'gather_attributes_change') for extension in self.export_settings['gltf_user_extensions'])
         # The morph normals stay out of the dots, because they would make each dot hundreds of bytes long.
-        # (An add-on can change the types. Then the dots can't be seen as 32 bit numbers, so keep all in there.)
-        keep_apart = all(attr['type'] == np.float32 for attr in self.blender_attributes)
+        keep_apart = not self.is_plain and all(attr['type'] == np.float32 for attr in self.blender_attributes)
         self.morph_normals_apart = {}
         self.dots_order = ['vertex_index']
         for attr in self.blender_attributes:
@@ -949,7 +951,7 @@ class PrimitiveCreator:
         primitives = []
         fast_arrays.clear_negative_zeros(self.dots)
         self.prim_rows, shared_dot_indices = fast_arrays.unique_dots(
-            self.dots, self.morph_normals_apart, self.dots_order)
+            self.dots, self.morph_normals_apart, self.dots_order, is_plain=self.is_plain)
         self.dots = self.dots[self.prim_rows]
 
         self.blender_idxs = self.dots['vertex_index']
@@ -1008,7 +1010,7 @@ class PrimitiveCreator:
             # Extract just dots used by this primitive, deduplicate them, and
             # calculate indices into this deduplicated list.
             self.prim_rows, indices = fast_arrays.unique_dots(
-                self.dots, self.morph_normals_apart, self.dots_order, dot_indices)
+                self.dots, self.morph_normals_apart, self.dots_order, dot_indices, self.is_plain)
             self.prim_dots = self.dots[self.prim_rows]
 
             if len(self.prim_dots) == 0:
@@ -1640,8 +1642,8 @@ class PrimitiveCreator:
                 self.__set_regular_attribute(dots, attr)
 
         # These are many, and only numpy work. Nothing depends on their order, as they are always found by name.
-        morphs = [attr for attr in self.blender_attributes
-                  if attr['gltf_attribute_name'].startswith(('MORPH_POSITION_', 'MORPH_NORMAL_'))]
+        morphs = [attr for attr in self.blender_attributes if not self.is_plain
+                  and attr['gltf_attribute_name'].startswith(('MORPH_POSITION_', 'MORPH_NORMAL_'))]
         fast_arrays.run_all(set_attribute, morphs, len(dots))
         for attr in self.blender_attributes:
             if attr not in morphs:

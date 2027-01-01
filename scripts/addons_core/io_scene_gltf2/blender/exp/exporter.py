@@ -557,6 +557,9 @@ class GlTF2Exporter:
         return cls.__get_key_path(d[key], keypath, default)
 
     def traverse_extensions(self):
+        # An add-on can have changed the lists
+        for indices in self.__indices.values():
+            indices.clear()
         self.__traverse(self.__gltf.extensions)
 
     def __traverse_property(self, node):

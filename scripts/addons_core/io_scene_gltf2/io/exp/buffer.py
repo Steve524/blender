@@ -14,7 +14,8 @@ class Buffer:
     def __init__(self, is_glb, meshopt_extension, buffer_index=0, initial_data=None):
         self.is_glb = is_glb
         self.meshopt_extension = meshopt_extension
-        self.__chunks = []  # Joined when the file is written. Growing one big array copies it again and again.
+        self.__chunks = []  # Growing one big array copies it again and again, so this is joined when it's needed.
+        self.__joined = None
         self.__length = 0
         if initial_data is not None:
             self.__append(initial_data.tobytes())
@@ -22,7 +23,10 @@ class Buffer:
         self.__fake_bytelength = 0
 
     def __append(self, data):
-        self.__chunks.append(data)
+        if self.__joined is None:
+            self.__chunks.append(data)
+        else:  # The exporter already has this array, and an add-on adds more.
+            self.__joined.extend(data)
         self.__length += len(data)
 
     def add_fake_bytelength(self, byte_length):
@@ -125,12 +129,14 @@ class Buffer:
         return self.__length
 
     def to_bytes(self):
-        if len(self.__chunks) != 1:
-            self.__chunks = [b"".join(self.__chunks)]
-        return self.__chunks[0]
+        if self.__joined is None:
+            self.__joined = bytearray().join(self.__chunks)
+            self.__chunks = []
+        return self.__joined
 
     def clear(self):
         self.__chunks = []
+        self.__joined = None
         self.__length = 0
 
     def to_embed_string(self):

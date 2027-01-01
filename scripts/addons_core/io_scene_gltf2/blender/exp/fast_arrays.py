@@ -67,7 +67,7 @@ def clear_negative_zeros(dots):
             column[column == 0] = 0
 
 
-def unique_dots(dots, apart, order, corners=None):
+def unique_dots(dots, apart, order, corners=None, is_plain=False):
     """
     Find the dots that differ from each other. Same order as fast_structured_np_unique, which sorts whole dots by their
     bytes. With many shape keys a dot is hundreds of bytes, but nearly all dots are decided by the first few.
@@ -76,11 +76,11 @@ def unique_dots(dots, apart, order, corners=None):
     apart: {name: N by 3 float array}, for fields that are too big to keep inside dots.
     order: names of the fields, also the ones in apart. Fields that are only in dots come after them.
     corners: which dots to use, and how often. None is every dot once.
+    is_plain: an add-on can have changed the types. Nothing is in apart then.
 
     Return the index of one dot for each different dot, and for each corner its place in that list.
     """
-    if dots.dtype.itemsize % 4:
-        # Only when an add-on changed the type of an attribute. Nothing is in apart then.
+    if is_plain or dots.dtype.itemsize % 4:
         used = dots if corners is None else dots[corners]
         _, first, inverse = fast_structured_np_unique(used, return_index=True, return_inverse=True)
         return first if corners is None else corners[first], inverse
