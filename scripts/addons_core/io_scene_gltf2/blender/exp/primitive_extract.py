@@ -1492,8 +1492,7 @@ class PrimitiveCreator:
         """Get normal for each loop."""
         key_blocks = self.key_blocks if self.use_morph_normals else []
         if key_blocks:
-            self.normals = key_blocks[0].relative_key.normals_split_get()
-            self.normals = np.fromiter(self.normals, np.float32, len(self.normals))
+            self.normals = fast_arrays.shape_key_normals(key_blocks[0].relative_key)
         else:
             self.normals = np.empty(len(self.blender_mesh.loops) * 3, dtype=np.float32)
             self.blender_mesh.corner_normals.foreach_get('vector', self.normals)
@@ -1506,11 +1505,11 @@ class PrimitiveCreator:
 
         self.morph_normals = []
         for key_block in key_blocks:
-            ns = key_block.normals_split_get()
-            ns = np.fromiter(ns, np.float32, len(ns))
+            ns = fast_arrays.shape_key_normals(key_block)
             ns = ns.reshape(len(self.blender_mesh.loops), 3)
             self.morph_normals.append(ns)
-        fast_arrays.run_all(lambda ns: np.round(ns, ROUNDING_DIGIT, out=ns), self.morph_normals, len(self.normals))
+        self.morph_normals = fast_arrays.run_all(
+            lambda ns: np.round(ns, ROUNDING_DIGIT), self.morph_normals, len(self.normals))
 
         # Transform for skinning
         if self.armature and self.blender_object:

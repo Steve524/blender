@@ -510,6 +510,31 @@ case("normals", normals)
 case("custom_normals", custom_normals)
 
 
+def shape_key_normals():
+    """The normals of shape keys, with sharp edges and custom normals. Ours can give them to numpy without a tuple."""
+    obj = primitive("monkey")
+    mesh = obj.data
+    for polygon in mesh.polygons:
+        polygon.use_smooth = random.random() < 0.8
+    for edge in mesh.edges:
+        edge.use_edge_sharp = random.random() < 0.2
+    obj.shape_key_add(name="basis")
+    for point in obj.shape_key_add(name="other").data:
+        point.co += Vector(uniform(-0.1, 0.1))
+    result = []
+    for has_custom in (False, True):
+        if has_custom:
+            mesh.normals_split_custom_set([Vector(uniform(-1, 1)).normalized() for _ in mesh.loops])
+        for key in mesh.shape_keys.key_blocks:
+            get = getattr(key, "normals_split_get_vector", key.normals_split_get)
+            result.append(np.array(get(), dtype="f4"))
+            require(len(result[-1]) == len(mesh.loops) * 3)
+    return result
+
+
+case("shape_key_normals", shape_key_normals)
+
+
 # --- Operators, on random meshes ---
 
 SIZES = (1, 0.5, 0, -1.5)

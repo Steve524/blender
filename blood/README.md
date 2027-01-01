@@ -58,7 +58,8 @@ three speedups are off, so that build is still like upstream. `BLOOD_SPEEDUPS` i
 
 The glTF exporter in `scripts/addons_core/io_scene_gltf2` is edited too, and writes the same files in less than half the
 time. Most of it is in our `blender/exp/fast_arrays.py`, and the `glb_export` checks compare the bytes with upstream's.
-If upstream changes a function that we edited and it isn't clear how to keep both, take theirs.
+If upstream changes a function that we edited and it isn't clear how to keep both, take theirs. It reads the normals of
+shape keys with `normals_split_get_vector`, which we added to `rna_key.cc` (marked with `Bloodclay:`).
 
 ### 2. Update the ports
 

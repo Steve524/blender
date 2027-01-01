@@ -28,6 +28,13 @@ def run_all(func, items, size):
         return list(pool.map(func, items))
 
 
+def shape_key_normals(key_block):
+    """key_block.normals_split_get(), as an array that can't be changed"""
+    if not key_block.id_data.user.loops:
+        return np.empty(0, dtype=np.float32)
+    return np.frombuffer(key_block.normals_split_get_vector(), dtype=np.float32)
+
+
 def zup2yup(array):
     """x,y,z -> x,z,-y"""
     y = array[:, 1].copy()
