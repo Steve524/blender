@@ -1084,6 +1084,18 @@ static void rna_def_keyblock(BlenderRNA *brna)
       .output()
       .range(-1.0f, 1.0f)
       .dynamic("rna_KeyBlock_normals_loop_len");
+
+  /* Bloodclay: a #Vector has its numbers in one piece of memory, which numpy reads directly. A tuple
+   * has a Python object for each number, and takes longer to make than the normals themselves. */
+  func = srna.add_function("normals_split_get_vector", "rna_KeyBlock_normals_loop_calc");
+  func.description(
+          "The same as normals_split_get, but as one long vector, which is much faster. "
+          "Fails for a mesh without faces")
+      .use_self_id();
+  func.add_float_array("normals", {0, 0}, PROP_DIRECTION)
+      .output()
+      .range(-1.0f, 1.0f)
+      .dynamic("rna_KeyBlock_normals_loop_len");
 }
 
 static void rna_def_key(BlenderRNA *brna)
