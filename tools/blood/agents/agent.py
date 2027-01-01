@@ -59,6 +59,12 @@ def main():
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     job = end_with_this_program(blender)  # Keep it: closing it ends Blender.
 
+    # Loading the server takes about as long as starting Blender, so do it while that starts.
+    packages = os.path.join(ROOT, "mcp")
+    sys.path.insert(0, packages)  # Before the packages that come with Blender.
+    site.addsitedir(packages)  # Also reads the `.pth` file that `pywin32` needs.
+    from blmcp import main as serve
+
     end = time.monotonic() + START_SECONDS
     while True:
         try:
@@ -67,13 +73,9 @@ def main():
         except OSError:
             if blender.poll() is not None or time.monotonic() > end:
                 sys.exit("Blender did not start. Run blender\\blender.exe once to see why.")
-            time.sleep(0.1)
+            time.sleep(0.02)
 
     os.environ.update(BLENDER_MCP_HOST="127.0.0.1", BLENDER_MCP_PORT=str(port), BLENDER_PATH=BLENDER)
-    packages = os.path.join(ROOT, "mcp")
-    sys.path.insert(0, packages)  # Before the packages that come with Blender.
-    site.addsitedir(packages)  # Also reads the `.pth` file that `pywin32` needs.
-    from blmcp import main as serve
     try:
         return serve()
     finally:
