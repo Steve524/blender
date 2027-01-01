@@ -43,6 +43,10 @@ Ports never edit upstream files, so they can't cause merge conflicts. Only the s
 `CMakeLists.txt`, `build_files/cmake/macros.cmake`, `intern/cycles/cmake/macros.cmake` and
 `extern/audaspace/CMakeLists.txt` can, and our block at the top of `.github/README.md`. Keep both sides there.
 
+Blender's trademark policy doesn't allow its name and logo on a modified version, so these files have ours. Keep ours there:
+`release/datafiles/splash.png`, `blender.svg` and `blender_logo_large.svg` in `release/datafiles/icons_svg/`, the two icons and
+`winblender.rc` in `release/windows/icons/`, the window title in `wm_window.cc` and the About title in `wm_splash_screen.cc`.
+
 ### 2. Update the ports
 
 ```sh

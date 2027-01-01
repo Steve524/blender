@@ -15,6 +15,17 @@ Bloodclay is a modified version of Blender for AI agents. They use it without a 
 [Blender MCP server](https://projects.blender.org/lab/blender_mcp). Parts of its math run in
 [Blood](../blood/README.md) instead of C++, which makes some work faster, above all cloth.
 
+## How much faster
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../blood/numbers-dark.svg">
+  <img src="../blood/numbers-light.svg" alt="Cloth falling on a ball: Bloodclay 1.6 s, Blender 7.8 s. Cloth that also touches itself: 2.5 s, 12.8 s. Five agent jobs, all together: 35.2 s, 50.5 s. Terrain job: 8.7 s, 9.1 s. City job: 11.8 s, 11.8 s. Final renders of all five jobs: 20.7 s, 20.6 s." width="760">
+</picture>
+
+Cloth is much faster, and the rest takes about as long as before. Blender here is the same version, built without Blood. [All numbers](../blood/numbers.md)
+
+## Get it
+
 - **Windows:** [download the test release](https://github.com/Steve524/bloodclay/releases), unzip it and run `setup.cmd`.
   The [notes inside](../tools/blood/agents/README.txt) say what to know first.
 - **macOS and Linux:** not packaged yet. That comes later.
