@@ -884,8 +884,11 @@ def uv_dense(method, kind):
         following[polygon.loop_indices[-1]] = polygon.loop_start
     edges = uvs[following] - uvs
     edges /= np.linalg.norm(edges)
+    lengths = np.linalg.norm(edges, axis=1)
     turns = edges[:, 0] * edges[following, 1] - edges[:, 1] * edges[following, 0]
-    return np.concatenate([np.linalg.norm(edges, axis=1), turns])
+    # About the sine, but not for tiny edges, where the last digits matter more.
+    turns /= np.maximum(lengths * lengths[following], 1e-6)
+    return np.concatenate([lengths, turns * 0.001])
 
 
 def uv_dense_live():

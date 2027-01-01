@@ -110,6 +110,25 @@ priv fn sort_short(mut xs: [i32]) {
     }
 }
 
+/// Where `x` is in `xs[start..end]`, which is sorted and has it. The row of a vertex in the middle of a fan can be long.
+@inline
+priv fn find(xs: [i32], start: u64, end: u64, x: i32) -> u64 {
+    let low = start
+    let high = end
+    while high - low > 16 {
+        let middle = (low + high) / 2
+        if xs[middle] <= x {
+            low = middle
+        } else {
+            high = middle
+        }
+    }
+    while xs[low] != x {
+        low += 1
+    }
+    low
+}
+
 /// The vertices next to each one, and itself. `tris` has three vertices each, or -1 for those without unknowns.
 priv fn find_neighbors(size: u64, tris: [[i32; 3]], mut row_starts: Vec<i32>, mut columns: Vec<i32>) {
     let counts: Vec<u64> = Vec.filled(size + 1, 0)
@@ -189,7 +208,11 @@ pub fn Solver.new(verts: [blender.vec3.V3], tris: [[i32; 3]]) -> Solver {
             s.columns.push(s.places[at(n)])
         }
         let end = s.columns.len()
-        sort_short(mut s.columns.items.slice_mut(start, end))
+        if end - start > 32 {
+            sort(mut s.columns.items.slice_mut(start, end))
+        } else {
+            sort_short(mut s.columns.items.slice_mut(start, end))
+        }
     }
     s.row_starts.push(s.columns.len().to_i32())
     if !s.plan_nodes(groups) {
@@ -312,10 +335,7 @@ pub fn Solver.clear(mut s: Solver) {
 pub fn Solver.add(mut s: Solver, row: i32, column: i32, value: f64) {
     let r = s.places[at(row) / 2]
     let c = s.places[at(column) / 2]
-    let p = at(s.row_starts[at(r)])
-    while s.columns[p] != c {
-        p += 1
-    }
+    let p = find(s.columns, at(s.row_starts[at(r)]), at(s.row_starts[at(r) + 1]), c)
     let i = p * 4 + (at(row) % 2) * 2 + at(column) % 2
     s.values[i] = s.values[i] + value
 }
@@ -475,10 +495,7 @@ priv fn factor_node(
             }
             let row = 2 * place_in(n, rows, other)
             // The same block on the other side of the diagonal. They can differ in the last digits.
-            let q = at(row_starts[at(other)])
-            while columns[q] != k.to_i32() {
-                q += 1
-            }
+            let q = find(columns, at(row_starts[at(other)]), at(row_starts[at(other) + 1]), k.to_i32())
             for c in 0..2 {
                 for r in 0..2 {
                     m[(column + c) * size + row + r] = 0.5 * (values[p * 4 + c * 2 + r] + values[q * 4 + r * 2 + c])
@@ -942,6 +959,28 @@ test "the same factors solve for other right sides" (seed: u64, mut t: std.Tape)
         assert s.solve(right, 1.0e-7, mut x)
         check_solution(p, right, x)
     }
+}
+
+/// It has to be in the second half. Otherwise all of that half is next to the first one, and the plan too large.
+test "one vertex next to all others" {
+    let p = Problem { verts: [], tris: [], entries: [] }
+    let right: Vec<f64> = []
+    for i in 0..3000 {
+        p.verts.push(blender.vec3.V3 { x: if i == 0 { 200.0 } else { (i * 7 % 101).to_f32() }, y: (i % 53).to_f32(), z: 0.0 })
+        for k in 0..2 {
+            let unknown = (2 * i + k).to_i32()
+            p.entries.push(Entry { row: unknown, column: unknown, value: 3000.0 })
+            right.push(k.to_f64() - 0.25)
+            if i > 0 {
+                p.entries.push(Entry { row: k.to_i32(), column: unknown, value: 1.0 })
+                p.entries.push(Entry { row: unknown, column: k.to_i32(), value: 1.0 })
+            }
+        }
+        if i > 0 {
+            p.tris.push([0, i.to_i32(), -1])
+        }
+    }
+    check_solution(p, right, solved(p, right, 1.0e-7))
 }
 
 /// Two long rows that are far apart. All of one row is between the halves, and would be one dense matrix.

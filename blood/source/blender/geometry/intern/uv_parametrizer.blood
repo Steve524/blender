@@ -2107,6 +2107,9 @@ priv fn Chart.try_abf(
         if use_fast {
             max_steps = MAX_FAST_STEPS
             fast = c.plan_solver(m) { v => if m.has_vert_flag(v, VERT_INTERIOR) { m.verts[v].id } else { -1 } }
+            if fast.is_empty() {
+                return
+            }
         }
         let limit: f32 = if c.face_count > 100 { 1.0 } else { 0.001 }
         Host.sin_cos_all(h.sin_cos_all, s.alpha, mut s.sine, mut s.cosine)
