@@ -1508,7 +1508,8 @@ class PrimitiveCreator:
             ns = fast_arrays.shape_key_normals(key_block)
             ns = ns.reshape(len(self.blender_mesh.loops), 3)
             self.morph_normals.append(ns)
-        fast_arrays.run_all(lambda ns: np.round(ns, ROUNDING_DIGIT, out=ns), self.morph_normals, len(self.normals))
+        self.morph_normals = fast_arrays.run_all(
+            lambda ns: np.round(ns, ROUNDING_DIGIT), self.morph_normals, len(self.normals))
 
         # Transform for skinning
         if self.armature and self.blender_object:
