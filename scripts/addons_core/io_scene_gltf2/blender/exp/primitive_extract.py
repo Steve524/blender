@@ -11,6 +11,7 @@ from ...io.exp.user_extensions import export_user_extensions
 from ...io.com import constants as gltf2_io_constants
 from ..com import conversion as gltf2_blender_conversion
 from ..com.gltf2_blender_utils import fast_structured_np_unique
+from . import fast_arrays
 from .material.materials import get_base_material, get_new_material_texture_shared
 from .material.texture_info import gather_udim_texture_info
 from . import skins as gltf2_blender_gather_skins
@@ -95,14 +96,12 @@ class PrimitiveCreator:
 
     @classmethod
     def normalize_vecs(cls, vectors):
-        norms = np.linalg.norm(vectors, axis=1, keepdims=True)
-        np.divide(vectors, norms, out=vectors, where=norms != 0)
+        fast_arrays.normalize_vecs(vectors)
 
     @classmethod
     def zup2yup(cls, array):
         # x,y,z -> x,z,-y
-        array[:, [1, 2]] = array[:, [2, 1]]  # x,z,y
-        array[:, 2] *= -1  # x,z,-y
+        fast_arrays.zup2yup(array)
 
     def prepare_data(self):
         self.blender_object = None
@@ -339,10 +338,20 @@ class PrimitiveCreator:
             dot_fields_edges = [('vertex_index', np.uint32)]
         if self.export_settings['gltf_loose_points']:
             dot_fields_points = [('vertex_index', np.uint32)]
+        # The morph normals stay out of the dots, because they would make each dot hundreds of bytes long.
+        # (An add-on can change the types. Then the dots can't be seen as 32 bit numbers, so keep all in there.)
+        keep_apart = all(attr['type'] == np.float32 for attr in self.blender_attributes)
+        self.morph_normals_apart = {}
+        self.dots_order = ['vertex_index']
         for attr in self.blender_attributes:
             if 'skip_getting_to_dots' in attr:
                 continue
+            if keep_apart and attr['gltf_attribute_name'].startswith('MORPH_NORMAL_'):
+                self.morph_normals_apart[attr['gltf_attribute_name']] = None  # Set with the normals
+                self.dots_order.append(attr['gltf_attribute_name'])
+                continue
             for i in range(attr['len']):
+                self.dots_order.append(attr['gltf_attribute_name'] + str(i))
                 dot_fields.append((attr['gltf_attribute_name'] + str(i), attr['type']))
                 if attr['blender_domain'] != 'POINT':
                     continue
@@ -366,21 +375,22 @@ class PrimitiveCreator:
 
         # Find loose edges
         if self.export_settings['gltf_loose_edges']:
-            loose_edges = [e for e in self.blender_mesh.edges if e.is_loose]
-            self.blender_idxs_edges = [vi for e in loose_edges for vi in e.vertices]
-            self.blender_idxs_edges = np.array(self.blender_idxs_edges, dtype=np.uint32)
+            is_loose = np.empty(len(self.blender_mesh.edges), dtype=bool)
+            self.blender_mesh.edges.foreach_get('is_loose', is_loose)
+            edge_verts = np.empty(len(self.blender_mesh.edges) * 2, dtype=np.int32)
+            self.blender_mesh.edges.foreach_get('vertices', edge_verts)
+            self.blender_idxs_edges = edge_verts.reshape(-1, 2)[is_loose].reshape(-1).astype(np.uint32)
 
             self.dots_edges = np.empty(len(self.blender_idxs_edges), dtype=np.dtype(dot_fields_edges))
             self.dots_edges['vertex_index'] = self.blender_idxs_edges
 
         # Find loose points
         if self.export_settings['gltf_loose_points']:
-            verts_in_edge = set(vi for e in self.blender_mesh.edges for vi in e.vertices)
-            self.blender_idxs_points = [
-                vi for vi, _ in enumerate(self.blender_mesh.vertices)
-                if vi not in verts_in_edge
-            ]
-            self.blender_idxs_points = np.array(self.blender_idxs_points, dtype=np.uint32)
+            edge_verts = np.empty(len(self.blender_mesh.edges) * 2, dtype=np.int32)
+            self.blender_mesh.edges.foreach_get('vertices', edge_verts)
+            is_point = np.ones(len(self.blender_mesh.vertices), dtype=bool)
+            is_point[edge_verts] = False
+            self.blender_idxs_points = np.flatnonzero(is_point).astype(np.uint32)
 
             self.dots_points = np.empty(len(self.blender_idxs_points), dtype=np.dtype(dot_fields_points))
             self.dots_points['vertex_index'] = self.blender_idxs_points
@@ -924,7 +934,10 @@ class PrimitiveCreator:
 
     def primitive_creation_shared(self):
         primitives = []
-        self.dots, shared_dot_indices = fast_structured_np_unique(self.dots, return_inverse=True)
+        fast_arrays.clear_negative_zeros(self.dots)
+        self.prim_rows, shared_dot_indices = fast_arrays.unique_dots(
+            self.dots, self.morph_normals_apart, self.dots_order)
+        self.dots = self.dots[self.prim_rows]
 
         self.blender_idxs = self.dots['vertex_index']
 
@@ -952,22 +965,7 @@ class PrimitiveCreator:
                 self.__set_regular_attribute(self.dots, attr)
 
         if self.skin:
-            joints = [[] for _ in range(self.num_joint_sets)]
-            weights = [[] for _ in range(self.num_joint_sets)]
-
-            for vi in self.blender_idxs:
-                bones = self.vert_bones[vi]
-                for j in range(0, 4 * self.num_joint_sets):
-                    if j < len(bones):
-                        joint, weight = bones[j]
-                    else:
-                        joint, weight = 0, 0.0
-                    joints[j // 4].append(joint)
-                    weights[j // 4].append(weight)
-
-            for i, (js, ws) in enumerate(zip(joints, weights)):
-                self.attributes['JOINTS_%d' % i] = js
-                self.attributes['WEIGHTS_%d' % i] = ws
+            self.__set_skin_attributes(self.attributes)
 
         for material_idx, dot_indices in self.prim_indices.items():
             indices = shared_dot_indices[dot_indices]
@@ -994,13 +992,15 @@ class PrimitiveCreator:
 
     def primitive_creation_not_shared(self):
         primitives = []
+        fast_arrays.clear_negative_zeros(self.dots)
 
         for (material_idx, dot_indices), uvmap_attribute_list in zip(
                 self.prim_indices.items(), self.uvmap_attribute_lists):
             # Extract just dots used by this primitive, deduplicate them, and
             # calculate indices into this deduplicated list.
-            self.prim_dots = self.dots[dot_indices]
-            self.prim_dots, indices = fast_structured_np_unique(self.prim_dots, return_inverse=True)
+            self.prim_rows, indices = fast_arrays.unique_dots(
+                self.dots, self.morph_normals_apart, self.dots_order, dot_indices)
+            self.prim_dots = self.dots[self.prim_rows]
 
             if len(self.prim_dots) == 0:
                 continue
@@ -1033,22 +1033,7 @@ class PrimitiveCreator:
                 next_texcoor_idx += 1
 
             if self.skin:
-                joints = [[] for _ in range(self.num_joint_sets)]
-                weights = [[] for _ in range(self.num_joint_sets)]
-
-                for vi in self.blender_idxs:
-                    bones = self.vert_bones[vi]
-                    for j in range(0, 4 * self.num_joint_sets):
-                        if j < len(bones):
-                            joint, weight = bones[j]
-                        else:
-                            joint, weight = 0, 0.0
-                        joints[j // 4].append(joint)
-                        weights[j // 4].append(weight)
-
-                for i, (js, ws) in enumerate(zip(joints, weights)):
-                    self.attributes['JOINTS_%d' % i] = js
-                    self.attributes['WEIGHTS_%d' % i] = ws
+                self.__set_skin_attributes(self.attributes)
 
             primitives.append({
                 'attributes': self.attributes,
@@ -1110,22 +1095,7 @@ class PrimitiveCreator:
                                 attr['blender_data_type'])
 
                 if self.skin:
-                    joints = [[] for _ in range(self.num_joint_sets)]
-                    weights = [[] for _ in range(self.num_joint_sets)]
-
-                    for vi in self.blender_idxs:
-                        bones = self.vert_bones[vi]
-                        for j in range(0, 4 * self.num_joint_sets):
-                            if j < len(bones):
-                                joint, weight = bones[j]
-                            else:
-                                joint, weight = 0, 0.0
-                            joints[j // 4].append(joint)
-                            weights[j // 4].append(weight)
-
-                    for i, (js, ws) in enumerate(zip(joints, weights)):
-                        self.attributes_edges_points['JOINTS_%d' % i] = js
-                        self.attributes_edges_points['WEIGHTS_%d' % i] = ws
+                    self.__set_skin_attributes(self.attributes_edges_points)
 
                 primitives_edges_points.append({
                     'attributes': self.attributes_edges_points,
@@ -1166,22 +1136,7 @@ class PrimitiveCreator:
                                 attr['blender_data_type'])
 
                 if self.skin:
-                    joints = [[] for _ in range(self.num_joint_sets)]
-                    weights = [[] for _ in range(self.num_joint_sets)]
-
-                    for vi in self.blender_idxs:
-                        bones = self.vert_bones[vi]
-                        for j in range(0, 4 * self.num_joint_sets):
-                            if j < len(bones):
-                                joint, weight = bones[j]
-                            else:
-                                joint, weight = 0, 0.0
-                            joints[j // 4].append(joint)
-                            weights[j // 4].append(weight)
-
-                    for i, (js, ws) in enumerate(zip(joints, weights)):
-                        self.attributes_edges_points['JOINTS_%d' % i] = js
-                        self.attributes_edges_points['WEIGHTS_%d' % i] = ws
+                    self.__set_skin_attributes(self.attributes_edges_points)
 
                 primitives_edges_points.append({
                     'attributes': self.attributes_edges_points,
@@ -1227,15 +1182,17 @@ class PrimitiveCreator:
                 vs[:] = PrimitiveCreator.apply_mat_to_all(loc_transform, vs)
 
         # glTF stores deltas in morph targets
-        for vs in self.morph_locs:
+        def finish_morph(vs):
             vs -= self.locs
             # Some invalid mesh can have NaN value in SK, so replace them by 0, avoid crash
             np.nan_to_num(vs, copy=False)
+            if self.export_settings['gltf_yup']:
+                PrimitiveCreator.zup2yup(vs)
+
+        fast_arrays.run_all(finish_morph, self.morph_locs, len(self.locs))
 
         if self.export_settings['gltf_yup']:
             PrimitiveCreator.zup2yup(self.locs)
-            for vs in self.morph_locs:
-                PrimitiveCreator.zup2yup(vs)
 
     def get_function(self):
 
@@ -1500,11 +1457,9 @@ class PrimitiveCreator:
                 data = data.reshape(-1, attr['len'])
             # data contains face attribute, and is len(faces) long
             # We need to dispatch these len(faces) attribute in each dots lines
-            data_attr = np.empty(self.dots.shape[0] * attr['len'], dtype=attr['type'])
-            data_attr = data_attr.reshape(-1, attr['len'])
-            for idx, poly in enumerate(self.blender_mesh.polygons):
-                data_attr[list(poly.loop_indices)] = data[idx]
-            data_attr = data_attr.reshape(-1, attr['len'])
+            loop_totals = np.empty(len(self.blender_mesh.polygons), dtype=np.int32)
+            self.blender_mesh.polygons.foreach_get('loop_total', loop_totals)
+            data_attr = np.repeat(data, loop_totals, axis=0)
             for i in range(attr['len']):
                 self.dots[attr['gltf_attribute_name'] + str(i)] = data_attr[:, i]
 
@@ -1531,7 +1486,7 @@ class PrimitiveCreator:
         key_blocks = self.key_blocks if self.use_morph_normals else []
         if key_blocks:
             self.normals = key_blocks[0].relative_key.normals_split_get()
-            self.normals = np.array(self.normals, dtype=np.float32)
+            self.normals = np.fromiter(self.normals, np.float32, len(self.normals))
         else:
             self.normals = np.empty(len(self.blender_mesh.loops) * 3, dtype=np.float32)
             self.blender_mesh.corner_normals.foreach_get('vector', self.normals)
@@ -1544,10 +1499,11 @@ class PrimitiveCreator:
 
         self.morph_normals = []
         for key_block in key_blocks:
-            ns = np.array(key_block.normals_split_get(), dtype=np.float32)
+            ns = key_block.normals_split_get()
+            ns = np.fromiter(ns, np.float32, len(ns))
             ns = ns.reshape(len(self.blender_mesh.loops), 3)
-            ns = np.round(ns, ROUNDING_DIGIT)
             self.morph_normals.append(ns)
+        fast_arrays.run_all(lambda ns: np.round(ns, ROUNDING_DIGIT, out=ns), self.morph_normals, len(self.normals))
 
         # Transform for skinning
         if self.armature and self.blender_object:
@@ -1559,22 +1515,28 @@ class PrimitiveCreator:
             PrimitiveCreator.normalize_vecs(self.normals)
             for ns in self.morph_normals:
                 ns[:] = PrimitiveCreator.apply_mat_to_all(normal_transform, ns)
-                PrimitiveCreator.normalize_vecs(ns)
 
-        for ns in [self.normals, *self.morph_normals]:
+        def replace_zeros(ns):
             # Replace zero normals with the unit UP vector.
             # Seems to happen sometimes with degenerate tris?
-            is_zero = ~ns.any(axis=1)
+            is_zero = ~fast_arrays.nonzero_rows(ns)
             ns[is_zero, 2] = 1
 
-        # glTF stores deltas in morph targets
-        for ns in self.morph_normals:
+        def finish_morph(ns):
+            if self.armature and self.blender_object:
+                PrimitiveCreator.normalize_vecs(ns)
+            replace_zeros(ns)
+            # glTF stores deltas in morph targets
             ns -= self.normals
+            if self.export_settings['gltf_yup']:
+                PrimitiveCreator.zup2yup(ns)
+            ns += 0.0  # -0.0 -> 0.0, like the other values in the dots
+
+        replace_zeros(self.normals)
+        fast_arrays.run_all(finish_morph, self.morph_normals, len(self.normals))
 
         if self.export_settings['gltf_yup']:
             PrimitiveCreator.zup2yup(self.normals)
-            for ns in self.morph_normals:
-                PrimitiveCreator.zup2yup(ns)
 
     def __get_normal_attribute(self, attr):
         self.__get_normals()
@@ -1584,6 +1546,9 @@ class PrimitiveCreator:
 
         if self.use_morph_normals:
             for morph_i, ns in enumerate(self.morph_normals):
+                if attr['gltf_attribute_name_morph'] + str(morph_i) in self.morph_normals_apart:
+                    self.morph_normals_apart[attr['gltf_attribute_name_morph'] + str(morph_i)] = ns
+                    continue
                 self.dots[attr['gltf_attribute_name_morph'] + str(morph_i) + "0"] = ns[:, 0]
                 self.dots[attr['gltf_attribute_name_morph'] + str(morph_i) + "1"] = ns[:, 1]
                 self.dots[attr['gltf_attribute_name_morph'] + str(morph_i) + "2"] = ns[:, 2]
@@ -1642,35 +1607,12 @@ class PrimitiveCreator:
         joint_name_to_index = {joint.name: index for index, joint in enumerate(self.skin.joints)}
         group_to_joint = [joint_name_to_index.get(g.name) for g in self.blender_vertex_groups]
 
-        # List of (joint, weight) pairs for each vert
-        self.vert_bones = []
-        max_num_influences = 0
-
-        for vertex in self.blender_mesh.vertices:
-            bones = []
-            if vertex.groups:
-                for group_element in vertex.groups:
-                    weight = group_element.weight
-                    if weight <= min_influence:
-                        continue
-                    try:
-                        joint = group_to_joint[group_element.group]
-                    except Exception:
-                        continue
-                    if joint is None:
-                        continue
-                    bones.append((joint, weight))
-            bones.sort(key=lambda x: x[1], reverse=True)
-            if not bones:
-                # Is not assign to any bone
-                bones = ((len(self.skin.joints), 1.0),)  # Assign to a joint that will be created later
-                self.need_neutral_bone = True
-            self.vert_bones.append(bones)
-            if len(bones) > max_num_influences:
-                max_num_influences = len(bones)
+        # Vertices that are not assigned to any bone are assigned to a joint that will be created later
+        self.vert_joints, self.vert_weights, self.need_neutral_bone = fast_arrays.joints_and_weights(
+            self.blender_mesh.vertices, group_to_joint, min_influence, len(self.skin.joints))
 
         # How many joint sets do we need? 1 set = 4 influences
-        self.num_joint_sets = (max_num_influences + 3) // 4
+        self.num_joint_sets = self.vert_joints.shape[1] // 4
 
 ##################################### Set ###################################
     def set_function(self):
@@ -1684,6 +1626,12 @@ class PrimitiveCreator:
                 self.__set_morph_tangent_attribute(attr, edges_points=edges_points)
 
         return setting_function
+
+    def __set_skin_attributes(self, attributes):
+        for i in range(self.num_joint_sets):
+            columns = slice(4 * i, 4 * i + 4)
+            attributes['JOINTS_%d' % i] = self.vert_joints[:, columns].take(self.blender_idxs, axis=0).reshape(-1)
+            attributes['WEIGHTS_%d' % i] = self.vert_weights[:, columns].take(self.blender_idxs, axis=0).reshape(-1)
 
     def __set_positions_attribute(self, attr, edges_points=False):
         if edges_points is False:
@@ -1702,11 +1650,11 @@ class PrimitiveCreator:
         if edges_points is False:
             self.attributes[attr['gltf_attribute_name']] = {}
             self.attributes[attr['gltf_attribute_name']
-                            ]["data"] = self.morph_locs[attr['blender_attribute_index']][self.blender_idxs]
+                            ]["data"] = self.morph_locs[attr['blender_attribute_index']].take(self.blender_idxs, axis=0)
         else:
             self.attributes_edges_points[attr['gltf_attribute_name']] = {}
             self.attributes_edges_points[attr['gltf_attribute_name']
-                                         ]["data"] = self.morph_locs[attr['blender_attribute_index']][self.blender_idxs]
+                                         ]["data"] = self.morph_locs[attr['blender_attribute_index']].take(self.blender_idxs, axis=0)
 
     def __set_morph_tangent_attribute(self, attr, edges_points=False):
         # Morph tangent are after these 3 others, so, they are already calculated
@@ -1724,23 +1672,28 @@ class PrimitiveCreator:
 
     def __calc_morph_tangents(self):
         # TODO: check if this works
-        self.morph_tangents = np.empty((len(self.normals), 3), dtype=np.float32)
+        morph_tangents = []
 
-        for i in range(len(self.normals)):
-            n = Vector(self.normals[i])
-            morph_n = n + Vector(self.morph_normals[i])  # convert back to non-delta
-            t = Vector(self.tangents[i, :3])
+        for n, morph_n, t in zip(self.normals.tolist(), self.morph_normals.tolist(), self.tangents[:, :3].tolist()):
+            n = Vector(n)
+            morph_n = n + Vector(morph_n)  # convert back to non-delta
+            t = Vector(t)
 
             rotation = morph_n.rotation_difference(n)
 
             t_morph = Vector(t)
             t_morph.rotate(rotation)
-            self.morph_tangents[i] = t_morph - t  # back to delta
+            morph_tangents.extend(t_morph - t)  # back to delta
+
+        self.morph_tangents = np.array(morph_tangents, dtype=np.float32).reshape(-1, 3)
 
     def __set_regular_attribute(self, dots, attr):
-        res = np.empty((len(dots), attr['len']), dtype=attr['type'])
-        for i in range(attr['len']):
-            res[:, i] = dots[attr['gltf_attribute_name'] + str(i)]
+        if attr['gltf_attribute_name'] in self.morph_normals_apart:
+            res = self.morph_normals_apart[attr['gltf_attribute_name']].take(self.prim_rows, axis=0)
+        else:
+            res = np.empty((len(dots), attr['len']), dtype=attr['type'])
+            for i in range(attr['len']):
+                res[:, i] = dots[attr['gltf_attribute_name'] + str(i)]
         self.attributes[attr['gltf_attribute_name']] = {}
         self.attributes[attr['gltf_attribute_name']]["data"] = res
         if attr['gltf_attribute_name'] == "NORMAL":
