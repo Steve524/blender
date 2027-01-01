@@ -419,7 +419,9 @@ static PyObject *bpy_op_fn_call(BPyOpFunction *self, PyObject *args, PyObject *k
    * corner cases when operator need a full scene update though. */
   const bool defer_update = !is_undo && bpy_deferred_update_supports_operator(C, self->idname);
   if (!defer_update) {
-    bpy_deferred_update_pending = false;
+    if (bpy_deferred_update_pending) {
+      bpy_deferred_update_run();
+    }
     bpy_op_view_layer_update(C);
   }
 

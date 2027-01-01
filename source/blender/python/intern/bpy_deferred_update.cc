@@ -125,6 +125,10 @@ bool bpy_deferred_update_is_independent(const PointerRNA &ptr, const char *name)
   if (ptr.type == nullptr) {
     return false;
   }
+  if (has_update_handlers()) {
+    /* They were added after the operator. Update before anything changes that they should see. */
+    return false;
+  }
   if (ptr.type == RNA_Context) {
     return STR_ELEM(name, "object", "active_object", "scene", "collection", "view_layer");
   }
