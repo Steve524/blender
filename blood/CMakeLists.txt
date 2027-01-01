@@ -88,9 +88,13 @@ add_dependencies(blender_blood blender_blood_build)
 
 # Upstream files with a speedup of ours, which they only use `#ifdef WITH_BLOOD`. So the C++ build stays like upstream.
 set(BLOOD_SPEEDUPS
+  source/blender/blenkernel/intern/lib_id.cc
   source/blender/blenkernel/intern/mesh_remap.cc
   source/blender/bmesh/intern/bmesh_interp.cc
+  source/blender/io/usd/intern/usd_hierarchy_iterator.cc
+  source/blender/io/usd/intern/usd_writer_abstract.cc
   source/blender/python/intern/bpy_deferred_update.cc
+  source/blender/python/intern/bpy_rna_array.cc
   CACHE INTERNAL ""
 )
 

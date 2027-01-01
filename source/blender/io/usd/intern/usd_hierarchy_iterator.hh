@@ -75,6 +75,7 @@ class USDHierarchyIterator : public AbstractHierarchyIterator {
   bool determine_point_instancers(const HierarchyContext *context);
 
   AbstractHierarchyWriter *create_transform_writer(const HierarchyContext *context) override;
+  void begin_children(const ExportChildren &children) override;
   AbstractHierarchyWriter *create_data_writer(const HierarchyContext *context) override;
   AbstractHierarchyWriter *create_hair_writer(const HierarchyContext *context) override;
   AbstractHierarchyWriter *create_particle_writer(const HierarchyContext *context) override;

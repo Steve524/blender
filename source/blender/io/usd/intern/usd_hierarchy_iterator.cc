@@ -23,6 +23,9 @@
 #include "usd_writer_transform.hh"
 #include "usd_writer_volume.hh"
 
+#include <pxr/usd/sdf/changeBlock.h>
+#include <pxr/usd/sdf/primSpec.h>
+
 #include <string>
 
 #include "BKE_lib_id.hh"
@@ -254,6 +257,35 @@ bool USDHierarchyIterator::determine_point_instancers(const HierarchyContext *co
   }
 
   return !is_referencing_self;
+}
+
+void USDHierarchyIterator::begin_children([[maybe_unused]] const ExportChildren &children)
+{
+#ifdef WITH_BLOOD
+  /* Bloodclay: USD looks at all children of a prim again whenever it gets a new one, which takes
+   * very long for thousands of objects with the same parent. So define the transforms of all of
+   * them at once, and #USDTransformWriter finds them. With instancing, some don't get one. */
+  if (params_.use_instancing || children.size() < 3) {
+    return;
+  }
+  for (const HierarchyContext *child : children) {
+    if (child->export_name == "_materials") {
+      return; /* The prim with the materials has the same name. */
+    }
+  }
+  const pxr::SdfLayerHandle layer = stage_->GetEditTarget().GetLayer();
+  const pxr::SdfPath first_path(params_.root_prim_path + children.first()->export_path);
+  const pxr::SdfPrimSpecHandle parent = layer->GetPrimAtPath(first_path.GetParentPath());
+  if (!parent) {
+    return;
+  }
+  const pxr::SdfChangeBlock change_block;
+  for (const HierarchyContext *child : children) {
+    if (!layer->HasSpec(pxr::SdfPath(params_.root_prim_path + child->export_path))) {
+      pxr::SdfPrimSpec::New(parent, child->export_name, pxr::SdfSpecifierDef, "Xform");
+    }
+  }
+#endif
 }
 
 AbstractHierarchyWriter *USDHierarchyIterator::create_transform_writer(

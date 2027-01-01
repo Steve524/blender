@@ -264,3 +264,118 @@ def glb_export(shared, **settings):
 
 case("glb_export", glb_export, False)
 case("glb_export_shared", glb_export, True, export_morph_tangent=True, export_tangents=True)
+
+
+def usd_export(copies=True, **settings):
+    """Many objects with the same parent, some with children, materials and copies, in the order of the file."""
+    from pxr import Sdf
+
+    collection = bpy.context.collection
+    materials = [bpy.data.materials.new(name) for name in ("red", "Blue", "_x")]
+    meshes = []
+    for i in range(4):
+        bpy.ops.mesh.primitive_cube_add(size=random.random() + 0.1)
+        obj = bpy.context.object
+        meshes.append(obj.data)
+        if i:  # Without materials on the first, they come somewhere between the objects.
+            obj.data.materials.append(random.choice(materials))
+        bpy.data.objects.remove(obj)
+    objects = []
+    for i in range(40):
+        name = random.choice(("a", "B", "_c", "Z", "mesh", "red", "1", "ä", "a b", meshes[0].name))
+        obj = bpy.data.objects.new(name, random.choice((None, *meshes, *meshes)))
+        obj.location = [random.uniform(-5, 5) for _ in range(3)]
+        obj.parent = random.choice((None, None, *objects[:3])) if objects else None
+        collection.objects.link(obj)
+        objects.append(obj)
+    if copies:  # On each vertex. Only of one plain object, because C++ itself is random with several or nested ones.
+        bpy.ops.mesh.primitive_grid_add(x_subdivisions=4, y_subdivisions=4)
+        bpy.context.object.instance_type = 'VERTS'
+        child = bpy.data.objects.new("copy", meshes[1])
+        child.parent = bpy.context.object
+        collection.objects.link(child)
+    objects[5].keyframe_insert("location", frame=1)
+    objects[5].location.x += 1
+    objects[5].keyframe_insert("location", frame=3)
+    bpy.context.scene.frame_end = 3
+    path = TMP / "export.usdc"
+    bpy.ops.wm.usd_export(filepath=str(path), **settings)
+    layer = Sdf.Layer.OpenAsAnonymous(str(path))
+    text = layer.ExportToString()
+    require(text.count("def ") > 40 and text.count("def Scope \"_materials\"") == 1)
+    return text
+
+
+for index in range(6):
+    case(f"usd_export_{index}", usd_export)
+case("usd_export_root", usd_export, root_prim_path="")
+case("usd_export_deep_root", usd_export, root_prim_path="/one/two")
+case("usd_export_animation", usd_export, export_animation=True)
+case("usd_export_instancing", usd_export, False, use_instancing=True)
+case("usd_export_merged", usd_export, merge_parent_xform=True)
+
+
+def obj_names():
+    """Thousands of objects with the same few names, which get numbers and stay sorted by name in the file's data."""
+    names = ["leaf", "Leaf", "leaf.1", "leaf_b", "b", "é"] + [f"leaf.{random.randrange(3000):03}" for _ in range(20)]
+    for name in random.sample(names, 8):
+        bpy.data.objects.new(name, bpy.data.meshes.new(random.choice(names)))
+    lines = []
+    for i in range(3000):
+        name = "leaf" if random.random() < 0.8 else random.choice(names)
+        lines += [f"o {name}", f"v {i} 0 0", f"v {i} 1 0", f"v {i} 0 1", "f -3 -2 -1"]
+        if i % 500 == 9:
+            lines += ["o curve", "cstype bspline", "deg 1", "curv 0 1 -3 -2 -1", "parm u 0 0 0.5 1 1", "end"]
+    path = TMP / "names.obj"
+    path.write_text("\n".join(lines), encoding="utf8")
+    bpy.ops.wm.obj_import(filepath=str(path))
+    require(len(bpy.data.objects) >= 3000)
+    return ([(obj.name, obj.data.name, obj.data.vertices[0].co.x if obj.type == 'MESH' and obj.data.vertices else None)
+             for obj in bpy.data.objects], [mesh.name for mesh in bpy.data.meshes],
+            [obj.name for obj in bpy.context.collection.objects])
+
+
+for index in range(4):
+    case(f"obj_names_{index}", obj_names)
+
+
+def custom_normals():
+    """Normals from NumPy arrays and lists of all kinds, also wrong ones, where the error must be the same too."""
+    bpy.ops.mesh.primitive_monkey_add()
+    mesh = bpy.context.object.data
+    result = []
+    for name, count in (("normals_split_custom_set", len(mesh.loops)),
+                        ("normals_split_custom_set_from_vertices", len(mesh.vertices))):
+        good = np.array([[random.uniform(-1.5, 1.5) for _ in range(3)] for _ in range(count)], np.float32)
+        good[::7] = 0
+        broken = good.copy()
+        broken[3] = np.nan, np.inf, -np.inf
+        for normals in (good, good.astype(np.float64), good.astype(np.int32), good.astype(">f4"), good[::-1],
+                        np.asfortranarray(good), good.tolist(), good.ravel(), good[:, :2], good[:-1], good[:0],
+                        good.reshape(1, -1, 3), good.astype(np.complex64), memoryview(good), b"no", None, broken):
+            mesh.normals_split_custom_set([(0, 0, 0)] * len(mesh.loops))
+            result.append((attempt(getattr(mesh, name), normals), read(mesh.corner_normals, "vector", 3)))
+    return result
+
+
+case("custom_normals", custom_normals)
+
+
+def glb_import(**settings):
+    """Plain meshes, and ones that need a temporary object for their skin or shape keys."""
+    glb_export(False)
+    for i in range(6):
+        bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=2, location=(i, 0, 0))
+        bpy.context.object.data.materials.append(bpy.data.materials[i % 2])
+        for polygon in bpy.context.object.data.polygons:
+            polygon.use_smooth = random.random() < 0.5
+    path = str(TMP / "import.glb")
+    bpy.ops.export_scene.gltf(filepath=path)
+    clear()
+    bpy.ops.import_scene.gltf(filepath=path, **settings)
+    require(len(bpy.data.meshes) >= 7)
+    return everything(), [(obj.name, [group.name for group in obj.vertex_groups]) for obj in bpy.data.objects]
+
+
+case("glb_import", glb_import)
+case("glb_import_flat", glb_import, import_shading='FLAT')

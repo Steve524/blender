@@ -1964,6 +1964,41 @@ ID *BKE_libblock_find_name_and_library_filepath(Main *bmain,
   return BKE_libblock_find_name(bmain, type, name, library);
 }
 
+static thread_local ID *new_id_sort_hint = nullptr;
+
+IDSortHint::IDSortHint(ID *id)
+{
+  new_id_sort_hint = id;
+}
+
+IDSortHint::~IDSortHint()
+{
+  new_id_sort_hint = nullptr;
+}
+
+#ifdef WITH_BLOOD
+/** Returns false if the place of `id` isn't close behind the hint. */
+static bool id_sort_behind_hint(ListBaseT<ID> *lb, ID *id)
+{
+  ID *prev = new_id_sort_hint;
+  if (!prev || prev == id || prev->id_type() != id->id_type() || prev->lib != id->lib ||
+      BLI_strcasecmp(prev->name, id->name) > 0)
+  {
+    return false;
+  }
+  /* `leaf.1010` comes behind `leaf.1009` and `leaf.101`, so look at a few more. */
+  for (int i = 0; i < 16; i++) {
+    ID *next = static_cast<ID *>(prev->next);
+    if (!next || next->lib != id->lib || BLI_strcasecmp(next->name, id->name) > 0) {
+      BLI_insertlinkafter(lb, prev, id);
+      return true;
+    }
+    prev = next;
+  }
+  return false;
+}
+#endif
+
 void id_sort_by_name(ListBaseT<ID> *lb, ID *id, ID *id_sorting_hint)
 {
 #define ID_SORT_STEP_SIZE 512
@@ -1999,6 +2034,12 @@ void id_sort_by_name(ListBaseT<ID> *lb, ID *id, ID *id_sorting_hint)
       return;
     }
   }
+
+#ifdef WITH_BLOOD
+  if (id_sort_behind_hint(lb, id)) {
+    return;
+  }
+#endif
 
   void *item_array[ID_SORT_STEP_SIZE];
   int item_array_index;

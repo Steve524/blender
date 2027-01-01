@@ -9,9 +9,12 @@
 #include "usd_writer_material.hh"
 
 #include <pxr/base/tf/stringUtils.h>
+#include <pxr/usd/sdf/primSpec.h>
 #include <pxr/usd/usdGeom/bboxCache.h>
 #include <pxr/usd/usdGeom/scope.h>
 #include <pxr/usd/usdUI/accessibilityAPI.h>
+
+#include <algorithm>
 
 #include "BLI_assert.hh"
 #include "BLI_bounds_types.hh"
@@ -291,6 +294,35 @@ pxr::SdfPath USDAbstractWriter::get_proto_material_root_path(const HierarchyCont
   return pxr::SdfPath(path_prefix + material_library_path);
 }
 
+#ifdef WITH_BLOOD
+/**
+ * Bloodclay: all objects are defined before their materials, see
+ * #USDHierarchyIterator::begin_children. So move the new prim with the materials to where it is
+ * without that: behind the top object of the one that is being written.
+ */
+static void move_behind_object(const pxr::UsdStageRefPtr &stage,
+                               const pxr::SdfPath &path,
+                               pxr::SdfPath object_path)
+{
+  const pxr::SdfPath parent_path = path.GetParentPath();
+  if (!object_path.HasPrefix(parent_path) || object_path == parent_path) {
+    return;
+  }
+  while (object_path.GetParentPath() != parent_path) {
+    object_path = object_path.GetParentPath();
+  }
+  const pxr::SdfLayerHandle layer = stage->GetEditTarget().GetLayer();
+  const pxr::SdfPrimSpecHandle parent = layer->GetPrimAtPath(parent_path);
+  pxr::SdfPrimSpecHandleVector children = parent->GetNameChildren().values();
+  const auto object = std::find(
+      children.begin(), children.end(), layer->GetPrimAtPath(object_path));
+  if (children.back()->GetPath() == path && object < children.end() - 2) {
+    std::rotate(object + 1, children.end() - 1, children.end());
+    parent->SetNameChildren(children);
+  }
+}
+#endif
+
 pxr::UsdShadeMaterial USDAbstractWriter::ensure_usd_material_created(
     const HierarchyContext &context, Material *material) const
 {
@@ -299,6 +331,13 @@ pxr::UsdShadeMaterial USDAbstractWriter::ensure_usd_material_created(
   /* Construct the material. */
   pxr::TfToken material_name(
       make_safe_name(material->id.name + 2, usd_export_context_.export_params.allow_unicode));
+#ifdef WITH_BLOOD
+  const pxr::SdfPath library_path = get_material_library_path();
+  if (!stage->GetPrimAtPath(library_path)) {
+    pxr::UsdGeomScope::Define(stage, library_path);
+    move_behind_object(stage, library_path, this->usd_path());
+  }
+#endif
   pxr::SdfPath usd_path = pxr::UsdGeomScope::Define(stage, get_material_library_path())
                               .GetPath()
                               .AppendChild(material_name);

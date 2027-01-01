@@ -379,6 +379,8 @@ class AbstractHierarchyIterator {
    * The created AbstractHierarchyWriter instances should NOT keep a copy of the context pointer.
    * The context can be stack-allocated and go out of scope. */
   virtual AbstractHierarchyWriter *create_transform_writer(const HierarchyContext *context) = 0;
+  /* Bloodclay: called before the writers of all children of one parent are created. */
+  virtual void begin_children(const ExportChildren & /*children*/) {}
   virtual AbstractHierarchyWriter *create_data_writer(const HierarchyContext *context) = 0;
   virtual AbstractHierarchyWriter *create_hair_writer(const HierarchyContext *context) = 0;
   virtual AbstractHierarchyWriter *create_particle_writer(const HierarchyContext *context) = 0;

@@ -502,6 +502,52 @@ static char *copy_values(PyObject *seq,
       seq, ptr, prop, dim, totdim, data, item_size, index, convert_item, rna_set_index);
 }
 
+#ifdef WITH_BLOOD
+/**
+ * Bloodclay: reads an argument of any length, such as the normals of a mesh, directly from the
+ * memory of a NumPy array. Otherwise every number becomes a Python object first.
+ * Returns false for anything that isn't exactly the expected kind of array, without an error.
+ */
+static bool py_buffer_to_dyn_float_array(PyObject *seq,
+                                         PointerRNA *ptr,
+                                         PropertyRNA *prop,
+                                         ParameterDynAlloc *param_alloc,
+                                         const ItemConvertArgData &arg)
+{
+  /* A `memoryview` with several dimensions isn't a sequence, so it is an error below. */
+  if (!PyObject_CheckBuffer(seq) || PyMemoryView_Check(seq)) {
+    return false;
+  }
+  Py_buffer buffer;
+  if (PyObject_GetBuffer(seq, &buffer, PyBUF_C_CONTIGUOUS | PyBUF_FORMAT) == -1) {
+    PyErr_Clear();
+    return false;
+  }
+  int dimsize[MAX_ARRAY_DIMENSION];
+  const int totdim = RNA_property_array_dimension(ptr, prop, dimsize);
+  const int64_t totitem = buffer.len / int64_t(sizeof(float));
+  bool is_expected = buffer.ndim == totdim && buffer.format && STREQ(buffer.format, "f") &&
+                     totitem > 0 && totitem <= INT_MAX;
+  for (int i = 1; is_expected && i < totdim; i++) {
+    is_expected = buffer.shape[i] == dimsize[i];
+  }
+  if (is_expected) {
+    const float *src = static_cast<const float *>(buffer.buf);
+    float *dst = MEM_new_array_uninitialized<float>(size_t(totitem), "py_to_array dyn");
+    const float *range = arg.float_data.range;
+    for (int64_t i = 0; i < totitem; i++) {
+      float value = src[i];
+      CLAMP(value, range[0], range[1]);
+      dst[i] = value;
+    }
+    param_alloc->array_tot = int(totitem);
+    param_alloc->array = dst;
+  }
+  PyBuffer_Release(&buffer);
+  return is_expected;
+}
+#endif
+
 static int py_to_array(PyObject *seq,
                        PointerRNA *ptr,
                        PropertyRNA *prop,
@@ -522,6 +568,15 @@ static int py_to_array(PyObject *seq,
 
   /* Use #ParameterDynAlloc which defines its own array length. */
   const bool prop_is_param_dyn_alloc = param_data && (flag & PROP_DYNAMIC);
+
+#ifdef WITH_BLOOD
+  if (prop_is_param_dyn_alloc && RNA_property_type(prop) == PROP_FLOAT &&
+      py_buffer_to_dyn_float_array(
+          seq, ptr, prop, reinterpret_cast<ParameterDynAlloc *>(param_data), convert_item->arg))
+  {
+    return 0;
+  }
+#endif
 
   if (validate_array(seq,
                      ptr,

@@ -631,6 +631,8 @@ void AbstractHierarchyIterator::make_writers(const HierarchyContext *parent_cont
     return;
   }
 
+  this->begin_children(*children);
+
   bool has_point_instance_ancestor = false;
   if (parent_context &&
       (parent_context->is_point_instance || parent_context->has_point_instance_ancestor))
