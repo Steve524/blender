@@ -189,6 +189,32 @@ for operation in ('UNION', 'DIFFERENCE', 'INTERSECT'):
     case(f"boolean_MANIFOLD_{operation}", boolean_manifold, operation)
 
 
+def boolean_windows(count):
+    """A wall with many windows, which makes large faces from many triangles."""
+    wall = primitive("cube", size=1)
+    wall.scale = (3 * count + 1, 1, 3 * count + 1)
+    verts, faces = [], []
+    for i in range(count * count):
+        x, z = 3 * (i % count) - 1.5 * count + 0.7, 3 * (i // count) - 1.5 * count + 0.7
+        width, height = random.uniform(0.5, 1), random.uniform(0.5, 1)
+        corners = [(x + a * width, b, z + c * height) for a in (-1, 1) for b in (-1, 1) for c in (-1, 1)]
+        faces += [[8 * i + k for k in face] for face in
+                  ((0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3))]
+        verts += corners
+    mesh = bpy.data.meshes.new("windows")
+    mesh.from_pydata(verts, [], faces)
+    windows = bpy.data.objects.new("windows", mesh)
+    bpy.context.collection.objects.link(windows)
+    modifier(wall, 'BOOLEAN', object=windows, solver='MANIFOLD', operation='DIFFERENCE')
+    result = coords(wall)
+    require(len(result) >= 3 * 8 * count * count)  # Each window has 8 corners in the wall.
+    return result, evaluated_mesh(wall)["faces"]
+
+
+for count in (3, 20):
+    case(f"boolean_windows_{count}", boolean_windows, count)
+
+
 def skin():
     count = random.randint(4, 25)
     mesh = bpy.data.meshes.new("mesh")
