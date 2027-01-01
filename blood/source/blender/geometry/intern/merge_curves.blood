@@ -118,3 +118,20 @@ pub fn export_join_offsets(old_offsets: [i32], ranges: [i32], mut offsets: [i32]
         offsets[i] = old_offsets[ranges[i].to_u64()]
     }
 }
+
+/// Each joined curve starts where the first of its curves did. Without curves there is nothing to write.
+test "joined curves start with their first curve" (seed: u64, mut t: std.Tape) {
+    let old: Vec<i32> = [0]
+    let ranges: Vec<i32> = [0]
+    for i in 0..t.pick(20) {
+        old.push(old[i] + t.pick(5).to_i32())
+        if t.pick(2) == 0 {
+            ranges.push((i + 1).to_i32())
+        }
+    }
+    let offsets: Vec<i32> = Vec.filled(if old.len() == 1 { 0u64 } else { ranges.len() }, -1)
+    export_join_offsets(old, ranges, mut offsets)
+    for i in 0..offsets.len() {
+        assert offsets[i] == old[ranges[i].to_u64()]
+    }
+}

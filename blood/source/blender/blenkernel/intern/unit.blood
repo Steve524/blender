@@ -1843,3 +1843,14 @@ pub fn text(collection: u64, index: u64, which: i32, mut out: [u8]) -> u64 {
     }
     blender.text.copy(mut out, s)
 }
+
+/// C++ reads the text until a zero, so there must always be one.
+test "inserting keeps the end of the text" (seed: u64, mut t: std.Tape) {
+    let text: Vec<u8> = Vec.filled(1 + t.pick(8), 'a')
+    let size = text.len()
+    text[size - 1] = 0
+    for _ in 0..t.pick(12) {
+        insert(mut text, t.pick(size + 2), '(')
+        assert text[size - 1] == 0
+    }
+}

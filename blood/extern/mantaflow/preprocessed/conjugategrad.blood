@@ -316,3 +316,30 @@ pub fn apply_modified(
         }
     }
 }
+
+/// Only cells inside the border get a result, also if there are none because the grid is too small.
+test "the viscosity matrix works for all grid sizes" (seed: u64, mut t: std.Tape) {
+    let x = 1 + t.pick(5)
+    let y = 1 + t.pick(5)
+    let z = 1 + t.pick(5)
+    let s = blender.manta.Size {
+        x: x.to_i32(), y: y.to_i32(), z: z.to_i32(), stride_z: (x * y).to_i32()
+    }
+    let r = blender.manta.Range {
+        size: s, border: 1, max_x: s.x - 1, max_y: s.y - 1, along_z: true, begin: 1, end: s.z - 1
+    }
+    let ones: Vec<f32> = Vec.filled(x * y * z, 1.0)
+    let result: Vec<f32> = Vec.filled(x * y * z, -1.0)
+    multiply_viscosity(
+        r, 1, x, x * y, mut result, ones, ones, ones, ones, ones, ones, ones, ones, ones, ones, ones, ones, ones, ones
+        ones, ones, ones, ones
+    )
+    for k in 0..z {
+        for j in 0..y {
+            for i in 0..x {
+                let inside = i > 0 && i + 1 < x && j > 0 && j + 1 < y && k > 0 && k + 1 < z
+                assert (result[i + x * (j + y * k)] == -1.0) != inside
+            }
+        }
+    }
+}

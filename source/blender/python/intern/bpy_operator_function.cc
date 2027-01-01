@@ -427,19 +427,18 @@ static PyObject *bpy_op_fn_call(BPyOpFunction *self, PyObject *args, PyObject *k
 
   std::optional<wmOperatorStatus> result = bpy_op_fn_call_impl(
       self->idname, kwargs, context_str, is_undo);
+  if (defer_update) {
+    /* Also if the operator did nothing: there is the update from before it too. */
+    bpy_deferred_update_pending = true;
+  }
 
   if (!result) {
     return nullptr;
   }
 
   /* Post-call: if operator finished and window manager unchanged, update view-layer again. */
-  if ((*result & OPERATOR_FINISHED) && CTX_wm_manager(C) == wm) {
-    if (defer_update) {
-      bpy_deferred_update_pending = true;
-    }
-    else {
-      bpy_op_view_layer_update(C);
-    }
+  if (!defer_update && (*result & OPERATOR_FINISHED) && CTX_wm_manager(C) == wm) {
+    bpy_op_view_layer_update(C);
   }
 
   /* Return `retval` flag as a set. */
