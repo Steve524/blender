@@ -117,21 +117,35 @@ priv fn split_half(verts: [blender.vec3.V3], axis: u64, mut order: [i32]) {
 priv struct Part {
     start: u64
     end: u64
+    parent: i64
+}
+
+/// The vertices between two halves, or those of a part that isn't split. They are `start..end` in the order.
+@derive(Copy)
+pub struct Group {
+    pub start: u64
+    pub end: u64
+    /// Index of the group that split the part that this one is in, or -1.
+    pub parent: i64
 }
 
 /// The order to go through the vertices in. Each part is split in two halves and the vertices between them, which
-/// come last. So the halves don't change each other.
-priv fn find_order(verts: [blender.vec3.V3], row_starts: [i32], columns: [i32], mut order: [i32]) {
+/// come last. So the halves don't change each other. Returns the groups, each one after its parent.
+pub fn find_order(
+    verts: [blender.vec3.V3], row_starts: [i32], columns: [i32], mut order: [i32]
+) -> Vec<Group> {
     for i in 0..order.len() {
         order[i] = i.to_i32()
     }
     let half_of: Vec<i32> = Vec.filled(order.len(), 0)
-    let parts: Vec<Part> = [Part { start: 0, end: order.len() }]
+    let parts: Vec<Part> = [Part { start: 0, end: order.len(), parent: -1 }]
+    let groups: Vec<Group> = []
     let id: i32 = 0
     while parts.len() > 0 {
         let part = parts[parts.len() - 1]
         let _ = parts.pop() catch { _ => part }
         if part.end - part.start <= SMALL {
+            groups.push(Group { start: part.start, end: part.end, parent: part.parent })
             continue
         }
         let min = verts[at(order[part.start])]
@@ -175,9 +189,12 @@ priv fn find_order(verts: [blender.vec3.V3], row_starts: [i32], columns: [i32], 
                 i += 1
             }
         }
-        parts.push(Part { start: part.start, end: middle })
-        parts.push(Part { start: middle, end: end })
+        let group = groups.len().to_i64()
+        groups.push(Group { start: end, end: part.end, parent: part.parent })
+        parts.push(Part { start: part.start, end: middle, parent: group })
+        parts.push(Part { start: middle, end: end, parent: group })
     }
+    groups
 }
 
 /// Prepares the matrix and finds how large the factors are. `l_starts` has the start of each column, and the total
@@ -193,7 +210,7 @@ priv fn prepare(
             return false
         }
     }
-    find_order(verts, row_starts, columns, mut order)
+    let _ = find_order(verts, row_starts, columns, mut order)
     let places: Vec<i32> = Vec.filled(order.len(), 0)
     for k in 0..order.len() {
         places[at(order[k])] = k.to_i32()

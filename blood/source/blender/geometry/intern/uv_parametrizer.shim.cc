@@ -4,6 +4,7 @@
 
 /* C++ side of `uv_parametrizer.blood`: the UV pointers, and what Blood calls back for. */
 
+#include <atomic>
 #include <cmath>
 
 #include "GEO_uv_parametrizer.hh"
@@ -14,6 +15,7 @@
 #include "BLI_memarena.hh"
 #include "BLI_polyfill_2d.hh"
 #include "BLI_polyfill_2d_beautify.hh"
+#include "BLI_task.hh"
 #include "BLI_utildefines.hh"
 #include "BLI_vector.hh"
 
@@ -142,6 +144,57 @@ static void hook_solver_get(uint64_t solver, double *values, size_t len)
   }
 }
 
+/* Finds the factors of nodes in `uv_solver.blood` that don't need each other. */
+static bool hook_run_nodes(const blender_uv_solver_Node *nodes,
+                           size_t nodes_num,
+                           uint64_t first,
+                           uint64_t count,
+                           const int *rows,
+                           size_t rows_num,
+                           const int *row_starts,
+                           size_t row_starts_num,
+                           const int *columns,
+                           size_t columns_num,
+                           const double *values,
+                           size_t values_num,
+                           const double *below,
+                           size_t below_num,
+                           double *factors,
+                           size_t /*factors_num*/,
+                           double *changes,
+                           size_t /*changes_num*/)
+{
+  std::atomic<bool> ok = true;
+  threading::parallel_for(IndexRange(first, count), 1, [&](const IndexRange range) {
+    for (const int64_t i : range) {
+      const blender_uv_solver_Node &node = nodes[i];
+      const size_t own = 2 * (node.end - node.start);
+      const size_t later = 2 * (node.rows_end - node.rows_start);
+      if (ok && !bld_uv_solver_node(nodes,
+                                    nodes_num,
+                                    i,
+                                    rows,
+                                    rows_num,
+                                    row_starts,
+                                    row_starts_num,
+                                    columns,
+                                    columns_num,
+                                    values,
+                                    values_num,
+                                    below,
+                                    below_num,
+                                    factors + node.factors,
+                                    own * (own + later),
+                                    changes + node.changes,
+                                    later * later))
+      {
+        ok = false;
+      }
+    }
+  });
+  return ok;
+}
+
 static Hooks hooks_for(ParamHandle *phandle)
 {
   Hooks hooks = {};
@@ -156,6 +209,7 @@ static Hooks hooks_for(ParamHandle *phandle)
   hooks.solver_add_rhs = uint64_t(hook_solver_add_rhs);
   hooks.solver_solve = uint64_t(hook_solver_solve);
   hooks.solver_get = uint64_t(hook_solver_get);
+  hooks.run_nodes = uint64_t(hook_run_nodes);
   return hooks;
 }
 

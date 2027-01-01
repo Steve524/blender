@@ -13,6 +13,9 @@
 // `NIL` for null. UV pointers stay in C++, which passes the UVs as one array and copies it back.
 // `Host` has what still comes from C++: the Eigen solver, and the 2D polygon fill and hull.
 //
+// Dense islands use `uv_solver.blood` instead of the Eigen solver, see `Chart.can_solve_fast`. Their UVs can differ from
+// C++ in the last digits.
+//
 // Left out, since nothing calls it upstream: edge collapsing (`p_chart_collapse_doubles`).
 
 namespace blender.uv_parametrizer
@@ -56,6 +59,8 @@ pub struct Hooks {
     pub solver_add_rhs: u64
     pub solver_solve: u64
     pub solver_get: u64
+    /// For `uv_solver.blood`.
+    pub run_nodes: u64
 }
 
 extern service Host {
@@ -144,8 +149,10 @@ priv struct Chart {
     orig_bounds: Option<OrigBounds> = .None
     /// C++ solver, or 0.
     solver: u64 = 0
-    /// The solver has its matrix, and only needs new positions of the pins.
+    /// The C++ solver has its matrix, and only needs new positions of the pins.
     has_matrix: bool = false
+    /// The equations, from the first solve on.
+    lscm: Option<Lscm> = .None
     /// Angles from angle based flattening, or empty.
     abf_alpha: Vec<f32> = []
     pin1: u64 = 0xffffffffffffffff
@@ -1588,6 +1595,72 @@ priv struct Abf {
     d_star: Vec<f32>
 }
 
+/// Islands with fewer vertices use the C++ solver, which is fast enough for them. So they stay exactly like in C++.
+priv const MIN_FAST_VERTS: i32 = 500
+/// Islands that are further from the origin, compared to their size, use the C++ solver. Their UVs are so coarse as
+/// `f32` that the last digits can turn the island visibly.
+priv const MAX_FAST_DISTANCE: f32 = 32.0
+/// If finding the angles takes more steps, it's so unstable that the last digits can change the result visibly.
+priv const MAX_FAST_STEPS: i32 = 10
+
+/// Whether `uv_solver.blood` may solve the equations of this chart.
+priv fn Chart.can_solve_fast(c: Chart, m: Mesh) -> bool {
+    if c.vert_count < MIN_FAST_VERTS {
+        return false
+    }
+    // The solver counts neighbors with `i32`.
+    if c.vert_count.to_i64() + 6 * c.face_count.to_i64() > 2147483647 {
+        return false
+    }
+    let min = m.verts[c.verts].co
+    let max = min
+    let v = c.verts
+    while v != NIL {
+        for i in 0..3 {
+            min[i] = smaller(min[i], m.verts[v].co[i])
+            max[i] = larger(max[i], m.verts[v].co[i])
+        }
+        v = m.verts[v].next_in_list
+    }
+    let size: f32 = 0.0
+    let distance: f32 = 0.0
+    for i in 0..3 {
+        size = larger(size, max[i] - min[i])
+        distance = larger(distance, larger(min[i].abs(), max[i].abs()))
+    }
+    distance <= size * MAX_FAST_DISTANCE
+}
+
+/// Plans the fast solver for the vertices where `index_of` isn't negative. They are in the order of the list.
+priv fn Chart.plan_solver(c: Chart, m: Mesh, index_of: |u64| -> i32) -> blender.uv_solver.Solver {
+    let positions: Vec<blender.vec3.V3> = Vec.with_capacity(c.vert_count.to_u64())
+    let v = c.verts
+    while v != NIL {
+        if index_of(v) >= 0 {
+            let co = m.verts[v].co
+            positions.push(blender.vec3.V3 { x: co[0], y: co[1], z: co[2] })
+        }
+        v = m.verts[v].next_in_list
+    }
+    let tris: Vec<[i32; 3]> = Vec.with_capacity(c.face_count.to_u64())
+    let f = c.faces
+    while f != NIL {
+        let verts = m.face_verts(f)
+        tris.push([index_of(verts.a), index_of(verts.b), index_of(verts.c)])
+        f = m.faces[f].next_in_list
+    }
+    blender.uv_solver.Solver.new(positions, tris)
+}
+
+/// The equations of a chart for least squares conformal maps.
+priv struct Lscm {
+    entries: Entries
+    /// Index for the fast solver of each vertex, or -1 for pinned ones.
+    indices: Vec<i32>
+    /// Empty if the C++ solver has to do it.
+    solver: blender.uv_solver.Solver
+}
+
 /// Entries to add to the matrix of a solver.
 priv struct Entries {
     rows: Vec<i32>
@@ -1600,6 +1673,12 @@ priv fn Entries.add(mut t: Entries, row: i32, column: i32, value: f64) {
     t.rows.push(row)
     t.columns.push(column)
     t.values.push(value)
+}
+
+priv fn Entries.clear(mut t: Entries) {
+    t.rows.clear()
+    t.columns.clear()
+    t.values.clear()
 }
 
 priv fn Entries.new(capacity: u64) -> Entries {
@@ -1804,10 +1883,59 @@ priv fn Abf.adjust_alpha(mut s: Abf, i: u64, dlambda: f32, pre: f32) {
     s.alpha[i] = clamped(alpha, 0.0, PI_F)
 }
 
-/// Solves for a step, and takes it. Returns false if the matrix can't be inverted.
-priv fn Abf.step(mut s: Abf, m: Mesh, c: Chart, h: Hooks) -> bool needs { Host } {
+/// The fast solver has both unknowns of a vertex next to each other.
+@inline
+priv fn vert_unknown(i: i32, interior: i32) -> i32 { if i < interior { 2 * i } else { 2 * (i - interior) + 1 } }
+
+/// Solves the equations of a step with the fast solver. Returns false if it can't.
+priv fn Abf.solve_fast(
+    mut s: Abf, m: Mesh, c: Chart, mut solver: blender.uv_solver.Solver, mut x: Vec<f64>, h: Hooks
+) -> bool needs { blender.uv_solver.Threads } {
+    let interior = s.interior_count
+    let inside = interior.to_u64()
+    let right: Vec<f64> = Vec.filled(2 * inside, 0.0)
+    for i in 0..inside {
+        right[2 * i] = s.b_interior[i].to_f64()
+        right[2 * i + 1] = s.b_interior[inside + i].to_f64()
+    }
+    solver.clear()
+    let entries = Entries.new(54)
+    let rhs = Entries.new(6)
+    let f = c.faces
+    while f != NIL {
+        entries.clear()
+        rhs.clear()
+        s.add_face(m, f, mut entries, mut rhs)
+        for i in 0..entries.rows.len() {
+            solver.add(
+                vert_unknown(entries.rows[i], interior), vert_unknown(entries.columns[i], interior), entries.values[i]
+            )
+        }
+        for i in 0..rhs.rows.len() {
+            let k = vert_unknown(rhs.rows[i], interior).to_u64()
+            right[k] = right[k] + rhs.values[i]
+        }
+        f = m.faces[f].next_in_list
+    }
+    if !solver.factor(h.run_nodes) {
+        return false
+    }
+    let solution: Vec<f64> = Vec.filled(2 * inside, 0.0)
+    // Each half of this matrix is rounded to `f32` on its own, and the solver starts with the average. So the first
+    // try is always off a bit more.
+    if !solver.solve(right, 1.0e-3, mut solution) {
+        return false
+    }
+    for i in 0..inside {
+        x[i] = solution[2 * i]
+        x[inside + i] = solution[2 * i + 1]
+    }
+    true
+}
+
+/// The same with the C++ solver. Returns false if the matrix can't be inverted.
+priv fn Abf.solve_cpp(mut s: Abf, m: Mesh, c: Chart, mut x: Vec<f64>, h: Hooks) -> bool needs { Host } {
     let interior = s.interior_count.to_u64()
-    let solver = Host.solver_new(h.solver_new, 0, 2 * s.interior_count, false)
     let rhs = Entries.new(interior * 14)
     for i in 0..2 * interior {
         rhs.add(i.to_i32(), 0, s.b_interior[i].to_f64())
@@ -1818,13 +1946,27 @@ priv fn Abf.step(mut s: Abf, m: Mesh, c: Chart, h: Hooks) -> bool needs { Host }
         s.add_face(m, f, mut entries, mut rhs)
         f = m.faces[f].next_in_list
     }
+    let solver = Host.solver_new(h.solver_new, 0, 2 * s.interior_count, false)
     Host.solver_add_rhs(h.solver_add_rhs, solver, rhs.rows, rhs.values)
     Host.solver_add(h.solver_add, solver, entries.rows, entries.columns, entries.values)
     let ok = Host.solver_solve(h.solver_solve, solver)
     if ok {
-        let x: Vec<f64> = Vec.filled(2 * interior, 0.0)
         Host.solver_get(h.solver_get, solver, mut x)
-        f = c.faces
+    }
+    Host.solver_delete(h.solver_delete, solver)
+    ok
+}
+
+/// Solves for a step, and takes it. Returns false if the matrix can't be inverted, or if there is a fast solver and it
+/// can't do it.
+priv fn Abf.step(
+    mut s: Abf, m: Mesh, c: Chart, mut fast: blender.uv_solver.Solver, h: Hooks
+) -> bool needs { Host, blender.uv_solver.Threads } {
+    let interior = s.interior_count.to_u64()
+    let x: Vec<f64> = Vec.filled(2 * interior, 0.0)
+    let ok = if fast.is_empty() { s.solve_cpp(m, c, mut x, h) } else { s.solve_fast(m, c, mut fast, mut x, h) }
+    if ok {
+        let f = c.faces
         while f != NIL {
             s.apply_step(m, f, x)
             f = m.faces[f].next_in_list
@@ -1834,7 +1976,6 @@ priv fn Abf.step(mut s: Abf, m: Mesh, c: Chart, h: Hooks) -> bool needs { Host }
             s.lambda_length[i] += x[interior + i].to_f32()
         }
     }
-    Host.solver_delete(h.solver_delete, solver)
     ok
 }
 
@@ -1864,7 +2005,19 @@ priv fn Abf.apply_step(mut s: Abf, m: Mesh, f: u64, x: Vec<f64>) {
 }
 
 /// Finds angles that can be laid out flat, for `abf_alpha`. Leaves that empty if it can't.
-priv fn Chart.solve_abf(mut c: Chart, mut m: Mesh, h: Hooks) needs { Host, blender.libm.F32 } {
+priv fn Chart.solve_abf(mut c: Chart, mut m: Mesh, h: Hooks) needs { Host, blender.uv_solver.Threads, blender.libm.F32 } {
+    if c.can_solve_fast(m) {
+        c.try_abf(mut m, true, h)
+    }
+    if c.abf_alpha.is_empty() {
+        // From the start, so that it's exactly like in C++.
+        c.try_abf(mut m, false, h)
+    }
+}
+
+priv fn Chart.try_abf(
+    mut c: Chart, mut m: Mesh, use_fast: bool, h: Hooks
+) needs { Host, blender.uv_solver.Threads, blender.libm.F32 } {
     let interior: i32 = 0
     let v = c.verts
     while v != NIL {
@@ -1949,20 +2102,29 @@ priv fn Chart.solve_abf(mut c: Chart, mut m: Mesh, h: Hooks) needs { Host, blend
     }
 
     if interior > 0 {
+        let fast = blender.uv_solver.Solver.none()
+        let max_steps = ABF_MAX_ITERATIONS
+        if use_fast {
+            max_steps = MAX_FAST_STEPS
+            fast = c.plan_solver(m) { v => if m.has_vert_flag(v, VERT_INTERIOR) { m.verts[v].id } else { -1 } }
+            if fast.is_empty() {
+                return
+            }
+        }
         let limit: f32 = if c.face_count > 100 { 1.0 } else { 0.001 }
         Host.sin_cos_all(h.sin_cos_all, s.alpha, mut s.sine, mut s.cosine)
         let i: i32 = 0
-        while i < ABF_MAX_ITERATIONS {
+        while i < max_steps {
             if s.gradient(m, c) < limit {
                 break
             }
-            if !s.step(m, c, h) {
+            if !s.step(m, c, mut fast, h) {
                 return
             }
             Host.sin_cos_all(h.sin_cos_all, s.alpha, mut s.sine, mut s.cosine)
             i += 1
         }
-        if i == ABF_MAX_ITERATIONS {
+        if i == max_steps {
             return
         }
     }
@@ -2171,7 +2333,7 @@ priv fn Chart.begin_lscm(
     abf: bool,
     use_original_bounds: bool,
     h: Hooks
-) needs { Host, blender.libm.F32 } {
+) needs { Host, blender.uv_solver.Threads, blender.libm.F32 } {
     if use_original_bounds {
         c.store_bounds(mut m)
     }
@@ -2313,7 +2475,104 @@ priv fn Chart.lscm_entries(c: Chart, m: Mesh, flip: bool) -> Entries needs { ble
     entries
 }
 
-priv fn Chart.solve_lscm(mut c: Chart, mut m: Mesh, uvs: [f32], aspect_y: f32, h: Hooks) -> bool needs { Host, blender.libm.F32, blender.libm.F64 } {
+/// Plans the equations of the chart, and finds their factors if the fast solver can do it.
+priv fn Chart.new_lscm(c: Chart, m: Mesh, h: Hooks) -> Lscm needs { blender.uv_solver.Threads, blender.libm.F32, blender.libm.F64 } {
+    let l = Lscm { entries: c.lscm_entries(m, c.is_pinned_upside_down(m)), indices: [], solver: blender.uv_solver.Solver.none() }
+    let free: i32 = 0
+    let v = c.verts
+    while v != NIL {
+        let is_locked = if c.pin1 != NIL { v == c.pin1 || v == c.pin2 } else { m.has_vert_flag(v, VERT_PIN) }
+        if is_locked {
+            l.indices.push(-1)
+        } else {
+            l.indices.push(free)
+            free += 1
+        }
+        v = m.verts[v].next_in_list
+    }
+    if free == 0 || !c.can_solve_fast(m) {
+        return l
+    }
+    let solver = c.plan_solver(m) { v => l.indices[m.verts[v].id.to_u64()] }
+    if solver.is_empty() {
+        return l
+    }
+    // The matrix is the transposed one times itself. Each row has 5 entries.
+    for row in 0..l.entries.rows.len() / 5 {
+        for i in row * 5..row * 5 + 5 {
+            let a = l.entries.columns[i]
+            let first = l.indices[a.to_u64() / 2]
+            if first < 0 {
+                continue
+            }
+            for k in row * 5..row * 5 + 5 {
+                let b = l.entries.columns[k]
+                let second = l.indices[b.to_u64() / 2]
+                if second >= 0 {
+                    solver.add(2 * first + a % 2, 2 * second + b % 2, l.entries.values[i] * l.entries.values[k])
+                }
+            }
+        }
+    }
+    if solver.factor(h.run_nodes) {
+        solver.finish()
+        l.solver = move solver
+    }
+    l
+}
+
+/// Solves for the vertices that aren't pinned, with the fast solver. Returns false if it can't.
+priv fn Chart.solve_lscm_fast(c: Chart, m: Mesh, mut x: Vec<f64>) -> bool {
+    let .Some(l) = c.lscm else { return false }
+    if l.solver.is_empty() {
+        return false
+    }
+    let v = c.verts
+    while v != NIL {
+        let id = m.verts[v].id.to_u64()
+        if l.indices[id] < 0 {
+            x[2 * id] = m.verts[v].uv[0].to_f64()
+            x[2 * id + 1] = m.verts[v].uv[1].to_f64()
+        }
+        v = m.verts[v].next_in_list
+    }
+    let right: Vec<f64> = Vec.filled(x.len(), 0.0)
+    for row in 0..l.entries.rows.len() / 5 {
+        // What the pinned ones add to this row.
+        let sum: f64 = 0.0
+        for i in row * 5..row * 5 + 5 {
+            let a = l.entries.columns[i].to_u64()
+            if l.indices[a / 2] < 0 {
+                sum += l.entries.values[i] * x[a]
+            }
+        }
+        if sum == 0.0 {
+            continue
+        }
+        for i in row * 5..row * 5 + 5 {
+            let a = l.entries.columns[i].to_u64()
+            let index = l.indices[a / 2]
+            if index >= 0 {
+                let k = 2 * index.to_u64() + a % 2
+                right[k] = right[k] - l.entries.values[i] * sum
+            }
+        }
+    }
+    let solution: Vec<f64> = Vec.filled(x.len(), 0.0)
+    if !l.solver.solve(right, 1.0e-7, mut solution) {
+        return false
+    }
+    for id in 0..l.indices.len() {
+        if l.indices[id] >= 0 {
+            let k = l.indices[id].to_u64()
+            x[2 * id] = solution[2 * k]
+            x[2 * id + 1] = solution[2 * k + 1]
+        }
+    }
+    true
+}
+
+priv fn Chart.solve_lscm(mut c: Chart, mut m: Mesh, uvs: [f32], aspect_y: f32, h: Hooks) -> bool needs { Host, blender.uv_solver.Threads, blender.libm.F32, blender.libm.F64 } {
     let v = c.verts
     while v != NIL {
         if m.has_vert_flag(v, VERT_PIN) {
@@ -2339,15 +2598,24 @@ priv fn Chart.solve_lscm(mut c: Chart, mut m: Mesh, uvs: [f32], aspect_y: f32, h
         }
     }
 
-    if !c.has_matrix {
-        let entries = c.lscm_entries(m, c.is_pinned_upside_down(m))
-        Host.solver_add(h.solver_add, c.solver, entries.rows, entries.columns, entries.values)
-        c.has_matrix = true
+    if c.lscm.is_none() {
+        c.lscm = .Some(c.new_lscm(m, h))
     }
-    let ok = Host.solver_solve(h.solver_solve, c.solver)
     let x: Vec<f64> = Vec.filled(c.vert_count.to_u64() * 2, 0.0)
-    if ok {
-        Host.solver_get(h.solver_get, c.solver, mut x)
+    let ok = c.solve_lscm_fast(m, mut x)
+    if !ok {
+        // The fast one may have put the pins here. They must be zero if the C++ one fails too.
+        x = Vec.filled(x.len(), 0.0)
+        if !c.has_matrix {
+            if c.lscm is .Some(l) {
+                Host.solver_add(h.solver_add, c.solver, l.entries.rows, l.entries.columns, l.entries.values)
+            }
+            c.has_matrix = true
+        }
+        ok = Host.solver_solve(h.solver_solve, c.solver)
+        if ok {
+            Host.solver_get(h.solver_get, c.solver, mut x)
+        }
     }
     v = c.verts
     while v != NIL {
@@ -2377,6 +2645,7 @@ priv fn Chart.end_lscm(mut c: Chart, h: Hooks) needs { Host } {
     }
     c.solver = 0
     c.has_matrix = false
+    c.lscm = .None
     c.abf_alpha = []
     c.pin1 = NIL
     c.pin2 = NIL
@@ -2390,7 +2659,7 @@ pub struct Counts {
     pub failed: i32
 }
 
-priv fn Param.solve_lscm(mut p: Param, uvs: [f32], aspect_y: f32, h: Hooks) -> Counts needs { Host, blender.libm.F32, blender.libm.F64 } {
+priv fn Param.solve_lscm(mut p: Param, uvs: [f32], aspect_y: f32, h: Hooks) -> Counts needs { Host, blender.uv_solver.Threads, blender.libm.F32, blender.libm.F64 } {
     let counts = Counts { changed: 0, failed: 0 }
     for i in 0..p.charts.len() {
         if p.charts[i].solver == 0 {
@@ -3241,7 +3510,7 @@ pub fn export_lscm_begin(
 ) {
     let .Some(p) = std.hot.try_box_take<Param>(param) else { return }
     provide { std.Unsafe } {
-        provide { Host, blender.libm.F32, blender.libm.F64 } {
+        provide { Host, blender.uv_solver.Threads, blender.libm.F32, blender.libm.F64 } {
             for i in 0..p.charts.len() {
                 p.charts[i].backup_uvs(mut p.mesh, uvs)
                 p.charts[i].begin_lscm(mut p.mesh, live, abf, use_original_bounds, h)
@@ -3256,7 +3525,7 @@ pub fn export_lscm_solve(param: u64, uvs: [f32], aspect_y: f32, h: Hooks) -> Cou
     let counts = Counts { changed: 0, failed: 0 }
     let .Some(p) = std.hot.try_box_take<Param>(param) else { return counts }
     provide { std.Unsafe } {
-        provide { Host, blender.libm.F32, blender.libm.F64 } {
+        provide { Host, blender.uv_solver.Threads, blender.libm.F32, blender.libm.F64 } {
             counts = p.solve_lscm(uvs, aspect_y, h)
         }
     }

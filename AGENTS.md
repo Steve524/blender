@@ -20,7 +20,7 @@ Of note: Most contributions will come from T3 Code, often controlled remotely, w
 
 ## Never compromise on
 
-1. **Same results as C++.** A port gives exactly the same output wherever C++ has a defined one. Faster but different is a bug. Steven allowed one exception: automatic bone weights may differ by up to 0.000001, and more where C++ itself is wrong (see `blood/README.md`).
+1. **Same results as C++.** A port gives exactly the same output wherever C++ has a defined one. Faster but different is a bug. Steven allowed two exceptions (see `blood/README.md`): automatic bone weights may differ by up to 0.000001, and more where C++ itself is wrong. Unwrapped UVs of dense islands may differ in the last digits, but not visibly (0.00001 of the image). On messy meshes the packing after it may then put an island somewhere else, as C++ does when a vertex moves by the last digit.
 2. **Easy upstream syncs.** Leave upstream files unedited, so merges stay clean. The few files with a Blood build hook are listed in `blood/README.md`. If a port seems to need another upstream edit, stop and ask.
 3. **Ports earn their place on speed.** In code that runs often, a port may be at most 5% slower than optimized C++. Fix a slow port before dropping it, up to 5 tries, where each try changes the code and times it again. Until it passes, the C++ stays in.
 
