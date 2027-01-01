@@ -34,6 +34,27 @@ RENDER_ADVICE = """
 """
 
 
+# Saving the settings also saves this computer's graphics cards and asset folder. Users must not get those.
+CLEAN_SETTINGS = """
+import bpy
+preferences = bpy.context.preferences
+preferences.addons["cycles"].preferences.devices.clear()
+libraries = preferences.filepaths.asset_libraries
+while libraries:
+    libraries.remove(libraries[0])
+bpy.ops.wm.save_userpref()
+"""
+# Blender's own Python has `zstandard`, which the settings are packed with.
+CHECK_SETTINGS = """
+import sys, zstandard
+data = open(sys.argv[1], "rb").read()
+if data[:4] == bytes.fromhex("28b52ffd"):
+    data = zstandard.ZstdDecompressor().decompressobj().decompress(data)
+left = [word for word in (b"NVIDIA", b"Intel", b"AMD ", bytes(sys.argv[2], "utf-8")) if word in data]
+sys.exit(f"The settings still have something of this computer: {left}" if left or b"user_default.mcp" not in data else 0)
+"""
+
+
 def run(*command, **kwargs):
     print(">", *command, flush=True)
     subprocess.run([str(c) for c in command], check=True, **kwargs)
@@ -82,6 +103,10 @@ def main():
         "--output-dir", out, env=env)
     addon, = out.glob("mcp-*.zip")
     run(blender, "-b", "--command", "extension", "install-file", "-r", "user_default", "-e", addon, env=env)
+
+    run(blender, "-b", "--python-exit-code", "1", "--python-expr", CLEAN_SETTINGS, env=env)
+    (portable / "config" / "userpref.blend1").unlink(missing_ok=True)
+    run(python, "-c", CHECK_SETTINGS, portable / "config" / "userpref.blend", pathlib.Path.home())
 
     for name in ("agent.py", "setup.py", "setup.cmd", "README.txt"):
         shutil.copy(HERE / name, top)
