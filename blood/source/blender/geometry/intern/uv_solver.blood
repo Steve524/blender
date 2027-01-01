@@ -18,6 +18,9 @@ namespace blender.uv_solver
 
 /// A solution is good if no equation is off by more, compared to the numbers in it.
 priv const TOLERANCE: f64 = 1.0e-14
+/// Largest number of factors and changes for each vertex. A normal island needs about 500, and a million vertices 700.
+/// Only odd shapes need more, such as a strip that is wider than long. The memory would grow with the square.
+priv const MAX_NUMBERS: u64 = 2500
 /// Columns to do at once.
 priv const PANEL: u64 = 32
 
@@ -152,6 +155,7 @@ priv fn find_neighbors(size: u64, tris: [[i32; 3]], mut row_starts: Vec<i32>, mu
 }
 
 /// Plans how to solve a matrix where vertices are only connected through triangles. The matrix is zero after this.
+/// Returns an empty one if it would take too much memory. The number of vertices plus 6 per triangle must fit in `i32`.
 pub fn Solver.new(verts: [blender.vec3.V3], tris: [[i32; 3]]) -> Solver {
     let size = verts.len()
     let starts: Vec<i32> = Vec.with_capacity(size + 1)
@@ -188,7 +192,9 @@ pub fn Solver.new(verts: [blender.vec3.V3], tris: [[i32; 3]]) -> Solver {
         sort_short(mut s.columns.items.slice_mut(start, end))
     }
     s.row_starts.push(s.columns.len().to_i32())
-    s.plan_nodes(groups)
+    if !s.plan_nodes(groups) {
+        return Solver.none()
+    }
     s
 }
 
@@ -202,7 +208,8 @@ pub fn Solver.none() -> Solver {
 
 pub fn Solver.is_empty(s: Solver) -> bool { s.places.is_empty() }
 
-priv fn Solver.plan_nodes(mut s: Solver, groups: Vec<blender.heat_solver.Group>) {
+/// Returns false if it would take too much memory.
+priv fn Solver.plan_nodes(mut s: Solver, groups: Vec<blender.heat_solver.Group>) -> bool {
     // Sort the groups by level, with the deepest first. Parents have a smaller index.
     let count = groups.len()
     let depths: Vec<u64> = Vec.filled(count, 0)
@@ -285,9 +292,13 @@ priv fn Solver.plan_nodes(mut s: Solver, groups: Vec<blender.heat_solver.Group>)
         }
         most_changes = std.num.max(most_changes, changes)
     }
+    if factors + 2 * most_changes > MAX_NUMBERS * s.places.len() {
+        return false
+    }
     s.factors = Vec.filled(factors, 0.0)
     s.changes = Vec.filled(most_changes, 0.0)
     s.changes_below = Vec.filled(most_changes, 0.0)
+    true
 }
 
 pub fn Solver.clear(mut s: Solver) {
@@ -350,12 +361,9 @@ priv fn subtract_4x4(a: [f64], b: [f64], count: u64, mut c: [f64], stride: u64) 
 }
 
 /// Factors the first `own` columns of a symmetric matrix, and changes the others by them. Only the part below the
-/// diagonal counts. Columns have `size` rows. Returns false if it's too close to a matrix without a solution.
-priv fn factor_dense(mut m: [f64], size: u64, own: u64) -> bool {
-    let original: Vec<f64> = Vec.with_capacity(own)
-    for i in 0..own {
-        original.push(m[i * size + i])
-    }
+/// diagonal counts. Columns have `size` rows. Returns false if it's too close to a matrix without a solution, compared
+/// to `original`, which has the diagonal from before any other vertex changed it.
+priv fn factor_dense(mut m: [f64], size: u64, own: u64, original: [f64]) -> bool {
     // Copies of the current columns in groups of 4 rows, as they are and times the diagonal.
     let plain: Vec<f64> = Vec.filled((size + 3) * PANEL, 0.0)
     let scaled: Vec<f64> = Vec.filled((size + 3) * PANEL, 0.0)
@@ -478,6 +486,10 @@ priv fn factor_node(
             }
         }
     }
+    let original: Vec<f64> = Vec.with_capacity(own)
+    for i in 0..own {
+        original.push(m[i * size + i])
+    }
     for child in [n.child1, n.child2] {
         if child < 0 {
             continue
@@ -503,7 +515,7 @@ priv fn factor_node(
             }
         }
     }
-    if !factor_dense(mut m, size, own) {
+    if !factor_dense(mut m, size, own, original) {
         return false
     }
     copy(mut factors, m[0..own * size])
@@ -632,9 +644,7 @@ priv fn gather(mut local: [f64], x: [f64], start: u64, own: u64, rows: [i32]) {
 priv fn largest(xs: [f64]) -> f64 {
     let most: f64 = 0.0
     for x in xs {
-        if !(x.abs() <= most) {
-            most = x.abs()
-        }
+        most = std.num.max(most, x.abs())
     }
     most
 }
@@ -676,11 +686,12 @@ pub fn Solver.solve(s: Solver, right: [f64], max_correction: f64, mut solution: 
                     total += d0.abs() + d1.abs()
                 }
                 rest[2 * k + part] = sum
+                // Each number of the solution is in one of these, so this also finds the broken ones.
+                if !(total < 1.0e300) {
+                    return false
+                }
                 if total > 0.0 {
-                    let e = sum.abs() / total
-                    if !(e <= error) {
-                        error = e
-                    }
+                    error = std.num.max(error, sum.abs() / total)
                 }
             }
         }
@@ -868,4 +879,85 @@ test "gives up on broken numbers and empty rows" {
         }
         assert solved(p, [1.0, 1.0, 1.0, 1.0, 1.0, 1.0], 1.0e-7).is_empty()
     }
+}
+
+/// 26 vertices in a row, so that the last one is solved after the others. Only the first and last are connected.
+priv fn row_problem() -> Problem {
+    let p = Problem { verts: [], tris: [[0, 25, -1]], entries: [] }
+    for i in 0..26 {
+        p.verts.push(blender.vec3.V3 { x: i.to_f32(), y: 0.0, z: 0.0 })
+        p.tris.push([i.to_i32(), -1, -1])
+        for k in 0..2 {
+            let unknown = (2 * i + k).to_i32()
+            if k == 1 || (i > 0 && i < 25) {
+                p.entries.push(Entry { row: unknown, column: unknown, value: 1.0 })
+            }
+        }
+    }
+    p
+}
+
+/// The last pivot is nearly all lost to rounding, but only compared to the number from before its child changed it.
+test "gives up if a child takes nearly all of a pivot" {
+    let p = row_problem()
+    let tiny: f64 = 1.0 / 281474976710656.0
+    p.entries.push(Entry { row: 0, column: 0, value: 169.0 })
+    p.entries.push(Entry { row: 0, column: 50, value: 65.0 })
+    p.entries.push(Entry { row: 50, column: 0, value: 65.0 })
+    p.entries.push(Entry { row: 50, column: 50, value: 25.0 + tiny })
+    let right: Vec<f64> = Vec.filled(52, 0.0)
+    right[50] = tiny
+    assert solved(p, right, 1.0e-3).is_empty()
+}
+
+test "gives up on a broken right side" {
+    let p = row_problem()
+    p.entries.push(Entry { row: 0, column: 0, value: 1.0 })
+    p.entries.push(Entry { row: 50, column: 50, value: 1.0 })
+    let right: Vec<f64> = Vec.filled(52, 1.0)
+    assert !solved(p, right, 1.0e-7).is_empty()
+    let zero: f64 = 0.0
+    for bad in [zero / zero, 1.0 / zero] {
+        for i in [0u64, 20, 51] {
+            right[i] = bad
+            assert solved(p, right, 1.0e-7).is_empty()
+            right[i] = 1.0
+        }
+    }
+}
+
+/// Like live unwrap, which finds the factors once and then moves pins.
+test "the same factors solve for other right sides" (seed: u64, mut t: std.Tape) {
+    let size = 1 + t.pick(100)
+    let p = random_problem(mut t, size, true)
+    let s = Solver.new(p.verts, p.tris)
+    for e in p.entries {
+        s.add(e.row, e.column, e.value)
+    }
+    assert s.factor_alone()
+    s.finish()
+    for _ in 0..4 {
+        let right = random_right(mut t, size)
+        let x: Vec<f64> = Vec.filled(2 * size, 0.0)
+        assert s.solve(right, 1.0e-7, mut x)
+        check_solution(p, right, x)
+    }
+}
+
+/// Two long rows that are far apart. All of one row is between the halves, and would be one dense matrix.
+test "doesn't plan a matrix that is too large" {
+    let verts: Vec<blender.vec3.V3> = []
+    let tris: Vec<[i32; 3]> = []
+    let count: u64 = 5000
+    for i in 0..count {
+        for side in 0..2 {
+            verts.push(blender.vec3.V3 { x: i.to_f32() * 0.0001, y: side.to_f32(), z: 0.0 })
+        }
+        if i > 0 {
+            let k = (2 * i).to_i32()
+            tris.push([k - 2, k - 1, k])
+            tris.push([k - 1, k + 1, k])
+        }
+    }
+    assert Solver.new(verts, tris).is_empty()
 }

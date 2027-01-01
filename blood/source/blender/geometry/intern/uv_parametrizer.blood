@@ -1608,6 +1608,10 @@ priv fn Chart.can_solve_fast(c: Chart, m: Mesh) -> bool {
     if c.vert_count < MIN_FAST_VERTS {
         return false
     }
+    // The solver counts neighbors with `i32`.
+    if c.vert_count.to_i64() + 6 * c.face_count.to_i64() > 2147483647 {
+        return false
+    }
     let min = m.verts[c.verts].co
     let max = min
     let v = c.verts
@@ -2487,6 +2491,9 @@ priv fn Chart.new_lscm(c: Chart, m: Mesh, h: Hooks) -> Lscm needs { blender.uv_s
         return l
     }
     let solver = c.plan_solver(m) { v => l.indices[m.verts[v].id.to_u64()] }
+    if solver.is_empty() {
+        return l
+    }
     // The matrix is the transposed one times itself. Each row has 5 entries.
     for row in 0..l.entries.rows.len() / 5 {
         for i in row * 5..row * 5 + 5 {
@@ -2594,6 +2601,8 @@ priv fn Chart.solve_lscm(mut c: Chart, mut m: Mesh, uvs: [f32], aspect_y: f32, h
     let x: Vec<f64> = Vec.filled(c.vert_count.to_u64() * 2, 0.0)
     let ok = c.solve_lscm_fast(m, mut x)
     if !ok {
+        // The fast one may have put the pins here. They must be zero if the C++ one fails too.
+        x = Vec.filled(x.len(), 0.0)
         if !c.has_matrix {
             if c.lscm is .Some(l) {
                 Host.solver_add(h.solver_add, c.solver, l.entries.rows, l.entries.columns, l.entries.values)
