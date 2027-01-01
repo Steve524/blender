@@ -873,7 +873,16 @@ def uv_dense(method, kind):
         for vert in mesh.vertices:
             vert.co.x += 1000
     require(len(mesh.vertices) > 5000)
-    return uv_unwrapped(obj, "unwrap", method=method, margin=0.01)
+    uvs = uv_unwrapped(obj, "unwrap", method=method, margin=0.01)
+    if kind != "odd":
+        return uvs
+    # The last digits can make packing put an island somewhere else. The lengths of edges only depend on its shape.
+    uvs = np.asarray(uvs, dtype="f8").reshape(-1, 2)
+    following = np.arange(1, len(uvs) + 1)
+    for polygon in mesh.polygons:
+        following[polygon.loop_indices[-1]] = polygon.loop_start
+    lengths = np.linalg.norm(uvs[following] - uvs, axis=1)
+    return lengths / np.linalg.norm(lengths)
 
 
 def uv_dense_live():

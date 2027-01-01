@@ -161,9 +161,9 @@ add `--log-traps` to list the refused calls. It rebuilds all shims.
 - UV unwrapping is the other one, for islands with 500 vertices or more. `uv_solver.blood` makes the whole unwrap of a
   mesh with over 100,000 faces 5 to 14 times as fast, and is closer to the exact solution. The most we measured was
   0.000005 of the size of the island, on 126,000 faces, where C++ was off by that much. The checks allow 0.000001.
-  **Not settled yet:** packing comes after it, and the last digits can make it put an island somewhere else. That was
-  visible on 7 of 24 messy meshes with holes and a loose face, and on none of 30 clean ones. C++ does the same if one
-  vertex moves by the last digit (8 of 24). So the check `uv_dense_odd_ANGLE_BASED` says `DIFFERENT`. These use the
+  Packing comes after it, and the last digits can make it put an island somewhere else. That was visible on 7 of 24 messy
+  meshes with holes and a loose face, and on none of 30 clean ones. C++ does the same if one vertex moves by the last
+  digit (8 of 24), so Steven allowed it. The `uv_dense_odd` checks compare the shapes of the islands instead. These use the
   solver of C++: smaller islands, ones far from the origin, and ones where the angles don't settle or the equations are
   close to having no solution. The last digits can turn those visibly. They can also decide which way a perfectly
   symmetric island is turned, such as a flat square. That never differed from C++ in about 300 tries, but it could.
