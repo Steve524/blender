@@ -460,7 +460,12 @@ static void mesh_remap_bvhtree_query_nearest_all(bke::BVHTreeFromMesh &treedata,
                                                  const float max_dist_sq,
                                                  MutableSpan<BVHTreeNearest> r_nearest)
 {
+#ifdef WITH_BLOOD
   const int64_t chunk_size = 1024;
+#else
+  /* One after another, like upstream. */
+  const int64_t chunk_size = std::max<int64_t>(positions.size(), 1);
+#endif
   const auto query = [&](BVHTreeNearest &nearest, const int64_t i) {
     float3 co = positions[i];
     /* Convert the vertex to tree coordinates, if needed. */

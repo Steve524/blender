@@ -1293,7 +1293,6 @@ static PyObject *pyrna_prop_repr(BPy_PropertyRNA *self)
 
 static PyObject *pyrna_prop_array_repr(BPy_PropertyArrayRNA *self)
 {
-  bpy_deferred_update_ensure(self->ptr.value(), RNA_property_identifier(self->prop));
   return pyrna_prop_repr_ex(
       reinterpret_cast<BPy_PropertyRNA *>(self), self->arraydim, self->arrayoffset);
 }
@@ -5674,7 +5673,6 @@ PyDoc_STRVAR(
     "   :rtype: list[:class:`bpy.types.bpy_struct` | None]\n");
 static PyObject *pyrna_prop_collection_values(BPy_PropertyRNA *self)
 {
-  bpy_deferred_update_ensure(self->ptr.value(), RNA_property_identifier(self->prop));
   /* Re-use slice. */
   return pyrna_prop_collection_subscript_slice(self, 0, PY_SSIZE_T_MAX);
 }
@@ -8375,6 +8373,8 @@ static PyObject *pyrna_prop_collection_iter_CreatePyObject(PointerRNA *ptr, Prop
 static PyObject *pyrna_prop_collection_iter(PyObject *self)
 {
   BPy_PropertyRNA *self_property = reinterpret_cast<BPy_PropertyRNA *>(self);
+  bpy_deferred_update_ensure(self_property->ptr.value(),
+                             RNA_property_identifier(self_property->prop));
   return pyrna_prop_collection_iter_CreatePyObject(&self_property->ptr.value(),
                                                    self_property->prop);
 }
@@ -8383,6 +8383,9 @@ static PyObject *pyrna_prop_collection_iter_next(PyObject *self)
 {
   BPy_PropertyCollectionIterRNA *self_property = reinterpret_cast<BPy_PropertyCollectionIterRNA *>(
       self);
+  if (bpy_deferred_update_pending) {
+    bpy_deferred_update_run();
+  }
   if (self_property->iter->valid == false) {
     /* Free collection iterator immediately before tp_dealloc, to break cycles the GC can not
      * solve, between e.g. USE_PYRNA_STRUCT_REFERENCE and RNA_DepsgraphIterator.py_instance. */

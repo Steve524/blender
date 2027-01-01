@@ -10,6 +10,7 @@
 
 #include <cstdlib>
 
+#include "BLI_index_range.hh"
 #include "BLI_string.hh"
 #include "BLI_threads.hh"
 
@@ -31,32 +32,22 @@ namespace blender {
 
 bool bpy_deferred_update_pending = false;
 
-void bpy_deferred_update_run()
-{
-  if (!BLI_thread_is_main()) {
-    return;
-  }
-  bpy_deferred_update_pending = false;
-  if (bContext *C = BPY_context_get()) {
-    bpy_op_view_layer_update(C);
-  }
-}
+/** The Python functions that run with each update. Handlers must see every update. */
+static PyObject *handler_lists[2] = {nullptr, nullptr};
 
-/** Handlers must see every update. */
 static bool has_update_handlers()
 {
-  static PyObject *lists[2] = {nullptr, nullptr};
-  if (!lists[0]) {
+  if (!handler_lists[0]) {
     PyObject *app = PyImport_ImportModule("bpy.app.handlers");
     if (!app) {
       PyErr_Clear();
       return true;
     }
-    lists[0] = PyObject_GetAttrString(app, "depsgraph_update_pre");
-    lists[1] = PyObject_GetAttrString(app, "depsgraph_update_post");
+    handler_lists[0] = PyObject_GetAttrString(app, "depsgraph_update_pre");
+    handler_lists[1] = PyObject_GetAttrString(app, "depsgraph_update_post");
     Py_DECREF(app);
   }
-  for (PyObject *list : lists) {
+  for (PyObject *list : handler_lists) {
     if (!list || !PyList_Check(list) || PyList_GET_SIZE(list) != 0) {
       PyErr_Clear();
       return true;
@@ -65,9 +56,39 @@ static bool has_update_handlers()
   return false;
 }
 
+void bpy_deferred_update_run()
+{
+  if (!BLI_thread_is_main()) {
+    return;
+  }
+  bpy_deferred_update_pending = false;
+  bContext *C = BPY_context_get();
+  if (!C) {
+    return;
+  }
+  /* There were no handlers when the operator ran. Any that were added since must not run for it. */
+  PyObject *error_type, *error_value, *error_traceback;
+  PyErr_Fetch(&error_type, &error_value, &error_traceback);
+  PyObject *handlers[2];
+  for (const int i : IndexRange(2)) {
+    handlers[i] = PyList_GetSlice(handler_lists[i], 0, PY_SSIZE_T_MAX);
+    PyList_SetSlice(handler_lists[i], 0, PY_SSIZE_T_MAX, nullptr);
+  }
+  bpy_op_view_layer_update(C);
+  for (const int i : IndexRange(2)) {
+    PyList_SetSlice(handler_lists[i], 0, 0, handlers[i]);
+    Py_XDECREF(handlers[i]);
+  }
+  PyErr_Restore(error_type, error_value, error_traceback);
+}
+
 bool bpy_deferred_update_supports_operator(bContext *C, const char *idname)
 {
+#ifdef WITH_BLOOD
   static const bool is_disabled = getenv("BLOODCLAY_UPDATE_EACH_CALL") != nullptr;
+#else
+  const bool is_disabled = true;
+#endif
   if (is_disabled || !G.background || !BLI_thread_is_main()) {
     return false;
   }
@@ -141,8 +162,13 @@ bool bpy_deferred_update_is_independent(const PointerRNA &ptr, const char *name)
       if (ptr.type == RNA_MaterialSlot) {
         return STREQ(name, "material");
       }
-      return RNA_struct_is_a(ptr.type, RNA_Modifier) &&
-             !STR_ELEM(name, "execution_time", "is_active", "is_override_data");
+      if (RNA_struct_is_a(ptr.type, RNA_Modifier) && !STREQ(name, "is_active")) {
+        /* The update writes results into some of the others, such as `face_count` of Decimate. */
+        PointerRNA modifier = ptr;
+        PropertyRNA *prop = RNA_struct_find_property(&modifier, name);
+        return prop && (RNA_property_flag(prop) & PROP_EDITABLE);
+      }
+      return false;
     case ID_ME:
       if (ptr.type == RNA_Mesh) {
         return STR_ELEM(name, "name", "materials", "vertices", "edges", "loops", "polygons");

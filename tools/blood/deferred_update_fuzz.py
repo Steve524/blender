@@ -59,6 +59,12 @@ def add(r):
             c = o.copy(); c.location.x += 1; bpy.context.collection.objects.link(c)
 
 
+def settings(modifiers):
+    """Also the results that an update writes into them. How long it took is never the same."""
+    return [(p.identifier, getattr(m, p.identifier)) for m in modifiers for p in m.bl_rna.properties
+            if p.type in {'INT', 'FLOAT', 'BOOLEAN', 'ENUM'} and not p.is_array and p.identifier != 'execution_time']
+
+
 def pick(r, kind=None):
     all_objects = [o for o in bpy.data.objects if kind is None or o.type == kind]
     return r.choice(all_objects) if all_objects else None
@@ -67,7 +73,9 @@ def pick(r, kind=None):
 def change(r, keep):
     o = bpy.context.object if r.random() < .7 else pick(r)
     if o is None: return
-    w = r.randrange(34)
+    # Blender only updates the active scene, so a changed object of another one has no right answer to compare with.
+    if o.name not in bpy.context.scene.objects: return
+    w = r.randrange(38)
     if w in (14, 15, 20, 21, 24, 28): update()  # These look at the scene to decide what to do.
     if w == 0: o.name = r.choice(['wall', 'roof', 'a'])
     elif w == 1: o.location = [r.uniform(-5, 5) for _ in range(3)]
@@ -123,6 +131,19 @@ def change(r, keep):
         OPS.object.mode_set(mode='EDIT')
         try: OPS.mesh.select_all(action='SELECT'); OPS.mesh.primitive_cube_add(size=.3); OPS.mesh.subdivide()
         finally: OPS.object.mode_set(mode='OBJECT')
+    elif w == 34 and o.type == 'MESH':
+        OPS.object.modifier_add(type=r.choice(['DECIMATE', 'SURFACE_DEFORM', 'MULTIRES']))
+        if r.random() < .5: show('modifier', settings(bpy.context.object.modifiers[-1:]))
+    elif w == 35: keep['objects'] = bpy.context.evaluated_depsgraph_get().objects
+    elif w == 36:  # Another scene, which nothing updates after this.
+        scene = bpy.data.scenes.get('other') or bpy.data.scenes.new('other')
+        override = bpy.context.temp_override(scene=scene, view_layer=scene.view_layers[0])
+        if r.random() < .5: add(r)
+        with override: add(r)
+    elif w == 37 and 'handled' not in keep:
+        keep['handled'] = handled = []
+        if r.random() < .5: add(r)
+        bpy.app.handlers.depsgraph_update_post.append(lambda *_: handled.append(1))
 
 
 def read(r, keep):
@@ -132,7 +153,7 @@ def read(r, keep):
 
 def read_once(r, keep):
     o = bpy.context.object if r.random() < .6 else pick(r)
-    w = r.randrange(17)
+    w = r.randrange(20)
     if w == 0: show('active', bpy.context.object and bpy.context.object.name)
     elif w == 1: show('selected', sorted(x.name for x in bpy.context.selected_objects))
     elif w == 2: show('names', [x.name for x in bpy.data.objects])
@@ -141,7 +162,10 @@ def read_once(r, keep):
     elif w == 12 and 'graph' in keep: show('kept graph', sorted((i.object.name, i.is_instance) for i in keep['graph'].object_instances))
     elif w == 13 and 'loc' in keep: show('kept loc', num(keep['loc']), num(keep['box'][3]))
     elif w == 14: show('layer', [x.name for x in bpy.context.view_layer.objects], [x.name for x in bpy.context.visible_objects])
+    elif w == 17 and 'objects' in keep: show('kept objects', sorted(x.name for x in keep['objects']))
+    elif w == 18 and 'handled' in keep: show('handled', bool(keep['handled']))
     elif o is None: return
+    elif w == 19: show('settings', settings(o.modifiers))
     elif w == 4: show('world', o.name, [num(x) for x in o.matrix_world])
     elif w == 5: show('size', o.name, num(o.dimensions), [num(x) for x in o.bound_box])
     elif w == 6: show('local', o.name, num(o.location), num(o.scale), num(o.rotation_euler), [num(x) for x in o.matrix_local])

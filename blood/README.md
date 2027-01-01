@@ -48,12 +48,13 @@ Blender's trademark policy doesn't allow its name and logo on a modified version
 `winblender.rc` in `release/windows/icons/`, the window title in `wm_window.cc` and the About title in `wm_splash_screen.cc`.
 
 `bpy.ops` calls don't update the scene right away without a window, see `source/blender/python/intern/bpy_deferred_update.hh`.
-It is called from `bpy_operator_function.cc`, `bpy_rna.cc` and `bpy_interface.cc` beside it. If upstream adds a new way for
+It is called from `bpy_operator_function.cc`, `bpy_rna.cc`, `bpy_rna_context.cc` and `bpy_interface.cc` beside it. If upstream adds a new way for
 Python to read Blender's data there, it needs a call too. After a merge, run `python tools/blood/deferred_update_test.py <blender>`.
 
 Two more upstream files have a speedup that gives the same results, marked with `Bloodclay:`. If upstream changes that
 code, keep theirs and add ours again only if it is still faster: `mesh_remap.cc` copies weights to clothes on all cores,
-and `bmesh_interp.cc` skips work when there is nothing to interpolate, which bevels wait for.
+and `bmesh_interp.cc` skips work when there is nothing to interpolate, which bevels wait for. With `WITH_BLOOD=OFF` all
+three speedups are off, so that build is still like upstream. `BLOOD_SPEEDUPS` in `blood/CMakeLists.txt` lists them.
 
 ### 2. Update the ports
 
@@ -148,9 +149,11 @@ add `--log-traps` to list the refused calls. It rebuilds all shims.
 - `tools/blood/compare_test.py` tests that a crashed or empty program can't pass. Run it after changing `compare.py`.
 - If a port copies constants or helpers from another upstream file, name that file in a `port-uses` line, written
   like `port-of`. `stale` then catches changes there too.
-- Automatic bone weights are the only result that may differ from C++, by up to 0.000001. `heat_solver.blood` solves the
-  same equations in another way, which is about 5 times as fast for the whole step. Its checks use `case_near`. Don't use
-  that for other ports without asking.
+- Automatic bone weights are the only result that may differ from C++. `heat_solver.blood` solves the same equations in
+  another way, which is about 5 times as fast for the whole step, and more exact. On normal meshes the difference is at
+  most 0.000001, which its checks allow with `case_near`. C++ squares the equations first and can lose all digits on a
+  tiny piece far from its bones, such as a button: it then gives no weight, or more than 1. Don't use `case_near` for
+  other ports without asking.
 - New upstream files build as C++ until someone ports them. `port.py status` shows progress.
 
 ## Port a file

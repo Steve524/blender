@@ -693,6 +693,7 @@ void BM_face_multires_bounds_smooth(BMesh *bm, BMFace *f)
 void BM_loop_interp_from_face(
     BMesh *bm, BMLoop *l_dst, const BMFace *f_src, const bool do_vertex, const bool do_multires)
 {
+#ifdef WITH_BLOOD
   /* Bloodclay: The weights take long for a face with many corners, so skip them if nothing is
    * interpolated. Multires displacements don't use them. */
   if (!CustomData_has_interp(&bm->ldata) &&
@@ -703,6 +704,7 @@ void BM_loop_interp_from_face(
     }
     return;
   }
+#endif
 
   BMLoop *l_iter;
   BMLoop *l_first;
