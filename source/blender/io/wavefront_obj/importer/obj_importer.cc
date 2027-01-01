@@ -143,7 +143,11 @@ static void geometry_to_blender_objects(Main *bmain,
     if (geometry->geom_type_ == GEOM_MESH) {
       MeshFromGeometry mesh_ob_from_geometry{*geometry, global_vertices};
       obj = mesh_ob_from_geometry.create_mesh_object(
-          bmain, materials, created_materials, import_params);
+          bmain,
+          materials,
+          created_materials,
+          import_params,
+          objects.is_empty() ? nullptr : objects.last());
     }
     else if (geometry->geom_type_ == GEOM_CURVE) {
       CurveFromGeometry curve_ob_from_geometry(*geometry, global_vertices);

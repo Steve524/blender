@@ -89,7 +89,8 @@ Object *MeshFromGeometry::create_mesh_object(
     Main *bmain,
     Map<std::string, std::unique_ptr<MTLMaterial>> &materials,
     Map<std::string, Material *> &created_materials,
-    const OBJImportParams &import_params)
+    const OBJImportParams &import_params,
+    Object *previous)
 {
   Mesh *mesh = this->create_mesh(import_params);
 
@@ -103,8 +104,17 @@ Object *MeshFromGeometry::create_mesh_object(
     ob_name = "Untitled";
   }
 
-  Object *obj = BKE_object_add_only_object(bmain, OB_MESH, ob_name.c_str());
-  obj->data = static_cast<ID *>(BKE_object_obdata_add_from_type(bmain, OB_MESH, ob_name.c_str()));
+  /* Bloodclay: the names are sorted, so these belong near the ones from the last call. */
+  Object *obj;
+  {
+    const IDSortHint hint(previous ? &previous->id : nullptr);
+    obj = BKE_object_add_only_object(bmain, OB_MESH, ob_name.c_str());
+  }
+  {
+    const IDSortHint hint(previous ? previous->data : nullptr);
+    obj->data = static_cast<ID *>(
+        BKE_object_obdata_add_from_type(bmain, OB_MESH, ob_name.c_str()));
+  }
 
   this->create_materials(bmain,
                          materials,

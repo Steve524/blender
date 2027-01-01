@@ -43,7 +43,8 @@ class MeshFromGeometry : NonMovable, NonCopyable {
   Object *create_mesh_object(Main *bmain,
                              Map<std::string, std::unique_ptr<MTLMaterial>> &materials,
                              Map<std::string, Material *> &created_materials,
-                             const OBJImportParams &import_params);
+                             const OBJImportParams &import_params,
+                             Object *previous);
 
  private:
   /**

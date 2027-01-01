@@ -14,17 +14,18 @@ Bloodclay
 Bloodclay is a modified version of Blender for AI agents. They use it without a window, through
 [our version](https://github.com/Steve524/bloodclay-mcp) of the official
 [Blender MCP server](https://projects.blender.org/lab/blender_mcp). Parts of its math run in
-[Blood](../blood/README.md) instead of C++, which makes some work faster, above all cloth. The server is written in
+[Blood](../blood/README.md) instead of C++, which makes the slow steps much faster. The server is written in
 Blood too.
 
 ## How much faster
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../blood/numbers-dark.svg">
-  <img src="../blood/numbers-light.svg" alt="Cloth falling on a ball: Bloodclay 1.6 s, Blender 7.8 s. Cloth that also touches itself: 2.5 s, 12.8 s. Five agent jobs, all together: 35.2 s, 50.5 s. Terrain job: 8.7 s, 9.1 s. City job: 11.8 s, 11.8 s. Final renders of all five jobs: 20.7 s, 20.6 s." width="760">
+  <img src="../blood/numbers-light.svg" alt="Adding 1,000 objects: Bloodclay 0.1 s, Blender 13.8 s. Unwrapping a dense mesh: 2.2 s, 31.0 s. Cloth that also touches itself: 2.4 s, 12.6 s. Exporting a person as GLB: 6.5 s, 31.2 s. Automatic bone weights: 1.2 s, 5.1 s. Importing a big building as GLB: 3.2 s, 10.8 s. Five agent jobs, all together: 21.3 s, 38.4 s. Final renders of all five jobs: 4.8 s, 5.0 s." width="760">
 </picture>
 
-Cloth is much faster, and the rest takes about as long as before. Blender here is the same version, built without Blood. [All numbers](../blood/numbers.md)
+Most steps that agents wait on are 2 to 100 times as fast. Final renders take as long as before. Blender here is the
+same version, built without Blood. [All numbers](../blood/numbers.md)
 
 ## Get it
 

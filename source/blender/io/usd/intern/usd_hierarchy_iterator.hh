@@ -29,6 +29,7 @@ class USDHierarchyIterator : public AbstractHierarchyIterator {
  private:
   const pxr::UsdStageRefPtr stage_;
   pxr::UsdTimeCode export_time_;
+  bool is_first_frame_ = true;
   const USDExportParams &params_;
 
   ObjExportMap armature_export_map_;
@@ -57,6 +58,13 @@ class USDHierarchyIterator : public AbstractHierarchyIterator {
 
   void set_export_frame(float frame_nr);
 
+  void iterate_and_write() override;
+  /** Bloodclay: only then are all children of an object defined at once, see #begin_children. */
+  bool is_first_frame() const
+  {
+    return is_first_frame_;
+  }
+
   std::string make_valid_name(const std::string &name) const override;
 
   void process_usd_skel() const;
@@ -75,6 +83,7 @@ class USDHierarchyIterator : public AbstractHierarchyIterator {
   bool determine_point_instancers(const HierarchyContext *context);
 
   AbstractHierarchyWriter *create_transform_writer(const HierarchyContext *context) override;
+  void begin_children(const ExportChildren &children) override;
   AbstractHierarchyWriter *create_data_writer(const HierarchyContext *context) override;
   AbstractHierarchyWriter *create_hair_writer(const HierarchyContext *context) override;
   AbstractHierarchyWriter *create_particle_writer(const HierarchyContext *context) override;

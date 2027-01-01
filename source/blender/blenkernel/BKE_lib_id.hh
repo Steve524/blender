@@ -921,6 +921,17 @@ void BKE_lib_id_swap_full(
  * immediately before or after that pointer. It must always be into given \a lb list.
  */
 void id_sort_by_name(ListBaseT<ID> *lb, ID *id, ID *id_sorting_hint);
+
+/**
+ * Bloodclay: while this exists, new IDs of the same type are first tried right behind `id`. That is much
+ * faster for thousands of IDs with the same name, such as `leaf.1001` after `leaf.1000`. The order
+ * doesn't change, whatever the hint. `id` may be null, and must stay in its list until the end.
+ */
+class IDSortHint {
+ public:
+  explicit IDSortHint(ID *id);
+  ~IDSortHint();
+};
 /**
  * Expand ID usages of given id as 'extern' (and no more indirect) linked data.
  * Used by ID copy/make_local functions.
