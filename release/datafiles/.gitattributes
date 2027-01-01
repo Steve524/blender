@@ -1,0 +1,2 @@
+# GitHub does not take new Git LFS files from forks, so our startup picture is a normal file.
+splash.png -filter -diff -merge -text

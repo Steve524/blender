@@ -24,5 +24,4 @@ Good to know
 Bloodclay and Blender are free software under the GNU General Public License, version 3.
 Source code: https://github.com/Steve524/bloodclay
 MCP server: https://projects.blender.org/lab/blender_mcp
-Bloodclay isn't made, supported or approved by the Blender Foundation. Blender is their trademark. If you open
-the program with its window, it still shows Blender's name and logo.
+Bloodclay isn't made, supported or approved by the Blender Foundation. Blender is their trademark.
