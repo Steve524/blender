@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-"""Connects this Blender to Claude Code and Codex if they are installed, and shows what other programs need."""
+"""Connects Bloodclay to Claude Code and Codex if they are installed, and shows what other programs need."""
 
 import json
 import os
@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import sys
 
-NAME = "blender-agents"
+NAME = "bloodclay"
 COMMAND = [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent.py")]
 CLIENTS = {
     "Claude Code": ("claude", ["--scope", "user"]),

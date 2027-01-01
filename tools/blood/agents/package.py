@@ -19,7 +19,7 @@ import sys
 HERE = pathlib.Path(__file__).resolve().parent
 SERVER = "https://projects.blender.org/lab/blender_mcp.git"
 SERVER_COMMIT = "dbbf836ad4"  # What we tested. Check that both edits below still fit before you change it.
-NAME = "blender-for-agents-windows-x64"
+NAME = "bloodclay-windows-x64"
 
 # On Windows, a background Blender that shares the server's input hangs. Reported there as #42, fixed by their PR #48.
 HANG = ("            capture_output=True,\n", "            capture_output=True,\n            stdin=subprocess.DEVNULL,\n")

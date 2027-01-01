@@ -1,8 +1,9 @@
-Blender for AI agents (Windows)
-===============================
+Bloodclay for Windows
+=====================
 
-This is an unofficial version of Blender 5.4 Alpha. Parts of its math run in Blood instead of C++, which makes some
-work faster, above all cloth. Your AI agent uses it without a window, through the official Blender MCP server.
+Bloodclay is a modified version of Blender 5.4 Alpha for AI agents. Parts of its math run in Blood instead of C++,
+which makes some work faster, above all cloth. Your AI agent uses it without a window, through the official
+Blender MCP server.
 
 Start
 -----
@@ -14,13 +15,14 @@ Good to know
 ------------
 - Your agent can run any Python code through Blender, so it can also read, change and delete your files.
   Only use it with an agent that you trust. A virtual machine is safer.
-- It keeps its own settings, and doesn't touch another Blender on this computer.
+- It keeps its own settings, and doesn't touch a normal Blender on this computer.
 - It renders on NVIDIA cards, and on the processor if there is none. AMD and Intel cards aren't used.
 - This is an alpha version. Keep copies of important .blend files.
 - It isn't signed, so Windows may warn you or block it.
 - macOS and Linux aren't packaged yet.
 
-Blender and this package are free software under the GNU General Public License, version 3.
-Source code: https://github.com/Steve524/blender
+Bloodclay and Blender are free software under the GNU General Public License, version 3.
+Source code: https://github.com/Steve524/bloodclay
 MCP server: https://projects.blender.org/lab/blender_mcp
-This isn't made or supported by the Blender Foundation.
+Bloodclay isn't made, supported or approved by the Blender Foundation. Blender is their trademark. If you open
+the program with its window, it still shows Blender's name and logo.
