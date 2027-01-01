@@ -18,7 +18,7 @@ import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 SERVER = "https://github.com/Steve524/bloodclay-mcp.git"  # Also has the add-on, unedited.
-SERVER_COMMIT = "776b364862181aba3906e1ea48736f8762a40269"  # What we tested. Check that the edits below still fit before you change it.
+SERVER_COMMIT = "fdfb641a0a8f580a8978d91fe96d0491becad312"  # What we tested. Check that the edits below still fit before you change it.
 NAME = "bloodclay-windows-x64"
 
 # Variables stay from one call to the next. Agents often count on that, and otherwise write their helpers again.

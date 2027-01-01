@@ -208,9 +208,9 @@ Only for Windows so far. Agents use it through the official Blender MCP server, 
 1. Get the real data files: `git lfs pull --include "assets,release,scripts"`
 2. Build as above, but with `-DWITH_GTESTS=OFF` and without `CYCLES_CUDA_BINARIES_ARCH`, so that it covers all NVIDIA cards.
    Set `-DCMAKE_INSTALL_PREFIX=<folder>`, and build `install`.
-3. Put Blood 0.0.28 first on the `PATH`. The server was made with that version, and others refuse to build it.
-   Without installing it: unzip `blood-0.0.28-windows-x86_64.zip` from
-   [its release](https://github.com/anomalyco/blood/releases/tag/v0.0.28), and add the `bin` folder in it to the `PATH`.
+3. Put Blood 0.0.30 first on the `PATH`. The server was made with that version, and others refuse to build it.
+   Without installing it: unzip `blood-0.0.30-windows-x86_64.zip` from
+   [its release](https://github.com/anomalyco/blood/releases/tag/v0.0.30), and add the `bin` folder in it to the `PATH`.
    If Clang isn't on the `PATH`, name it in `BLOOD_CC`.
 4. `python tools/blood/agents/package.py <folder> <new output folder>` builds the server and makes the zip.
 5. Unzip it somewhere else, run `setup.cmd`, and let an agent make something before you publish it.
