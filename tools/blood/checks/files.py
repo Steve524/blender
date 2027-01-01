@@ -316,16 +316,11 @@ def usd_export_late():
     from pxr import Sdf
 
     bpy.ops.mesh.primitive_plane_add()
-    parent = bpy.context.object
-    parent.instance_type = 'VERTS'
-    child = bpy.data.objects.new("child", parent.data.copy())
+    child = bpy.data.objects.new("child", bpy.context.object.data.copy())  # Only the particles show it.
     child.data.materials.append(bpy.data.materials.new("late"))
-    child.parent = parent
-    bpy.context.collection.objects.link(child)
-    for frame, value in ((1, True), (2, False)):
-        child.hide_render = child.hide_viewport = value
-        child.keyframe_insert("hide_render", frame=frame)
-        child.keyframe_insert("hide_viewport", frame=frame)
+    particles = modifier(bpy.context.object, 'PARTICLE_SYSTEM').particle_system.settings
+    particles.count, particles.frame_start, particles.frame_end = 3, 2, 2
+    particles.render_type, particles.instance_object = 'OBJECT', child
     volume = bpy.data.objects.new("a", bpy.data.volumes.new("same"))
     for name, above in (("y", None), ("z", None), ("zz", None), ("a", None), ("same", volume), ("b", volume),
                         ("c", volume)):
@@ -336,7 +331,7 @@ def usd_export_late():
     path = TMP / "export.usdc"
     bpy.ops.wm.usd_export(filepath=str(path), export_animation=True)
     text = Sdf.Layer.OpenAsAnonymous(str(path)).ExportToString()
-    require(text.count('def Scope "_materials"') == 1)
+    require(text.index('def Xform "zz"') < text.index('def Scope "_materials"'), "the material isn't late")
     return text
 
 
