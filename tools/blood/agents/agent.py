@@ -3,15 +3,14 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 """
-What an AI agent's program starts: one Blender without a window, and the official MCP server connected to it.
+What an AI agent's program starts: one Blender without a window, and the MCP server connected to it.
 
-The server talks over stdin and stdout, so nothing else may print there. Blender ends when this does,
+The server talks over stdin and stdout, so nothing else may print there. Blender and the server end when this does,
 even if this is killed.
 """
 
 import ctypes
 import os
-import site
 import socket
 import subprocess
 import sys
@@ -20,6 +19,7 @@ from ctypes import wintypes
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 BLENDER = os.path.join(ROOT, "blender", "blender.exe")
+SERVER = os.path.join(ROOT, "server", "blender-mcp.exe")
 START_SECONDS = 60
 
 
@@ -42,7 +42,6 @@ def end_with_this_program(process):
             kernel.AssignProcessToJobObject(job, int(process._handle))):
         process.kill()
         raise ctypes.WinError(ctypes.get_last_error())
-    return job
 
 
 def free_port():
@@ -57,18 +56,13 @@ def main():
     blender = subprocess.Popen(
         [BLENDER, "--background", "--online-mode", "--command", "blender_mcp", "--host", "127.0.0.1", "--port", str(port)],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    job = end_with_this_program(blender)  # Keep it: closing it ends Blender.
-
-    # Loading the server takes about as long as starting Blender, so do it while that starts.
-    packages = os.path.join(ROOT, "mcp")
-    sys.path.insert(0, packages)  # Before the packages that come with Blender.
-    site.addsitedir(packages)  # Also reads the `.pth` file that `pywin32` needs.
-    from blmcp import main as serve
+    end_with_this_program(blender)
 
     end = time.monotonic() + START_SECONDS
     while True:
         try:
-            socket.create_connection(("127.0.0.1", port), 1).close()
+            # Windows keeps trying a closed port, but only every 0.5 s. So give up early and try again.
+            socket.create_connection(("127.0.0.1", port), 0.05).close()
             break
         except OSError:
             if blender.poll() is not None or time.monotonic() > end:
@@ -77,10 +71,11 @@ def main():
 
     os.environ.update(BLENDER_MCP_HOST="127.0.0.1", BLENDER_MCP_PORT=str(port), BLENDER_PATH=BLENDER)
     try:
-        return serve()
+        server = subprocess.Popen([SERVER], stdin=sys.stdin, stdout=sys.stdout)
+        end_with_this_program(server)
+        return server.wait()
     finally:
         blender.kill()
-        del job
 
 
 if __name__ == "__main__":

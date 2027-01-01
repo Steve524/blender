@@ -2,8 +2,8 @@ Bloodclay for Windows
 =====================
 
 Bloodclay is a modified version of Blender 5.4 Alpha for AI agents. Parts of its math run in Blood instead of C++,
-which makes some work faster, above all cloth. Your AI agent uses it without a window, through the official
-Blender MCP server.
+which makes some work faster, above all cloth. Your AI agent uses it without a window, through a version of
+the official Blender MCP server that is written in Blood too.
 
 Start
 -----
@@ -23,5 +23,5 @@ Good to know
 
 Bloodclay and Blender are free software under the GNU General Public License, version 3.
 Source code: https://github.com/Steve524/bloodclay
-MCP server: https://projects.blender.org/lab/blender_mcp
+MCP server: https://github.com/Steve524/bloodclay-mcp, made from https://projects.blender.org/lab/blender_mcp
 Bloodclay isn't made, supported or approved by the Blender Foundation. Blender is their trademark.

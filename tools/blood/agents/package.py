@@ -3,11 +3,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 """
-Packs an installed Windows build, the official Blender MCP server and our settings into one zip.
+Packs an installed Windows build, the Blender MCP server in Blood and our settings into one zip.
 
     python tools/blood/agents/package.py <installed Blender folder> <new output folder>
 
-Needs git, and a network for the server and its Python packages.
+Needs git, a network, Clang, and the version of Blood that the server was made with: see `blood/README.md`.
 """
 
 import os
@@ -17,12 +17,10 @@ import subprocess
 import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
-SERVER = "https://projects.blender.org/lab/blender_mcp.git"
-SERVER_COMMIT = "dbbf836ad4"  # What we tested. Check that the edits below still fit before you change it.
+SERVER = "https://github.com/Steve524/bloodclay-mcp.git"  # Also has the add-on, unedited.
+SERVER_COMMIT = "776b364862181aba3906e1ea48736f8762a40269"  # What we tested. Check that the edits below still fit before you change it.
 NAME = "bloodclay-windows-x64"
 
-# On Windows, a background Blender that shares the server's input hangs. Reported there as #42, fixed by their PR #48.
-HANG = ("            capture_output=True,\n", "            capture_output=True,\n            stdin=subprocess.DEVNULL,\n")
 # Variables stay from one call to the next. Agents often count on that, and otherwise write their helpers again.
 KEEP_VARIABLES = (
     '''    namespace: dict[str, object] = {"result": {}}
@@ -129,28 +127,27 @@ def main():
         sys.exit(f"Git LFS placeholders instead of files, such as {empty[0]}. Run `git lfs pull` in the source and install again.")
     out.mkdir(parents=True)  # Stops if it's there already.
     top, source = out / NAME, out / "blender_mcp"
+
+    run("git", "clone", "-q", SERVER, source)
+    run("git", "-C", source, "checkout", "-q", SERVER_COMMIT)
+    (top / "server").mkdir(parents=True)
+    # Blender supports computers without AVX2, so the server has to as well.
+    run("blood", "build", "blmcp.main", "-o", top / "server" / "blender-mcp.exe", cwd=source / "blood",
+        env={**os.environ, "BLOOD_CPU": "x86-64-v2"})
+
     shutil.copytree(installed, top / "blender")
     blender = top / "blender" / "blender.exe"
     version, = (p.parent.parent for p in (top / "blender").glob("*/python/bin"))
     python = version / "python" / "bin" / "python.exe"
 
-    run("git", "clone", "-q", SERVER, source)
-    run("git", "-C", source, "checkout", "-q", SERVER_COMMIT)
-    edit(source / "mcp/blmcp/tools_helpers/blender_cli.py", *HANG)
     add_on_server = source / "addon/blender_mcp_addon/mcp_to_blender_server.py"
     edit(add_on_server, *KEEP_VARIABLES)
     edit(add_on_server, *KEPT_VARIABLES)
     prompts = source / "mcp/blmcp/data/prompts.yml"
     edit(prompts, "\n  # Scene & Data Structure\n", ADVICE + "\n  # Scene & Data Structure\n")
 
-    # Blender's own Python runs the server, so users need no other one.
-    run(sys.executable, "-m", "pip", "wheel", "-q", "--no-deps", "-w", out / "wheels", source / "mcp")
-    wheel, = (out / "wheels").glob("blender_mcp-*.whl")
-    python_version = subprocess.run(
-        [str(python), "-c", "import sys; print('%d.%d' % sys.version_info[:2])"],
-        check=True, capture_output=True, text=True).stdout.strip()
-    run(sys.executable, "-m", "pip", "install", "-q", "--target", top / "mcp", "--python-version", python_version,
-        "--only-binary=:all:", "-c", HERE / "constraints.txt", wheel)
+    for name in ("data", "tools"):  # The server reads these while it runs.
+        shutil.copytree(source / "mcp" / "blmcp" / name, top / "server" / "blmcp" / name)
 
     # A `portable` folder keeps this Blender's settings apart from any other Blender on the computer.
     portable = top / "blender" / "portable"
