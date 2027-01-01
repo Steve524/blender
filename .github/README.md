@@ -8,6 +8,21 @@ See 'release/text/readme.html' for the end user read-me.
 > Cloning from this [GitHub mirror](https://github.com/blender/blender) may cause Git LFS errors. To avoid this, use `GIT_LFS_SKIP_SMUDGE=1` when doing your initial clone.  
 > See [the documentation](https://developer.blender.org/docs/handbook/contributing/using_git/clone_update/#github-mirror) for full instructions.
 
+Bloodclay
+=========
+
+Bloodclay is a modified version of Blender for AI agents. They use it without a window, through the official
+[Blender MCP server](https://projects.blender.org/lab/blender_mcp). Parts of its math run in
+[Blood](../blood/README.md) instead of C++, which makes some work faster, above all cloth.
+
+- **Windows:** [download the test release](https://github.com/Steve524/bloodclay/releases), unzip it and run `setup.cmd`.
+  The [notes inside](../tools/blood/agents/README.txt) say what to know first.
+- **macOS and Linux:** not packaged yet. That comes later.
+
+Bloodclay isn't made, supported or approved by the Blender Foundation. Blender is their trademark.
+
+Everything below is from the original Blender.
+
 Blender
 =======
 

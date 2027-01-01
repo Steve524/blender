@@ -87,7 +87,7 @@ Before calling a port done, walk this list and say which entries applied:
 
 ## Pull requests
 
-- Send PRs to `main` on `Steve524/blender`, and name that repo in every `gh` command, because `gh` can pick upstream.
+- Send PRs to `main` on `Steve524/bloodclay`, and name that repo in every `gh` command, because `gh` can pick upstream.
 - Land a slice as one PR: review first, fix, then one full test run on the exact code that will merge.
 - Merge with a merge commit. A squash breaks the history that upstream syncs rely on.
 

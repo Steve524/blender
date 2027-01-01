@@ -41,7 +41,7 @@ git merge upstream/main
 
 Ports never edit upstream files, so they can't cause merge conflicts. Only the small hooks in
 `CMakeLists.txt`, `build_files/cmake/macros.cmake`, `intern/cycles/cmake/macros.cmake` and
-`extern/audaspace/CMakeLists.txt` can. Keep both sides there.
+`extern/audaspace/CMakeLists.txt` can, and our block at the top of `.github/README.md`. Keep both sides there.
 
 ### 2. Update the ports
 
@@ -167,6 +167,16 @@ Rules that bite:
 - Keep the side effects of the C++ function: a cache that it fills, a tag, a flag. Later code can depend on them.
   Baking gave other last digits because its shim no longer cached the face normals.
 - Blood has no mutable globals. State stays with the C++ caller, or in `std.hot`.
+
+## Pack it for users
+
+Only for Windows so far. Agents use it through the official Blender MCP server.
+
+1. Get the real data files: `git lfs pull --include "assets,release,scripts"`
+2. Build as above, but with `-DWITH_GTESTS=OFF` and without `CYCLES_CUDA_BINARIES_ARCH`, so that it covers all NVIDIA cards.
+   Set `-DCMAKE_INSTALL_PREFIX=<folder>`, and build `install`.
+3. `python tools/blood/agents/package.py <folder> <new output folder>` makes the zip.
+4. Unzip it somewhere else, run `setup.cmd`, and let an agent make something before you publish it.
 
 ## Needs
 
