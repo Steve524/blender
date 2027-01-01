@@ -435,3 +435,176 @@ pub fn poly_weights(verts: [blender.vec3.V3], p: blender.vec3.V3, mut out: Vec<f
         }
     }
 }
+
+// -----------------------------------------------------------------------------
+// The same calculations for four points or segments at once. Each lane does exactly the same steps as the function
+// for one, so the result is the same too.
+
+@derive(Copy)
+pub struct V3x4 {
+    x: simd<f32, 4>
+    y: simd<f32, 4>
+    z: simd<f32, 4>
+}
+
+@inline(always)
+priv fn all4(v: blender.vec3.V3) -> V3x4 {
+    V3x4 { x: std.simd.f32x4.splat(v.x), y: std.simd.f32x4.splat(v.y), z: std.simd.f32x4.splat(v.z) }
+}
+
+/// The corners of a triangle, the last one twice.
+@inline(always)
+pub fn corners4(t: [blender.vec3.V3; 3]) -> V3x4 {
+    V3x4 {
+        x: std.simd.f32x4.from_array([t[0].x, t[1].x, t[2].x, t[2].x]),
+        y: std.simd.f32x4.from_array([t[0].y, t[1].y, t[2].y, t[2].y]),
+        z: std.simd.f32x4.from_array([t[0].z, t[1].z, t[2].z, t[2].z]),
+    }
+}
+
+@inline(always)
+pub fn V3x4.lane(v: V3x4, i: u64) -> blender.vec3.V3 {
+    blender.vec3.V3 { x: std.simd.f32x4.lane(v.x, i), y: std.simd.f32x4.lane(v.y, i), z: std.simd.f32x4.lane(v.z, i) }
+}
+
+@inline(always)
+priv fn mul4(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.mul(a, b) }
+
+@inline(always)
+priv fn sub4(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.sub(a, b) }
+
+@inline(always)
+priv fn add4(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.add(a, b) }
+
+@inline(always)
+priv fn V3x4.sub(a: V3x4, b: V3x4) -> V3x4 {
+    V3x4 { x: sub4(a.x, b.x), y: sub4(a.y, b.y), z: sub4(a.z, b.z) }
+}
+
+@inline(always)
+priv fn V3x4.madd(a: V3x4, b: V3x4, f: simd<f32, 4>) -> V3x4 {
+    V3x4 { x: add4(a.x, mul4(b.x, f)), y: add4(a.y, mul4(b.y, f)), z: add4(a.z, mul4(b.z, f)) }
+}
+
+@inline(always)
+priv fn V3x4.dot(a: V3x4, b: V3x4) -> simd<f32, 4> {
+    add4(add4(mul4(a.x, b.x), mul4(a.y, b.y)), mul4(a.z, b.z))
+}
+
+@inline(always)
+priv fn V3x4.cross(a: V3x4, b: V3x4) -> V3x4 {
+    V3x4 {
+        x: sub4(mul4(a.y, b.z), mul4(a.z, b.y)),
+        y: sub4(mul4(a.z, b.x), mul4(a.x, b.z)),
+        z: sub4(mul4(a.x, b.y), mul4(a.y, b.x)),
+    }
+}
+
+@inline(always)
+priv fn select4(m: simd<bool, 4>, a: V3x4, b: V3x4) -> V3x4 {
+    V3x4 { x: std.simd.f32x4.select(m, a.x, b.x), y: std.simd.f32x4.select(m, a.y, b.y), z: std.simd.f32x4.select(m, a.z, b.z) }
+}
+
+@inline(always)
+priv fn clamp_01(v: simd<f32, 4>) -> simd<f32, 4> {
+    let zero = std.simd.f32x4.splat(0.0)
+    let one = std.simd.f32x4.splat(1.0)
+    std.simd.f32x4.select(v < zero, zero, std.simd.f32x4.select(v > one, one, v))
+}
+
+/// Squared distances between points.
+@inline(always)
+pub fn distances4(a: V3x4, b: V3x4) -> [f32; 4] {
+    let d = b.sub(a)
+    std.simd.f32x4.to_array(d.dot(d))
+}
+
+/// The three edges of a triangle, the last one twice.
+@derive(Copy)
+pub struct Edges4 {
+    start: V3x4
+    end: V3x4
+    dir: V3x4
+}
+
+@inline(always)
+pub fn edges4(t: [blender.vec3.V3; 3]) -> Edges4 {
+    let start = corners4(t)
+    let end = corners4([t[1], t[2], t[0]])
+    Edges4 { start, end, dir: end.sub(start) }
+}
+
+@derive(Copy)
+pub struct Pair4 {
+    pub a: V3x4
+    pub b: V3x4
+}
+
+/// `closest_on_segments` for one segment and all edges of a triangle. None if it is parallel to one of them, which
+/// needs the function for one.
+@inline(always)
+pub fn closest_on_edges(a0: blender.vec3.V3, a1: blender.vec3.V3, b: Edges4) -> Option<Pair4> {
+    let start = all4(a0)
+    let a_dir = all4(a1.sub(a0))
+    let a0b0 = b.start.sub(start)
+    let crs_ab = b.dir.cross(a_dir)
+    let nlen = crs_ab.dot(crs_ab)
+    if std.simd.boolx4.any(nlen == std.simd.f32x4.splat(0.0)) {
+        return .None
+    }
+    let c = crs_ab.sub(a0b0)
+    let fac_a = clamp_01(std.simd.f32x4.div(c.cross(b.dir).dot(crs_ab), nlen))
+    let fac_b = clamp_01(std.simd.f32x4.div(c.cross(a_dir).dot(crs_ab), nlen))
+    .Some(Pair4 { a: start.madd(a_dir, fac_a), b: b.start.madd(b.dir, fac_b) })
+}
+
+/// `closest_on_tri` for four points.
+@inline(always)
+pub fn closest_on_tri4(p: V3x4, tri: [blender.vec3.V3; 3]) -> V3x4 {
+    let zero = std.simd.f32x4.splat(0.0)
+    let v1 = all4(tri[0])
+    let v2 = all4(tri[1])
+    let v3 = all4(tri[2])
+    let ab = all4(tri[1].sub(tri[0]))
+    let ac = all4(tri[2].sub(tri[0]))
+    let ap = p.sub(v1)
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    let bp = p.sub(v2)
+    let d3 = ab.dot(bp)
+    let d4 = ac.dot(bp)
+    let cp = p.sub(v3)
+    let d5 = ab.dot(cp)
+    let d6 = ac.dot(cp)
+    let vc = sub4(mul4(d1, d4), mul4(d3, d2))
+    let vb = sub4(mul4(d5, d2), mul4(d1, d6))
+    let va = sub4(mul4(d3, d6), mul4(d5, d4))
+
+    // From the last case to the first, since the first one that fits counts.
+    // Inside.
+    let denom = std.simd.f32x4.div(std.simd.f32x4.splat(1.0), add4(add4(va, vb), vc))
+    let ac_part = mul4(vc, denom)
+    let inside = v1.madd(ab, mul4(vb, denom))
+    let r = V3x4 { x: add4(inside.x, mul4(ac.x, ac_part)), y: add4(inside.y, mul4(ac.y, ac_part)), z: add4(inside.z, mul4(ac.z, ac_part)) }
+    // On the second edge.
+    let e = sub4(d4, d3)
+    let g = sub4(d5, d6)
+    let bc_squared = add4(e, g)
+    let bc = all4(tri[2].sub(tri[1]))
+    let t = std.simd.f32x4.div(e, bc_squared)
+    let on_bc = V3x4 { x: add4(mul4(bc.x, t), v2.x), y: add4(mul4(bc.y, t), v2.y), z: add4(mul4(bc.z, t), v2.z) }
+    r = select4((va <= zero) & (e >= zero) & (g >= zero), select4(bc_squared == zero, v2, on_bc), r)
+    // On the third edge.
+    let ac_squared = sub4(d2, d6)
+    let on_ac = v1.madd(ac, std.simd.f32x4.div(d2, ac_squared))
+    r = select4((vb <= zero) & (d2 >= zero) & (d6 <= zero), select4(ac_squared == zero, v1, on_ac), r)
+    // Outside of the third corner.
+    r = select4((d6 >= zero) & (d5 <= d6), v3, r)
+    // On the first edge.
+    let ab_squared = sub4(d1, d3)
+    let on_ab = v1.madd(ab, std.simd.f32x4.div(d1, ab_squared))
+    r = select4((vc <= zero) & (d1 >= zero) & (d3 <= zero), select4(ab_squared == zero, v1, on_ab), r)
+    // Outside of the second and the first corner.
+    r = select4((d3 >= zero) & (d4 <= d3), v2, r)
+    select4((d1 <= zero) & (d2 <= zero), v1, r)
+}

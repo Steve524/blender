@@ -5,8 +5,7 @@
 // port-of: source/blender/blenlib/intern/BLI_kdopbvh.cc@890203cfce6d2a830813800ad2f2b2cabb1a6860
 // port-uses: source/blender/blenlib/BLI_kdopbvh.hh@1159f94389813213c27c5b2a7f35c4ed537e2d90
 
-// Updates the bounds of a whole tree at once, for trees that use all 13 axes (26-DOP). Cloth does this for
-// every triangle in every step. The rest of the file is still C++, see the shim.
+// Updates and overlaps trees that use all 13 axes (26-DOP). Cloth does both in every step. The rest of the file is still C++, see the shim.
 
 namespace blender.kdopbvh
 
@@ -22,7 +21,6 @@ pub struct BvhNode {
     pub bv: u64
     pub index: i32
     pub node_num: u8
-    /// Leafs don't have an axis. The shim stores the number of points that wait in `bv` here.
     pub main_axis: u8
 }
 
@@ -106,20 +104,6 @@ priv fn LeafBounds.store(l: LeafBounds, mut bv: [f32]) {
     bv[25] = std.simd.f32x4.lane(l.d.hi, 0)
 }
 
-/// Replaces the points that wait in the bounds of each leaf with its real bounds.
-@export("bld_kdopbvh_update_leafs")
-pub fn update_leafs(epsilon: f32, mut leafs: [BvhNode], mut bounds: [f32]) {
-    for i in 0..leafs.len() {
-        let points_num = leafs[i].main_axis.to_u64()
-        if points_num != 0 {
-            leafs[i].main_axis = 0
-            let at = i * BOUNDS
-            let leaf = bounds_of_points(bounds[at..at + points_num * 3], epsilon)
-            leaf.store(mut bounds[at..at + BOUNDS])
-        }
-    }
-}
-
 /// Sets the bounds of leafs from their points. Each leaf has `floats_num` items in `points`.
 /// Other threads may be reading the bounds, so this only writes finished ones.
 @export("bld_kdopbvh_set_leafs")
@@ -140,14 +124,21 @@ priv fn join4(bv: simd<f32, 4>, child: simd<f32, 4>) -> simd<f32, 4> {
     )
 }
 
-/// Sets the bounds of all branches from their children. Those are leafs or have a higher index, so this starts
-/// at the last branch. `children` has `tree_type` pointers into `nodes` per node, unused ones are null.
+/// Sets the bounds of branches from their children. The branches are all in one level of the tree, so their
+/// children are either leafs, or `deeper` nodes that are finished. `children` has `tree_type` pointers into the
+/// nodes for each branch, unused ones are null.
 @export("bld_kdopbvh_update_branches")
-pub fn update_branches(nodes_start: u64, tree_type: u64, leaf_num: u64, children: [u64], mut bounds: [f32]) {
+pub fn update_branches(
+    nodes_start: u64,
+    tree_type: u64,
+    children: [u64],
+    leafs: [f32],
+    first_deeper: u64,
+    deeper: [f32],
+    mut bounds: [f32]
+) {
     let empty = std.simd.f32x4.from_array([std.f32.MAX, -std.f32.MAX, std.f32.MAX, -std.f32.MAX])
-    let node = bounds.len() / BOUNDS
-    while node > leaf_num {
-        node -= 1
+    for node in 0..bounds.len() / BOUNDS {
         let a = empty
         let b = empty
         let c = empty
@@ -159,8 +150,9 @@ pub fn update_branches(nodes_start: u64, tree_type: u64, leaf_num: u64, children
             if child == 0 {
                 break
             }
-            let at = (child - nodes_start) / std.mem.size_of<BvhNode>() * BOUNDS
-            let bv = bounds[at..at + BOUNDS]
+            let index = (child - nodes_start) / std.mem.size_of<BvhNode>()
+            let at = index * BOUNDS
+            let bv = if at < leafs.len() { leafs[at..at + BOUNDS] } else { deeper[at - first_deeper * BOUNDS..at - first_deeper * BOUNDS + BOUNDS] }
             a = join4(a, std.simd.f32x4.load_slice(bv, 0))
             b = join4(b, std.simd.f32x4.load_slice(bv, 4))
             c = join4(c, std.simd.f32x4.load_slice(bv, 8))
