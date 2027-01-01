@@ -15,6 +15,8 @@
 
 namespace blender {
 
+struct bContext;
+
 /**
  * Create a new BPyOpFunction object for the given operator module and function.
  *
@@ -23,6 +25,9 @@ namespace blender {
  * \return A new #BPyOpFunction object or NULL on error.
  */
 PyObject *pyop_create_function(PyObject *self, PyObject *args);
+
+/** Updates the active view layer, or all if there is none. */
+void bpy_op_view_layer_update(bContext *C);
 
 /**
  * Get RNA type for an operator by name (Python module method wrapper).

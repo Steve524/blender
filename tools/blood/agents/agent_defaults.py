@@ -27,6 +27,21 @@ def graphics_card():
     return kind
 
 
+def set_denoiser(cycles, kind):
+    """Cards from before NVIDIA's RTX can't run OpenImageDenoise, and the processor takes much longer for it."""
+    import _cycles
+
+    cards = [d for d in _cycles.available_devices(kind) if d.type == kind] if kind else []
+    cycles.use_denoising = True
+    if cards and not any(d.has_openimagedenoise for d in cards) and any(d.has_optix_denoiser for d in cards):
+        cycles.denoiser = "OPTIX"
+        return
+    cycles.denoiser = "OPENIMAGEDENOISE"
+    cycles.denoising_use_gpu = any(d.has_openimagedenoise for d in cards)
+    if cards and not cycles.denoising_use_gpu:
+        cycles.denoising_quality = "BALANCED"
+
+
 @bpy.app.handlers.persistent
 def set_defaults(*_args):
     kind = graphics_card()  # Also for saved files: it only says which card may be used.
@@ -36,9 +51,7 @@ def set_defaults(*_args):
         scene.render.use_persistent_data = True
         scene.cycles.device = "GPU" if kind else "CPU"
         scene.cycles.samples = 64 if kind else 16
-        scene.cycles.use_denoising = True
-        scene.cycles.denoiser = "OPENIMAGEDENOISE"
-        scene.cycles.denoising_use_gpu = bool(kind)
+        set_denoiser(scene.cycles, kind)
 
 
 def register():

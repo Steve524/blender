@@ -1,0 +1,523 @@
+// SPDX-FileCopyrightText: 2026 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// Solves the heat equation of the automatic bone weights. C++ uses a general solver for it, which takes most of the
+// time. This one makes use of two things: the matrix is symmetric if each row is divided by its scale, and vertices
+// that are far apart have nothing to do with each other.
+//
+// The results aren't bit for bit the ones of C++, because both round in other places. Each solution is improved
+// until it solves the original equations, as they are, up to what `f64` can hold. If that doesn't work, such as for
+// parts of a mesh without heat, the caller takes the solver of C++.
+//
+// The factors are `L D Lt`, as in "Algorithm 849: A Concise Sparse Cholesky Factorization Package", Timothy Davis.
+
+namespace blender.heat_solver
+
+/// Parts of the mesh with fewer vertices aren't split any more.
+priv const SMALL: u64 = 24
+/// A solution is good if no equation is off by more, compared to the numbers in it.
+priv const TOLERANCE: f64 = 1.0e-14
+
+@inline(always)
+priv fn at(i: i32) -> u64 { i.to_i64().to_u64() }
+
+@inline
+priv fn coordinate(p: blender.vec3.V3, axis: u64) -> f32 {
+    if axis == 0 {
+        p.x
+    } else if axis == 1 {
+        p.y
+    } else {
+        p.z
+    }
+}
+
+/// The matrix, row by row. Entries for the same place are added up.
+priv fn make_rows(
+    entries: [blender.meshlaplacian.Entry], mut row_starts: [i32], mut columns: [i32], mut values: [f64]
+) {
+    let size = row_starts.len() - 1
+    let counts: Vec<u64> = Vec.filled(size + 1, 0)
+    for e in entries {
+        counts[at(e.row) + 1] += 1
+    }
+    for i in 0..size {
+        counts[i + 1] = counts[i + 1] + counts[i]
+    }
+    let sorted: Vec<u64> = Vec.filled(entries.len(), 0)
+    let next = counts.clone()
+    for i in 0..entries.len() {
+        let row = at(entries[i].row)
+        sorted[next[row]] = i
+        next[row] = next[row] + 1
+    }
+    // Where the column is in the current row, if it is at least the start of that row.
+    let place: Vec<i64> = Vec.filled(size, -1)
+    let num: u64 = 0
+    for row in 0..size {
+        let start = num
+        row_starts[row] = num.to_i32()
+        for i in counts[row]..counts[row + 1] {
+            let e = entries[sorted[i]]
+            let column = at(e.column)
+            if place[column] >= start.to_i64() {
+                let p = place[column].to_u64()
+                values[p] = values[p] + e.value.to_f64()
+            } else {
+                place[column] = num.to_i64()
+                columns[num] = e.column
+                values[num] = e.value.to_f64()
+                num += 1
+            }
+        }
+    }
+    row_starts[size] = num.to_i32()
+}
+
+/// Moves the smaller half to the start.
+priv fn split_half(verts: [blender.vec3.V3], axis: u64, mut order: [i32]) {
+    let half = order.len() / 2
+    let low: u64 = 0
+    let high = order.len()
+    while high - low > 1 {
+        let pivot_vert = order[low + (high - low) / 2]
+        let pivot = coordinate(verts[at(pivot_vert)], axis)
+        // Smaller ones first, then the pivot, then the others.
+        let less = low
+        let i = low
+        let more = high
+        while i < more {
+            let v = order[i]
+            let x = coordinate(verts[at(v)], axis)
+            if x < pivot || (x == pivot && v < pivot_vert) {
+                order[i] = order[less]
+                order[less] = v
+                less += 1
+                i += 1
+            } else if v == pivot_vert {
+                i += 1
+            } else {
+                more -= 1
+                order[i] = order[more]
+                order[more] = v
+            }
+        }
+        if half < less {
+            high = less
+        } else if half > less {
+            low = less + 1
+        } else {
+            return
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Part {
+    start: u64
+    end: u64
+}
+
+/// The order to go through the vertices in. Each part is split in two halves and the vertices between them, which
+/// come last. So the halves don't change each other.
+priv fn find_order(verts: [blender.vec3.V3], row_starts: [i32], columns: [i32], mut order: [i32]) {
+    for i in 0..order.len() {
+        order[i] = i.to_i32()
+    }
+    let half_of: Vec<i32> = Vec.filled(order.len(), 0)
+    let parts: Vec<Part> = [Part { start: 0, end: order.len() }]
+    let id: i32 = 0
+    while parts.len() > 0 {
+        let part = parts[parts.len() - 1]
+        let _ = parts.pop() catch { _ => part }
+        if part.end - part.start <= SMALL {
+            continue
+        }
+        let min = verts[at(order[part.start])]
+        let max = min
+        for i in part.start..part.end {
+            let p = verts[at(order[i])]
+            min = blender.vec3.V3 {
+                x: if p.x < min.x { p.x } else { min.x }, y: if p.y < min.y { p.y } else { min.y }
+                z: if p.z < min.z { p.z } else { min.z }
+            }
+            max = blender.vec3.V3 {
+                x: if p.x > max.x { p.x } else { max.x }, y: if p.y > max.y { p.y } else { max.y }
+                z: if p.z > max.z { p.z } else { max.z }
+            }
+        }
+        let extent = max.sub(min)
+        let axis: u64 = if extent.x >= extent.y && extent.x >= extent.z { 0 } else if extent.y >= extent.z { 1 } else { 2 }
+        split_half(verts, axis, mut order[part.start..part.end])
+
+        let middle = part.start + (part.end - part.start) / 2
+        id += 1
+        for i in part.start..middle {
+            half_of[at(order[i])] = id
+        }
+        let end = part.end
+        let i = middle
+        while i < end {
+            let v = at(order[i])
+            let is_between = false
+            for p in at(row_starts[v])..at(row_starts[v + 1]) {
+                if half_of[at(columns[p])] == id {
+                    is_between = true
+                    break
+                }
+            }
+            if is_between {
+                end -= 1
+                order[i] = order[end]
+                order[end] = v.to_i32()
+            } else {
+                i += 1
+            }
+        }
+        parts.push(Part { start: part.start, end: middle })
+        parts.push(Part { start: middle, end: end })
+    }
+}
+
+/// Prepares the matrix and finds how large the factors are. `l_starts` has the start of each column, and the total
+/// size at the end. Returns false if this solver can't be used.
+priv fn prepare(
+    verts: [blender.vec3.V3], entries: [blender.meshlaplacian.Entry], scales: [f32], mut row_starts: [i32]
+    mut columns: [i32], mut values: [f64], mut order: [i32], mut parents: [i32], mut l_starts: [i64]
+) -> bool {
+    make_rows(entries, mut row_starts, mut columns, mut values)
+    for i in 0..scales.len() {
+        // A vertex without area can only be used if nothing is next to it.
+        if !(scales[i] > 0.0) && row_starts[i + 1] - row_starts[i] != 1 {
+            return false
+        }
+    }
+    find_order(verts, row_starts, columns, mut order)
+    let places: Vec<i32> = Vec.filled(order.len(), 0)
+    for k in 0..order.len() {
+        places[at(order[k])] = k.to_i32()
+    }
+    let seen: Vec<i32> = Vec.filled(order.len(), -1)
+    let sizes: Vec<i64> = Vec.filled(order.len(), 0)
+    for k in 0..order.len() {
+        let current = k.to_i32()
+        parents[k] = -1
+        seen[k] = current
+        let v = at(order[k])
+        for p in at(row_starts[v])..at(row_starts[v + 1]) {
+            let i = places[at(columns[p])]
+            while i < current && seen[at(i)] != current {
+                if parents[at(i)] == -1 {
+                    parents[at(i)] = current
+                }
+                sizes[at(i)] = sizes[at(i)] + 1
+                seen[at(i)] = current
+                i = parents[at(i)]
+            }
+        }
+    }
+    l_starts[0] = 0
+    for k in 0..order.len() {
+        l_starts[k + 1] = l_starts[k] + sizes[k]
+    }
+    true
+}
+
+@inline
+priv fn scale_of(scales: [f32], v: u64) -> f64 { if scales[v] > 0.0 { scales[v].to_f64() } else { 1.0 } }
+
+/// Calculates the factors. Returns false if the matrix is too close to one without a solution.
+priv fn factor(
+    row_starts: [i32], columns: [i32], values: [f64], scales: [f32], order: [i32], parents: [i32], l_starts: [i64]
+    mut l_rows: [i32], mut l_values: [f64], mut diagonal: [f64]
+) -> bool {
+    let size = order.len()
+    let places: Vec<i32> = Vec.filled(size, 0)
+    for k in 0..size {
+        places[at(order[k])] = k.to_i32()
+    }
+    let seen: Vec<i32> = Vec.filled(size, -1)
+    let ends: Vec<u64> = Vec.with_capacity(size)
+    for k in 0..size {
+        ends.push(l_starts[k].to_u64())
+    }
+    let row: Vec<f64> = Vec.filled(size, 0.0)
+    let used: Vec<i32> = Vec.filled(size, 0)
+    for k in 0..size {
+        let current = k.to_i32()
+        let v = at(order[k])
+        let scale = scale_of(scales, v)
+        // Find what row `k` of `L` has, with each column after the ones that it depends on.
+        let top = size
+        let own: f64 = 0.0
+        seen[k] = current
+        for p in at(row_starts[v])..at(row_starts[v + 1]) {
+            let i = places[at(columns[p])]
+            if i > current {
+                continue
+            }
+            let value = values[p] / scale
+            if i == current {
+                own += value
+                continue
+            }
+            row[at(i)] = row[at(i)] + value
+            let num: u64 = 0
+            while seen[at(i)] != current {
+                used[num] = i
+                num += 1
+                seen[at(i)] = current
+                i = parents[at(i)]
+            }
+            while num > 0 {
+                num -= 1
+                top -= 1
+                used[top] = used[num]
+            }
+        }
+        let d = own
+        for u in top..size {
+            let i = at(used[u])
+            let y = row[i]
+            row[i] = 0.0
+            let start = l_starts[i].to_u64()
+            let end = ends[i]
+            let rows = l_rows[start..end]
+            let factors = l_values[start..end]
+            for p in 0..rows.len() {
+                let r = at(rows[p])
+                row[r] = row[r] - factors[p] * y
+            }
+            let l = y / diagonal[i]
+            d -= l * y
+            l_rows[end] = current
+            l_values[end] = l
+            ends[i] = end + 1
+        }
+        if !(d > own * 1.0e-11) {
+            return false
+        }
+        diagonal[k] = d
+    }
+    true
+}
+
+/// Solves for one right side. Returns false if the solution isn't good enough.
+priv fn solve(
+    row_starts: [i32], columns: [i32], values: [f64], scales: [f32], order: [i32], l_starts: [i64], l_rows: [i32]
+    l_values: [f64], diagonal: [f64], right: [f64], mut solution: [f64]
+) -> bool {
+    let size = order.len()
+    let rest = right.to_vec()
+    let x: Vec<f64> = Vec.filled(size, 0.0)
+    for i in 0..size {
+        solution[i] = 0.0
+    }
+    let last_error: f64 = 1.0e300
+    for _ in 0..6 {
+        for k in 0..size {
+            let v = at(order[k])
+            x[k] = rest[v] / scale_of(scales, v)
+        }
+        for k in 0..size {
+            let value = x[k]
+            if value != 0.0 {
+                let rows = l_rows[l_starts[k].to_u64()..l_starts[k + 1].to_u64()]
+                let factors = l_values[l_starts[k].to_u64()..l_starts[k + 1].to_u64()]
+                for p in 0..rows.len() {
+                    let r = at(rows[p])
+                    x[r] = x[r] - factors[p] * value
+                }
+            }
+        }
+        for i in 0..size {
+            let k = size - 1 - i
+            let value = x[k] / diagonal[k]
+            let rows = l_rows[l_starts[k].to_u64()..l_starts[k + 1].to_u64()]
+            let factors = l_values[l_starts[k].to_u64()..l_starts[k + 1].to_u64()]
+            for p in 0..rows.len() {
+                value -= factors[p] * x[at(rows[p])]
+            }
+            x[k] = value
+        }
+        for k in 0..size {
+            let v = at(order[k])
+            solution[v] = solution[v] + x[k]
+        }
+        // What is left of each equation, with the original numbers.
+        let error: f64 = 0.0
+        for v in 0..size {
+            let sum = right[v]
+            let total = sum.abs()
+            for p in at(row_starts[v])..at(row_starts[v + 1]) {
+                let part = values[p] * solution[at(columns[p])]
+                sum -= part
+                total += part.abs()
+            }
+            rest[v] = sum
+            if total > 0.0 {
+                let e = sum.abs() / total
+                if !(e <= error) {
+                    error = e
+                }
+            }
+        }
+        if error <= TOLERANCE {
+            return true
+        }
+        if !(error < last_error) {
+            // It doesn't get better. This is still far more than weights need.
+            return error <= 1.0e-12
+        }
+        last_error = error
+    }
+    last_error <= 1.0e-12
+}
+
+@export("bld_heat_solver_prepare")
+pub fn export_prepare(
+    verts: [blender.vec3.V3], entries: [blender.meshlaplacian.Entry], scales: [f32], mut row_starts: [i32]
+    mut columns: [i32], mut values: [f64], mut order: [i32], mut parents: [i32], mut l_starts: [i64]
+) -> bool {
+    prepare(verts, entries, scales, mut row_starts, mut columns, mut values, mut order, mut parents, mut l_starts)
+}
+
+@export("bld_heat_solver_factor")
+pub fn export_factor(
+    row_starts: [i32], columns: [i32], values: [f64], scales: [f32], order: [i32], parents: [i32], l_starts: [i64]
+    mut l_rows: [i32], mut l_values: [f64], mut diagonal: [f64]
+) -> bool {
+    factor(row_starts, columns, values, scales, order, parents, l_starts, mut l_rows, mut l_values, mut diagonal)
+}
+
+@export("bld_heat_solver_solve")
+pub fn export_solve(
+    row_starts: [i32], columns: [i32], values: [f64], scales: [f32], order: [i32], l_starts: [i64], l_rows: [i32]
+    l_values: [f64], diagonal: [f64], right: [f64], mut solution: [f64]
+) -> bool {
+    solve(row_starts, columns, values, scales, order, l_starts, l_rows, l_values, diagonal, right, mut solution)
+}
+
+// Tests.
+
+priv struct Problem {
+    verts: Vec<blender.vec3.V3>
+    entries: Vec<blender.meshlaplacian.Entry>
+    scales: Vec<f32>
+}
+
+/// Random positions, with random neighbors, as if they were a mesh. `heat` is how many of 10 vertices get heat.
+priv fn random_problem(mut t: std.Tape, size: u64, heat: u64) -> Problem {
+    let p = Problem { verts: [], entries: [], scales: [] }
+    for i in 0..size {
+        // Few different places, so that many are equal.
+        p.verts.push(blender.vec3.V3 {
+            x: t.pick(20).to_f32(), y: t.pick(6).to_f32() * 0.1, z: t.pick(3).to_f32()
+        })
+        p.scales.push(0.01 + t.pick(1000).to_f32())
+        let own: f32 = if t.pick(10) < heat { 0.001 + t.pick(100).to_f32() } else { 0.0 }
+        p.entries.push(blender.meshlaplacian.Entry { row: i.to_i32(), column: i.to_i32(), value: own })
+    }
+    for _ in 0..size * 2 {
+        let a = t.pick(size)
+        let b = t.pick(size)
+        if a == b {
+            continue
+        }
+        let w = (1 + t.pick(50)).to_f32() * 0.1
+        let i = a.to_i32()
+        let k = b.to_i32()
+        p.entries.push(blender.meshlaplacian.Entry { row: i, column: i, value: w * p.scales[a] })
+        p.entries.push(blender.meshlaplacian.Entry { row: k, column: k, value: w * p.scales[b] })
+        p.entries.push(blender.meshlaplacian.Entry { row: i, column: k, value: -w * p.scales[a] })
+        p.entries.push(blender.meshlaplacian.Entry { row: k, column: i, value: -w * p.scales[b] })
+    }
+    p
+}
+
+/// Solves for the heat at one vertex. Returns an empty one if the solver gave up.
+priv fn solved(p: Problem, right: [f64]) -> Vec<f64> {
+    let size = p.verts.len()
+    let row_starts: Vec<i32> = Vec.filled(size + 1, 0)
+    let columns: Vec<i32> = Vec.filled(p.entries.len(), 0)
+    let values: Vec<f64> = Vec.filled(p.entries.len(), 0.0)
+    let order: Vec<i32> = Vec.filled(size, 0)
+    let parents: Vec<i32> = Vec.filled(size, 0)
+    let l_starts: Vec<i64> = Vec.filled(size + 1, 0)
+    if !prepare(p.verts, p.entries, p.scales, mut row_starts, mut columns, mut values, mut order, mut parents, mut l_starts) {
+        return []
+    }
+    // Every vertex has exactly one place in the order.
+    let places: Vec<u8> = Vec.filled(size, 0)
+    for v in order {
+        places[v.to_u64()] += 1
+    }
+    for n in places {
+        assert n == 1
+    }
+    let num = l_starts[size].to_u64()
+    let l_rows: Vec<i32> = Vec.filled(num, -1)
+    let l_values: Vec<f64> = Vec.filled(num, 0.0)
+    let diagonal: Vec<f64> = Vec.filled(size, 0.0)
+    if !factor(row_starts, columns, values, p.scales, order, parents, l_starts, mut l_rows, mut l_values, mut diagonal) {
+        return []
+    }
+    // The factors have exactly the size that was prepared for them.
+    for r in l_rows {
+        assert r >= 0
+    }
+    let solution: Vec<f64> = Vec.filled(size, 0.0)
+    if !solve(row_starts, columns, values, p.scales, order, l_starts, l_rows, l_values, diagonal, right, mut solution) {
+        return []
+    }
+    solution
+}
+
+/// What it returns solves the equations, calculated here directly from the entries.
+test "solutions solve the equations" (seed: u64, mut t: std.Tape) {
+    let size = 1 + t.pick(120)
+    let p = random_problem(mut t, size, 10)
+    let right: Vec<f64> = Vec.filled(size, 0.0)
+    for i in 0..size {
+        right[i] = t.pick(4).to_f64() * 0.25
+    }
+    let x = solved(p, right)
+    // All vertices have heat, so there is always a solution.
+    assert x.len() == size
+    let rest = right.clone()
+    let total: Vec<f64> = Vec.filled(size, 1.0e-300)
+    for e in p.entries {
+        let part = e.value.to_f64() * x[e.column.to_u64()]
+        rest[e.row.to_u64()] -= part
+        total[e.row.to_u64()] += part.abs()
+    }
+    for i in 0..size {
+        assert rest[i].abs() <= 1.0e-10 * (total[i] + right[i])
+    }
+}
+
+/// Heat only spreads, so with heat from some vertices all results are between nothing and the hottest one.
+test "weights stay between 0 and 1" (seed: u64, mut t: std.Tape) {
+    let size = 1 + t.pick(120)
+    let p = random_problem(mut t, size, 10)
+    let right: Vec<f64> = Vec.filled(size, 0.0)
+    for i in 0..size {
+        if t.pick(3) == 0 {
+            right[i] = p.entries[i].value.to_f64()
+        }
+    }
+    for w in solved(p, right) {
+        assert w >= -1.0e-9 && w <= 1.0 + 1.0e-9
+    }
+}
+
+/// Parts of a mesh without any heat have many solutions. It may say so, or give them no weight, but nothing else.
+test "no heat gives no weight" (seed: u64, mut t: std.Tape) {
+    let size = 1 + t.pick(60)
+    let p = random_problem(mut t, size, 0)
+    let right: Vec<f64> = Vec.filled(size, 0.0)
+    for w in solved(p, right) {
+        assert w == 0.0
+    }
+}

@@ -20,11 +20,14 @@ If a case differs, C++ itself may give a new result each time. To find out, comp
 """
 
 import argparse
+import array
+import base64
 import os
 import re
 import subprocess
 import sys
 import tempfile
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -196,17 +199,29 @@ def run_suite(build: Build, program: Path, suite: str) -> dict[str, str]:
     return results
 
 
+def same(first: str | None, second: str | None) -> bool:
+    """If two results are the same, or near enough for a case that allows it, see `case_near`."""
+    if first == second:
+        return True
+    parts = [(result or "").split() for result in (first, second)]
+    if any(len(part) != 3 or part[0] != "NEAR" for part in parts) or parts[0][1] != parts[1][1]:
+        return False
+    a, b = (array.array("f", zlib.decompress(base64.b64decode(part[2]))) for part in parts)
+    limit = float(parts[0][1])
+    return len(a) == len(b) and all(abs(x - y) <= limit and (x == 0) == (y == 0) for x, y in zip(a, b))
+
+
 def report(name: str, first: dict[str, str], second: dict[str, str], traps: list[str]) -> str:
     """Prints one line for a check, and more only if something is wrong. Returns `good`, `skipped` or `wrong`."""
     cases = sorted(first.keys() | second.keys())
-    differ = [case for case in cases if first.get(case) != second.get(case)]
+    differ = [case for case in cases if not same(first.get(case), second.get(case))]
     failed = [case for case in cases if case not in differ and first[case].startswith(("FAILED", "ERROR"))]
     skipped = [case for case in cases if case not in differ and first[case].startswith("SKIPPED")]
     count = len(cases) - len(skipped)
     verdict = f"DIFFERENT in {len(differ)} of {count}" if differ else f"identical, {count} cases"
     print(f"{name:<18} {verdict}{f', {len(skipped)} SKIPPED' if skipped else ''}")
     for case in differ[:20]:
-        print(f"    {case}: {first.get(case, 'missing')} -> {second.get(case, 'missing')}")
+        print(f"    {case}: {first.get(case, 'missing')[:300]} -> {second.get(case, 'missing')[:300]}")
     if len(differ) > 20:
         print(f"    and {len(differ) - 20} more")
     for case in failed[:20] + skipped[:20]:

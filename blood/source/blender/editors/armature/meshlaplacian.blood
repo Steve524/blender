@@ -159,12 +159,17 @@ priv fn count_edges(tris: [Tri]) -> EdgeCounts {
 
 priv fn EdgeCounts.count(e: EdgeCounts, a: i32, b: i32) -> f32 { e.counts[e.slot(edge_key(a, b))].to_f32() }
 
-/// The matrix for how heat flows over the mesh. `heats` is what the sources give to each vertex.
-priv fn heat_matrix(verts: [blender.vec3.V3], tris: [Tri], heats: [f32]) -> Vec<Entry> needs { blender.libm.F32 } {
+/// The matrix for how heat flows over the mesh. `heats` is what the sources give to each vertex. `areas` gets what
+/// each row was multiplied with, without the heat.
+priv fn heat_matrix(
+    verts: [blender.vec3.V3], tris: [Tri], heats: [f32], mut areas: [f32]
+) -> Vec<Entry> needs { blender.libm.F32 } {
     let edges = count_edges(tris)
-    let areas: Vec<f32> = Vec.filled(verts.len(), 0.0)
+    for i in 0..areas.len() {
+        areas[i] = 0.0
+    }
     for t in tris {
-        add_areas(verts, t, mut areas[0..verts.len()])
+        add_areas(verts, t, mut areas)
     }
     let entries: Vec<Entry> = Vec.with_capacity(verts.len() + tris.len() * 9)
     for i in 0..verts.len() {
@@ -229,7 +234,7 @@ priv fn sees_bone(vert: blender.vec3.V3, root: blender.vec3.V3, tip: blender.vec
 
 /// Finds the closest bones of each vertex, that also see it. Sets `heats` to how much heat a vertex gets from them,
 /// and `shares` to the part of each. `is_closest` has a bit for each vertex for each bone. After that it gives the
-/// matrix to the caller.
+/// matrix to the caller. Its rows are symmetric if they are divided by `scales`, apart from rounding.
 @export("bld_meshlaplacian_bone_heat")
 pub fn export_bone_heat(
     verts: [blender.vec3.V3],
@@ -239,7 +244,8 @@ pub fn export_bone_heat(
     callbacks: Callbacks,
     mut heats: [f32],
     mut shares: [f32],
-    mut is_closest: [u8]
+    mut is_closest: [u8],
+    mut scales: [f32]
 ) {
     let normals = vert_normals(verts, tris)
     // Vertices without a triangle see all bones.
@@ -277,7 +283,7 @@ pub fn export_bone_heat(
                     heats[i] = 0.0
                 }
             }
-            let entries = heat_matrix(verts, tris, heats)
+            let entries = heat_matrix(verts, tris, heats, mut scales)
             Caller.matrix(callbacks.matrix, callbacks.userdata, entries, verts.len().to_i32())
         }
     }

@@ -283,3 +283,16 @@ pub fn export_delete_selected(mut keys: [blender.bezt.Bezt], mut active: i32) ->
 pub fn export_keys_from_samples(samples: [Sample], start: i32, mut keys: [blender.bezt.Bezt]) {
     keys_from_samples(samples, start, mut keys)
 }
+
+/// A broken key is never at the same time as another one, and the order doesn't matter.
+test "keys at no time are not at the same time" (seed: u64, mut t: std.Tape) {
+    let times: [f32; 6] = [0.0 / std.f32.black_box(0.0), 0.0, -0.0, 1.0, 1.000001, 250.0]
+    let a = times[t.pick(6)]
+    let b = times[t.pick(6)]
+    assert is_same_time(a, b) == is_same_time(b, a)
+    if a.is_nan() || b.is_nan() {
+        assert !is_same_time(a, b)
+    } else if a == b {
+        assert is_same_time(a, b)
+    }
+}

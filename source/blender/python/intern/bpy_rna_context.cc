@@ -21,6 +21,7 @@
 #include "WM_api.hh"
 #include "WM_types.hh"
 
+#include "bpy_deferred_update.hh"
 #include "bpy_rna_context.hh"
 
 #include "../generic/py_capi_utils.hh"
@@ -292,6 +293,10 @@ static bool bpy_rna_context_temp_override_enter_ok_or_error(const BPyContextTemp
 static PyObject *bpy_rna_context_temp_override_enter(BPyContextTempOverride *self)
 {
   bContext *C = self->context;
+  if (bpy_deferred_update_pending) {
+    /* For the scene from before. */
+    bpy_deferred_update_run();
+  }
   Main *bmain = CTX_data_main(C);
 
   /* It's crucial to call #CTX_py_state_pop if this function fails with an error. */
@@ -365,6 +370,9 @@ static PyObject *bpy_rna_context_temp_override_exit(BPyContextTempOverride *self
                                                     PyObject * /*args*/)
 {
   bContext *C = self->context;
+  if (bpy_deferred_update_pending) {
+    bpy_deferred_update_run();
+  }
 
   Main *bmain = CTX_data_main(C);
 

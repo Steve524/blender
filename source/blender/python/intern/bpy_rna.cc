@@ -38,6 +38,7 @@
 #include "bpy_capi_utils.hh"
 #include "bpy_intern_string.hh"
 #include "bpy_props.hh"
+#include "bpy_deferred_update.hh"
 #include "bpy_rna.hh"
 #include "bpy_rna_anim.hh"
 #include "bpy_rna_callback.hh"
@@ -192,6 +193,7 @@ void pyrna_struct_validity_exception_only(const BPy_StructRNA *pysrna)
 int pyrna_struct_validity_check(const BPy_StructRNA *pysrna)
 {
   if (pysrna->ptr->has_type()) {
+    bpy_deferred_update_ensure(pysrna->ptr.value(), nullptr);
     return 0;
   }
   pyrna_struct_validity_exception_only(pysrna);
@@ -201,6 +203,8 @@ int pyrna_struct_validity_check(const BPy_StructRNA *pysrna)
 int pyrna_prop_validity_check(const BPy_PropertyRNA *self)
 {
   if (self->ptr->has_type()) {
+    bpy_deferred_update_ensure(self->ptr.value(),
+                               self->prop ? RNA_property_identifier(self->prop) : nullptr);
     return 0;
   }
   PyErr_Format(PyExc_ReferenceError,
@@ -3600,11 +3604,13 @@ static PyNumberMethods pyrna_prop_collection_as_number = {
 
 static int pyrna_prop_array_contains(BPy_PropertyRNA *self, PyObject *value)
 {
+  bpy_deferred_update_ensure(self->ptr.value(), RNA_property_identifier(self->prop));
   return pyrna_array_contains_py(&self->ptr.value(), self->prop, value);
 }
 
 static int pyrna_prop_collection_contains(BPy_PropertyRNA *self, PyObject *key)
 {
+  bpy_deferred_update_ensure(self->ptr.value(), RNA_property_identifier(self->prop));
   PointerRNA newptr; /* Not used, just so RNA_property_collection_lookup_string runs. */
 
   if (PyTuple_Check(key)) {
@@ -4403,6 +4409,7 @@ PyDoc_STRVAR(
     "   :rtype: bytes\n");
 static PyObject *pyrna_prop_as_bytes(BPy_PropertyRNA *self)
 {
+  bpy_deferred_update_ensure(self->ptr.value(), RNA_property_identifier(self->prop));
 
   if (RNA_property_type(self->prop) != PROP_STRING) {
     PyErr_Format(PyExc_TypeError,
@@ -4439,6 +4446,7 @@ PyDoc_STRVAR(
     "      however in rare cases it's useful to call explicitly.\n");
 static PyObject *pyrna_prop_update(BPy_PropertyRNA *self)
 {
+  bpy_deferred_update_ensure(self->ptr.value(), RNA_property_identifier(self->prop));
   RNA_property_update(BPY_context_get(), &self->ptr.value(), self->prop);
   Py_RETURN_NONE;
 }
@@ -4864,6 +4872,7 @@ static PyObject *pyrna_struct_getattro(BPy_StructRNA *self, PyObject *pyname)
 
   /* Allow `__class__` so `isinstance(ob, cls)` can be used without raising an exception. */
   PYRNA_STRUCT_CHECK_OBJ_UNLESS(self, name && STREQ(name, "__class__"));
+  bpy_deferred_update_ensure(self->ptr.value(), name);
 
   if (name == nullptr) {
     PyErr_SetString(PyExc_AttributeError, "bpy_struct: __getattr__ must be a string");
@@ -5155,7 +5164,11 @@ static int pyrna_struct_setattro(BPy_StructRNA *self, PyObject *pyname, PyObject
   PropertyRNA *prop = nullptr;
   FunctionRNA *func = nullptr;
 
-  PYRNA_STRUCT_CHECK_INT(self);
+  if (pyrna_struct_validity_check_only(self) == -1) [[unlikely]] {
+    pyrna_struct_validity_exception_only(self);
+    return -1;
+  }
+  bpy_deferred_update_ensure(self->ptr.value(), name);
 
 #ifdef USE_PEDANTIC_WRITE
   if (rna_disallow_writes && rna_id_write_error(&self->ptr.value(), pyname)) {
@@ -5385,6 +5398,7 @@ PyDoc_STRVAR(
     "   :rtype: Any\n");
 static PyObject *pyrna_prop_collection_idprop_add(BPy_PropertyRNA *self)
 {
+  bpy_deferred_update_ensure(self->ptr.value(), RNA_property_identifier(self->prop));
   PointerRNA r_ptr;
 
 #ifdef USE_PEDANTIC_WRITE
@@ -5414,6 +5428,7 @@ PyDoc_STRVAR(
     "   :type index: int\n");
 static PyObject *pyrna_prop_collection_idprop_remove(BPy_PropertyRNA *self, PyObject *value)
 {
+  bpy_deferred_update_ensure(self->ptr.value(), RNA_property_identifier(self->prop));
   const int key = PyLong_AsLong(value);
 
 #ifdef USE_PEDANTIC_WRITE
@@ -5444,6 +5459,7 @@ PyDoc_STRVAR(
     "   This is a function to remove all items from a collection.\n");
 static PyObject *pyrna_prop_collection_idprop_clear(BPy_PropertyRNA *self)
 {
+  bpy_deferred_update_ensure(self->ptr.value(), RNA_property_identifier(self->prop));
 #ifdef USE_PEDANTIC_WRITE
   if (rna_disallow_writes && rna_id_write_error(&self->ptr.value(), nullptr)) {
     return nullptr;
@@ -5468,6 +5484,7 @@ PyDoc_STRVAR(
     "   :type dst_index: int\n");
 static PyObject *pyrna_prop_collection_idprop_move(BPy_PropertyRNA *self, PyObject *args)
 {
+  bpy_deferred_update_ensure(self->ptr.value(), RNA_property_identifier(self->prop));
   int src_index = 0, dst_index = 0;
 
 #ifdef USE_PEDANTIC_WRITE
@@ -5592,6 +5609,7 @@ PyDoc_STRVAR(
     "   :rtype: list[str]\n");
 static PyObject *pyrna_prop_collection_keys(BPy_PropertyRNA *self)
 {
+  bpy_deferred_update_ensure(self->ptr.value(), RNA_property_identifier(self->prop));
   PyObject *ret = PyList_New(0);
 
   BPy_NamePropAsPyObject_Cache nameprop_cache = {nullptr};
@@ -5617,6 +5635,7 @@ PyDoc_STRVAR(
     "   :rtype: list[tuple[str, :class:`bpy.types.bpy_struct`]]\n");
 static PyObject *pyrna_prop_collection_items(BPy_PropertyRNA *self)
 {
+  bpy_deferred_update_ensure(self->ptr.value(), RNA_property_identifier(self->prop));
   PyObject *ret = PyList_New(0);
   int i = 0;
 
@@ -7083,6 +7102,7 @@ static PyObject *pyrna_func_vectorcall(PyObject *callable,
   BPy_FunctionRNA *self = reinterpret_cast<BPy_FunctionRNA *>(callable);
   PointerRNA *self_ptr = &self->ptr.value();
   FunctionRNA *self_func = self->func;
+  bpy_deferred_update_ensure(*self_ptr, RNA_function_identifier(self_func));
 
   ParameterList parms;
   ParameterIterator iter;
@@ -8353,6 +8373,8 @@ static PyObject *pyrna_prop_collection_iter_CreatePyObject(PointerRNA *ptr, Prop
 static PyObject *pyrna_prop_collection_iter(PyObject *self)
 {
   BPy_PropertyRNA *self_property = reinterpret_cast<BPy_PropertyRNA *>(self);
+  bpy_deferred_update_ensure(self_property->ptr.value(),
+                             RNA_property_identifier(self_property->prop));
   return pyrna_prop_collection_iter_CreatePyObject(&self_property->ptr.value(),
                                                    self_property->prop);
 }
@@ -8361,6 +8383,9 @@ static PyObject *pyrna_prop_collection_iter_next(PyObject *self)
 {
   BPy_PropertyCollectionIterRNA *self_property = reinterpret_cast<BPy_PropertyCollectionIterRNA *>(
       self);
+  if (bpy_deferred_update_pending) {
+    bpy_deferred_update_run();
+  }
   if (self_property->iter->valid == false) {
     /* Free collection iterator immediately before tp_dealloc, to break cycles the GC can not
      * solve, between e.g. USE_PYRNA_STRUCT_REFERENCE and RNA_DepsgraphIterator.py_instance. */

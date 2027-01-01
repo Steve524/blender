@@ -37,6 +37,7 @@
 #include "bpy.hh"
 #include "bpy_audaspace.hh"
 #include "bpy_capi_utils.hh"
+#include "bpy_deferred_update.hh"
 #include "bpy_intern_string.hh"
 #include "bpy_path.hh"
 #include "bpy_props.hh"
@@ -180,6 +181,10 @@ bool bpy_context_set_allow_null(bContext *C, PyGILState_STATE *gilstate)
 void bpy_context_clear(bContext *C, const PyGILState_STATE *gilstate)
 {
   /* Read and modify while holding GIL, for thread safety. */
+  if (bpy_deferred_update_pending) {
+    /* C++ code runs next. */
+    bpy_deferred_update_run();
+  }
   py_call_level--;
 
   if (py_call_level < 0) {

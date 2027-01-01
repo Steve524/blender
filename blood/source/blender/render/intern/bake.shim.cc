@@ -94,20 +94,29 @@ void RE_bake_margin(ImBuf *ibuf,
   }
 }
 
+static int triangles_num(const Mesh &mesh)
+{
+  return poly_to_tri_count(mesh.faces_num, mesh.corners_num);
+}
+
 /**
  * The triangles of a mesh with everything that baking reads from them.
  * Tangents and corner normals are only there with `tangent`.
+ *
+ * \param triangles: Not initialized yet.
  */
-static Array<Triangle> mesh_calc_triangles(Mesh *mesh, bool tangent, Mesh *mesh_eval)
+static void mesh_calc_triangles(Mesh *mesh,
+                                bool tangent,
+                                Mesh *mesh_eval,
+                                MutableSpan<Triangle> triangles)
 {
-  const int tottri = poly_to_tri_count(mesh->faces_num, mesh->corners_num);
 
   const Span<float3> positions = mesh->vert_positions();
   const OffsetIndices faces = mesh->faces();
   const Span<int> corner_verts = mesh->corner_verts();
   const bke::AttributeAccessor attributes = mesh->attributes();
-  const VArray<bool> sharp_faces =
-      attributes.lookup_or_default<bool>("sharp_face", bke::AttrDomain::Face, false).varray;
+  const VArraySpan<bool> sharp_faces =
+      *attributes.lookup_or_default<bool>("sharp_face", bke::AttrDomain::Face, false);
 
   const bool calculate_normal = BKE_mesh_face_normals_are_dirty(mesh);
   Span<float3> precomputed_normals;
@@ -115,7 +124,7 @@ static Array<Triangle> mesh_calc_triangles(Mesh *mesh, bool tangent, Mesh *mesh_
     precomputed_normals = mesh->face_normals();
   }
 
-  Array<int3> corner_tris(tottri);
+  Array<int3> corner_tris(triangles.size());
   if (!precomputed_normals.is_empty()) {
     bke::mesh::corner_tris_calc_with_normals(
         positions, faces, corner_verts, precomputed_normals, corner_tris);
@@ -134,7 +143,7 @@ static Array<Triangle> mesh_calc_triangles(Mesh *mesh, bool tangent, Mesh *mesh_
                                                               corner_verts,
                                                               corner_tris,
                                                               mesh->corner_tri_faces(),
-                                                              VArraySpan(sharp_faces),
+                                                              sharp_faces,
                                                               mesh->vert_normals(),
                                                               mesh->face_normals(),
                                                               mesh->corner_normals(),
@@ -147,42 +156,48 @@ static Array<Triangle> mesh_calc_triangles(Mesh *mesh, bool tangent, Mesh *mesh_
   const Span<float3> vert_normals = mesh->vert_normals();
   const Span<int> tri_faces = mesh->corner_tri_faces();
 
-  /* Calculate the normal of each face only once. */
-  int prev_face = -1;
-  float3 normal;
+  threading::parallel_for(triangles.index_range(), 4096, [&](const IndexRange range) {
+    /* Calculate the normal of each face only once. */
+    int prev_face = -1;
+    float3 normal;
 
-  Array<Triangle> triangles(tottri);
-  for (const int i : triangles.index_range()) {
-    const int3 &tri = corner_tris[i];
-    const int face_i = tri_faces[i];
-    Triangle &triangle = triangles[i];
-    triangle = {};
+    for (const int i : range) {
+      const int3 &tri = corner_tris[i];
+      const int face_i = tri_faces[i];
+      Triangle &triangle = triangles[i];
+      triangle = {};
 
-    for (int j = 0; j < 3; j++) {
-      copy_v3_v3(triangle.positions[j], positions[corner_verts[tri[j]]]);
-      copy_v3_v3(triangle.vert_normals[j], vert_normals[corner_verts[tri[j]]]);
-      if (tangent) {
-        copy_v4_v4(triangle.tangents[j], tspace[tri[j]]);
+      for (int j = 0; j < 3; j++) {
+        copy_v3_v3(triangle.positions[j], positions[corner_verts[tri[j]]]);
+        copy_v3_v3(triangle.vert_normals[j], vert_normals[corner_verts[tri[j]]]);
+        if (tangent) {
+          copy_v4_v4(triangle.tangents[j], tspace[tri[j]]);
+        }
+        if (!corner_normals.is_empty()) {
+          copy_v3_v3(triangle.corner_normals[j], corner_normals[tri[j]]);
+        }
       }
-      if (!corner_normals.is_empty()) {
-        copy_v3_v3(triangle.corner_normals[j], corner_normals[tri[j]]);
+      triangle.is_smooth = !sharp_faces[face_i];
+      triangle.has_corner_normals = !corner_normals.is_empty();
+
+      if (calculate_normal) {
+        if (face_i != prev_face) {
+          normal = bke::mesh::face_normal_calc(positions, corner_verts.slice(faces[face_i]));
+          prev_face = face_i;
+        }
+        copy_v3_v3(triangle.normal, normal);
+      }
+      else {
+        copy_v3_v3(triangle.normal, precomputed_normals[face_i]);
       }
     }
-    triangle.is_smooth = !sharp_faces[face_i];
-    triangle.has_corner_normals = !corner_normals.is_empty();
+  });
+}
 
-    if (calculate_normal) {
-      if (face_i != prev_face) {
-        normal = bke::mesh::face_normal_calc(positions, corner_verts.slice(faces[face_i]));
-        prev_face = face_i;
-      }
-      copy_v3_v3(triangle.normal, normal);
-    }
-    else {
-      copy_v3_v3(triangle.normal, precomputed_normals[face_i]);
-    }
-  }
-
+static Array<Triangle> mesh_calc_triangles(Mesh *mesh, bool tangent, Mesh *mesh_eval)
+{
+  Array<Triangle> triangles(triangles_num(*mesh), NoInitialization());
+  mesh_calc_triangles(mesh, tangent, mesh_eval, triangles);
   return triangles;
 }
 
@@ -253,13 +268,23 @@ bool RE_bake_pixels_populate_from_objects(Mesh *me_low,
 
   Array<blender_render_bake_Source> sources(highpoly_num);
   Array<const bke::bvh::Tree *> trees(highpoly_num, nullptr);
-  Vector<Triangle> tris_high;
+  int64_t tris_high_num = 0;
+  for (const int i : sources.index_range()) {
+    tris_high_num += triangles_num(*highpoly[i].mesh);
+  }
+  Array<Triangle> tris_high(tris_high_num, NoInitialization());
+  int64_t first_triangle = 0;
   for (const int i : sources.index_range()) {
     sources[i] = {};
     copy_m4_m4(sources[i].matrix, highpoly[i].obmat);
     copy_m4_m4(sources[i].inverse, highpoly[i].imat);
-    sources[i].first_triangle = tris_high.size();
-    tris_high.extend(mesh_calc_triangles(highpoly[i].mesh, false, nullptr));
+    sources[i].first_triangle = first_triangle;
+    const int num = triangles_num(*highpoly[i].mesh);
+    mesh_calc_triangles(highpoly[i].mesh,
+                        false,
+                        nullptr,
+                        tris_high.as_mutable_span().slice(first_triangle, num));
+    first_triangle += num;
 
     if (BKE_mesh_runtime_corner_tris_len(highpoly[i].mesh) != 0) {
       trees[i] = &highpoly[i].mesh->bvh_tris();

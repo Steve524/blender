@@ -11,10 +11,11 @@ from pathlib import Path
 
 import bpy
 import numpy as np
+from mathutils import Vector
 
 sys.path.append(str(Path(__file__).parent))
 from common import (
-    add, attributes, case, coords, editor, evaluated, evaluated_mesh, modifier, moved, object_mode, positions,
+    add, attributes, case, case_near, coords, editor, evaluated, evaluated_mesh, modifier, moved, object_mode, positions,
     primitive, require, require_curve_type, require_distinct, set_all, uniform, weights, with_and_without)
 
 
@@ -175,12 +176,57 @@ def automatic_weights():
     obj, rig = primitive("monkey"), armature()
     obj.select_set(True)
     bpy.ops.object.parent_set(type='ARMATURE_AUTO')
-    weights_of = [[(group.group, group.weight) for group in vert.groups] for vert in obj.data.vertices]
-    require(len({group for groups in weights_of for group, _ in groups}) == 3, "no weights")
-    return weights_of, coords(obj)
+    result = weight_table(obj)
+    require((result.max(axis=0) > 0).sum() == 3, "no weights")
+    return result
 
 
-case("automatic_weights", automatic_weights)
+def weight_table(obj):
+    result = np.zeros((len(obj.data.vertices), len(obj.vertex_groups)), dtype="f4")
+    for vert in obj.data.vertices:
+        for group in vert.groups:
+            result[vert.index, group.group] = group.weight
+    return result
+
+
+def automatic_weights_body(bones, loose):
+    """Something like a body, with many bones that have several segments. `loose` adds vertices without a face."""
+    points = [(0, 0, z) for z in (0, 0.5, 1, 1.4)] + [(x, 0, 1) for x in (0.5, 1, -0.5, -1)]
+    points += [(x, 0, z) for x in (0.2, -0.2) for z in (-0.6, -1.2)]
+    mesh = bpy.data.meshes.new("body")
+    mesh.from_pydata(points, [(0, 1), (1, 2), (2, 3), (2, 4), (4, 5), (2, 6), (6, 7), (0, 8), (8, 9), (0, 10), (10, 11)], [])
+    obj = add(mesh)
+    bpy.context.view_layer.objects.active = obj
+    obj.select_set(True)
+    for kind, settings in (('SKIN', {}), ('SUBSURF', dict(levels=2))):
+        bpy.ops.object.modifier_apply(modifier=modifier(obj, kind, **settings).name)
+    for vert in obj.data.vertices:
+        vert.co += Vector(uniform(-0.002, 0.002))
+    if loose:
+        obj.data.vertices.add(5)
+        for vert in obj.data.vertices[-5:]:
+            vert.co = uniform(-1, 1)
+    bpy.ops.object.armature_add()
+    rig = bpy.context.object
+    bpy.ops.object.mode_set(mode='EDIT')
+    for i in range(bones):
+        bone = rig.data.edit_bones.new(f"bone{i}")
+        bone.head = uniform(-0.8, 0.8)
+        bone.tail = bone.head + Vector(uniform(-0.3, 0.3))
+        bone.bbone_segments = 3 if i % 4 == 3 else 1
+    bpy.ops.object.mode_set(mode='OBJECT')
+    obj.select_set(True)
+    bpy.ops.object.parent_set(type='ARMATURE_AUTO')
+    result = weight_table(obj)
+    require((result.max(axis=0) > 0).sum() > 3, "no weights")
+    return result
+
+
+# The solver of this port isn't the one of C++.
+case_near("automatic_weights", 1e-6, automatic_weights)
+case_near("automatic_weights_body", 1e-6, automatic_weights_body, 12, False)
+case_near("automatic_weights_many_bones", 1e-6, automatic_weights_body, 50, False)
+case_near("automatic_weights_loose_verts", 1e-6, automatic_weights_body, 12, True)
 
 
 # --- Curves ---

@@ -86,6 +86,14 @@ endif()
 target_link_libraries(blender_blood INTERFACE ${_link_library})
 add_dependencies(blender_blood blender_blood_build)
 
+# Upstream files with a speedup of ours, which they only use `#ifdef WITH_BLOOD`. So the C++ build stays like upstream.
+set(BLOOD_SPEEDUPS
+  source/blender/blenkernel/intern/mesh_remap.cc
+  source/blender/bmesh/intern/bmesh_interp.cc
+  source/blender/python/intern/bpy_deferred_update.cc
+  CACHE INTERNAL ""
+)
+
 # Called by `blender_add_lib`. Replaces each source that has a port with its shim:
 # `source/a/b.cc` becomes `blood/source/a/b.shim.cc`.
 function(blood_swap_sources sources_var ported_var)
@@ -102,6 +110,9 @@ function(blood_swap_sources sources_var ported_var)
       list(APPEND _result ${_shim})
       set(_ported TRUE)
     else()
+      if(_rel IN_LIST BLOOD_SPEEDUPS)
+        set_property(SOURCE ${_src} APPEND PROPERTY COMPILE_DEFINITIONS WITH_BLOOD)
+      endif()
       list(APPEND _result ${_src})
     endif()
   endforeach()
