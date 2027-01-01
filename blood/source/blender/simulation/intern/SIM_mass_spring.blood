@@ -312,12 +312,9 @@ priv fn spring_forces(mut d: blender.implicit.Solver, p: Settings, springs: u64,
 // -----------------------------------------------------------------------------
 // Springs on several threads.
 //
-// The forces of springs don't depend on each other, so threads calculate them in chunks first. Then each thread
+// The forces of springs don't depend on each other, so threads calculate them first. Then each thread
 // adds up what belongs to its own vertices, in the order of the springs. This gives exactly the same result as
 // adding one spring after the other.
-
-/// Number of springs that are calculated together.
-const CHUNK: u64 = 256
 
 // `SpringPart`, what a spring adds to a vertex. The lowest bits of the items in `SpringLayout.parts`.
 const PART_BITS: u32 = 3
@@ -351,7 +348,6 @@ pub extern service SpringCallbacks {
         mut forces: [blender.implicit.SpringForces],
         mut dfdx: [blender.implicit.Mat3],
         mut dfdv: [blender.implicit.Mat3],
-        mut chunk_sizes: [u32],
         springs: [u64],
         x: [blender.implicit.Vec3],
         v: [blender.implicit.Vec3]
@@ -361,10 +357,13 @@ pub extern service SpringCallbacks {
         mut f: [blender.implicit.Vec3],
         mut dfdx: [blender.implicit.Mat3],
         mut dfdv: [blender.implicit.Mat3],
+        mut entry_ends: [u32],
+        mut entries: [blender.implicit.Entry],
+        entry_starts: [u32],
         starts: [u32],
         parts: [u32],
         forces: [blender.implicit.SpringForces],
-        chunk_starts: [u32]
+        ends: [blender.implicit.Block]
     );
 }
 
@@ -404,8 +403,6 @@ priv fn make_layout(springs: u64, verts: u64) -> blender.implicit.SpringLayout n
         springs: [],
         ends: [],
         forces: [],
-        chunk_sizes: [],
-        chunk_starts: [],
         starts: [],
         parts: [],
     }
@@ -437,11 +434,8 @@ priv fn make_layout(springs: u64, verts: u64) -> blender.implicit.SpringLayout n
         link = item.next
     }
     let num = springs_num
-    let chunks = (num + CHUNK - 1) / CHUNK
     let none = blender.implicit.AngularForce { a: blender.implicit.ZERO3, b: blender.implicit.ZERO3, edge: blender.implicit.ZERO3 }
-    l.forces = Vec.filled(num, blender.implicit.SpringForces { angular: none, linear: blender.implicit.ZERO3, block: 0, has_angular: false, has_linear: false })
-    l.chunk_sizes = Vec.filled(chunks, 0)
-    l.chunk_starts = Vec.filled(chunks, 0)
+    l.forces = Vec.filled(num, blender.implicit.SpringForces { angular: none, linear: blender.implicit.ZERO3, has_angular: false, has_linear: false })
 
     // Count the parts of each vertex, then use the counts to find where each one goes.
     let starts: Vec<u32> = Vec.filled(verts + 1, 0)
@@ -466,46 +460,6 @@ priv fn make_layout(springs: u64, verts: u64) -> blender.implicit.SpringLayout n
     l
 }
 
-/// Closes the gaps that springs without a linear force leave between the blocks. Returns the number of blocks.
-priv fn pack_blocks(mut d: blender.implicit.Solver) -> u64 {
-    let verts = d.x.len()
-    let num: u64 = 0
-    let end: u64 = 0
-    for chunk in 0..d.springs.chunk_sizes.len() {
-        let from = chunk * CHUNK
-        let size = d.springs.chunk_sizes[chunk].to_u64()
-        d.springs.chunk_starts[chunk] = num.to_u32()
-        if num != from {
-            for i in 0..size {
-                d.dfdx[verts + num + i] = d.dfdx[verts + from + i]
-                d.dfdv[verts + num + i] = d.dfdv[verts + from + i]
-            }
-        }
-        let springs_end = std.num.min(from + CHUNK, d.springs.springs.len())
-        if from + size == springs_end {
-            for i in 0..size {
-                d.blocks[num + i] = d.springs.ends[from + i]
-            }
-        } else {
-            for i in from..springs_end {
-                if d.springs.forces[i].has_linear {
-                    d.blocks[num + d.springs.forces[i].block.to_u64()] = d.springs.ends[i]
-                }
-            }
-        }
-        num += size
-        if size != 0 {
-            end = from + size
-        }
-    }
-    // The rest has to be zero, as before the springs.
-    for i in num..end {
-        d.dfdx[verts + i] = blender.implicit.ZERO33
-        d.dfdv[verts + i] = blender.implicit.ZERO33
-    }
-    num
-}
-
 priv fn parallel_spring_forces(mut d: blender.implicit.Solver, fns: SpringFns) needs { SpringCallbacks } {
     SpringCallbacks.calculate(
         fns.calculate,
@@ -513,25 +467,27 @@ priv fn parallel_spring_forces(mut d: blender.implicit.Solver, fns: SpringFns) n
         mut d.springs.forces.items.view_of_mut(),
         mut d.dfdx.items.view_of_mut(),
         mut d.dfdv.items.view_of_mut(),
-        mut d.springs.chunk_sizes.items.view_of_mut(),
         d.springs.springs,
         d.x,
         d.v
     )
-    d.num_blocks = pack_blocks(mut d)
     SpringCallbacks.add(
         fns.add,
         mut d.f.items.view_of_mut(),
         mut d.dfdx.items.view_of_mut(),
         mut d.dfdv.items.view_of_mut(),
+        mut d.layout.ends.items.view_of_mut(),
+        mut d.layout.entries.items.view_of_mut(),
+        d.layout.starts,
         d.springs.starts,
         d.springs.parts,
         d.springs.forces,
-        d.springs.chunk_starts
+        d.springs.ends
     )
 }
 
-/// Calculates the springs of a chunk. `dfdx` and `dfdv` are the blocks for them. Returns how many it used.
+/// Calculates some of the springs. `dfdx` and `dfdv` have a block for each, which only changes if the spring has a
+/// linear force.
 @export("bld_mass_spring_calculate_springs")
 pub fn c_calculate_springs(
     p: Settings,
@@ -542,8 +498,7 @@ pub fn c_calculate_springs(
     springs: [u64],
     x: [blender.implicit.Vec3],
     v: [blender.implicit.Vec3]
-) -> u32 {
-    let num: u64 = 0
+) {
     provide { std.Unsafe } {
         provide { blender.implicit.SolverCallbacks } {
             for i in 0..springs.len() {
@@ -562,36 +517,40 @@ pub fn c_calculate_springs(
                 }
                 if result.linear is .Some(force) {
                     forces[i].linear = force.f
-                    forces[i].block = num.to_u32()
                     forces[i].has_linear = true
-                    dfdx[num] = blender.implicit.m_sub(blender.implicit.ZERO33, force.dfdx)
-                    dfdv[num] = blender.implicit.m_sub(blender.implicit.ZERO33, force.dfdv)
-                    num += 1
+                    dfdx[i] = blender.implicit.m_sub(blender.implicit.ZERO33, force.dfdx)
+                    dfdv[i] = blender.implicit.m_sub(blender.implicit.ZERO33, force.dfdv)
                 }
             }
         }
     }
-    num.to_u32()
 }
 
-/// Adds the forces of springs to a range of vertices that starts with `first`.
+/// Adds the forces of springs to a range of vertices that starts with `first`. Also lists the blocks with a force for
+/// each of them: `entries` are those of the range, see `blender.implicit.Layout`.
 @export("bld_mass_spring_add_springs")
 pub fn c_add_springs(
     first: u64,
     mut f: [blender.implicit.Vec3],
     mut dfdx: [blender.implicit.Mat3],
     mut dfdv: [blender.implicit.Mat3],
+    mut entry_ends: [u32],
+    mut entries: [blender.implicit.Entry],
+    entry_starts: [u32],
     starts: [u32],
     parts: [u32],
     forces: [blender.implicit.SpringForces],
-    chunk_starts: [u32],
+    ends: [blender.implicit.Block],
     blocks_dfdx: [blender.implicit.Mat3],
     blocks_dfdv: [blender.implicit.Mat3]
 ) {
+    let first_entry = entry_starts[first * 2]
     for i in 0..f.len() {
         let sum = f[i]
         let sum_dfdx = dfdx[i]
         let sum_dfdv = dfdv[i]
+        let below = entry_starts[(first + i) * 2]
+        let above = entry_starts[(first + i) * 2 + 1]
         for item in parts[starts[first + i].to_u64()..starts[first + i + 1].to_u64()] {
             let spring = (item >> PART_BITS).to_u64()
             let part = item & 7
@@ -600,11 +559,19 @@ pub fn c_add_springs(
                     continue
                 }
                 let force = forces[spring].linear
-                sum = if part == PART_LINEAR_FIRST { blender.implicit.add(sum, force) } else { blender.implicit.sub(sum, force) }
+                // The matrix uses the block transposed for the second vertex, which is below the diagonal.
+                if part == PART_LINEAR_FIRST {
+                    sum = blender.implicit.add(sum, force)
+                    entries[(above - first_entry).to_u64()] = blender.implicit.Entry { block: spring.to_u32(), vert: ends[spring].column }
+                    above += 1
+                } else {
+                    sum = blender.implicit.sub(sum, force)
+                    entries[(below - first_entry).to_u64()] = blender.implicit.Entry { block: spring.to_u32(), vert: ends[spring].row }
+                    below += 1
+                }
                 // The blocks have the opposite of what the vertices get.
-                let block = (chunk_starts[spring / CHUNK] + forces[spring].block).to_u64()
-                sum_dfdx = blender.implicit.m_sub(sum_dfdx, blocks_dfdx[block])
-                sum_dfdv = blender.implicit.m_sub(sum_dfdv, blocks_dfdv[block])
+                sum_dfdx = blender.implicit.m_sub(sum_dfdx, blocks_dfdx[spring])
+                sum_dfdv = blender.implicit.m_sub(sum_dfdv, blocks_dfdv[spring])
             } else if forces[spring].has_angular {
                 if part == PART_POLY_A {
                     sum = blender.implicit.add(sum, forces[spring].angular.a)
@@ -618,6 +585,8 @@ pub fn c_add_springs(
         f[i] = sum
         dfdx[i] = sum_dfdx
         dfdv[i] = sum_dfdv
+        entry_ends[i * 2] = below
+        entry_ends[i * 2 + 1] = above
     }
 }
 
@@ -751,7 +720,8 @@ priv fn begin_step(mut d: blender.implicit.Solver, p: Settings, mut verts: [Vert
         }
         verts[i].impulse_count = 0
     }
-    d.clear_forces()
+    // `c_solve_velocities` clears the blocks of springs, if it has to.
+    d.clear_vertex_forces()
 
     for i in 0..verts.len() {
         let vert = verts[i]
@@ -976,15 +946,20 @@ pub fn c_solve_velocities(solver: u64, p: Settings, springs: u64, dt: f32, fns: 
             let use_threads = fns.use_for(d.x.len())
             if use_threads && !d.springs.is_ready {
                 d.springs = make_layout(springs, d.x.len())
+                if d.springs.use_threads {
+                    d.layout = blender.implicit.Layout.new(d.springs.ends, d.x.len())
+                }
             }
-            if use_threads && d.springs.use_threads {
+            let use_spring_threads = use_threads && d.springs.use_threads
+            if use_spring_threads {
                 provide { SpringCallbacks } {
                     parallel_spring_forces(mut d, spring_fns)
                 }
             } else {
+                d.clear_blocks()
                 spring_forces(mut d, p, springs, atan2_fn)
             }
-            result = d.solve_velocities(fns, dt)
+            result = d.solve_velocities(fns, dt, use_spring_threads)
         }
     }
     std.hot.box_put(solver, move d)

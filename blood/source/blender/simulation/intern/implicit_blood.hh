@@ -52,6 +52,8 @@ inline void multiply(Vec3 *out,
                      const size_t /*dots_num*/,
                      const uint32_t *starts,
                      const size_t starts_num,
+                     const uint32_t *ends,
+                     const size_t ends_num,
                      const Entry *entries,
                      const size_t entries_num,
                      const Mat3 *matrix,
@@ -69,6 +71,8 @@ inline void multiply(Vec3 *out,
                           range.size(),
                           starts,
                           starts_num,
+                          ends,
+                          ends_num,
                           entries,
                           entries_num,
                           matrix,
@@ -146,9 +150,6 @@ struct SpringContext {
   float (*atan2_fn)(float, float);
 };
 
-/** `CHUNK` in `SIM_mass_spring.blood`. */
-constexpr int64_t springs_per_chunk = 256;
-
 /* `SpringCallbacks` in `SIM_mass_spring.blood`. The matrices of springs come after those of the
  * vertices. */
 
@@ -159,8 +160,6 @@ inline void calculate_springs(const uint64_t context_ptr,
                               const size_t /*dfdx_num*/,
                               Mat3 *dfdv,
                               const size_t /*dfdv_num*/,
-                              uint32_t *chunk_sizes,
-                              const size_t chunks_num,
                               const uint64_t *springs,
                               const size_t /*springs_num*/,
                               const Vec3 *x,
@@ -169,25 +168,23 @@ inline void calculate_springs(const uint64_t context_ptr,
                               const size_t /*v_num*/)
 {
   const SpringContext &context = *reinterpret_cast<const SpringContext *>(uintptr_t(context_ptr));
-  threading::parallel_for(IndexRange(int64_t(chunks_num)), 2, [&](const IndexRange range) {
-    for (const int64_t chunk : range) {
-      const int64_t start = chunk * springs_per_chunk;
-      const size_t n = size_t(std::min(springs_per_chunk, int64_t(springs_num) - start));
-      chunk_sizes[chunk] = bld_mass_spring_calculate_springs(context.settings,
-                                                             uint64_t(context.atan2_fn),
-                                                             forces + start,
-                                                             n,
-                                                             dfdx + verts_num + start,
-                                                             n,
-                                                             dfdv + verts_num + start,
-                                                             n,
-                                                             springs + start,
-                                                             n,
-                                                             x,
-                                                             verts_num,
-                                                             v,
-                                                             verts_num);
-    }
+  threading::parallel_for(IndexRange(int64_t(springs_num)), 512, [&](const IndexRange range) {
+    const size_t i = size_t(range.start());
+    const size_t n = size_t(range.size());
+    bld_mass_spring_calculate_springs(context.settings,
+                                      uint64_t(context.atan2_fn),
+                                      forces + i,
+                                      n,
+                                      dfdx + verts_num + i,
+                                      n,
+                                      dfdv + verts_num + i,
+                                      n,
+                                      springs + i,
+                                      n,
+                                      x,
+                                      verts_num,
+                                      v,
+                                      verts_num);
   });
 }
 
@@ -197,19 +194,26 @@ inline void add_springs(Vec3 *f,
                         const size_t matrices_num,
                         Mat3 *dfdv,
                         const size_t /*dfdv_num*/,
+                        uint32_t *entry_ends,
+                        const size_t /*entry_ends_num*/,
+                        Entry *entries,
+                        const size_t /*entries_num*/,
+                        const uint32_t *entry_starts,
+                        const size_t entry_starts_num,
                         const uint32_t *starts,
                         const size_t starts_num,
                         const uint32_t *parts,
                         const size_t parts_num,
                         const blender_implicit_SpringForces *forces,
                         const size_t springs_num,
-                        const uint32_t *chunk_starts,
-                        const size_t chunks_num)
+                        const blender_implicit_Block *ends,
+                        const size_t ends_num)
 {
   const size_t blocks_num = matrices_num - verts_num;
   threading::parallel_for(IndexRange(int64_t(verts_num)), 256, [&](const IndexRange range) {
     const size_t i = size_t(range.start());
     const size_t n = size_t(range.size());
+    const uint32_t first_entry = entry_starts[i * 2];
     bld_mass_spring_add_springs(i,
                                 f + i,
                                 n,
@@ -217,14 +221,20 @@ inline void add_springs(Vec3 *f,
                                 n,
                                 dfdv + i,
                                 n,
+                                entry_ends + i * 2,
+                                n * 2,
+                                entries + first_entry,
+                                entry_starts[(i + n) * 2] - first_entry,
+                                entry_starts,
+                                entry_starts_num,
                                 starts,
                                 starts_num,
                                 parts,
                                 parts_num,
                                 forces,
                                 springs_num,
-                                chunk_starts,
-                                chunks_num,
+                                ends,
+                                ends_num,
                                 dfdx + verts_num,
                                 blocks_num,
                                 dfdv + verts_num,

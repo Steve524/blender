@@ -48,10 +48,10 @@ TEST_RESULT = re.compile(r"\[ +(OK|FAILED|SKIPPED) +\] (\w[\w/]*\.[\w/]+)")
 TRAP_MARK = "/* Logs refused calls. */"
 TRAP_LOGGER = TRAP_MARK + """
 #ifdef __cplusplus
+extern "C++" {
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
-extern "C++" {
 inline void blood_log_trap(const char *name)
 {
   const char *path = getenv("BLOOD_TRAP_LOG");
