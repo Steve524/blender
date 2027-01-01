@@ -140,6 +140,9 @@ add `--log-traps` to list the refused calls. It rebuilds all shims.
 - `tools/blood/compare_test.py` tests that a crashed or empty program can't pass. Run it after changing `compare.py`.
 - If a port copies constants or helpers from another upstream file, name that file in a `port-uses` line, written
   like `port-of`. `stale` then catches changes there too.
+- Automatic bone weights are the only result that may differ from C++, by up to 0.000001. `heat_solver.blood` solves the
+  same equations in another way, which is about 5 times as fast for the whole step. Its checks use `case_near`. Don't use
+  that for other ports without asking.
 - New upstream files build as C++ until someone ports them. `port.py status` shows progress.
 
 ## Port a file

@@ -11,12 +11,14 @@ A case must also `require` that the feature did something, so it can't pass by d
 scene has an effect too, use `with_and_without`.
 """
 
+import base64
 import hashlib
 import os
 import random
 import sys
 import tempfile
 import traceback
+import zlib
 from pathlib import Path
 
 import bpy
@@ -62,6 +64,22 @@ def case(name, func, *args, **kwargs):
     random.seed(name)
     try:
         result = digest(func(*args, **kwargs))
+    except Exception as ex:
+        lines = [f.lineno for f in traceback.extract_tb(ex.__traceback__) if f.filename != __file__]
+        result = f"FAILED line {lines[-1] if lines else 0}: {ex!r}"[:300].replace("\n", " ")
+    show(name, result)
+
+
+def case_near(name, limit, func, *args, **kwargs):
+    """
+    For a port that may round in other places than C++, see "Good to know" in `blood/README.md`. `func` returns an
+    array. No number in it may be off by more than `limit`, and the zeros must be the same. Most ports must use `case`.
+    """
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    random.seed(name)
+    try:
+        values = np.asarray(func(*args, **kwargs), dtype="f4").ravel()
+        result = f"NEAR {limit} {base64.b64encode(zlib.compress(values.tobytes())).decode()}"
     except Exception as ex:
         lines = [f.lineno for f in traceback.extract_tb(ex.__traceback__) if f.filename != __file__]
         result = f"FAILED line {lines[-1] if lines else 0}: {ex!r}"[:300].replace("\n", " ")

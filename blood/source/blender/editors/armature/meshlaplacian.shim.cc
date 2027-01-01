@@ -18,6 +18,8 @@
 #include "BLI_memarena.hh"
 #include "BLI_ordered_edge.hh"
 #include "BLI_string_utf8.hh"
+#include "BLI_task.hh"
+#include "BLI_vector.hh"
 
 #include "BLT_translation.hh"
 
@@ -64,7 +66,8 @@ static void add_matrix(LinearSolver *solver, const BloodEntry *entries, const si
  * \{ */
 
 struct HeatWeighting {
-  LinearSolver *solver;
+  /* The matrix, as Blood gives it. */
+  Vector<BloodEntry> entries;
   Span<int3> tris;
   const float (*verts)[3];
   BVHTree *bvhtree;
@@ -131,12 +134,179 @@ static bool is_visible(const uint64_t userdata,
 static void heat_matrix(const uint64_t userdata,
                         const BloodEntry *entries,
                         const size_t num,
-                        const int size)
+                        const int /*size*/)
 {
   HeatWeighting &heat = *reinterpret_cast<HeatWeighting *>(userdata);
-  heat.solver = EIG_linear_least_squares_solver_new(0, size, 1);
-  add_matrix(heat.solver, entries, num);
+  heat.entries.extend({entries, int64_t(num)});
 }
+
+/**
+ * Finds how much heat of each bone gets to each vertex. This uses `heat_solver.blood`, which is
+ * much faster than the solver of C++. If that can't solve it accurately, it's done like in C++.
+ */
+class HeatSolver {
+  const HeatWeighting &heat_;
+  Span<float> scales_;
+  Span<float> heats_;
+  Span<float> shares_;
+  Span<uint8_t> is_closest_;
+  Span<int> bones_;
+  int verts_num_;
+
+  bool use_blood_ = false;
+  Array<int> row_starts_;
+  Array<int> columns_;
+  Array<double> values_;
+  Array<int> order_;
+  Array<int64_t> l_starts_;
+  Array<int> l_rows_;
+  Array<double> l_values_;
+  Array<double> diagonal_;
+
+  /* Several bones are solved at once. This has the solutions for `bones_[batch_start_]` on. */
+  static constexpr int batch_size_ = 32;
+  int64_t batch_start_ = -1;
+  Array<float> batch_;
+  Array<bool> batch_solved_;
+
+  LinearSolver *solver_ = nullptr;
+
+ public:
+  /* `bones` are the ones to solve, in the order that they are needed in. */
+  HeatSolver(const HeatWeighting &heat,
+             const Span<float> scales,
+             const Span<float> heats,
+             const Span<float> shares,
+             const Span<uint8_t> is_closest,
+             const Span<int> bones)
+      : heat_(heat),
+        scales_(scales),
+        heats_(heats),
+        shares_(shares),
+        is_closest_(is_closest),
+        bones_(bones),
+        verts_num_(int(heats.size()))
+  {
+    Array<int> parents(verts_num_, -1);
+    row_starts_ = Array<int>(verts_num_ + 1, 0);
+    columns_ = Array<int>(heat.entries.size(), 0);
+    values_ = Array<double>(heat.entries.size(), 0.0);
+    order_ = Array<int>(verts_num_, 0);
+    l_starts_ = Array<int64_t>(verts_num_ + 1, int64_t(0));
+    if (!bld_heat_solver_prepare(BLOOD_VECTORS(heat.verts, verts_num_),
+                                 reinterpret_cast<const blender_meshlaplacian_Entry *>(
+                                     heat.entries.data()),
+                                 size_t(heat.entries.size()),
+                                 BLOOD_SPAN(scales_),
+                                 BLOOD_SPAN(row_starts_),
+                                 BLOOD_SPAN(columns_),
+                                 BLOOD_SPAN(values_),
+                                 BLOOD_SPAN(order_),
+                                 BLOOD_SPAN(parents),
+                                 BLOOD_SPAN(l_starts_)))
+    {
+      return;
+    }
+    l_rows_ = Array<int>(l_starts_.last(), 0);
+    l_values_ = Array<double>(l_starts_.last(), 0.0);
+    diagonal_ = Array<double>(verts_num_, 0.0);
+    use_blood_ = bld_heat_solver_factor(BLOOD_SPAN(row_starts_),
+                                        BLOOD_SPAN(columns_),
+                                        BLOOD_SPAN(values_),
+                                        BLOOD_SPAN(scales_),
+                                        BLOOD_SPAN(order_),
+                                        BLOOD_SPAN(parents),
+                                        BLOOD_SPAN(l_starts_),
+                                        BLOOD_SPAN(l_rows_),
+                                        BLOOD_SPAN(l_values_),
+                                        BLOOD_SPAN(diagonal_));
+  }
+
+  ~HeatSolver()
+  {
+    if (solver_) {
+      EIG_linear_solver_delete(solver_);
+    }
+  }
+
+  /* Solves for `bones_[index]`. Returns false if there is no solution. */
+  bool solve(const int64_t index, MutableSpan<float> r_solution)
+  {
+    if (use_blood_) {
+      if (batch_start_ == -1 || index >= batch_start_ + batch_size_) {
+        this->solve_batch(index);
+      }
+      const int64_t i = index - batch_start_;
+      if (batch_solved_[i]) {
+        r_solution.copy_from(batch_.as_span().slice(i * verts_num_, verts_num_));
+        return true;
+      }
+    }
+    return this->solve_cpp(bones_[index], r_solution);
+  }
+
+ private:
+  /* Calls the function with each vertex that gets heat from a bone, and how much. */
+  template<typename Fn> void foreach_heat(const int bone, const Fn &fn) const
+  {
+    for (const int vert : IndexRange(verts_num_)) {
+      const int64_t bit = int64_t(bone) * verts_num_ + vert;
+      if (is_closest_[bit / 8] & (1 << (bit % 8))) {
+        fn(vert, heats_[vert] * shares_[vert]);
+      }
+    }
+  }
+
+  void solve_batch(const int64_t start)
+  {
+    const int64_t num = std::min<int64_t>(batch_size_, bones_.size() - start);
+    batch_start_ = start;
+    batch_.reinitialize(num * verts_num_);
+    batch_solved_.reinitialize(num);
+    threading::parallel_for(IndexRange(num), 1, [&](const IndexRange range) {
+      Array<double> right(verts_num_);
+      Array<double> solution(verts_num_);
+      for (const int64_t i : range) {
+        right.fill(0.0);
+        solution.fill(0.0);
+        this->foreach_heat(bones_[start + i],
+                           [&](const int vert, const float value) { right[vert] = value; });
+        batch_solved_[i] = bld_heat_solver_solve(BLOOD_SPAN(row_starts_),
+                                                 BLOOD_SPAN(columns_),
+                                                 BLOOD_SPAN(values_),
+                                                 BLOOD_SPAN(scales_),
+                                                 BLOOD_SPAN(order_),
+                                                 BLOOD_SPAN(l_starts_),
+                                                 BLOOD_SPAN(l_rows_),
+                                                 BLOOD_SPAN(l_values_),
+                                                 BLOOD_SPAN(diagonal_),
+                                                 BLOOD_SPAN(right),
+                                                 BLOOD_SPAN(solution));
+        for (const int vert : IndexRange(verts_num_)) {
+          batch_[i * verts_num_ + vert] = float(solution[vert]);
+        }
+      }
+    });
+  }
+
+  bool solve_cpp(const int bone, MutableSpan<float> r_solution)
+  {
+    if (!solver_) {
+      solver_ = EIG_linear_least_squares_solver_new(0, verts_num_, 1);
+      add_matrix(solver_, heat_.entries.data(), size_t(heat_.entries.size()));
+    }
+    this->foreach_heat(bone, [&](const int vert, const float value) {
+      EIG_linear_solver_right_hand_side_add(solver_, 0, vert, value);
+    });
+    if (!EIG_linear_solver_solve(solver_)) {
+      return false;
+    }
+    for (const int vert : IndexRange(verts_num_)) {
+      r_solution[vert] = EIG_linear_solver_variable_get(solver_, 0, vert);
+    }
+    return true;
+  }
+};
 
 static BVHTree *heat_ray_tree_create(const Span<int3> tris, const float (*verts)[3])
 {
@@ -235,6 +405,7 @@ void heat_bone_weighting(Object *ob,
   callbacks.userdata = uint64_t(&heat);
   Array<float> heats(verts_num, 0.0f);
   Array<float> shares(verts_num, 0.0f);
+  Array<float> scales(verts_num, 0.0f);
   /* A bit for each vertex for each bone. */
   Array<uint8_t> is_closest((int64_t(verts_num) * numbones + 7) / 8, uint8_t(0));
   bld_meshlaplacian_bone_heat(BLOOD_VECTORS(verts, verts_num),
@@ -245,7 +416,18 @@ void heat_bone_weighting(Object *ob,
                               &callbacks,
                               BLOOD_SPAN(heats),
                               BLOOD_SPAN(shares),
-                              BLOOD_SPAN(is_closest));
+                              BLOOD_SPAN(is_closest),
+                              BLOOD_SPAN(scales));
+
+  Vector<int> bones;
+  for (const int bone : IndexRange(numbones)) {
+    if (selected[bone]) {
+      bones.append(bone);
+    }
+  }
+  HeatSolver solver(heat, scales, heats, shares, is_closest, bones);
+  Array<float> solutions(verts_num, 0.0f);
+  int64_t bone_index = -1;
 
   if (dgroupflip) {
     vertsflipped = MEM_new_array_zeroed<int>(mesh->verts_num, "vertsflipped");
@@ -278,23 +460,16 @@ void heat_bone_weighting(Object *ob,
       }
     }
 
-    /* fill right hand side */
-    for (a = 0; a < mesh->verts_num; a++) {
-      const int64_t bit = int64_t(j) * verts_num + a;
-      if (is_closest[bit / 8] & (1 << (bit % 8))) {
-        EIG_linear_solver_right_hand_side_add(heat.solver, 0, a, heats[a] * shares[a]);
-      }
-    }
-
     /* solve */
-    if (EIG_linear_solver_solve(heat.solver)) {
+    bone_index++;
+    if (solver.solve(bone_index, solutions)) {
       /* load solution into vertex groups */
       for (a = 0; a < mesh->verts_num; a++) {
         if (mask && !mask[a]) {
           continue;
         }
 
-        solution = EIG_linear_solver_variable_get(heat.solver, 0, a);
+        solution = solutions[a];
 
         if (bbone) {
           if (solution > 0.0f) {
@@ -370,7 +545,6 @@ void heat_bone_weighting(Object *ob,
   }
 
   BLI_bvhtree_free(heat.bvhtree);
-  EIG_linear_solver_delete(heat.solver);
 }
 
 /************************** Harmonic Coordinates ****************************/
