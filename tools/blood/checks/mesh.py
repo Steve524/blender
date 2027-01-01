@@ -876,8 +876,8 @@ def uv_dense(method, kind):
     uvs = uv_unwrapped(obj, "unwrap", method=method, margin=0.01)
     if kind != "odd":
         return uvs
-    # The last digits can make packing put an island somewhere else. The lengths of edges and the turns between them
-    # only depend on its shape, and the turns change their sign if it's mirrored.
+    # The last digits can make packing put an island somewhere else. The lengths of edges only depend on its
+    # shape, and the way that faces turn only changes if it's mirrored.
     uvs = np.asarray(uvs, dtype="f8").reshape(-1, 2)
     following = np.arange(1, len(uvs) + 1)
     for polygon in mesh.polygons:
@@ -885,10 +885,14 @@ def uv_dense(method, kind):
     edges = uvs[following] - uvs
     edges /= np.linalg.norm(edges)
     lengths = np.linalg.norm(edges, axis=1)
-    turns = edges[:, 0] * edges[following, 1] - edges[:, 1] * edges[following, 0]
-    # About the sine, but not for tiny edges, where the last digits matter more.
-    turns /= np.maximum(lengths * lengths[following], 1e-6)
-    return np.concatenate([lengths, turns * 0.001])
+    starts = [polygon.loop_start for polygon in mesh.polygons]
+    first = np.repeat(uvs[starts], np.diff([*starts, len(uvs)]), axis=0)
+    a, b = uvs - first, uvs[following] - first
+    areas = np.add.reduceat(a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0], starts)
+    # Faces that are nearly flat can turn either way with the last digits.
+    is_clear = np.abs(areas) > 1e-6 * np.add.reduceat(lengths, starts)
+    require(is_clear.mean() > 0.9)
+    return np.concatenate([lengths, np.sign(areas) * is_clear])
 
 
 def uv_dense_live():
