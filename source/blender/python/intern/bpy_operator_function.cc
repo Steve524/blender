@@ -24,6 +24,7 @@
 
 #include "BPY_extern.hh"
 #include "bpy_capi_utils.hh"
+#include "bpy_deferred_update.hh"
 #include "bpy_operator_function.hh"
 #include "bpy_rna.hh" /* for setting argument properties & type method `get_rna_type`. */
 
@@ -81,7 +82,7 @@ static const char *opname_as_py(const char *opname, char opname_buf[OP_MAX_TYPEN
  * Update view layer dependencies.
  * If there is no active view layer update all view layers.
  */
-static void bpy_op_view_layer_update(bContext *C)
+void bpy_op_view_layer_update(bContext *C)
 {
   Main *bmain = CTX_data_main(C);
   ViewLayer *view_layer = CTX_data_view_layer(C);
@@ -416,7 +417,11 @@ static PyObject *bpy_op_fn_call(BPyOpFunction *self, PyObject *args, PyObject *k
    * NOTE: We only update active view-layer, since that's what
    * operators are supposed to operate on. There might be some
    * corner cases when operator need a full scene update though. */
-  bpy_op_view_layer_update(C);
+  const bool defer_update = !is_undo && bpy_deferred_update_supports_operator(C, self->idname);
+  if (!defer_update) {
+    bpy_deferred_update_pending = false;
+    bpy_op_view_layer_update(C);
+  }
 
   std::optional<wmOperatorStatus> result = bpy_op_fn_call_impl(
       self->idname, kwargs, context_str, is_undo);
@@ -427,7 +432,12 @@ static PyObject *bpy_op_fn_call(BPyOpFunction *self, PyObject *args, PyObject *k
 
   /* Post-call: if operator finished and window manager unchanged, update view-layer again. */
   if ((*result & OPERATOR_FINISHED) && CTX_wm_manager(C) == wm) {
-    bpy_op_view_layer_update(C);
+    if (defer_update) {
+      bpy_deferred_update_pending = true;
+    }
+    else {
+      bpy_op_view_layer_update(C);
+    }
   }
 
   /* Return `retval` flag as a set. */

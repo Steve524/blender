@@ -47,6 +47,10 @@ Blender's trademark policy doesn't allow its name and logo on a modified version
 `release/datafiles/splash.png`, `blender.svg` and `blender_logo_large.svg` in `release/datafiles/icons_svg/`, the two icons and
 `winblender.rc` in `release/windows/icons/`, the window title in `wm_window.cc` and the About title in `wm_splash_screen.cc`.
 
+`bpy.ops` calls don't update the scene right away without a window, see `source/blender/python/intern/bpy_deferred_update.hh`.
+It is called from `bpy_operator_function.cc`, `bpy_rna.cc` and `bpy_interface.cc` beside it. If upstream adds a new way for
+Python to read Blender's data there, it needs a call too. After a merge, run `python tools/blood/deferred_update_test.py <blender>`.
+
 ### 2. Update the ports
 
 ```sh

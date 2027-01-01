@@ -34,6 +34,7 @@ set(SRC
   bpy_audaspace.cc
   bpy_capi_utils.cc
   bpy_cli_command.cc
+  bpy_deferred_update.cc
   bpy_driver.cc
   bpy_driver_bytecode.cc
   bpy_geometry_set.cc
@@ -87,6 +88,7 @@ set(SRC
   bpy_audaspace.hh
   bpy_capi_utils.hh
   bpy_cli_command.hh
+  bpy_deferred_update.hh
   bpy_driver.hh
   bpy_driver_bytecode.hh
   bpy_geometry_set.hh
