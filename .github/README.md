@@ -11,9 +11,11 @@ See 'release/text/readme.html' for the end user read-me.
 Bloodclay
 =========
 
-Bloodclay is a modified version of Blender for AI agents. They use it without a window, through the official
+Bloodclay is a modified version of Blender for AI agents. They use it without a window, through
+[our version](https://github.com/Steve524/bloodclay-mcp) of the official
 [Blender MCP server](https://projects.blender.org/lab/blender_mcp). Parts of its math run in
-[Blood](../blood/README.md) instead of C++, which makes some work faster, above all cloth.
+[Blood](../blood/README.md) instead of C++, which makes some work faster, above all cloth. The server is written in
+Blood too.
 
 ## How much faster
 
