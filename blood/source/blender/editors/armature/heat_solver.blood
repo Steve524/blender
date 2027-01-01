@@ -182,8 +182,7 @@ priv fn find_order(verts: [blender.vec3.V3], row_starts: [i32], columns: [i32], 
 
 /// Prepares the matrix and finds how large the factors are. `l_starts` has the start of each column, and the total
 /// size at the end. Returns false if this solver can't be used.
-@export("bld_heat_solver_prepare")
-pub fn prepare(
+priv fn prepare(
     verts: [blender.vec3.V3], entries: [blender.meshlaplacian.Entry], scales: [f32], mut row_starts: [i32]
     mut columns: [i32], mut values: [f64], mut order: [i32], mut parents: [i32], mut l_starts: [i64]
 ) -> bool {
@@ -229,8 +228,7 @@ pub fn prepare(
 priv fn scale_of(scales: [f32], v: u64) -> f64 { if scales[v] > 0.0 { scales[v].to_f64() } else { 1.0 } }
 
 /// Calculates the factors. Returns false if the matrix is too close to one without a solution.
-@export("bld_heat_solver_factor")
-pub fn factor(
+priv fn factor(
     row_starts: [i32], columns: [i32], values: [f64], scales: [f32], order: [i32], parents: [i32], l_starts: [i64]
     mut l_rows: [i32], mut l_values: [f64], mut diagonal: [f64]
 ) -> bool {
@@ -306,8 +304,7 @@ pub fn factor(
 }
 
 /// Solves for one right side. Returns false if the solution isn't good enough.
-@export("bld_heat_solver_solve")
-pub fn solve(
+priv fn solve(
     row_starts: [i32], columns: [i32], values: [f64], scales: [f32], order: [i32], l_starts: [i64], l_rows: [i32]
     l_values: [f64], diagonal: [f64], right: [f64], mut solution: [f64]
 ) -> bool {
@@ -376,4 +373,151 @@ pub fn solve(
         last_error = error
     }
     last_error <= 1.0e-12
+}
+
+@export("bld_heat_solver_prepare")
+pub fn export_prepare(
+    verts: [blender.vec3.V3], entries: [blender.meshlaplacian.Entry], scales: [f32], mut row_starts: [i32]
+    mut columns: [i32], mut values: [f64], mut order: [i32], mut parents: [i32], mut l_starts: [i64]
+) -> bool {
+    prepare(verts, entries, scales, mut row_starts, mut columns, mut values, mut order, mut parents, mut l_starts)
+}
+
+@export("bld_heat_solver_factor")
+pub fn export_factor(
+    row_starts: [i32], columns: [i32], values: [f64], scales: [f32], order: [i32], parents: [i32], l_starts: [i64]
+    mut l_rows: [i32], mut l_values: [f64], mut diagonal: [f64]
+) -> bool {
+    factor(row_starts, columns, values, scales, order, parents, l_starts, mut l_rows, mut l_values, mut diagonal)
+}
+
+@export("bld_heat_solver_solve")
+pub fn export_solve(
+    row_starts: [i32], columns: [i32], values: [f64], scales: [f32], order: [i32], l_starts: [i64], l_rows: [i32]
+    l_values: [f64], diagonal: [f64], right: [f64], mut solution: [f64]
+) -> bool {
+    solve(row_starts, columns, values, scales, order, l_starts, l_rows, l_values, diagonal, right, mut solution)
+}
+
+// Tests.
+
+priv struct Problem {
+    verts: Vec<blender.vec3.V3>
+    entries: Vec<blender.meshlaplacian.Entry>
+    scales: Vec<f32>
+}
+
+/// Random positions, with random neighbors, as if they were a mesh. `heat` is how many of 10 vertices get heat.
+priv fn random_problem(mut t: std.Tape, size: u64, heat: u64) -> Problem {
+    let p = Problem { verts: [], entries: [], scales: [] }
+    for i in 0..size {
+        // Few different places, so that many are equal.
+        p.verts.push(blender.vec3.V3 {
+            x: t.pick(20).to_f32(), y: t.pick(6).to_f32() * 0.1, z: t.pick(3).to_f32()
+        })
+        p.scales.push(0.01 + t.pick(1000).to_f32())
+        let own: f32 = if t.pick(10) < heat { 0.001 + t.pick(100).to_f32() } else { 0.0 }
+        p.entries.push(blender.meshlaplacian.Entry { row: i.to_i32(), column: i.to_i32(), value: own })
+    }
+    for _ in 0..size * 2 {
+        let a = t.pick(size)
+        let b = t.pick(size)
+        if a == b {
+            continue
+        }
+        let w = (1 + t.pick(50)).to_f32() * 0.1
+        let i = a.to_i32()
+        let k = b.to_i32()
+        p.entries.push(blender.meshlaplacian.Entry { row: i, column: i, value: w * p.scales[a] })
+        p.entries.push(blender.meshlaplacian.Entry { row: k, column: k, value: w * p.scales[b] })
+        p.entries.push(blender.meshlaplacian.Entry { row: i, column: k, value: -w * p.scales[a] })
+        p.entries.push(blender.meshlaplacian.Entry { row: k, column: i, value: -w * p.scales[b] })
+    }
+    p
+}
+
+/// Solves for the heat at one vertex. Returns an empty one if the solver gave up.
+priv fn solved(p: Problem, right: [f64]) -> Vec<f64> {
+    let size = p.verts.len()
+    let row_starts: Vec<i32> = Vec.filled(size + 1, 0)
+    let columns: Vec<i32> = Vec.filled(p.entries.len(), 0)
+    let values: Vec<f64> = Vec.filled(p.entries.len(), 0.0)
+    let order: Vec<i32> = Vec.filled(size, 0)
+    let parents: Vec<i32> = Vec.filled(size, 0)
+    let l_starts: Vec<i64> = Vec.filled(size + 1, 0)
+    if !prepare(p.verts, p.entries, p.scales, mut row_starts, mut columns, mut values, mut order, mut parents, mut l_starts) {
+        return []
+    }
+    // Every vertex has exactly one place in the order.
+    let places: Vec<u8> = Vec.filled(size, 0)
+    for v in order {
+        places[v.to_u64()] += 1
+    }
+    for n in places {
+        assert n == 1
+    }
+    let num = l_starts[size].to_u64()
+    let l_rows: Vec<i32> = Vec.filled(num, -1)
+    let l_values: Vec<f64> = Vec.filled(num, 0.0)
+    let diagonal: Vec<f64> = Vec.filled(size, 0.0)
+    if !factor(row_starts, columns, values, p.scales, order, parents, l_starts, mut l_rows, mut l_values, mut diagonal) {
+        return []
+    }
+    // The factors have exactly the size that was prepared for them.
+    for r in l_rows {
+        assert r >= 0
+    }
+    let solution: Vec<f64> = Vec.filled(size, 0.0)
+    if !solve(row_starts, columns, values, p.scales, order, l_starts, l_rows, l_values, diagonal, right, mut solution) {
+        return []
+    }
+    solution
+}
+
+/// What it returns solves the equations, calculated here directly from the entries.
+test "solutions solve the equations" (seed: u64, mut t: std.Tape) {
+    let size = 1 + t.pick(120)
+    let p = random_problem(mut t, size, 10)
+    let right: Vec<f64> = Vec.filled(size, 0.0)
+    for i in 0..size {
+        right[i] = t.pick(4).to_f64() * 0.25
+    }
+    let x = solved(p, right)
+    // All vertices have heat, so there is always a solution.
+    assert x.len() == size
+    let rest = right.clone()
+    let total: Vec<f64> = Vec.filled(size, 1.0e-300)
+    for e in p.entries {
+        let part = e.value.to_f64() * x[e.column.to_u64()]
+        rest[e.row.to_u64()] -= part
+        total[e.row.to_u64()] += part.abs()
+    }
+    for i in 0..size {
+        assert rest[i].abs() <= 1.0e-10 * (total[i] + right[i])
+    }
+}
+
+/// Heat only spreads, so with heat from some vertices all results are between nothing and the hottest one.
+test "weights stay between 0 and 1" (seed: u64, mut t: std.Tape) {
+    let size = 1 + t.pick(120)
+    let p = random_problem(mut t, size, 10)
+    let right: Vec<f64> = Vec.filled(size, 0.0)
+    for i in 0..size {
+        if t.pick(3) == 0 {
+            right[i] = p.entries[i].value.to_f64()
+        }
+    }
+    for w in solved(p, right) {
+        assert w >= -1.0e-9 && w <= 1.0 + 1.0e-9
+    }
+}
+
+/// Parts of a mesh without any heat have many solutions. It may say so, or give them no weight, but nothing else.
+test "no heat gives no weight" (seed: u64, mut t: std.Tape) {
+    let size = 1 + t.pick(60)
+    let p = random_problem(mut t, size, 0)
+    let right: Vec<f64> = Vec.filled(size, 0.0)
+    for w in solved(p, right) {
+        assert w == 0.0
+    }
 }

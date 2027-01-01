@@ -98,6 +98,8 @@ priv struct Merger {
     /// The rest is only for large groups, such as a wall with many windows. Walking around a large face for every
     /// triangle takes too long there, so this finds the corners of a vertex directly.
     large: bool
+    /// The size from which groups are large.
+    large_from: u64
     prev: Vec<u64>
     /// The number of corners of each face.
     sizes: Vec<u64>
@@ -114,6 +116,13 @@ priv struct Merger {
 priv const NONE: u64 = 18446744073709551615
 /// Groups with fewer triangles don't gain from finding corners directly.
 priv const LARGE: u64 = 32
+
+priv fn new_merger(large_from: u64) -> Merger {
+    Merger {
+        verts: [], next: [], first: [], merged_to: [], edges: Map.new(), large: false, large_from: large_from, prev: []
+        sizes: [], numbers: Map.new(), number: [], vert_first: [], vert_next: []
+    }
+}
 
 @inline
 priv fn edge_key(v1: i32, v2: i32) -> u64 { v1.to_u32().to_u64() << 32 | v2.to_u32().to_u64() }
@@ -258,7 +267,7 @@ priv fn Merger.merge_all(mut m: Merger) {
         m.first.push(3 * f)
         m.merged_to.push(f)
     }
-    m.large = faces_num >= LARGE
+    m.large = faces_num >= m.large_from
     if m.large {
         m.prev.clear()
         m.sizes.clear()
@@ -366,10 +375,7 @@ pub fn merge(
     mut corner_verts: [i32]
 ) {
     let base = offsets[start].to_u64()
-    let m = Merger {
-        verts: [], next: [], first: [], merged_to: [], edges: Map.new(), large: false, prev: [], sizes: []
-        numbers: Map.new(), number: [], vert_first: [], vert_next: []
-    }
+    let m = new_merger(LARGE)
     for g in 0..faces_num.len() {
         let first = offsets[start + g].to_u64()
         let num = offsets[start + g + 1].to_u64() - first
@@ -700,4 +706,86 @@ pub fn intersections(
         }
     }
     num
+}
+
+// Tests.
+
+/// Triangles of a grid, with some missing and some the wrong way around, in random order. So there are holes, edges
+/// that only one triangle has, and parts that only touch at a vertex.
+priv fn random_grid(mut t: std.Tape, size: u64) -> Vec<Tri> {
+    let tris: Vec<Tri> = []
+    let missing = t.pick(5)
+    let flipped = t.pick(3)
+    for y in 0..size {
+        for x in 0..size {
+            if t.pick(10) < missing {
+                continue
+            }
+            let a = (y * (size + 1) + x).to_u32()
+            let b = a + 1
+            let d = a + size.to_u32() + 1
+            let c = d + 1
+            let turned = flipped == 0 && t.pick(20) == 0
+            if t.pick(2) == 0 {
+                tris.push(Tri { a: a, b: if turned { c } else { b }, c: if turned { b } else { c } })
+                tris.push(Tri { a: a, b: c, c: d })
+            } else {
+                tris.push(Tri { a: b, b: d, c: a })
+                tris.push(Tri { a: c, b: d, c: b })
+            }
+        }
+    }
+    for i in 0..tris.len() {
+        let k = i + t.pick(tris.len() - i)
+        let swap = tris[i]
+        tris[i] = tris[k]
+        tris[k] = swap
+    }
+    tris
+}
+
+priv fn merged(tris: [Tri], large: u64) -> Vec<Vec<i32>> {
+    let m = new_merger(large)
+    for t in tris {
+        m.verts.push(t.at(0))
+        m.verts.push(t.at(1))
+        m.verts.push(t.at(2))
+    }
+    m.merge_all()
+    let faces: Vec<Vec<i32>> = []
+    for f in 0..tris.len() {
+        if m.merged_to[f] != f {
+            continue
+        }
+        let face: Vec<i32> = []
+        let c = m.first[f]
+        loop {
+            face.push(m.verts[c])
+            c = m.next[c]
+            if c == m.first[f] {
+                break
+            }
+        }
+        faces.push(face)
+    }
+    faces
+}
+
+/// Finding corners directly must give the same faces, in the same order, as walking around them. That's how C++ does it.
+test "large groups merge like small ones" (seed: u64, mut t: std.Tape) {
+    let tris = random_grid(mut t, 1 + t.pick(7))
+    assert merged(tris, 0) == merged(tris, 1000000)
+}
+
+/// A face never has a vertex twice. Merging keeps all edges that only one triangle has.
+test "merged faces are simple" (seed: u64, mut t: std.Tape) {
+    let tris = random_grid(mut t, 1 + t.pick(7))
+    for face in merged(tris, 0) {
+        assert face.len() >= 3
+        for i in 0..face.len() {
+            for k in 0..i {
+                assert face[i] != face[k]
+            }
+        }
+    }
 }
