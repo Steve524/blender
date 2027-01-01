@@ -1,0 +1,656 @@
+// SPDX-FileCopyrightText: 2026 Blender Authors
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// Solves the equations of UV unwrapping, for islands with many vertices. C++ uses a general solver for them, which
+// takes nearly all of the time. This one makes use of what they have in common: two unknowns per vertex, a symmetric
+// matrix, and vertices that are far apart have nothing to do with each other.
+//
+// Like `heat_solver.blood`, it goes through the mesh in halves, with the vertices between them last. Here each group
+// of vertices has one dense matrix, which is much faster for large meshes, and groups that don't change each other
+// can be done at the same time. This is the "multifrontal method", with `L D Lt` factors.
+//
+// The results aren't bit for bit the ones of C++. Each solution is improved until it solves the equations as they
+// are. Where the equations are so close to having no solution that the two could differ visibly, it gives up, and
+// the caller takes the solver of C++.
+
+namespace blender.uv_solver
+
+/// A solution is good if no equation is off by more, compared to the numbers in it.
+priv const TOLERANCE: f64 = 1.0e-14
+/// Columns to do at once.
+priv const PANEL: u64 = 32
+
+extern service Threads {
+    /// Calls `bld_uv_solver_node` for each of the nodes, on several threads. Returns false if one of them did.
+    @indirect fn run(
+        fp: u64, nodes: [Node], first: u64, count: u64, rows: [i32], row_starts: [i32], columns: [i32]
+        values: [f64], below: [f64], mut factors: [f64], mut above: [f64]
+    ) -> bool
+}
+
+/// A group of vertices that is solved together.
+@repr(C)
+@derive(Copy)
+pub struct Node {
+    /// The vertices, as places in the order.
+    pub start: u64
+    pub end: u64
+    /// Later vertices that these change, in `rows`.
+    pub rows_start: u64
+    pub rows_end: u64
+    /// Where its factors start. There is a column for each unknown, with all rows.
+    pub factors: u64
+    /// Where the changes to later vertices start, in the numbers of its level.
+    pub changes: u64
+    /// The nodes that come before this one, or -1.
+    pub child1: i64
+    pub child2: i64
+}
+
+@inline(always)
+priv fn at(i: i32) -> u64 { i.to_i64().to_u64() }
+
+@inline
+pub fn Node.own(n: Node) -> u64 { 2 * (n.end - n.start) }
+
+@inline
+pub fn Node.later(n: Node) -> u64 { 2 * (n.rows_end - n.rows_start) }
+
+@inline
+pub fn Node.size(n: Node) -> u64 { n.own() + n.later() }
+
+pub struct Solver {
+    /// Vertices next to each vertex, and itself, in order. All of them are places in the order of solving.
+    row_starts: Vec<i32>
+    columns: Vec<i32>
+    /// The 2 by 2 block for each one, row by row.
+    values: Vec<f64>
+    /// Place of each vertex.
+    places: Vec<i32>
+    /// Level by level. The first ones don't need others.
+    nodes: Vec<Node>
+    /// First node of each level, and the end.
+    levels: Vec<u64>
+    rows: Vec<i32>
+    factors: Vec<f64>
+}
+
+@inline
+priv fn copy(mut to: [f64], from: [f64]) {
+    for i in 0..from.len() {
+        to[i] = from[i]
+    }
+}
+
+priv fn sort(mut xs: [i32]) {
+    let sorted = xs.to_vec()
+    sorted.sort()
+    for i in 0..sorted.len() {
+        xs[i] = sorted[i]
+    }
+}
+
+/// Sorts a short list of numbers.
+priv fn sort_short(mut xs: [i32]) {
+    for i in 1..xs.len() {
+        let x = xs[i]
+        let k = i
+        while k > 0 && xs[k - 1] > x {
+            xs[k] = xs[k - 1]
+            k -= 1
+        }
+        xs[k] = x
+    }
+}
+
+/// The vertices next to each one, and itself. `tris` has three vertices each, or -1 for those without unknowns.
+priv fn find_neighbors(size: u64, tris: [[i32; 3]], mut row_starts: Vec<i32>, mut columns: Vec<i32>) {
+    let counts: Vec<u64> = Vec.filled(size + 1, 0)
+    for t in tris {
+        for i in 0..3 {
+            if t[i] >= 0 {
+                counts[at(t[i]) + 1] += 1
+            }
+        }
+    }
+    for i in 0..size {
+        counts[i + 1] += counts[i]
+    }
+    let next = counts.clone()
+    let around: Vec<u32> = Vec.filled(counts[size], 0)
+    for f in 0..tris.len() {
+        for i in 0..3 {
+            let v = tris[f][i]
+            if v >= 0 {
+                around[next[at(v)]] = f.to_u32()
+                next[at(v)] += 1
+            }
+        }
+    }
+    let seen: Vec<i32> = Vec.filled(size, -1)
+    for v in 0..size {
+        let start = columns.len()
+        row_starts.push(start.to_i32())
+        let current = v.to_i32()
+        columns.push(current)
+        seen[v] = current
+        for f in around[counts[v]..counts[v + 1]] {
+            for k in 0..3 {
+                let other = tris[f.to_u64()][k]
+                if other >= 0 && seen[at(other)] != current {
+                    seen[at(other)] = current
+                    columns.push(other)
+                }
+            }
+        }
+    }
+    row_starts.push(columns.len().to_i32())
+}
+
+/// Plans how to solve a matrix where vertices are only connected through triangles. The matrix is zero after this.
+pub fn Solver.new(verts: [blender.vec3.V3], tris: [[i32; 3]]) -> Solver {
+    let size = verts.len()
+    let starts: Vec<i32> = Vec.with_capacity(size + 1)
+    let neighbors: Vec<i32> = Vec.with_capacity(size * 7)
+    find_neighbors(size, tris, mut starts, mut neighbors)
+    let order: Vec<i32> = Vec.filled(size, 0)
+    let groups = blender.heat_solver.find_order(verts, starts, neighbors, mut order)
+    let places: Vec<i32> = Vec.filled(size, 0)
+    for k in 0..size {
+        places[at(order[k])] = k.to_i32()
+    }
+
+    // The same neighbors, by place.
+    let s = Solver {
+        row_starts: Vec.with_capacity(size + 1),
+        columns: Vec.with_capacity(neighbors.len()),
+        values: Vec.filled(neighbors.len() * 4, 0.0),
+        places: move places,
+        nodes: [],
+        levels: [],
+        rows: [],
+        factors: []
+    }
+    for k in 0..size {
+        let v = at(order[k])
+        let start = s.columns.len()
+        s.row_starts.push(start.to_i32())
+        for n in neighbors[at(starts[v])..at(starts[v + 1])] {
+            s.columns.push(s.places[at(n)])
+        }
+        let end = s.columns.len()
+        sort_short(mut s.columns.items.slice_mut(start, end))
+    }
+    s.row_starts.push(s.columns.len().to_i32())
+    s.plan_nodes(groups)
+    s
+}
+
+/// For when this solver can't be used.
+pub fn Solver.none() -> Solver {
+    Solver { row_starts: [], columns: [], values: [], places: [], nodes: [], levels: [], rows: [], factors: [] }
+}
+
+pub fn Solver.is_empty(s: Solver) -> bool { s.places.is_empty() }
+
+priv fn Solver.plan_nodes(mut s: Solver, groups: Vec<blender.heat_solver.Group>) {
+    // Sort the groups by level, with the deepest first. Parents have a smaller index.
+    let count = groups.len()
+    let depths: Vec<u64> = Vec.filled(count, 0)
+    let deepest: u64 = 0
+    for g in 0..count {
+        if groups[g].parent >= 0 {
+            depths[g] = depths[groups[g].parent.to_u64()] + 1
+        }
+        deepest = std.num.max(deepest, depths[g])
+    }
+    let starts: Vec<u64> = Vec.filled(deepest + 2, 0)
+    for d in depths {
+        starts[deepest - d + 1] += 1
+    }
+    for i in 0..deepest + 1 {
+        starts[i + 1] += starts[i]
+    }
+    s.levels = starts.clone()
+    let node_of: Vec<u64> = Vec.filled(count, 0)
+    s.nodes = Vec.filled(count, Node {
+        start: 0, end: 0, rows_start: 0, rows_end: 0, factors: 0, changes: 0, child1: -1, child2: -1
+    })
+    for g in 0..count {
+        let level = deepest - depths[g]
+        let i = starts[level]
+        starts[level] += 1
+        node_of[g] = i
+        s.nodes[i].start = groups[g].start
+        s.nodes[i].end = groups[g].end
+        if groups[g].parent >= 0 {
+            let p = node_of[groups[g].parent.to_u64()]
+            if s.nodes[p].child1 < 0 {
+                s.nodes[p].child1 = i.to_i64()
+            } else {
+                s.nodes[p].child2 = i.to_i64()
+            }
+        }
+    }
+
+    // Find what each one changes, children first.
+    let seen: Vec<i64> = Vec.filled(s.places.len(), -1)
+    let factors: u64 = 0
+    for level in 0..deepest + 1 {
+        let changes: u64 = 0
+        for i in s.levels[level]..s.levels[level + 1] {
+            let n = s.nodes[i]
+            let end = n.end.to_i32()
+            let first = s.rows.len()
+            for child in [n.child1, n.child2] {
+                if child >= 0 {
+                    let c = s.nodes[child.to_u64()]
+                    for r in c.rows_start..c.rows_end {
+                        let row = s.rows[r]
+                        if row >= end && seen[at(row)] != i.to_i64() {
+                            seen[at(row)] = i.to_i64()
+                            s.rows.push(row)
+                        }
+                    }
+                }
+            }
+            for k in n.start..n.end {
+                for p in at(s.row_starts[k])..at(s.row_starts[k + 1]) {
+                    let row = s.columns[p]
+                    if row >= end && seen[at(row)] != i.to_i64() {
+                        seen[at(row)] = i.to_i64()
+                        s.rows.push(row)
+                    }
+                }
+            }
+            let last = s.rows.len()
+            sort(mut s.rows.items.slice_mut(first, last))
+            s.nodes[i].rows_start = first
+            s.nodes[i].rows_end = last
+            s.nodes[i].factors = factors
+            s.nodes[i].changes = changes
+            let done = s.nodes[i]
+            factors += done.own() * done.size()
+            changes += done.later() * done.later()
+        }
+    }
+    s.factors = Vec.filled(factors, 0.0)
+}
+
+pub fn Solver.clear(mut s: Solver) {
+    for i in 0..s.values.len() {
+        s.values[i] = 0.0
+    }
+}
+
+/// Adds to the matrix. An unknown is twice its vertex, or one more. Both vertices must be in the same triangle.
+@inline
+pub fn Solver.add(mut s: Solver, row: i32, column: i32, value: f64) {
+    let r = s.places[at(row) / 2]
+    let c = s.places[at(column) / 2]
+    let p = at(s.row_starts[at(r)])
+    while s.columns[p] != c {
+        p += 1
+    }
+    let i = p * 4 + (at(row) % 2) * 2 + at(column) % 2
+    s.values[i] = s.values[i] + value
+}
+
+// ---------------------------------------------------------------------------------------------
+// Factors
+
+/// `c -= a * b`, for 4 rows and 4 columns of `c`. `a` has 4 rows and `b` 4 columns, both with `count` groups of 4.
+@inline(always)
+priv fn subtract_4x4(a: [f64], b: [f64], count: u64, mut c: [f64], stride: u64) {
+    let c00 = std.simd.f64x2.splat(0.0)
+    let c01 = c00
+    let c10 = c00
+    let c11 = c00
+    let c20 = c00
+    let c21 = c00
+    let c30 = c00
+    let c31 = c00
+    let a4 = a[0..count * 4]
+    let b4 = b[0..count * 4]
+    for k in 0..count {
+        let a0 = std.simd.f64x2.load_slice(a4, k * 4)
+        let a1 = std.simd.f64x2.load_slice(a4, k * 4 + 2)
+        let b0 = std.simd.f64x2.splat(b4[k * 4])
+        c00 = c00.add(a0.mul(b0))
+        c01 = c01.add(a1.mul(b0))
+        let b1 = std.simd.f64x2.splat(b4[k * 4 + 1])
+        c10 = c10.add(a0.mul(b1))
+        c11 = c11.add(a1.mul(b1))
+        let b2 = std.simd.f64x2.splat(b4[k * 4 + 2])
+        c20 = c20.add(a0.mul(b2))
+        c21 = c21.add(a1.mul(b2))
+        let b3 = std.simd.f64x2.splat(b4[k * 4 + 3])
+        c30 = c30.add(a0.mul(b3))
+        c31 = c31.add(a1.mul(b3))
+    }
+    let p: u64 = 0
+    for pair in [[c00, c01], [c10, c11], [c20, c21], [c30, c31]] {
+        std.simd.f64x2.load_slice(c, p).sub(pair[0]).store_slice(mut c, p)
+        std.simd.f64x2.load_slice(c, p + 2).sub(pair[1]).store_slice(mut c, p + 2)
+        p += stride
+    }
+}
+
+/// Factors the first `own` columns of a symmetric matrix, and changes the others by them. Only the part below the
+/// diagonal counts. Columns have `size` rows. Returns false if it's too close to a matrix without a solution.
+priv fn factor_dense(mut m: [f64], size: u64, own: u64) -> bool {
+    let original: Vec<f64> = Vec.with_capacity(own)
+    for i in 0..own {
+        original.push(m[i * size + i])
+    }
+    // Copies of the current columns in groups of 4 rows, as they are and times the diagonal.
+    let plain: Vec<f64> = Vec.filled((size + 3) * PANEL, 0.0)
+    let scaled: Vec<f64> = Vec.filled((size + 3) * PANEL, 0.0)
+    // The column that is being changed.
+    let current: Vec<f64> = Vec.filled(size, 0.0)
+    let first: u64 = 0
+    while first < own {
+        let end = std.num.min(first + PANEL, own)
+        let width = end - first
+        for j in first..end {
+            let to = current.items.slice_mut(0, size - j)
+            copy(mut to, m[j * size + j..j * size + size])
+            for k in first..j {
+                let f = m[k * size + j] * m[k * size + k]
+                let from = m[k * size + j..k * size + size]
+                for i in 0..from.len() {
+                    to[i] = to[i] - from[i] * f
+                }
+            }
+            let d = to[0]
+            // It has the same sign everywhere in a matrix that has one.
+            if !(d / original[j] > 1.0e-11) {
+                return false
+            }
+            let inverse = 1.0 / d
+            for i in 1..to.len() {
+                to[i] = to[i] * inverse
+            }
+            copy(mut m[j * size + j..j * size + size], to)
+        }
+
+        // Change the columns after these.
+        let rows = size - end
+        let row: u64 = 0
+        while row < rows {
+            for k in 0..width {
+                let d = m[(first + k) * size + first + k]
+                for i in 0..4 {
+                    let value: f64 = if row + i < rows { m[(first + k) * size + end + row + i] } else { 0.0 }
+                    plain[row * width + k * 4 + i] = value
+                    scaled[row * width + k * 4 + i] = value * d
+                }
+            }
+            row += 4
+        }
+        let column: u64 = 0
+        while column < rows {
+            let b = scaled[column * width..(column + 4) * width]
+            row = column
+            while row < rows {
+                let a = plain[row * width..(row + 4) * width]
+                if row + 4 <= rows && column + 4 <= rows {
+                    let start = (end + column) * size + end + row
+                    subtract_4x4(a, b, width, mut m[start..start + 3 * size + 4], size)
+                } else {
+                    let part: [f64; 16] = [0.0; 16]
+                    subtract_4x4(a, b, width, mut part, 4)
+                    for c in 0..std.num.min(4, rows - column) {
+                        for r in 0..std.num.min(4, rows - row) {
+                            let i = (end + column + c) * size + end + row + r
+                            m[i] = m[i] + part[c * 4 + r]
+                        }
+                    }
+                }
+                row += 4
+            }
+            column += 4
+        }
+        first = end
+    }
+    true
+}
+
+/// Where a vertex is in the matrix of a node.
+@inline
+priv fn place_in(n: Node, rows: [i32], place: i32) -> u64 {
+    if at(place) < n.end {
+        return at(place) - n.start
+    }
+    let low: u64 = 0
+    let high = rows.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if rows[middle] < place {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    n.end - n.start + low
+}
+
+/// Finds the factors of one node, and what it changes. `below` has the changes of the level before.
+priv fn factor_node(
+    nodes: [Node], index: u64, all_rows: [i32], row_starts: [i32], columns: [i32], values: [f64], below: [f64]
+    mut factors: [f64], mut changes: [f64]
+) -> bool {
+    let n = nodes[index]
+    let rows = all_rows[n.rows_start..n.rows_end]
+    let size = n.size()
+    let own = n.own()
+    let m: Vec<f64> = Vec.filled(size * size, 0.0)
+    for k in n.start..n.end {
+        let column = 2 * (k - n.start)
+        for p in at(row_starts[k])..at(row_starts[k + 1]) {
+            let other = columns[p]
+            if at(other) < k {
+                continue
+            }
+            let row = 2 * place_in(n, rows, other)
+            // The same block on the other side of the diagonal. They can differ in the last digits.
+            let q = at(row_starts[at(other)])
+            while columns[q] != k.to_i32() {
+                q += 1
+            }
+            for c in 0..2 {
+                for r in 0..2 {
+                    m[(column + c) * size + row + r] = 0.5 * (values[p * 4 + c * 2 + r] + values[q * 4 + r * 2 + c])
+                }
+            }
+        }
+    }
+    for child in [n.child1, n.child2] {
+        if child < 0 {
+            continue
+        }
+        let c = nodes[child.to_u64()]
+        let child_rows = all_rows[c.rows_start..c.rows_end]
+        let to: Vec<u64> = Vec.with_capacity(child_rows.len())
+        for row in child_rows {
+            to.push(2 * place_in(n, rows, row))
+        }
+        let later = c.later()
+        let from = below[c.changes..c.changes + later * later]
+        for i in 0..to.len() {
+            for part in 0..2 {
+                let source = from[(2 * i + part) * later..(2 * i + part + 1) * later]
+                let start = (to[i] + part) * size
+                let target = m.items.slice_mut(start, start + size)
+                for k in i..to.len() {
+                    let t = to[k]
+                    target[t] = target[t] + source[2 * k]
+                    target[t + 1] = target[t + 1] + source[2 * k + 1]
+                }
+            }
+        }
+    }
+    if !factor_dense(mut m, size, own) {
+        return false
+    }
+    copy(mut factors, m[0..own * size])
+    let later = size - own
+    for i in 0..later {
+        let start = (own + i) * size + own
+        copy(mut changes[i * later..(i + 1) * later], m[start..start + later])
+    }
+    true
+}
+
+/// Finds the factors. Returns false if the matrix is too close to one without a solution.
+pub fn Solver.factor(mut s: Solver, run: u64) -> bool needs { Threads } {
+    let below: Vec<f64> = []
+    for level in 0..s.levels.len() - 1 {
+        let first = s.levels[level]
+        let end = s.levels[level + 1]
+        let last = s.nodes[end - 1]
+        let changes: Vec<f64> = Vec.filled(last.changes + last.later() * last.later(), 0.0)
+        if !Threads.run(
+            run, s.nodes, first, end - first, s.rows, s.row_starts, s.columns, s.values, below, mut s.factors
+            mut changes
+        ) {
+            return false
+        }
+        below = move changes
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------------------------
+// Solutions
+
+/// Solves with the factors. `x` has the right side, and gets the solution.
+priv fn Solver.apply_factors(s: Solver, mut x: [f64]) {
+    for n in s.nodes {
+        let size = n.size()
+        let own = n.own()
+        let start = 2 * n.start
+        let rows = s.rows[n.rows_start..n.rows_end]
+        for j in 0..own {
+            let value = x[start + j]
+            if value == 0.0 {
+                continue
+            }
+            let column = s.factors[n.factors + j * size..n.factors + (j + 1) * size]
+            for i in j + 1..own {
+                x[start + i] = x[start + i] - column[i] * value
+            }
+            for i in 0..rows.len() {
+                let r = 2 * at(rows[i])
+                x[r] = x[r] - column[own + 2 * i] * value
+                x[r + 1] = x[r + 1] - column[own + 2 * i + 1] * value
+            }
+        }
+    }
+    for k in 0..s.nodes.len() {
+        let n = s.nodes[s.nodes.len() - 1 - k]
+        let size = n.size()
+        let own = n.own()
+        let start = 2 * n.start
+        let rows = s.rows[n.rows_start..n.rows_end]
+        for back in 0..own {
+            let j = own - 1 - back
+            let column = s.factors[n.factors + j * size..n.factors + (j + 1) * size]
+            let value = x[start + j] / column[j]
+            for i in j + 1..own {
+                value -= column[i] * x[start + i]
+            }
+            for i in 0..rows.len() {
+                let r = 2 * at(rows[i])
+                value -= column[own + 2 * i] * x[r] + column[own + 2 * i + 1] * x[r + 1]
+            }
+            x[start + j] = value
+        }
+    }
+}
+
+priv fn largest(xs: [f64]) -> f64 {
+    let most: f64 = 0.0
+    for x in xs {
+        if !(x.abs() <= most) {
+            most = x.abs()
+        }
+    }
+    most
+}
+
+/// Solves for one right side, with two numbers per vertex. Returns false if the solution isn't good enough, or if
+/// the first try was off by more than `max_correction`, compared to its largest number. Then the equations are so
+/// close to having no solution that the C++ solver could give a visibly different one.
+pub fn Solver.solve(s: Solver, right: [f64], max_correction: f64, mut solution: [f64]) -> bool {
+    let size = s.places.len()
+    let b: Vec<f64> = Vec.filled(2 * size, 0.0)
+    for v in 0..size {
+        let k = at(s.places[v])
+        b[2 * k] = right[2 * v]
+        b[2 * k + 1] = right[2 * v + 1]
+    }
+    let x: Vec<f64> = Vec.filled(2 * size, 0.0)
+    let rest = b.clone()
+    let last_error: f64 = 1.0e300
+    let is_good = false
+    for step in 0..8 {
+        s.apply_factors(mut rest)
+        if step == 1 && !(largest(rest) <= max_correction * largest(x)) {
+            return false
+        }
+        for i in 0..2 * size {
+            x[i] = x[i] + rest[i]
+        }
+        // What is left of each equation, with the original numbers.
+        let error: f64 = 0.0
+        for k in 0..size {
+            for part in 0..2 {
+                let sum = b[2 * k + part]
+                let total = sum.abs()
+                for p in at(s.row_starts[k])..at(s.row_starts[k + 1]) {
+                    let c = 2 * at(s.columns[p])
+                    let d0 = s.values[p * 4 + part * 2] * x[c]
+                    let d1 = s.values[p * 4 + part * 2 + 1] * x[c + 1]
+                    sum = sum - d0 - d1
+                    total += d0.abs() + d1.abs()
+                }
+                rest[2 * k + part] = sum
+                if total > 0.0 {
+                    let e = sum.abs() / total
+                    if !(e <= error) {
+                        error = e
+                    }
+                }
+            }
+        }
+        // Always improve it once, which also tells how far off it was.
+        if step > 0 && error <= TOLERANCE {
+            is_good = true
+            break
+        }
+        if step > 0 && !(error < last_error) {
+            is_good = error <= 1.0e-12
+            break
+        }
+        last_error = error
+    }
+    if !is_good {
+        return false
+    }
+    for v in 0..size {
+        let k = at(s.places[v])
+        solution[2 * v] = x[2 * k]
+        solution[2 * v + 1] = x[2 * k + 1]
+    }
+    true
+}
+
+@export("bld_uv_solver_node")
+pub fn export_node(
+    nodes: [Node], index: u64, rows: [i32], row_starts: [i32], columns: [i32], values: [f64], below: [f64]
+    mut factors: [f64], mut changes: [f64]
+) -> bool {
+    factor_node(nodes, index, rows, row_starts, columns, values, below, mut factors, mut changes)
+}
