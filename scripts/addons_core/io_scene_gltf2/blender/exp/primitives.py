@@ -2,6 +2,8 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+from functools import partial
+
 import bpy
 from typing import List, Optional, Tuple
 import numpy as np
@@ -14,6 +16,7 @@ from . import pointcloud
 from . import primitive_extract as gltf2_blender_gather_primitives_extract
 from . import primitive_attributes as gltf2_blender_gather_primitive_attributes
 from .accessors import gather_accessor, array_to_accessor
+from .fast_arrays import run_all
 from .material.materials import get_final_material, gather_material, get_base_material, get_material_from_idx
 from .material.extensions import variants as ext_variants
 from ..com import conversion as gltf2_blender_conversion
@@ -317,7 +320,8 @@ def __gather_targets(blender_primitive, blender_data, modifiers, export_settings
                 if blender_primitive["attributes"].get(target_position_id) is not None:
                     target = {}
                     internal_target_position = blender_primitive["attributes"][target_position_id]["data"]
-                    target["POSITION"] = array_to_accessor(
+                    target["POSITION"] = partial(
+                        array_to_accessor,
                         'SK_POSITION',
                         internal_target_position,
                         export_settings,
@@ -332,7 +336,8 @@ def __gather_targets(blender_primitive, blender_data, modifiers, export_settings
                             and blender_primitive["attributes"].get(target_normal_id) is not None:
 
                         internal_target_normal = blender_primitive["attributes"][target_normal_id]["data"]
-                        target['NORMAL'] = array_to_accessor(
+                        target['NORMAL'] = partial(
+                            array_to_accessor,
                             'SK_NORMAL',
                             internal_target_normal,
                             export_settings,
@@ -345,7 +350,8 @@ def __gather_targets(blender_primitive, blender_data, modifiers, export_settings
                             and export_settings['gltf_morph_tangent'] \
                             and blender_primitive["attributes"].get(target_tangent_id) is not None:
                         internal_target_tangent = blender_primitive["attributes"][target_tangent_id]["data"]
-                        target['TANGENT'] = array_to_accessor(
+                        target['TANGENT'] = partial(
+                            array_to_accessor,
                             'SK_TANGENT',
                             internal_target_tangent,
                             export_settings,
@@ -355,6 +361,12 @@ def __gather_targets(blender_primitive, blender_data, modifiers, export_settings
                         )
                     targets.append(target)
                     morph_index += 1
+
+        # Now make the accessors. Meshopt does more than numpy work, so it can't be used from threads.
+        todo = [(target, name) for target in targets for name in target]
+        size = 0 if export_settings['gltf_meshopt_compression'] or not todo else len(internal_target_position)
+        for (target, name), accessor in zip(todo, run_all(lambda t: t[0][t[1]](), todo, size)):
+            target[name] = accessor
         return targets
     return None
 

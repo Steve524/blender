@@ -75,11 +75,12 @@ def __export(export_settings):
     # Detect extensions that are animated
     # If they are not animated, we can remove the extension if it is empty (all default values), and if default values don't change the shader
     # But if they are animated, we need to keep the extension, even if it is empty
-    __detect_animated_extensions(exporter.glTF.to_dict(), export_settings)
+    json = exporter.glTF.to_dict()
+    __detect_animated_extensions(json, export_settings)
 
     # now that addons possibly add some fields in json, we can fix if needed
     # Also deleting no more needed extensions, based on what we detected above
-    json = __fix_json(exporter.glTF.to_dict(), export_settings, passthrough_extensions)
+    json = __fix_json(json, export_settings, passthrough_extensions)
 
     # IOR is a special case where we need to export only if some other extensions are used
     __check_ior(json, export_settings)

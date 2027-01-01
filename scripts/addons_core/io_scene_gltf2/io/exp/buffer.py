@@ -14,11 +14,20 @@ class Buffer:
     def __init__(self, is_glb, meshopt_extension, buffer_index=0, initial_data=None):
         self.is_glb = is_glb
         self.meshopt_extension = meshopt_extension
-        self.__data = bytearray(b"")
+        self.__chunks = []  # Growing one big array copies it again and again, so this is joined when it's needed.
+        self.__joined = None
+        self.__length = 0
         if initial_data is not None:
-            self.__data = bytearray(initial_data.tobytes())
+            self.__append(initial_data.tobytes())
         self.__buffer_index = buffer_index
         self.__fake_bytelength = 0
+
+    def __append(self, data):
+        if self.__joined is None:
+            self.__chunks.append(data)
+        else:  # The exporter already has this array, and an add-on adds more.
+            self.__joined.extend(data)
+        self.__length += len(data)
 
     def add_fake_bytelength(self, byte_length):
         """used for meshopt compression fallback"""
@@ -42,14 +51,14 @@ class Buffer:
         # else => no compressed data, so populate main bufferview with additional (compressed) buffer, no extension
 
         if not additional_buffer:
-            offset = len(self.__data)
-            self.__data.extend(binary_data.data)
+            offset = self.__length
+            self.__append(binary_data.data)
 
         else:
-            offset = len(additional_buffer.__data)
+            offset = additional_buffer.__length
             fake_byte_length = self.__fake_bytelength  # Calculate the offset for the fallback data
             if not hasattr(binary_data, 'extensions'):
-                additional_buffer.__data.extend(binary_data.data)
+                additional_buffer.__append(binary_data.data)
             else:
                 self.add_fake_bytelength(binary_data.byte_length)
                 # We also need to have a padding in the main buffer for the fallback data,
@@ -63,10 +72,10 @@ class Buffer:
         # offsets should be a multiple of 4 --> therefore add padding if necessary
         padding = (4 - (length % 4)) % 4
         if not additional_buffer:
-            self.__data.extend(b"\x00" * padding)
+            self.__append(b"\x00" * padding)
         else:
             if not hasattr(binary_data, 'extensions'):
-                additional_buffer.__data.extend(b"\x00" * padding)
+                additional_buffer.__append(b"\x00" * padding)
 
         if not additional_buffer:
             buffer_index = self.__buffer_index
@@ -97,10 +106,10 @@ class Buffer:
         if additional_buffer is not None and hasattr(binary_data, 'extensions'):
             # KHR/EXT_meshopt_compression
             compressed_binary_data = binary_data.extensions[self.meshopt_extension]['buffer']
-            additional_buffer.__data.extend(compressed_binary_data)
+            additional_buffer.__append(compressed_binary_data)
             length = len(compressed_binary_data)
             padding = (4 - (length % 4)) % 4
-            additional_buffer.__data.extend(b"\x00" * padding)
+            additional_buffer.__append(b"\x00" * padding)
 
             buffer_view.extensions = binary_data.extensions
 
@@ -117,13 +126,18 @@ class Buffer:
 
     @property
     def byte_length(self):
-        return len(self.__data)
+        return self.__length
 
     def to_bytes(self):
-        return self.__data
+        if self.__joined is None:
+            self.__joined = bytearray().join(self.__chunks)
+            self.__chunks = []
+        return self.__joined
 
     def clear(self):
-        self.__data = b""
+        self.__chunks = []
+        self.__joined = None
+        self.__length = 0
 
     def to_embed_string(self):
-        return 'data:application/octet-stream;base64,' + base64.b64encode(self.__data).decode('ascii')
+        return 'data:application/octet-stream;base64,' + base64.b64encode(self.to_bytes()).decode('ascii')

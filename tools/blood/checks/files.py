@@ -218,3 +218,49 @@ def cineon():
 case("svg", svg)
 case("csv", csv)
 case("cineon", cineon)
+
+
+def glb_export(shared, **settings):
+    """The exact bytes of a file with what our faster exporter handles: shape keys, bones, seams and loose parts."""
+    bpy.ops.mesh.primitive_monkey_add()
+    obj = bpy.context.object
+    mesh = obj.data
+    mesh.vertices.add(3)
+    mesh.edges.add(1)
+    mesh.edges[-1].vertices = (len(mesh.vertices) - 3, len(mesh.vertices) - 2)
+    for polygon in mesh.polygons:
+        polygon.use_smooth = random.random() < 0.6
+    for name in ("first", "second"):
+        mesh.materials.append(bpy.data.materials.new(name))
+        for item in mesh.uv_layers.new(name=name).uv:
+            item.vector = random.choice((0, 0.5)), random.random()
+    mesh.polygons.foreach_set("material_index", [random.randrange(2) for _ in mesh.polygons])
+    obj.shape_key_add(name="basis")
+    for name in ("smile", "blink"):
+        for point in obj.shape_key_add(name=name).data:
+            if random.random() < 0.3:
+                point.co.z += random.uniform(-0.1, 0.1)
+    bpy.ops.object.armature_add()
+    armature = bpy.context.object
+    bpy.ops.object.mode_set(mode='EDIT')
+    for i in range(6):
+        bone = armature.data.edit_bones.new(f"bone{i}")
+        bone.head, bone.tail = (i, 0, 0), (i, 0, 1)
+    bpy.ops.object.mode_set(mode='OBJECT')
+    for bone in armature.data.bones:
+        group = obj.vertex_groups.new(name=bone.name)
+        for i in range(len(mesh.vertices) - 1):
+            if random.random() < 0.7:
+                group.add([i], random.choice((0.25, 0.5, random.random())), 'REPLACE')
+    obj.parent = armature
+    modifier(obj, 'ARMATURE', object=armature)
+    path = TMP / "export.glb"
+    bpy.ops.export_scene.gltf(filepath=str(path), export_shared_accessors=shared, use_mesh_edges=True,
+                              use_mesh_vertices=True, export_all_influences=True, **settings)
+    data = path.read_bytes()
+    require(len(data) > 50000)
+    return data
+
+
+case("glb_export", glb_export, False)
+case("glb_export_shared", glb_export, True, export_morph_tangent=True, export_tangents=True)

@@ -9,6 +9,7 @@ from ...io.com import constants as gltf2_io_constants
 from ...io.exp.meshopt import MeshoptEncoder
 from ...io.exp import binary_data as gltf2_io_binary_data
 from .cache import cached
+from .fast_arrays import min_max, nonzero_rows
 
 
 @cached
@@ -96,8 +97,7 @@ def array_to_accessor(
         amax = None
         amin = None
         if include_max_and_min:
-            amax = np.amax(array, axis=0).tolist()
-            amin = np.amin(array, axis=0).tolist()
+            amin, amax = min_max(array)
 
         return gltf2_io.Accessor(
             buffer_view=buffer_view,
@@ -138,8 +138,7 @@ def array_to_accessor(
     amax = None
     amin = None
     if include_max_and_min:
-        amax = np.amax(array, axis=0).tolist()
-        amin = np.amin(array, axis=0).tolist()
+        amin, amax = min_max(array)
 
     if export_settings['gltf_meshopt_compression'] and attribute_name is not None and buffer_view is not None:
 
@@ -188,7 +187,7 @@ def __try_sparse_accessor(array):
     omit_sparse = False
 
     # Find indices of non-zero elements
-    nonzero_indices = np.where(np.any(array, axis=1))[0]
+    nonzero_indices = np.flatnonzero(nonzero_rows(array))
 
     # For all-zero arrays, omitting sparse entirely is legal but poorly
     # supported, so force nonzero_indices to be nonempty.

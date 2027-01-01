@@ -45,11 +45,8 @@ def __gather_skins(blender_primitive, export_settings):
 
     # Retrieve max set index
     max_bone_set_index = 0
-    while blender_primitive["attributes"].get(
-        'JOINTS_' +
-        str(max_bone_set_index)) and blender_primitive["attributes"].get(
-        'WEIGHTS_' +
-            str(max_bone_set_index)):
+    while 'JOINTS_' + str(max_bone_set_index) in blender_primitive["attributes"] and \
+            'WEIGHTS_' + str(max_bone_set_index) in blender_primitive["attributes"]:
         max_bone_set_index += 1
     max_bone_set_index -= 1
 
@@ -107,7 +104,7 @@ def __gather_skins(blender_primitive, export_settings):
                 warning_done = False
                 for i in range(0, to_remove):
                     idx = 4 - 1 - i
-                    if not all(weight[:, idx]):
+                    if not weight[:, idx].all():
                         if warning_done is False:
                             if export_settings['warning_joint_weight_exceed_already_displayed'] is False:
                                 export_settings['log'].warning(
@@ -125,7 +122,7 @@ def __gather_skins(blender_primitive, export_settings):
         joint_id = 'JOINTS_' + str(s)
         internal_joint = blender_primitive["attributes"][joint_id]
         component_type = gltf2_io_constants.ComponentType.UnsignedShort
-        if max(internal_joint) < 256:
+        if internal_joint.max() < 256:
             component_type = gltf2_io_constants.ComponentType.UnsignedByte
         joints = np.array(internal_joint, dtype=gltf2_io_constants.ComponentType.to_numpy_dtype(component_type))
         joints = joints.reshape(-1, 4)

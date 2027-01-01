@@ -56,6 +56,10 @@ code, keep theirs and add ours again only if it is still faster: `mesh_remap.cc`
 and `bmesh_interp.cc` skips work when there is nothing to interpolate, which bevels wait for. With `WITH_BLOOD=OFF` all
 three speedups are off, so that build is still like upstream. `BLOOD_SPEEDUPS` in `blood/CMakeLists.txt` lists them.
 
+The glTF exporter in `scripts/addons_core/io_scene_gltf2` is edited too, and writes the same files in less than half the
+time. Most of it is in our `blender/exp/fast_arrays.py`, and the `glb_export` checks compare the bytes with upstream's.
+If upstream changes a function that we edited and it isn't clear how to keep both, take theirs.
+
 ### 2. Update the ports
 
 ```sh
