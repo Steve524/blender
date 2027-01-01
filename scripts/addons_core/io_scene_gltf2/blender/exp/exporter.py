@@ -113,6 +113,9 @@ class GlTF2Exporter:
             gltf2_io.MaterialOcclusionTextureInfoClass
         ]
 
+        # Where each object is in its root level array, by id
+        self.__indices = {property_type: {} for property_type in self.__childOfRootPropertyTypeLookup}
+
         self.__traverse(asset)
 
     @property
@@ -511,7 +514,19 @@ class GlTF2Exporter:
             # The object is not of a child of root --> don't convert to reference
             return property
 
-        return self.__append_unique_and_get_index(gltf_list, property)
+        # Searching the list for each object is slow with thousands of objects, so remember where they are
+        indices = self.__indices[type(property)]
+        index = indices.get(id(property))
+        if len(indices) != len(gltf_list) or (index is not None and gltf_list[index] is not property):
+            # An add-on changed the list
+            indices.clear()
+            for i, obj in enumerate(gltf_list):
+                indices.setdefault(id(obj), i)
+            index = indices.get(id(property))
+        if index is None:
+            index = indices[id(property)] = len(gltf_list)
+            gltf_list.append(property)
+        return index
 
     @staticmethod
     def __append_unique_and_get_index(target: list, obj):

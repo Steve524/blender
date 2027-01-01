@@ -695,6 +695,12 @@ class VExportTree:
                 self.nodes[n].recursive_display(self, mode)
 
     def filter_tag(self):
+        # Object.users_collection goes through all objects of all collections, so don't use it for each object
+        self.object_collections = {}
+        for collection in [*bpy.data.collections, *(scene.collection for scene in bpy.data.scenes)]:
+            for obj in collection.objects:
+                self.object_collections.setdefault(obj, []).append(collection)
+
         roots = self.roots.copy()
         for r in roots:
             self.recursive_filter_tag(r, NodeFlagStatus())
@@ -887,7 +893,7 @@ class VExportTree:
             self.nodes[uuid].flag_status.is_visible = False
 
         # The screen in outliner (collections)
-        if all([c.hide_viewport for c in self.nodes[uuid].blender_object.users_collection]):
+        if all([c.hide_viewport for c in self.object_collections.get(self.nodes[uuid].blender_object, [])]):
             self.nodes[uuid].flag_status.is_visible = False
 
         # The camera in outliner (object)
@@ -895,7 +901,7 @@ class VExportTree:
             self.nodes[uuid].flag_status.is_rendered = False
 
         # The camera in outliner (collections)
-        if all([c.hide_render for c in self.nodes[uuid].blender_object.users_collection]):
+        if all([c.hide_render for c in self.object_collections.get(self.nodes[uuid].blender_object, [])]):
             self.nodes[uuid].flag_status.is_rendered = False
 
         # If we are in an instance collection, the filter already applied
