@@ -189,8 +189,8 @@ for operation in ('UNION', 'DIFFERENCE', 'INTERSECT'):
     case(f"boolean_MANIFOLD_{operation}", boolean_manifold, operation)
 
 
-def boolean_windows(count):
-    """A wall with many windows, which makes large faces from many triangles."""
+def wall_with_windows(count):
+    """This makes large faces from many triangles."""
     wall = primitive("cube", size=1)
     wall.scale = (3 * count + 1, 1, 3 * count + 1)
     verts, faces = [], []
@@ -206,6 +206,11 @@ def boolean_windows(count):
     windows = bpy.data.objects.new("windows", mesh)
     bpy.context.collection.objects.link(windows)
     modifier(wall, 'BOOLEAN', object=windows, solver='MANIFOLD', operation='DIFFERENCE')
+    return wall
+
+
+def boolean_windows(count):
+    wall = wall_with_windows(count)
     result = coords(wall)
     require(len(result) >= 3 * 8 * count * count)  # Each window has 8 corners in the wall.
     return result, evaluated_mesh(wall)["faces"]
@@ -213,6 +218,60 @@ def boolean_windows(count):
 
 for count in (3, 20):
     case(f"boolean_windows_{count}", boolean_windows, count)
+
+
+def bevel_windows(layer):
+    """Bevels faces with many corners, which interpolates all data on corners and points."""
+    wall = wall_with_windows(6)
+    bpy.ops.object.convert(target='MESH')
+    while wall.data.uv_layers:
+        wall.data.uv_layers.remove(wall.data.uv_layers[0])
+    values = None
+    if layer == 'UV':
+        values = wall.data.uv_layers.new(name="layer").uv
+    elif layer != 'NONE':
+        values = wall.data.attributes.new("layer", 'FLOAT2', layer).data
+    if values:
+        values.foreach_set("vector", [random.random() for _ in range(2 * len(values))])
+    before = len(wall.data.vertices)
+    modifier(wall, 'BEVEL', width=0.03, segments=3, limit_method='ANGLE')
+    result = evaluated_mesh(wall)
+    require(len(evaluated(wall).data.vertices) > 2 * before)
+    require(layer == 'NONE' or "layer" in evaluated(wall).data.attributes)
+    return result
+
+
+for layer in ('NONE', 'UV', 'CORNER', 'POINT'):
+    case(f"bevel_windows_{layer}", bevel_windows, layer)
+
+
+def copied_weights(mapping, max_distance=0):
+    """Copies weights from a body to denser clothes. Many points are equally near to several faces."""
+    body = primitive("grid", x_subdivisions=24, y_subdivisions=24)
+    body.data.vertices.foreach_set("co", [x + (random.random() < 0.05) * 0.03 for x in read(
+        body.data.vertices, "co", 3)])
+    for i in range(3):
+        group = body.vertex_groups.new(name=f"bone{i}")
+        for vertex in body.data.vertices:
+            if random.random() < 0.7:
+                group.add([vertex.index], random.random(), 'REPLACE')
+    clothes = primitive("grid", x_subdivisions=96, y_subdivisions=72)
+    clothes.data.vertices.foreach_set("co", [x + (i % 3 == 2) * 0.02 * (i // 3000 % 3) for i, x in enumerate(read(
+        clothes.data.vertices, "co", 3))])
+    settings = modifier(clothes, 'DATA_TRANSFER', object=body, use_vert_data=True, data_types_verts={'VGROUP_WEIGHTS'},
+                        vert_mapping=mapping)
+    if max_distance:
+        settings.use_max_distance, settings.max_distance = True, max_distance
+    bpy.ops.object.datalayout_transfer(modifier=settings.name)
+    result = [[(group.group, group.weight) for group in vertex.groups] for vertex in evaluated(clothes).data.vertices]
+    require(sum(map(bool, result)) > len(result) / 4)
+    require(not max_distance or not all(result))
+    return result
+
+
+for mapping in ('POLYINTERP_NEAREST', 'POLY_NEAREST'):
+    case(f"copied_weights_{mapping}", copied_weights, mapping)
+    case(f"copied_weights_{mapping}_limit", copied_weights, mapping, 0.03)
 
 
 def skin():
@@ -782,7 +841,7 @@ def uv_pastes():
 case("uv_paste", uv_pastes)
 
 
-def bake(kind, use_selected_to_active=False, normal_space='TANGENT', **settings):
+def bake(kind, use_selected_to_active=False, normal_space='TANGENT', some_smooth=False, **settings):
     use_cycles()
     obj = primitive("monkey")
     image = noise_image(64, 64, high=0)
@@ -793,7 +852,11 @@ def bake(kind, use_selected_to_active=False, normal_space='TANGENT', **settings)
     material.node_tree.nodes.active = texture
     obj.data.materials.append(material)
     if use_selected_to_active:
-        primitive("uv_sphere", radius=1.1).select_set(True)
+        sphere = primitive("uv_sphere", radius=1.1)
+        sphere.select_set(True)
+        if some_smooth:
+            for polygon in (*obj.data.polygons, *sphere.data.polygons):
+                polygon.use_smooth = random.random() < 0.5
         obj.select_set(True)
         bpy.context.view_layer.objects.active = obj
     bpy.ops.object.bake(type=kind, margin=6, use_selected_to_active=use_selected_to_active, normal_space=normal_space,
@@ -810,6 +873,7 @@ case("bake_normal", bake, 'NORMAL', normal_space='OBJECT', margin_type='EXTEND')
 case("bake_selected", with_and_without, bake, SELECTED, 'NORMAL', margin_type='EXTEND')
 case("bake_selected_object", with_and_without, bake, SELECTED, 'NORMAL', normal_space='OBJECT',
      margin_type='ADJACENT_FACES')
+case("bake_selected_smooth", with_and_without, bake, dict(some_smooth=True), 'NORMAL', margin_type='EXTEND', **SELECTED)
 case("bake_position", bake, 'POSITION', margin_type='ADJACENT_FACES')
 
 

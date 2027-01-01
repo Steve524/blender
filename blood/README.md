@@ -51,6 +51,10 @@ Blender's trademark policy doesn't allow its name and logo on a modified version
 It is called from `bpy_operator_function.cc`, `bpy_rna.cc` and `bpy_interface.cc` beside it. If upstream adds a new way for
 Python to read Blender's data there, it needs a call too. After a merge, run `python tools/blood/deferred_update_test.py <blender>`.
 
+Two more upstream files have a speedup that gives the same results, marked with `Bloodclay:`. If upstream changes that
+code, keep theirs and add ours again only if it is still faster: `mesh_remap.cc` copies weights to clothes on all cores,
+and `bmesh_interp.cc` skips work when there is nothing to interpolate, which bevels wait for.
+
 ### 2. Update the ports
 
 ```sh

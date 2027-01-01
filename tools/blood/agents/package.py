@@ -63,6 +63,7 @@ ADVICE = """
   `view_layer.objects` only knows objects that were linked through `bpy.data` after `bpy.context.view_layer.update()`.
   To cut many holes, join all cutters into one object and use one boolean. Use the solver 'MANIFOLD' if both meshes
   are closed. To apply several modifiers, use `bpy.ops.object.convert(target='MESH')` once.
+  To bevel a flat face with many holes, put a Triangulate modifier before the Bevel: that can be 30 times faster.
 
   To start with an empty scene, use `bpy.ops.wm.read_homefile(use_empty=True)`.
 

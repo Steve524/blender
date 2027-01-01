@@ -45,7 +45,8 @@ pub struct Image {
     pub group: i32
 }
 
-/// The three corners of a triangle.
+/// The three corners of a triangle. The flags aren't `bool`, because Blood checks every `bool` that
+/// C++ hands over, and each chunk of pixels gets all triangles.
 @repr(C)
 @derive(Copy)
 pub struct Triangle {
@@ -54,8 +55,8 @@ pub struct Triangle {
     pub corner_normals: [[f32; 3]; 3]
     pub tangents: [[f32; 4]; 3]
     pub normal: [f32; 3]
-    pub is_smooth: bool
-    pub has_corner_normals: bool
+    pub is_smooth: u8
+    pub has_corner_normals: u8
 }
 
 /// An object to bake from.
@@ -326,7 +327,7 @@ priv fn ray_from_cage(low: Triangle, cage: Triangle, t: Target, u: f32, v: f32) 
 /// The ray that starts above a point on the mesh, and goes against the normal.
 priv fn ray_from_extrusion(triangle: Triangle, t: Target, u: f32, v: f32) -> Ray {
     let normal = triangle.normal
-    if triangle.is_smooth || t.has_cage {
+    if triangle.is_smooth != 0 || t.has_cage {
         normal = normalize(interpolate(triangle.vert_normals, u, v))
     }
     let origin = add(interpolate(triangle.positions, u, v), scale(normal, t.cage_extrusion))
@@ -574,8 +575,8 @@ pub fn world_to_tangent(
         let v = p.uv[1]
 
         let normal = t.normal
-        if t.is_smooth {
-            normal = interpolate(if t.has_corner_normals { t.corner_normals } else { t.vert_normals }, u, v)
+        if t.is_smooth != 0 {
+            normal = interpolate(if t.has_corner_normals != 0 { t.corner_normals } else { t.vert_normals }, u, v)
         }
         let a: [f32; 4] = t.tangents[0]
         let b: [f32; 4] = t.tangents[1]

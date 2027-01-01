@@ -28,6 +28,7 @@
 #include "BLI_memarena.hh"
 #include "BLI_polyfill_2d.hh"
 #include "BLI_rand_c.hh"
+#include "BLI_task.hh"
 #include "BLI_utildefines.hh"
 #include "BLI_vector.hh"
 
@@ -442,6 +443,67 @@ struct IslandResult {
 /* Will be enough in 99% of cases. */
 #define MREMAP_DEFAULT_BUFSIZE 32
 
+/**
+ * Bloodclay: #mesh_remap_bvhtree_query_nearest for many points, on all cores.
+ *
+ * Each search starts from the previous point's result, and keeps it if nothing is nearer. So that
+ * result decides between faces that are equally near, and the points can't just be searched
+ * separately. Instead, each chunk first starts without a previous result. Then the start of each
+ * chunk is searched again from the real one, until that gives the same as before: from there on,
+ * the rest of the chunk is the same too.
+ *
+ * \param r_nearest: Only a result if the index isn't -1 and the distance is at most the limit.
+ */
+static void mesh_remap_bvhtree_query_nearest_all(bke::BVHTreeFromMesh &treedata,
+                                                 const SpaceTransform *space_transform,
+                                                 const Span<float3> positions,
+                                                 const float max_dist_sq,
+                                                 MutableSpan<BVHTreeNearest> r_nearest)
+{
+  const int64_t chunk_size = 1024;
+  const auto query = [&](BVHTreeNearest &nearest, const int64_t i) {
+    float3 co = positions[i];
+    /* Convert the vertex to tree coordinates, if needed. */
+    if (space_transform) {
+      BLI_space_transform_apply(space_transform, co);
+    }
+    float hit_dist;
+    mesh_remap_bvhtree_query_nearest(&treedata, &nearest, co, max_dist_sq, &hit_dist);
+  };
+
+  const int64_t chunks_num = (positions.size() + chunk_size - 1) / chunk_size;
+  threading::parallel_for(IndexRange(chunks_num), 1, [&](const IndexRange chunks) {
+    for (const int64_t chunk : chunks) {
+      BVHTreeNearest nearest = {0};
+      nearest.index = -1;
+      for (const int64_t i : positions.index_range().drop_front(chunk * chunk_size).take_front(
+               chunk_size))
+      {
+        query(nearest, i);
+        r_nearest[i] = nearest;
+      }
+    }
+  });
+
+  for (int64_t chunk = 1; chunk < chunks_num; chunk++) {
+    const IndexRange range = positions.index_range().drop_front(chunk * chunk_size).take_front(
+        chunk_size);
+    BVHTreeNearest nearest = r_nearest[range.first() - 1];
+    for (const int64_t i : range) {
+      query(nearest, i);
+      const BVHTreeNearest &old = r_nearest[i];
+      /* Compare bits: the next search only reads these two. */
+      const bool is_same = nearest.index == old.index &&
+                           (nearest.index == -1 ||
+                            memcmp(nearest.co, old.co, sizeof(nearest.co)) == 0);
+      r_nearest[i] = nearest;
+      if (is_same) {
+        break;
+      }
+    }
+  }
+}
+
 void BKE_mesh_remap_calc_verts_from_mesh(const int mode,
                                          const SpaceTransform *space_transform,
                                          const float max_dist,
@@ -467,7 +529,6 @@ void BKE_mesh_remap_calc_verts_from_mesh(const int mode,
   }
   else {
     bke::BVHTreeFromMesh treedata{};
-    BVHTreeNearest nearest = {0};
     BVHTreeRayHit rayhit = {0};
     float hit_dist;
     float tmp_co[3], tmp_no[3];
@@ -593,19 +654,14 @@ void BKE_mesh_remap_calc_verts_from_mesh(const int mode,
         }
       }
       else {
-        nearest.index = -1;
+        Array<BVHTreeNearest> nearest_all(vert_positions_dst.size());
+        mesh_remap_bvhtree_query_nearest_all(
+            treedata, space_transform, vert_positions_dst, max_dist_sq, nearest_all);
 
         for (i = 0; i < vert_positions_dst.size(); i++) {
-          copy_v3_v3(tmp_co, vert_positions_dst[i]);
-
-          /* Convert the vertex to tree coordinates, if needed. */
-          if (space_transform) {
-            BLI_space_transform_apply(space_transform, tmp_co);
-          }
-
-          if (mesh_remap_bvhtree_query_nearest(
-                  &treedata, &nearest, tmp_co, max_dist_sq, &hit_dist))
-          {
+          const BVHTreeNearest &nearest = nearest_all[i];
+          if (nearest.index != -1 && nearest.dist_sq <= max_dist_sq) {
+            hit_dist = sqrtf(nearest.dist_sq);
             const int face_index = tri_faces[nearest.index];
 
             if (mode == MREMAP_MODE_VERT_FACE_NEAREST) {
