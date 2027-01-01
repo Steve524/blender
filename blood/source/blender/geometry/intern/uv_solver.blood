@@ -74,6 +74,9 @@ pub struct Solver {
     levels: Vec<u64>
     rows: Vec<i32>
     factors: Vec<f64>
+    /// Room for the changes of two levels.
+    changes: Vec<f64>
+    changes_below: Vec<f64>
 }
 
 @inline
@@ -170,7 +173,9 @@ pub fn Solver.new(verts: [blender.vec3.V3], tris: [[i32; 3]]) -> Solver {
         nodes: [],
         levels: [],
         rows: [],
-        factors: []
+        factors: [],
+        changes: [],
+        changes_below: []
     }
     for k in 0..size {
         let v = at(order[k])
@@ -189,7 +194,10 @@ pub fn Solver.new(verts: [blender.vec3.V3], tris: [[i32; 3]]) -> Solver {
 
 /// For when this solver can't be used.
 pub fn Solver.none() -> Solver {
-    Solver { row_starts: [], columns: [], values: [], places: [], nodes: [], levels: [], rows: [], factors: [] }
+    Solver {
+        row_starts: [], columns: [], values: [], places: [], nodes: [], levels: [], rows: [], factors: []
+        changes: [], changes_below: []
+    }
 }
 
 pub fn Solver.is_empty(s: Solver) -> bool { s.places.is_empty() }
@@ -237,6 +245,7 @@ priv fn Solver.plan_nodes(mut s: Solver, groups: Vec<blender.heat_solver.Group>)
     // Find what each one changes, children first.
     let seen: Vec<i64> = Vec.filled(s.places.len(), -1)
     let factors: u64 = 0
+    let most_changes: u64 = 0
     for level in 0..deepest + 1 {
         let changes: u64 = 0
         for i in s.levels[level]..s.levels[level + 1] {
@@ -274,8 +283,11 @@ priv fn Solver.plan_nodes(mut s: Solver, groups: Vec<blender.heat_solver.Group>)
             factors += done.own() * done.size()
             changes += done.later() * done.later()
         }
+        most_changes = std.num.max(most_changes, changes)
     }
     s.factors = Vec.filled(factors, 0.0)
+    s.changes = Vec.filled(most_changes, 0.0)
+    s.changes_below = Vec.filled(most_changes, 0.0)
 }
 
 pub fn Solver.clear(mut s: Solver) {
@@ -505,21 +517,25 @@ priv fn factor_node(
 
 /// Finds the factors. Returns false if the matrix is too close to one without a solution.
 pub fn Solver.factor(mut s: Solver, run: u64) -> bool needs { Threads } {
-    let below: Vec<f64> = []
     for level in 0..s.levels.len() - 1 {
         let first = s.levels[level]
         let end = s.levels[level + 1]
-        let last = s.nodes[end - 1]
-        let changes: Vec<f64> = Vec.filled(last.changes + last.later() * last.later(), 0.0)
         if !Threads.run(
-            run, s.nodes, first, end - first, s.rows, s.row_starts, s.columns, s.values, below, mut s.factors
-            mut changes
+            run, s.nodes, first, end - first, s.rows, s.row_starts, s.columns, s.values, s.changes_below
+            mut s.factors, mut s.changes
         ) {
             return false
         }
-        below = move changes
+        let done = std.mem.take(mut s.changes)
+        s.changes = std.mem.replace(mut s.changes_below, move done)
     }
     true
+}
+
+/// Frees what only `factor` needs. Don't call that again after this.
+pub fn Solver.finish(mut s: Solver) {
+    s.changes = []
+    s.changes_below = []
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -527,46 +543,89 @@ pub fn Solver.factor(mut s: Solver, run: u64) -> bool needs { Threads } {
 
 /// Solves with the factors. `x` has the right side, and gets the solution.
 priv fn Solver.apply_factors(s: Solver, mut x: [f64]) {
+    // The numbers of one node next to each other.
+    let most: u64 = 0
+    for n in s.nodes {
+        most = std.num.max(most, n.size())
+    }
+    let all: Vec<f64> = Vec.filled(most, 0.0)
     for n in s.nodes {
         let size = n.size()
         let own = n.own()
-        let start = 2 * n.start
         let rows = s.rows[n.rows_start..n.rows_end]
-        for j in 0..own {
-            let value = x[start + j]
-            if value == 0.0 {
-                continue
+        let local = all.items.slice_mut(0, size)
+        gather(mut local, x, 2 * n.start, own, rows)
+        // Two columns at once.
+        let j: u64 = 0
+        while j < own {
+            let c0 = s.factors[n.factors + j * size..n.factors + (j + 1) * size]
+            let c1 = s.factors[n.factors + (j + 1) * size..n.factors + (j + 2) * size]
+            let v0 = local[j]
+            let v1 = local[j + 1] - c0[j + 1] * v0
+            local[j + 1] = v1
+            let w0 = std.simd.f64x2.splat(v0)
+            let w1 = std.simd.f64x2.splat(v1)
+            let i = j + 2
+            while i < size {
+                let sum = times(c0, w0, i).add(times(c1, w1, i))
+                std.simd.f64x2.load_slice(local, i).sub(sum).store_slice(mut local, i)
+                i += 2
             }
-            let column = s.factors[n.factors + j * size..n.factors + (j + 1) * size]
-            for i in j + 1..own {
-                x[start + i] = x[start + i] - column[i] * value
-            }
-            for i in 0..rows.len() {
-                let r = 2 * at(rows[i])
-                x[r] = x[r] - column[own + 2 * i] * value
-                x[r + 1] = x[r + 1] - column[own + 2 * i + 1] * value
-            }
+            j += 2
+        }
+        for i in 0..own {
+            x[2 * n.start + i] = local[i]
+        }
+        for i in 0..rows.len() {
+            let r = 2 * at(rows[i])
+            x[r] = local[own + 2 * i]
+            x[r + 1] = local[own + 2 * i + 1]
         }
     }
     for k in 0..s.nodes.len() {
         let n = s.nodes[s.nodes.len() - 1 - k]
         let size = n.size()
         let own = n.own()
-        let start = 2 * n.start
         let rows = s.rows[n.rows_start..n.rows_end]
-        for back in 0..own {
-            let j = own - 1 - back
-            let column = s.factors[n.factors + j * size..n.factors + (j + 1) * size]
-            let value = x[start + j] / column[j]
-            for i in j + 1..own {
-                value -= column[i] * x[start + i]
+        let local = all.items.slice_mut(0, size)
+        gather(mut local, x, 2 * n.start, own, rows)
+        let j = own
+        while j > 0 {
+            j -= 2
+            let c0 = s.factors[n.factors + j * size..n.factors + (j + 1) * size]
+            let c1 = s.factors[n.factors + (j + 1) * size..n.factors + (j + 2) * size]
+            let sum0 = std.simd.f64x2.splat(0.0)
+            let sum1 = sum0
+            let i = j + 2
+            while i < size {
+                let v = std.simd.f64x2.load_slice(local, i)
+                sum0 = sum0.add(times(c0, v, i))
+                sum1 = sum1.add(times(c1, v, i))
+                i += 2
             }
-            for i in 0..rows.len() {
-                let r = 2 * at(rows[i])
-                value -= column[own + 2 * i] * x[r] + column[own + 2 * i + 1] * x[r + 1]
-            }
-            x[start + j] = value
+            let v1 = local[j + 1] / c1[j + 1] - sum1.reduce_add()
+            local[j + 1] = v1
+            local[j] = local[j] / c0[j] - sum0.reduce_add() - c0[j + 1] * v1
         }
+        for i in 0..own {
+            x[2 * n.start + i] = local[i]
+        }
+    }
+}
+
+@inline(always)
+priv fn times(column: [f64], v: simd<f64, 2>, i: u64) -> simd<f64, 2> {
+    std.simd.f64x2.load_slice(column, i).mul(v)
+}
+
+priv fn gather(mut local: [f64], x: [f64], start: u64, own: u64, rows: [i32]) {
+    for i in 0..own {
+        local[i] = x[start + i]
+    }
+    for i in 0..rows.len() {
+        let r = 2 * at(rows[i])
+        local[own + 2 * i] = x[r]
+        local[own + 2 * i + 1] = x[r + 1]
     }
 }
 

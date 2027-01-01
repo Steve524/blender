@@ -1639,6 +1639,12 @@ priv fn Entries.add(mut t: Entries, row: i32, column: i32, value: f64) {
     t.values.push(value)
 }
 
+priv fn Entries.clear(mut t: Entries) {
+    t.rows.clear()
+    t.columns.clear()
+    t.values.clear()
+}
+
 priv fn Entries.new(capacity: u64) -> Entries {
     Entries {
         rows: Vec.with_capacity(capacity),
@@ -1841,33 +1847,45 @@ priv fn Abf.adjust_alpha(mut s: Abf, i: u64, dlambda: f32, pre: f32) {
     s.alpha[i] = clamped(alpha, 0.0, PI_F)
 }
 
+/// The fast solver has both unknowns of a vertex next to each other.
+@inline
+priv fn vert_unknown(i: i32, interior: i32) -> i32 { if i < interior { 2 * i } else { 2 * (i - interior) + 1 } }
+
 /// Solves the equations of a step with the fast solver. Returns false if it can't.
 priv fn Abf.solve_fast(
-    s: Abf, mut solver: blender.uv_solver.Solver, entries: Entries, rhs: Entries, mut x: Vec<f64>, h: Hooks
+    mut s: Abf, m: Mesh, c: Chart, mut solver: blender.uv_solver.Solver, mut x: Vec<f64>, h: Hooks
 ) -> bool needs { blender.uv_solver.Threads } {
     if solver.is_empty() {
         return false
     }
     let interior = s.interior_count
+    let inside = interior.to_u64()
+    let right: Vec<f64> = Vec.filled(2 * inside, 0.0)
+    for i in 0..inside {
+        right[2 * i] = s.b_interior[i].to_f64()
+        right[2 * i + 1] = s.b_interior[inside + i].to_f64()
+    }
     solver.clear()
-    for i in 0..entries.rows.len() {
-        let row = entries.rows[i]
-        let column = entries.columns[i]
-        solver.add(
-            if row < interior { 2 * row } else { 2 * (row - interior) + 1 }
-            if column < interior { 2 * column } else { 2 * (column - interior) + 1 }
-            entries.values[i]
-        )
+    let entries = Entries.new(54)
+    let rhs = Entries.new(6)
+    let f = c.faces
+    while f != NIL {
+        entries.clear()
+        rhs.clear()
+        s.add_face(m, f, mut entries, mut rhs)
+        for i in 0..entries.rows.len() {
+            solver.add(
+                vert_unknown(entries.rows[i], interior), vert_unknown(entries.columns[i], interior), entries.values[i]
+            )
+        }
+        for i in 0..rhs.rows.len() {
+            let k = vert_unknown(rhs.rows[i], interior).to_u64()
+            right[k] = right[k] + rhs.values[i]
+        }
+        f = m.faces[f].next_in_list
     }
     if !solver.factor(h.run_nodes) {
         return false
-    }
-    let inside = interior.to_u64()
-    let right: Vec<f64> = Vec.filled(2 * inside, 0.0)
-    for i in 0..rhs.rows.len() {
-        let row = rhs.rows[i].to_u64()
-        let k = if row < inside { 2 * row } else { 2 * (row - inside) + 1 }
-        right[k] = right[k] + rhs.values[i]
     }
     let solution: Vec<f64> = Vec.filled(2 * inside, 0.0)
     // Each half of this matrix is rounded to `f32` on its own, and the solver starts with the average. So the first
@@ -1883,7 +1901,18 @@ priv fn Abf.solve_fast(
 }
 
 /// The same with the C++ solver. Returns false if the matrix can't be inverted.
-priv fn Abf.solve_cpp(s: Abf, entries: Entries, rhs: Entries, mut x: Vec<f64>, h: Hooks) -> bool needs { Host } {
+priv fn Abf.solve_cpp(mut s: Abf, m: Mesh, c: Chart, mut x: Vec<f64>, h: Hooks) -> bool needs { Host } {
+    let interior = s.interior_count.to_u64()
+    let rhs = Entries.new(interior * 14)
+    for i in 0..2 * interior {
+        rhs.add(i.to_i32(), 0, s.b_interior[i].to_f64())
+    }
+    let entries = Entries.new(c.face_count.to_u64() * 54)
+    let f = c.faces
+    while f != NIL {
+        s.add_face(m, f, mut entries, mut rhs)
+        f = m.faces[f].next_in_list
+    }
     let solver = Host.solver_new(h.solver_new, 0, 2 * s.interior_count, false)
     Host.solver_add_rhs(h.solver_add_rhs, solver, rhs.rows, rhs.values)
     Host.solver_add(h.solver_add, solver, entries.rows, entries.columns, entries.values)
@@ -1900,20 +1929,10 @@ priv fn Abf.step(
     mut s: Abf, m: Mesh, c: Chart, mut fast: blender.uv_solver.Solver, h: Hooks
 ) -> bool needs { Host, blender.uv_solver.Threads } {
     let interior = s.interior_count.to_u64()
-    let rhs = Entries.new(interior * 14)
-    for i in 0..2 * interior {
-        rhs.add(i.to_i32(), 0, s.b_interior[i].to_f64())
-    }
-    let entries = Entries.new(c.face_count.to_u64() * 54)
-    let f = c.faces
-    while f != NIL {
-        s.add_face(m, f, mut entries, mut rhs)
-        f = m.faces[f].next_in_list
-    }
     let x: Vec<f64> = Vec.filled(2 * interior, 0.0)
-    let ok = s.solve_fast(mut fast, entries, rhs, mut x, h) || s.solve_cpp(entries, rhs, mut x, h)
+    let ok = s.solve_fast(m, c, mut fast, mut x, h) || s.solve_cpp(m, c, mut x, h)
     if ok {
-        f = c.faces
+        let f = c.faces
         while f != NIL {
             s.apply_step(m, f, x)
             f = m.faces[f].next_in_list
@@ -2442,6 +2461,7 @@ priv fn Chart.new_lscm(c: Chart, m: Mesh, h: Hooks) -> Lscm needs { blender.uv_s
         }
     }
     if solver.factor(h.run_nodes) {
+        solver.finish()
         l.solver = move solver
     }
     l
